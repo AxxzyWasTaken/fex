@@ -4092,11 +4092,16 @@ void OpDispatchBuilder::CMPXCHGOp(OpcodeArgs) {
       StoreResultGPR(Op, DestResult);
     }
   } else {
-    Ref Src2 = LoadSourceGPR(Op, Op->Src[0], Op->Flags);
+    Ref Src2 = LoadSourceGPR(Op, Op->Src[0], Op->Flags, {.AllowUpperGarbage = true});
     HandledLock = Op->Flags & FEXCore::X86Tables::DecodeFlags::FLAG_LOCK;
 
     auto Src3 = LoadGPRRegister(X86State::REG_RAX);
-    auto Src3Lower = _Bfe(OpSize::i64Bit, OpSizeAsBits(Size), 0, Src3);
+    // For 32-bit CMPXCHG on 64-bit guests, Src3 stays live past _CAS for the
+    // upper-32-bit-preserving NZCVSelect on RAX, and 32-bit CalculateFlags_SUB
+    // ignores upper bits; omit the redundant _Bfe copy. Keep _Bfe for 64-bit
+    // and 32-bit-guest 32-bit ops so Src3 dies at _CAS (allowing Dst == RAX),
+    // and leave the 8/16-bit path unchanged.
+    auto Src3Lower = (GPRSize == OpSize::i64Bit && Size == OpSize::i32Bit) ? Src3 : _Bfe(OpSize::i64Bit, OpSizeAsBits(Size), 0, Src3);
 
     // If this is a memory location then we want the pointer to it
     Ref Src1 = MakeSegmentAddress(Op, Op->Dest);

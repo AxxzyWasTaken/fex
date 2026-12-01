@@ -103,7 +103,10 @@ DEF_OP(CAS) {
   auto Dst = GetReg(Node);
 
   if (CTX->HostFeatures.SupportsAtomics) {
-    if (Expected == Dst && Dst != MemSrc && Dst != Desired) {
+    if (Dst != MemSrc && Dst != Desired) {
+      if (Dst != Expected) {
+        mov(EmitSize, Dst, Expected);
+      }
       casal(SubEmitSize, Dst, Desired, MemSrc);
     } else {
       mov(EmitSize, TMP2, Expected);
