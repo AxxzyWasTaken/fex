@@ -173,6 +173,8 @@ namespace FEXCore::CPU {
         }                                                                                                                           \
         default: break;                                                                                                             \
         }                                                                                                                           \
+      } else if (OpSize == IR::OpSize::i64Bit) {                                                                                    \
+        ARMOp(SubRegSize, Dst.D(), Vector1.D(), Vector2.D());                                                                       \
       } else {                                                                                                                      \
         ARMOp(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());                                                                       \
       }                                                                                                                             \
