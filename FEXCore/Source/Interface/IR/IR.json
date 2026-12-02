@@ -2295,6 +2295,16 @@
         "ElementSize": "ElementSize"
       },
 
+      "FPR = VUMaxP OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$VectorLower, FPR:$VectorUpper": {
+        "Desc": ["Does a horizontal pairwise unsigned maximum of elements across the two source vectors"],
+        "DestSize": "RegisterSize",
+        "ElementSize": "ElementSize",
+        "EmitValidation": [
+          "RegisterSize == FEXCore::IR::OpSize::i64Bit || RegisterSize == FEXCore::IR::OpSize::i128Bit",
+          "ElementSize == FEXCore::IR::OpSize::i8Bit || ElementSize == FEXCore::IR::OpSize::i16Bit || ElementSize == FEXCore::IR::OpSize::i32Bit"
+        ]
+      },
+
       "FPR = VURAvg OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$Vector1, FPR:$Vector2": {
         "Desc": ["Does an unsigned rounded average", "dst_elem = (src1_elem + src2_elem + 1) >> 1"],
         "DestSize": "RegisterSize",

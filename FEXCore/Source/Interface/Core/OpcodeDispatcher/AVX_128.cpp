@@ -1808,7 +1808,15 @@ void OpDispatchBuilder::AVX128_PTest(OpcodeArgs) {
   const auto Size = GetSrcSize(Op);
   const auto Is128Bit = Size == Core::CPUState::XMM_SSE_REG_SIZE;
 
+  const bool SelfTest = Op->Dest.IsGPR() && Op->Src[0].IsGPR() && Op->Dest.Data.GPR.GPR == Op->Src[0].Data.GPR.GPR;
   auto Src1 = AVX128_LoadSource_WithOpSize(Op, Op->Dest, Op->Flags, !Is128Bit);
+
+  if (SelfTest) {
+    Ref Combined = Is128Bit ? Src1.Low : _VOr(OpSize::i128Bit, Src1.Low, Src1.High);
+    PTestOpImpl(OpSize::i128Bit, Combined, Combined);
+    return;
+  }
+
   auto Src2 = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128Bit);
 
   // For 128-bit, use the common path.
@@ -1824,15 +1832,15 @@ void OpDispatchBuilder::AVX128_PTest(OpcodeArgs) {
   Ref Test1High = _VAnd(OpSize::i128Bit, Src1.High, Src2.High);
   Ref Test2High = _VAndn(OpSize::i128Bit, Src2.High, Src1.High);
 
-  // Element size must be less than 32-bit for the sign bit tricks.
+  // Element size must be less than 32-bit for the sign bit tricks on Test1.
   Ref Test1Max = _VUMax(OpSize::i128Bit, OpSize::i16Bit, Test1Low, Test1High);
   Ref Test2Max = _VUMax(OpSize::i128Bit, OpSize::i16Bit, Test2Low, Test2High);
 
   Ref Test1 = _VUMaxV(OpSize::i128Bit, OpSize::i16Bit, Test1Max);
-  Ref Test2 = _VUMaxV(OpSize::i128Bit, OpSize::i16Bit, Test2Max);
+  Ref Test2 = _VUMaxP(OpSize::i128Bit, OpSize::i32Bit, Test2Max, Test2Max);
 
   Test1 = _VExtractToGPR(OpSize::i128Bit, OpSize::i16Bit, Test1, 0);
-  Test2 = _VExtractToGPR(OpSize::i128Bit, OpSize::i16Bit, Test2, 0);
+  Test2 = _VExtractToGPR(OpSize::i128Bit, OpSize::i64Bit, Test2, 0);
 
   Test2 = To01(OpSize::i64Bit, Test2);
 
