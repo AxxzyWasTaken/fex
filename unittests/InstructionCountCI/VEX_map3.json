@@ -2912,6 +2912,28 @@
         "dup v16.4s, v2.s[0]"
       ]
     },
+    "vdpps xmm0, xmm1, xmm2, 00110001b": {
+      "ExpectedInstructionCount": 2,
+      "Comment": [
+        "Map 3 0b01 0x40 128-bit"
+      ],
+      "ExpectedArm64ASM": [
+        "fmul v2.2s, v17.2s, v18.2s",
+        "faddv s16, p6, z2.s"
+      ]
+    },
+    "vdpps xmm0, xmm1, xmm2, 01110001b": {
+      "ExpectedInstructionCount": 4,
+      "Comment": [
+        "Map 3 0b01 0x40 128-bit"
+      ],
+      "ExpectedArm64ASM": [
+        "movi v2.2d, #0x0",
+        "fmul v3.4s, v17.4s, v18.4s",
+        "mov v3.s[3], v2.s[0]",
+        "faddv s16, p6, z3.s"
+      ]
+    },
     "vdpps ymm0, ymm1, ymm2, 00000000b": {
       "ExpectedInstructionCount": 1,
       "Comment": [
@@ -2995,6 +3017,28 @@
         "fmul v2.2d, v17.2d, v18.2d",
         "faddv d2, p6, z2.d",
         "dup v16.2d, v2.d[0]"
+      ]
+    },
+    "vdppd xmm0, xmm1, xmm2, 00010001b": {
+      "ExpectedInstructionCount": 4,
+      "Comment": [
+        "Map 3 0b01 0x41 128-bit"
+      ],
+      "ExpectedArm64ASM": [
+        "movi v2.2d, #0x0",
+        "fmul v3.2d, v17.2d, v18.2d",
+        "zip1 v2.2d, v3.2d, v2.2d",
+        "faddv d16, p6, z2.d"
+      ]
+    },
+    "vdppd xmm0, xmm1, xmm2, 00110001b": {
+      "ExpectedInstructionCount": 2,
+      "Comment": [
+        "Map 3 0b01 0x41 128-bit"
+      ],
+      "ExpectedArm64ASM": [
+        "fmul v2.2d, v17.2d, v18.2d",
+        "faddv d16, p6, z2.d"
       ]
     },
     "vmpsadbw xmm0, xmm1, xmm2, 000b": {

@@ -4584,30 +4584,80 @@ Ref OpDispatchBuilder::DPPOpImpl(IR::OpSize DstSize, Ref Src1, Ref Src2, uint8_t
   const uint8_t SrcMask = (Mask >> 4) & SizeMask;
   const uint8_t DstMask = Mask & SizeMask;
 
-  const auto NamedIndexMask = [ElementSize]() {
-    if (ElementSize == OpSize::i32Bit) {
-      return FEXCore::IR::IndexNamedVectorConstant::INDEXED_NAMED_VECTOR_DPPS_MASK;
-    }
-
-    return FEXCore::IR::IndexNamedVectorConstant::INDEXED_NAMED_VECTOR_DPPD_MASK;
-  }();
-
   Ref ZeroVec = LoadZeroVector(DstSize);
   if (SrcMask == 0 || DstMask == 0) {
     // What are you even doing here? Go away.
     return ZeroVec;
   }
 
-  // First step is to do an FMUL
-  Ref Temp = _VFMul(DstSize, ElementSize, Src1, Src2);
+  // First step is to do an FMUL and zero any lanes excluded by SrcMask.
+  Ref Temp {};
+  if (DstSize == OpSize::i128Bit && ElementSize == OpSize::i32Bit) {
+    if (SrcMask == 0b0011) {
+      // 2D dot product: 64-bit fmul v.2s computes lanes 0..1 and architecturally zeroes lanes 2..3.
+      Temp = _VFMul(OpSize::i64Bit, OpSize::i32Bit, Src1, Src2);
+    } else {
+      Temp = _VFMul(OpSize::i128Bit, OpSize::i32Bit, Src1, Src2);
+      switch (SrcMask) {
+      case 0b1111: break;
+      case 0b0111:
+      case 0b1011:
+      case 0b1101:
+      case 0b1110: {
+        const uint32_t ExcludedLane = std::countr_zero(static_cast<uint8_t>(~SrcMask));
+        Temp = _VInsElement(OpSize::i128Bit, OpSize::i32Bit, ExcludedLane, 0, Temp, ZeroVec);
+        break;
+      }
+      case 0b1100: Temp = _VZip2(OpSize::i128Bit, OpSize::i64Bit, ZeroVec, Temp); break;
+      case 0b0101: Temp = _VTrn(OpSize::i128Bit, OpSize::i32Bit, Temp, ZeroVec); break;
+      case 0b1010: Temp = _VTrn2(OpSize::i128Bit, OpSize::i32Bit, ZeroVec, Temp); break;
+      case 0b0110:
+        Temp = _VInsElement(OpSize::i128Bit, OpSize::i32Bit, 0, 0, Temp, ZeroVec);
+        Temp = _VInsElement(OpSize::i128Bit, OpSize::i32Bit, 3, 0, Temp, ZeroVec);
+        break;
+      case 0b1001:
+        Temp = _VInsElement(OpSize::i128Bit, OpSize::i32Bit, 1, 0, Temp, ZeroVec);
+        Temp = _VInsElement(OpSize::i128Bit, OpSize::i32Bit, 2, 0, Temp, ZeroVec);
+        break;
+      // 64-bit ASIMD zip1/trn2 architecturally zero bits 127:64 before feeding 128-bit _VFAddV.
+      case 0b0001: Temp = _VZip(OpSize::i64Bit, OpSize::i32Bit, Temp, ZeroVec); break;
+      case 0b0010: Temp = _VTrn2(OpSize::i64Bit, OpSize::i32Bit, ZeroVec, Temp); break;
+      case 0b0100:
+      case 0b1000: {
+        const uint32_t ActiveLane = std::countr_zero(SrcMask);
+        Temp = _VInsElement(OpSize::i128Bit, OpSize::i32Bit, ActiveLane, ActiveLane, ZeroVec, Temp);
+        break;
+      }
+      default: FEX_UNREACHABLE;
+      }
+    }
+  } else if (DstSize == OpSize::i128Bit && ElementSize == OpSize::i64Bit) {
+    Temp = _VFMul(OpSize::i128Bit, OpSize::i64Bit, Src1, Src2);
+    switch (SrcMask) {
+    case 0b11: break;
+    case 0b01: Temp = _VZip(OpSize::i128Bit, OpSize::i64Bit, Temp, ZeroVec); break;
+    case 0b10: Temp = _VZip2(OpSize::i128Bit, OpSize::i64Bit, ZeroVec, Temp); break;
+    default: FEX_UNREACHABLE;
+    }
+  } else {
+    const auto NamedIndexMask = [ElementSize]() {
+      if (ElementSize == OpSize::i32Bit) {
+        return FEXCore::IR::IndexNamedVectorConstant::INDEXED_NAMED_VECTOR_DPPS_MASK;
+      }
 
-  // Now mask results based on IndexMask.
-  if (SrcMask != SizeMask) {
-    auto InputMask = LoadAndCacheIndexedNamedVectorConstant(DstSize, NamedIndexMask, SrcMask * 16);
-    Temp = _VAnd(DstSize, Temp, InputMask);
+      return FEXCore::IR::IndexNamedVectorConstant::INDEXED_NAMED_VECTOR_DPPD_MASK;
+    }();
+
+    Temp = _VFMul(DstSize, ElementSize, Src1, Src2);
+
+    // Now mask results based on IndexMask.
+    if (SrcMask != SizeMask) {
+      auto InputMask = LoadAndCacheIndexedNamedVectorConstant(DstSize, NamedIndexMask, SrcMask * 16);
+      Temp = _VAnd(DstSize, Temp, InputMask);
+    }
   }
 
-  // Now due a float reduction
+  // Now do a float reduction (also preserves IEEE-754 +0.0 / NaN semantics across all masks).
   Temp = _VFAddV(DstSize, ElementSize, Temp);
 
   // Now using the destination mask we choose where the result ends up
@@ -4617,6 +4667,10 @@ Ref OpDispatchBuilder::DPPOpImpl(IR::OpSize DstSize, Ref Src1, Ref Src2, uint8_t
     case 0b01:
       // Dest[63:0] = Result
       // Dest[127:64] = Zero
+      if (DstSize == OpSize::i128Bit) {
+        // _VFAddV architecturally zeroes bits [VL-1:64] (ASIMD scalar faddp / SVE faddv).
+        return Temp;
+      }
       return _VZip(DstSize, ElementSize, Temp, ZeroVec);
     case 0b10:
       // Dest[63:0] = Zero
@@ -4650,6 +4704,10 @@ Ref OpDispatchBuilder::DPPOpImpl(IR::OpSize DstSize, Ref Src1, Ref Src2, uint8_t
       // Dest[63:32]  = Zero
       // Dest[95:64]  = Zero
       // Dest[127:96] = Zero
+      if (DstSize == OpSize::i128Bit) {
+        // _VFAddV architecturally zeroes bits [VL-1:32] (ASIMD scalar faddp / SVE faddv).
+        return Temp;
+      }
       return _VZip(DstSize, ElementSize, Temp, ZeroVec);
     case 0b0010:
       // Dest[31:0]   = Zero
@@ -4826,8 +4884,8 @@ void OpDispatchBuilder::VDPPOp(OpcodeArgs, IR::OpSize ElementSize) {
     Result = DPPOpImpl(DstSize, Src1, Src2, Op->Src[2].Literal(), ElementSize);
   }
 
-  // We don't need to emit a _VMov to clear the upper lane, since DPPOpImpl uses a zero vector
-  // to construct the results, so the upper lane will always be cleared for the 128-bit version.
+  // We don't need to emit a _VMov to clear the upper lane, since every 128-bit return path
+  // in DPPOpImpl writes a 128-bit/scalar ASIMD or SVE faddv result that architecturally zeroes [VL-1:128].
   StoreResultFPR(Op, Result);
 }
 
