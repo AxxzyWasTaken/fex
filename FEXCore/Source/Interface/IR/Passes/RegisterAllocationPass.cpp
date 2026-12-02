@@ -470,7 +470,8 @@ static bool KillMove(const IROp_Header* LastOp, IROp_Header* IROp, Ref LastNode,
     } else if (IROp->Size == OpSize::i32Bit) {
       return Op == OP_ADD || Op == OP_ADDWITHFLAGS || Op == OP_SUB || Op == OP_SUBWITHFLAGS || Op == OP_OR || Op == OP_XOR ||
              Op == OP_AND || Op == OP_ANDWITHFLAGS || Op == OP_ANDN || Op == OP_MUL || Op == OP_UMUL || Op == OP_ADDSHIFT ||
-             Op == OP_SUBSHIFT || Op == OP_LSHL || Op == OP_LSHR || Op == OP_ASHR || Op == OP_ROR;
+             Op == OP_SUBSHIFT || Op == OP_LSHL || Op == OP_LSHR || Op == OP_ASHR || Op == OP_ROR || Op == OP_SMIN || Op == OP_SMAX ||
+             Op == OP_UMIN || Op == OP_UMAX || Op == OP_ABS;
     }
   }
 
