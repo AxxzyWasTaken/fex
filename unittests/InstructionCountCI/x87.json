@@ -2128,7 +2128,7 @@
       ]
     },
     "fnstenv [rax]": {
-      "ExpectedInstructionCount": 30,
+      "ExpectedInstructionCount": 28,
       "Comment": [
         "0xd9 !11b /6"
       ],
@@ -2159,10 +2159,8 @@
         "eor w20, w20, #0xffff",
         "str w20, [x4, #8]",
         "ldr x20, [x28, #1208]",
-        "str w20, [x4, #12]",
-        "str wzr, [x4, #16]",
-        "str wzr, [x4, #20]",
-        "str wzr, [x4, #24]"
+        "stp w20, wzr, [x4, #12]",
+        "stp wzr, wzr, [x4, #20]"
       ]
     },
     "fnstcw [rax]": {
@@ -7130,7 +7128,7 @@
       ]
     },
     "fnsave [rax]": {
-      "ExpectedInstructionCount": 81,
+      "ExpectedInstructionCount": 79,
       "Comment": [
         "0xdd !11b /6"
       ],
@@ -7162,10 +7160,8 @@
         "eor w21, w21, #0xffff",
         "str w21, [x4, #8]",
         "ldr x21, [x28, #1208]",
-        "str w21, [x4, #12]",
-        "str wzr, [x4, #16]",
-        "str wzr, [x4, #20]",
-        "str wzr, [x4, #24]",
+        "stp w21, wzr, [x4, #12]",
+        "stp wzr, wzr, [x4, #20]",
         "add x0, x28, x20, lsl #4",
         "ldr q2, [x0, #1056]",
         "stur q2, [x4, #28]",
