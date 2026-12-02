@@ -26,7 +26,7 @@
       "ExpectedArm64ASM": [
         "cmn w4, #0x1 (1)",
         "b.eq #+0x4",
-        "cmp w7, w7",
+        "cmp wzr, wzr",
         "mov w7, #0x0"
       ]
     },
@@ -42,7 +42,7 @@
       "ExpectedArm64ASM": [
         "subs w4, w4, #0x1 (1)",
         "b.ne #+0x4",
-        "cmp w7, w7",
+        "cmp wzr, wzr",
         "mov w7, #0x0"
       ]
     },
@@ -76,7 +76,7 @@
       ],
       "ExpectedArm64ASM": [
         "sub w4, w4, #0x1 (1)",
-        "cmp w7, w7",
+        "cmp wzr, wzr",
         "mov w7, #0x0"
       ]
     },
@@ -158,7 +158,7 @@
       "ExpectedArm64ASM": [
         "mov w20, #0x80000000",
         "add w4, w4, w20",
-        "cmp w7, w7",
+        "cmp wzr, wzr",
         "mov w7, #0x0"
       ]
     }
