@@ -147,7 +147,7 @@
         "div dword [rdi]"
       ],
       "ExpectedArm64ASM": [
-        "subs w26, w5, w5",
+        "negs w26, wzr",
         "mov w5, #0x0",
         "ldr w20, [x11]",
         "udiv w22, w4, w20",
