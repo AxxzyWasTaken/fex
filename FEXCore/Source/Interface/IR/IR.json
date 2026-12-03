@@ -554,6 +554,16 @@
         "DestSize": "Size"
       },
 
+      "GPR = LoadMemSigned OpSize:#Size, OpSize:$LoadSize, GPR:$Addr, GPR:$Offset, OpSize:$Align, MemOffsetType:$OffsetType, u8:$OffsetScale": {
+        "Desc": [
+          "Loads a value of width LoadSize from memory and sign-extends it into",
+          "a GPR destination. Matches Sbfe: i16/i32 destinations sign-extend to",
+          "32 bits (clearing bits 63..32) and i64 destinations sign-extend to 64 bits."
+        ],
+        "HasSideEffects": true,
+        "DestSize": "Size"
+      },
+
       "SSA:$Value1, SSA:$Value2 = LoadMemPair RegisterClass:$Class, OpSize:#Size, GPR:$Addr, u32:$Offset": {
         "Desc": ["Load a pair of values from memory."],
         "DestSize": "Size",

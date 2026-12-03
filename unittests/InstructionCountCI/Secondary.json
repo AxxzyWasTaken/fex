@@ -2609,11 +2609,10 @@
       ]
     },
     "movsx ax, byte [rax]": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "Comment": "0x0f 0xbe",
       "ExpectedArm64ASM": [
-        "ldrb w20, [x4]",
-        "sxtb w20, w20",
+        "ldrsb w20, [x4]",
         "bfxil x4, x20, #0, #16"
       ]
     },
@@ -2625,11 +2624,10 @@
       ]
     },
     "movsx eax, byte [rax]": {
-      "ExpectedInstructionCount": 2,
+      "ExpectedInstructionCount": 1,
       "Comment": "0x0f 0xbe",
       "ExpectedArm64ASM": [
-        "ldrb w20, [x4]",
-        "sxtb w4, w20"
+        "ldrsb w4, [x4]"
       ]
     },
     "movsx rax, bl": {
@@ -2640,11 +2638,10 @@
       ]
     },
     "movsx rax, byte [rax]": {
-      "ExpectedInstructionCount": 2,
+      "ExpectedInstructionCount": 1,
       "Comment": "0x0f 0xbe",
       "ExpectedArm64ASM": [
-        "ldrb w20, [x4]",
-        "sxtb x4, w20"
+        "ldrsb x4, [x4]"
       ]
     },
     "movsx eax, bx": {
@@ -2655,11 +2652,10 @@
       ]
     },
     "movsx eax, word [rax]": {
-      "ExpectedInstructionCount": 2,
+      "ExpectedInstructionCount": 1,
       "Comment": "0x0f 0xbf",
       "ExpectedArm64ASM": [
-        "ldrh w20, [x4]",
-        "sxth w4, w20"
+        "ldrsh w4, [x4]"
       ]
     },
     "movsx rax, bx": {
@@ -2670,11 +2666,10 @@
       ]
     },
     "movsx rax, word [rax]": {
-      "ExpectedInstructionCount": 2,
+      "ExpectedInstructionCount": 1,
       "Comment": "0x0f 0xbf",
       "ExpectedArm64ASM": [
-        "ldrh w20, [x4]",
-        "sxth x4, w20"
+        "ldrsh x4, [x4]"
       ]
     },
     "xadd al, bl": {
