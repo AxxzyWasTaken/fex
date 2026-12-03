@@ -253,7 +253,7 @@
     },
     "bytemark DivideInternalFPF": {
       "x86InstructionCount": 13,
-      "ExpectedInstructionCount": 12,
+      "ExpectedInstructionCount": 11,
       "Comment": [
         "Saw this in bytemark"
       ],
@@ -279,8 +279,7 @@
         "sub x8, x8, #0x18 (24)",
         "str x5, [x8]",
         "ldrb w14, [x11]",
-        "add x20, x14, x14, lsl #2",
-        "mov w7, w20",
+        "add w7, w14, w14, lsl #2",
         "ldrb w4, [x10]",
         "add w4, w4, w7",
         "mvn w27, w4",

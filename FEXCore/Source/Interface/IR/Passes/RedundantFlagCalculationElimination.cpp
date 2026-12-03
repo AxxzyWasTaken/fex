@@ -188,6 +188,7 @@ private:
   void FoldCSSC(IREmitter* IREmit, IRListView& CurrentIR, ControlFlowGraph& CFG);
   void FoldVectorBitwise(IREmitter* IREmit, IRListView& CurrentIR);
   void FoldShiftedALU(IREmitter* IREmit, IRListView& CurrentIR);
+  void Narrow32BitBfe(IREmitter* IREmit, IRListView& CurrentIR);
   CondClass X86ToArmFloatCond(CondClass X86);
   // kSolve: SolveFromNothingLive, which also narrows LoadNZCV reads and, with
   // kDryRun, computes the result without changing the IR (APFLG only).
@@ -2560,11 +2561,89 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
 
   FoldVectorBitwise(IREmit, CurrentIR);
   FoldShiftedALU(IREmit, CurrentIR);
+  Narrow32BitBfe(IREmit, CurrentIR);
 
   // The parity optimization works on the deferred raw PF, which APFLG
   // replaces with NZCV bit 26.
   if (CurrentIR.GetHeader()->ReadsParity && !APFLG) {
     OptimizeParity(IREmit, CurrentIR, CFG);
+  }
+}
+
+void DeadFlagCalculationEliminination::Narrow32BitBfe(IREmitter* IREmit, IRListView& CurrentIR) {
+  auto IsInlineConst = [&](OrderedNodeWrapper Arg) -> bool {
+    return !Arg.IsInvalid() && CurrentIR.GetOp<IROp_Header>(Arg)->Op == OP_INLINECONSTANT;
+  };
+
+  auto CanNarrowTo32Bit = [&](const IROp_Header* SrcOp) -> bool {
+    switch (SrcOp->Op) {
+    case OP_ADD:
+    case OP_SUB:
+    case OP_MUL:
+    case OP_UMUL:
+      // 12-bit add/sub immediates and register multiplies have identical encodings at 32-bit
+      // and architecturally zero-extend bits 63..32 on ARM64.
+      return true;
+    case OP_ADDSHIFT: {
+      const auto* Op = SrcOp->C<IROp_AddShift>();
+      return Op->Shift == ShiftType::LSL && Op->ShiftAmount < 32;
+    }
+    case OP_SUBSHIFT: {
+      const auto* Op = SrcOp->C<IROp_SubShift>();
+      return Op->Shift == ShiftType::LSL && Op->ShiftAmount < 32;
+    }
+    case OP_ANDSHIFT: {
+      const auto* Op = SrcOp->C<IROp_AndShift>();
+      return Op->Shift == ShiftType::LSL && Op->ShiftAmount < 32;
+    }
+    case OP_XORSHIFT: {
+      const auto* Op = SrcOp->C<IROp_XorShift>();
+      return Op->Shift == ShiftType::LSL && Op->ShiftAmount < 32;
+    }
+    case OP_ORLSHL: {
+      const auto* Op = SrcOp->C<IROp_Orlshl>();
+      return Op->BitShift < 32 && !IsInlineConst(Op->Src2);
+    }
+    case OP_AND:
+    case OP_OR:
+    case OP_XOR:
+    case OP_ANDN:
+      // Avoid 64-bit bitmask immediates that may not be valid 32-bit logical immediates.
+      return !IsInlineConst(SrcOp->Args[1]);
+    default: return false;
+    }
+  };
+
+  for (auto [BlockNode, _] : CurrentIR.GetBlocks()) {
+    for (auto [CodeNode, IROp] : CurrentIR.GetCode(BlockNode)) {
+      if (IROp->Op != OP_BFE || IROp->Size != OpSize::i64Bit) {
+        continue;
+      }
+
+      const auto* Bfe = IROp->C<IROp_Bfe>();
+      if (Bfe->lsb != 0 || Bfe->Width != 32) {
+        continue;
+      }
+
+      Ref SrcNode = CurrentIR.GetNode(Bfe->Src);
+      IROp_Header* SrcOp = CurrentIR.GetOp<IROp_Header>(Bfe->Src);
+      if (!CanNarrowTo32Bit(SrcOp)) {
+        continue;
+      }
+
+      if (SrcOp->Size == OpSize::i64Bit) {
+        if (SrcNode->GetUses() != 1) {
+          continue;
+        }
+        SrcOp->Size = OpSize::i32Bit;
+        SrcOp->ElementSize = OpSize::i32Bit;
+      } else if (SrcOp->Size != OpSize::i32Bit) {
+        continue;
+      }
+
+      IREmit->ReplaceUsesWithAfter(CodeNode, SrcNode, CurrentIR.at(CodeNode));
+      IREmit->Remove(CodeNode);
+    }
   }
 }
 
