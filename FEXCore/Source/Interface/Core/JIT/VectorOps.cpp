@@ -1143,6 +1143,24 @@ DEF_OP(VAddP) {
   }
 }
 
+DEF_OP(VUMaxP) {
+  const auto Op = IROp->C<IR::IROp_VUMaxP>();
+  const auto OpSize = IROp->Size;
+  const auto IsScalar = OpSize == IR::OpSize::i64Bit;
+  LOGMAN_THROW_A_FMT(OpSize == IR::OpSize::i64Bit || OpSize == IR::OpSize::i128Bit, "Unsupported {} size: {}", __func__, OpSize);
+  const auto SubRegSize = ConvertSubRegSize8(IROp);
+
+  const auto Dst = GetVReg(Node);
+  const auto VectorLower = GetVReg(Op->VectorLower);
+  const auto VectorUpper = GetVReg(Op->VectorUpper);
+
+  if (IsScalar) {
+    umaxp(SubRegSize, Dst.D(), VectorLower.D(), VectorUpper.D());
+  } else {
+    umaxp(SubRegSize, Dst.Q(), VectorLower.Q(), VectorUpper.Q());
+  }
+}
+
 DEF_OP(VOrn) {
   const auto Op = IROp->C<IR::IROp_VOrn>();
   const auto OpSize = IROp->Size;
