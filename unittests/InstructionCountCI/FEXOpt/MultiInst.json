@@ -1799,6 +1799,38 @@
         "str x26, [x10, #296]",
         "cfinv"
       ]
+    },
+    "adjacent loads across guest instructions do not pair": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "Comment": [
+        "Post-RA ldp pairing must stay within a single guest instruction so a",
+        "page-boundary fault on the second load preserves first-load retirement and faulting RIP."
+      ],
+      "x86Insts": [
+        "mov rcx, [rax]",
+        "mov rdx, [rax + 8]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr x7, [x4]",
+        "ldr x5, [x4, #8]"
+      ]
+    },
+    "adjacent stores across guest instructions do not pair": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "Comment": [
+        "Post-RA stp pairing must stay within a single guest instruction to preserve",
+        "exact per-instruction faulting RIP boundaries."
+      ],
+      "x86Insts": [
+        "mov [rax], rcx",
+        "mov [rax + 8], rdx"
+      ],
+      "ExpectedArm64ASM": [
+        "str x7, [x4]",
+        "str x5, [x4, #8]"
+      ]
     }
   }
 }
