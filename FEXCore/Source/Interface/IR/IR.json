@@ -2296,6 +2296,24 @@
         ]
       },
 
+      "FPR = VEor3 OpSize:#RegisterSize, FPR:$Vector1, FPR:$Vector2, FPR:$Vector3": {
+        "DestSize": "RegisterSize",
+        "ElementSize": "OpSize::i8Bit",
+        "Desc": ["Three-way bitwise XOR (Vector1 ^ Vector2 ^ Vector3; requires FEAT_SHA3)"],
+        "EmitValidation": [
+          "RegisterSize == FEXCore::IR::OpSize::i128Bit"
+        ]
+      },
+
+      "FPR = VBcax OpSize:#RegisterSize, FPR:$Vector1, FPR:$Vector2, FPR:$Vector3": {
+        "DestSize": "RegisterSize",
+        "ElementSize": "OpSize::i8Bit",
+        "Desc": ["Bit clear and XOR (Vector1 ^ (Vector2 & ~Vector3); requires FEAT_SHA3)"],
+        "EmitValidation": [
+          "RegisterSize == FEXCore::IR::OpSize::i128Bit"
+        ]
+      },
+
       "FPR = VXar OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$LHS, FPR:$RHS, u8:$Rotate": {
         "Desc": [
           "Performs an XOR of corresponding elements and then rotates them right by",

@@ -387,6 +387,7 @@ static void OverrideFeatures(FEXCore::HostFeatures* Features, uint64_t ForceSVEW
   ENABLE_DISABLE_OPTION(SupportsBF16, BF16, BF16);
   ENABLE_DISABLE_OPTION(SupportsCPUIndexInTPIDRRO, TPIDRRO, TPIDRRO);
   ENABLE_DISABLE_OPTION(SupportsAPFLG, APFLG, APFLG);
+  ENABLE_DISABLE_OPTION(SupportsSHA3, SHA3, SHA3);
   GET_SINGLE_OPTION(Crypto, CRYPTO);
 
 #undef ENABLE_DISABLE_OPTION
@@ -500,6 +501,7 @@ void FetchHostFeatures(FEX::CPUFeatures& Features, FEXCore::HostFeatures& HostFe
   HostFeatures.SupportsAES = Features.Supports(CPUFeatures::Feature::AES);
   HostFeatures.SupportsCRC = Features.Supports(CPUFeatures::Feature::CRC32);
   HostFeatures.SupportsSHA = Features.Supports(CPUFeatures::Feature::SHA1) && Features.Supports(CPUFeatures::Feature::SHA2);
+  HostFeatures.SupportsSHA3 = Features.Supports(CPUFeatures::Feature::SHA3);
   HostFeatures.SupportsAtomics = Features.Supports(CPUFeatures::Feature::LSE);
   HostFeatures.SupportsRAND = Features.Supports(CPUFeatures::Feature::RNDR);
 

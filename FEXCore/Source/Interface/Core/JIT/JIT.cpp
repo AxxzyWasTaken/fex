@@ -643,6 +643,7 @@ Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::In
   , HostSupportsRPRES {ctx->HostFeatures.SupportsRPRES != 0}
   , HostSupportsAFP {ctx->HostFeatures.SupportsAFP != 0}
   , HostSupportsAPFLG {ctx->HostFeatures.SupportsAPFLG != 0}
+  , HostSupportsSHA3 {ctx->HostFeatures.SupportsSHA3 != 0}
   , CTX {ctx}
   , TempCodeBufferAllocator(ctx->CPUBackendAllocator, 0) {
 
