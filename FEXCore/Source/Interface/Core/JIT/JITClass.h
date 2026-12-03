@@ -72,6 +72,7 @@ private:
   // Apple APFLG: guest PF/AF live in NZCV bits 26/27, so 8/16-bit flag
   // operations must leave the x86 values of the narrow result there.
   const bool HostSupportsAPFLG {};
+  const bool HostSupportsSHA3 {};
 
   // APFLG: after a shifted 8/16-bit compare set NZCV, recompute PF/AF with the
   // unshifted 32-bit form (they only depend on the low bits) and put NZCV back

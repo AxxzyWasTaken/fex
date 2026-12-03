@@ -233,6 +233,30 @@ DEF_BITOP(VAndn, bic)
 DEF_BITOP(VOr, orr)
 DEF_BITOP(VXor, eor)
 
+DEF_OP(VEor3) {
+  LOGMAN_THROW_A_FMT(HostSupportsSHA3, "Need FEAT_SHA3 for {}", __func__);
+  LOGMAN_THROW_A_FMT(IROp->Size == IR::OpSize::i128Bit, "Unsupported size {} in {}", IROp->Size, __func__);
+
+  const auto Op = IROp->C<IR::IROp_VEor3>();
+  const auto Dst = GetVReg(Node);
+  const auto Vector1 = GetVReg(Op->Vector1);
+  const auto Vector2 = GetVReg(Op->Vector2);
+  const auto Vector3 = GetVReg(Op->Vector3);
+  eor3(Dst, Vector1, Vector2, Vector3);
+}
+
+DEF_OP(VBcax) {
+  LOGMAN_THROW_A_FMT(HostSupportsSHA3, "Need FEAT_SHA3 for {}", __func__);
+  LOGMAN_THROW_A_FMT(IROp->Size == IR::OpSize::i128Bit, "Unsupported size {} in {}", IROp->Size, __func__);
+
+  const auto Op = IROp->C<IR::IROp_VBcax>();
+  const auto Dst = GetVReg(Node);
+  const auto Vector1 = GetVReg(Op->Vector1);
+  const auto Vector2 = GetVReg(Op->Vector2);
+  const auto Vector3 = GetVReg(Op->Vector3);
+  bcax(Dst, Vector1, Vector2, Vector3);
+}
+
 DEF_BINOP(VAdd, add)
 DEF_BINOP(VSub, sub)
 DEF_BINOP(VUQAdd, uqadd)
