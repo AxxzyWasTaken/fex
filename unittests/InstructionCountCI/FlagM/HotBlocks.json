@@ -476,7 +476,7 @@
     },
     "000000000020e9bd <DoNNetIteration+0x21d>:": {
       "x86InstructionCount": 35,
-      "ExpectedInstructionCount": 52,
+      "ExpectedInstructionCount": 51,
       "x86Insts": [
         "mov    rsi,0xfffffffffffffee8",
         "xchg   ax,ax",
@@ -531,8 +531,7 @@
         "lsr x5, x5, #32",
         "add w5, w5, w4",
         "lsr w11, w5, #31",
-        "asr w5, w5, #19",
-        "add w5, w5, w11",
+        "add w5, w11, w5, asr #19",
         "mov w20, #0x408b",
         "movk w20, #0xf, lsl #16",
         "mul w5, w5, w20",

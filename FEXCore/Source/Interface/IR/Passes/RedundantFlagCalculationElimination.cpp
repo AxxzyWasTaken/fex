@@ -187,6 +187,7 @@ private:
   void FoldNegImmAddSub(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp, uint32_t LiveFlags);
   void FoldCSSC(IREmitter* IREmit, IRListView& CurrentIR, ControlFlowGraph& CFG);
   void FoldVectorBitwise(IREmitter* IREmit, IRListView& CurrentIR);
+  void FoldShiftedALU(IREmitter* IREmit, IRListView& CurrentIR);
   CondClass X86ToArmFloatCond(CondClass X86);
   // kSolve: SolveFromNothingLive, which also narrows LoadNZCV reads and, with
   // kDryRun, computes the result without changing the IR (APFLG only).
@@ -2191,6 +2192,296 @@ void DeadFlagCalculationEliminination::SolveFromNothingLive(IREmitter* IREmit, I
   }
 }
 
+void DeadFlagCalculationEliminination::FoldShiftedALU(IREmitter* IREmit, IRListView& CurrentIR) {
+  auto IsGPRNode = [&](OrderedNodeWrapper Wrap) -> bool {
+    const auto ArgOp = CurrentIR.GetOp<IR::IROp_Header>(Wrap)->Op;
+    return ArgOp != OP_INLINECONSTANT && ArgOp != OP_INLINEENTRYPOINTOFFSET;
+  };
+
+  auto IsGPRClass = [](RegClass Class) -> bool {
+    return Class == RegClass::GPRFixed || Class == RegClass::GPR;
+  };
+
+  auto MatchShiftOp = [&](OrderedNodeWrapper ShiftWrap, OpSize Size, bool IsAndXor, bool IsOr,
+                          Ref& OutShiftNode, Ref& OutShiftInput, ShiftType& OutType, uint8_t& OutAmount) -> bool {
+    Ref ShiftNode = CurrentIR.GetNode(ShiftWrap);
+    if (ShiftNode->GetUses() != 1) {
+      return false;
+    }
+    const auto* ShiftHeader = CurrentIR.GetOp<IROp_Header>(ShiftWrap);
+    if (ShiftHeader->Size != Size) {
+      return false;
+    }
+
+    ShiftType Type;
+    switch (ShiftHeader->Op) {
+    case OP_LSHL: Type = ShiftType::LSL; break;
+    case OP_LSHR: Type = ShiftType::LSR; break;
+    case OP_ASHR:
+      if (IsOr) {
+        return false;
+      }
+      Type = ShiftType::ASR;
+      break;
+    case OP_ROR:
+      if (!IsAndXor) {
+        return false;
+      }
+      Type = ShiftType::ROR;
+      break;
+    default: return false;
+    }
+
+    const OrderedNodeWrapper ShiftSrc1 = ShiftHeader->Args[0];
+    const OrderedNodeWrapper ShiftSrc2 = ShiftHeader->Args[1];
+    if (!IsGPRNode(ShiftSrc1)) {
+      return false;
+    }
+    const auto* AmtHeader = CurrentIR.GetOp<IROp_Header>(ShiftSrc2);
+    if (AmtHeader->Op != OP_INLINECONSTANT) {
+      return false;
+    }
+    const uint64_t Amount = AmtHeader->C<IR::IROp_InlineConstant>()->Constant;
+    if (Amount >= IR::OpSizeAsBits(Size)) {
+      return false;
+    }
+
+    OutShiftNode = ShiftNode;
+    OutShiftInput = CurrentIR.GetNode(ShiftSrc1);
+    OutType = Type;
+    OutAmount = static_cast<uint8_t>(Amount);
+    return true;
+  };
+
+  for (auto [Block, _] : CurrentIR.GetBlocks()) {
+    std::array<Ref, 32> RegStore {};
+    std::array<uint32_t, 32> RegStoreReads {};
+    std::array<Ref, 32> RegStoreLoad {};
+    std::array<uint8_t, 32> RegStoreSrcReg {};
+    RegStoreSrcReg.fill(0xFF);
+
+    auto InvalidateAllRegStores = [&]() {
+      RegStore.fill(nullptr);
+      RegStoreReads.fill(0);
+      RegStoreLoad.fill(nullptr);
+      RegStoreSrcReg.fill(0xFF);
+    };
+
+    auto Code = CurrentIR.GetCode(Block);
+    for (auto It = Code.begin(); It != Code.end();) {
+      auto [CodeNode, IROp] = It();
+      ++It;
+
+      const auto Op = IROp->Op;
+      if (Op == OP_INLINECONSTANT || Op == OP_INVALIDATEFLAGS) {
+        continue;
+      }
+
+      // OP_GUESTOPCODE precedes every guest instruction that may fault or exit
+      // the block (including loads not marked HasSideEffects, such as
+      // VBroadcastFromMem and LoadMemX87SVEOptPredicate). Never fold a shift
+      // store across it.
+      if (Op == OP_GUESTOPCODE || Op == OP_VBROADCASTFROMMEM || Op == OP_LOADMEMX87SVEOPTPREDICATE) {
+        InvalidateAllRegStores();
+        continue;
+      }
+
+      if (Op == OP_LOADREGISTER) {
+        const auto* LoadOp = IROp->C<IROp_LoadRegister>();
+        if (IsGPRClass(LoadOp->Class) && LoadOp->Reg < 32) {
+          if (RegStore[LoadOp->Reg] != nullptr) {
+            if (++RegStoreReads[LoadOp->Reg] == 1) {
+              RegStoreLoad[LoadOp->Reg] = CodeNode;
+            } else {
+              RegStoreLoad[LoadOp->Reg] = nullptr;
+            }
+          }
+        }
+        continue;
+      }
+
+      if (Op == OP_STOREREGISTER) {
+        const auto Phys = PhysicalRegister(CodeNode);
+        if (IsGPRClass(Phys.AsRegClass()) && Phys.Reg < 32) {
+          const uint8_t W = Phys.Reg;
+          // Invalidate any pending shift store whose input register is now
+          // overwritten so folding cannot extend that input past this store
+          // and introduce an extra SRA copy.
+          for (uint8_t r = 0; r < 32; ++r) {
+            if (r != W && RegStoreSrcReg[r] == W) {
+              RegStore[r] = nullptr;
+              RegStoreReads[r] = 0;
+              RegStoreLoad[r] = nullptr;
+              RegStoreSrcReg[r] = 0xFF;
+            }
+          }
+
+          RegStore[W] = CodeNode;
+          RegStoreReads[W] = 0;
+          RegStoreLoad[W] = nullptr;
+          RegStoreSrcReg[W] = 0xFF;
+
+          const auto* ValHeader = CurrentIR.GetOp<IROp_Header>(IROp->Args[0]);
+          if (ValHeader->Op == OP_LSHL || ValHeader->Op == OP_LSHR || ValHeader->Op == OP_ASHR || ValHeader->Op == OP_ROR) {
+            const auto* SrcHeader = CurrentIR.GetOp<IROp_Header>(ValHeader->Args[0]);
+            if (SrcHeader->Op == OP_LOADREGISTER) {
+              const auto* SrcLoad = SrcHeader->C<IROp_LoadRegister>();
+              if (IsGPRClass(SrcLoad->Class) && SrcLoad->Reg < 32) {
+                RegStoreSrcReg[W] = static_cast<uint8_t>(SrcLoad->Reg);
+              }
+            }
+          }
+        }
+        continue;
+      }
+
+      const bool IsAddSub = (Op == OP_ADD || Op == OP_SUB);
+      const bool IsAndXor = (Op == OP_AND || Op == OP_XOR);
+      const bool IsOr = (Op == OP_OR);
+
+      if (IsAddSub || IsAndXor || IsOr) {
+        const OpSize Size = IROp->Size;
+        if (Size == OpSize::i32Bit || Size == OpSize::i64Bit) {
+          const OrderedNodeWrapper Src1 = IROp->Args[0];
+          const OrderedNodeWrapper Src2 = IROp->Args[1];
+          if (IsGPRNode(Src1) && IsGPRNode(Src2)) {
+            const bool Commutative = (Op != OP_SUB);
+
+            auto TryMatchOperand = [&](OrderedNodeWrapper CandWrap, OrderedNodeWrapper OtherWrap,
+                                       Ref& OutShiftNode, Ref& OutShiftInput, Ref& OutOther,
+                                       Ref& OutDeadLoad, Ref& OutDeadStore, uint8_t& OutDeadReg,
+                                       ShiftType& OutType, uint8_t& OutAmount) -> bool {
+              if (CandWrap == OtherWrap) {
+                return false;
+              }
+
+              // Case 1: Direct single-use SSA shift producer.
+              if (MatchShiftOp(CandWrap, Size, IsAndXor, IsOr, OutShiftNode, OutShiftInput, OutType, OutAmount)) {
+                OutOther = CurrentIR.GetNode(OtherWrap);
+                OutDeadLoad = nullptr;
+                OutDeadStore = nullptr;
+                return true;
+              }
+
+              // Case 2: Shift stored into SRA GPR R, read once by this ALU op,
+              // and immediately overwritten in R by this ALU op's StoreRegister
+              // with no intervening faulting/side-effecting ops.
+              Ref CandNode = CurrentIR.GetNode(CandWrap);
+              const auto* CandHeader = CurrentIR.GetOp<IROp_Header>(CandWrap);
+              if (CandHeader->Op != OP_LOADREGISTER || CandNode->GetUses() != 1) {
+                return false;
+              }
+              const auto* LoadOp = CandHeader->C<IROp_LoadRegister>();
+              if (!IsGPRClass(LoadOp->Class) || LoadOp->Reg >= 32) {
+                return false;
+              }
+              const uint8_t R = LoadOp->Reg;
+              Ref St1 = RegStore[R];
+              if (!St1 || RegStoreReads[R] != 1 || RegStoreLoad[R] != CandNode) {
+                return false;
+              }
+              const auto* St1Header = CurrentIR.GetOp<IROp_Header>(St1);
+              const auto St1Phys = PhysicalRegister(St1);
+              if (!IsGPRClass(St1Phys.AsRegClass())) {
+                return false;
+              }
+
+              // Locate the immediately following StoreRegister (skipping only
+              // dead InlineConstant nodes left by earlier flag elimination).
+              auto NextWrap = CodeNode->Header.Next;
+              while (!NextWrap.IsInvalid()) {
+                const auto* H = CurrentIR.GetOp<IROp_Header>(NextWrap);
+                if (H->Op == OP_INLINECONSTANT && CurrentIR.GetNode(NextWrap)->GetUses() == 0) {
+                  NextWrap = CurrentIR.GetNode(NextWrap)->Header.Next;
+                  continue;
+                }
+                break;
+              }
+              if (NextWrap.IsInvalid()) {
+                return false;
+              }
+              Ref NextNode = CurrentIR.GetNode(NextWrap);
+              const auto* NextHeader = CurrentIR.GetOp<IROp_Header>(NextNode);
+              if (NextHeader->Op != OP_STOREREGISTER) {
+                return false;
+              }
+              const auto NextPhys = PhysicalRegister(NextNode);
+              if (!IsGPRClass(NextPhys.AsRegClass()) || NextPhys.Reg != R ||
+                  NextHeader->Size != St1Header->Size ||
+                  CurrentIR.GetNode(NextHeader->Args[0]) != CodeNode) {
+                return false;
+              }
+
+              if (!MatchShiftOp(St1Header->Args[0], Size, IsAndXor, IsOr, OutShiftNode, OutShiftInput, OutType, OutAmount)) {
+                return false;
+              }
+
+              OutOther = CurrentIR.GetNode(OtherWrap);
+              OutDeadLoad = CandNode;
+              OutDeadStore = St1;
+              OutDeadReg = R;
+              return true;
+            };
+
+            Ref ShiftNode = nullptr;
+            Ref ShiftInput = nullptr;
+            Ref OtherNode = nullptr;
+            Ref DeadLoad = nullptr;
+            Ref DeadStore = nullptr;
+            uint8_t DeadReg = 0;
+            ShiftType Type = ShiftType::LSL;
+            uint8_t Amount = 0;
+
+            bool Matched = TryMatchOperand(Src2, Src1, ShiftNode, ShiftInput, OtherNode,
+                                           DeadLoad, DeadStore, DeadReg, Type, Amount);
+            if (!Matched && Commutative) {
+              Matched = TryMatchOperand(Src1, Src2, ShiftNode, ShiftInput, OtherNode,
+                                        DeadLoad, DeadStore, DeadReg, Type, Amount);
+            }
+
+            if (Matched) {
+              IREmit->SetWriteCursorBefore(CodeNode);
+              Ref NewOp = nullptr;
+              switch (Op) {
+              case OP_ADD: NewOp = IREmit->_AddShift(Size, OtherNode, ShiftInput, Type, Amount); break;
+              case OP_SUB: NewOp = IREmit->_SubShift(Size, OtherNode, ShiftInput, Type, Amount); break;
+              case OP_AND: NewOp = IREmit->_AndShift(Size, OtherNode, ShiftInput, Type, Amount); break;
+              case OP_XOR: NewOp = IREmit->_XorShift(Size, OtherNode, ShiftInput, Type, Amount); break;
+              case OP_OR:
+                NewOp = (Type == ShiftType::LSL) ? IREmit->_Orlshl(Size, OtherNode, ShiftInput, Amount) :
+                                                   IREmit->_Orlshr(Size, OtherNode, ShiftInput, Amount);
+                break;
+              default: FEX_UNREACHABLE;
+              }
+
+              if (CodeNode->GetUses() != 0) {
+                IREmit->ReplaceUsesWithAfter(CodeNode, NewOp, CurrentIR.at(CodeNode));
+              }
+              IREmit->Remove(CodeNode);
+              if (DeadLoad) {
+                IREmit->Remove(DeadLoad);
+                IREmit->Remove(DeadStore);
+                RegStore[DeadReg] = nullptr;
+                RegStoreReads[DeadReg] = 0;
+                RegStoreLoad[DeadReg] = nullptr;
+                RegStoreSrcReg[DeadReg] = 0xFF;
+              }
+              IREmit->Remove(ShiftNode);
+              continue;
+            }
+          }
+        }
+      }
+
+      // Conservatively invalidate pending SRA shift stores across any
+      // potentially faulting or state-observing side effect.
+      if (IR::HasSideEffects(Op) && Op != OP_LOADCONTEXT && Op != OP_STOREPF && Op != OP_STOREAF) {
+        InvalidateAllRegStores();
+      }
+    }
+  }
+}
+
 void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
   FEXCORE_PROFILE_SCOPED("PassManager::DFE");
 
@@ -2268,6 +2559,7 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
   }
 
   FoldVectorBitwise(IREmit, CurrentIR);
+  FoldShiftedALU(IREmit, CurrentIR);
 
   // The parity optimization works on the deferred raw PF, which APFLG
   // replaces with NZCV bit 26.
