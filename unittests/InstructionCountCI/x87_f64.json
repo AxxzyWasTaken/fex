@@ -6821,13 +6821,12 @@
       ]
     },
     "fiadd word [rax]": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 7,
       "Comment": [
         "0xde !11b /0"
       ],
       "ExpectedArm64ASM": [
-        "ldrh w20, [x4]",
-        "sxth x20, w20",
+        "ldrsh x20, [x4]",
         "scvtf d2, w20",
         "ldrb w20, [x28, #1051]",
         "add x20, x28, x20, lsl #4",
@@ -6837,13 +6836,12 @@
       ]
     },
     "fimul word [rax]": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 7,
       "Comment": [
         "0xde !11b /1"
       ],
       "ExpectedArm64ASM": [
-        "ldrh w20, [x4]",
-        "sxth x20, w20",
+        "ldrsh x20, [x4]",
         "scvtf d2, w20",
         "ldrb w20, [x28, #1051]",
         "add x20, x28, x20, lsl #4",
@@ -6853,13 +6851,12 @@
       ]
     },
     "ficom word [rax]": {
-      "ExpectedInstructionCount": 18,
+      "ExpectedInstructionCount": 17,
       "Comment": [
         "0xde !11b /2"
       ],
       "ExpectedArm64ASM": [
-        "ldrh w20, [x4]",
-        "sxth x20, w20",
+        "ldrsh x20, [x4]",
         "scvtf d2, w20",
         "mrs x20, nzcv",
         "ldrb w21, [x28, #1051]",
@@ -6879,13 +6876,12 @@
       ]
     },
     "ficomp word [rax]": {
-      "ExpectedInstructionCount": 26,
+      "ExpectedInstructionCount": 25,
       "Comment": [
         "0xde !11b /3"
       ],
       "ExpectedArm64ASM": [
-        "ldrh w20, [x4]",
-        "sxth x20, w20",
+        "ldrsh x20, [x4]",
         "scvtf d2, w20",
         "mrs x20, nzcv",
         "ldrb w21, [x28, #1051]",
@@ -6913,13 +6909,12 @@
       ]
     },
     "fisub word [rax]": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 7,
       "Comment": [
         "0xde !11b /4"
       ],
       "ExpectedArm64ASM": [
-        "ldrh w20, [x4]",
-        "sxth x20, w20",
+        "ldrsh x20, [x4]",
         "scvtf d2, w20",
         "ldrb w20, [x28, #1051]",
         "add x20, x28, x20, lsl #4",
@@ -6929,13 +6924,12 @@
       ]
     },
     "fisubr word [rax]": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 7,
       "Comment": [
         "0xde !11b /5"
       ],
       "ExpectedArm64ASM": [
-        "ldrh w20, [x4]",
-        "sxth x20, w20",
+        "ldrsh x20, [x4]",
         "scvtf d2, w20",
         "ldrb w20, [x28, #1051]",
         "add x20, x28, x20, lsl #4",
@@ -6945,13 +6939,12 @@
       ]
     },
     "fidiv word [rax]": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 7,
       "Comment": [
         "0xde !11b /6"
       ],
       "ExpectedArm64ASM": [
-        "ldrh w20, [x4]",
-        "sxth x20, w20",
+        "ldrsh x20, [x4]",
         "scvtf d2, w20",
         "ldrb w20, [x28, #1051]",
         "add x20, x28, x20, lsl #4",
@@ -6961,13 +6954,12 @@
       ]
     },
     "fidivr word [rax]": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 7,
       "Comment": [
         "0xde !11b /7"
       ],
       "ExpectedArm64ASM": [
-        "ldrh w20, [x4]",
-        "sxth x20, w20",
+        "ldrsh x20, [x4]",
         "scvtf d2, w20",
         "ldrb w20, [x28, #1051]",
         "add x20, x28, x20, lsl #4",
@@ -8186,13 +8178,12 @@
       ]
     },
     "fild word [rax]": {
-      "ExpectedInstructionCount": 14,
+      "ExpectedInstructionCount": 13,
       "Comment": [
         "0xdf !11b /0"
       ],
       "ExpectedArm64ASM": [
-        "ldrh w20, [x4]",
-        "sxth x20, w20",
+        "ldrsh x20, [x4]",
         "scvtf d2, x20",
         "ldrb w20, [x28, #1051]",
         "add w20, w20, #0x7 (7)",

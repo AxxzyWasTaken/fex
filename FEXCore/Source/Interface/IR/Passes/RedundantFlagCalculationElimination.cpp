@@ -188,6 +188,7 @@ private:
   void FoldCSSC(IREmitter* IREmit, IRListView& CurrentIR, ControlFlowGraph& CFG);
   void FoldVectorBitwise(IREmitter* IREmit, IRListView& CurrentIR);
   void FoldShiftedALU(IREmitter* IREmit, IRListView& CurrentIR);
+  void FoldSignExtendingLoads(IREmitter* IREmit, IRListView& CurrentIR);
   void Narrow32BitBfe(IREmitter* IREmit, IRListView& CurrentIR);
   CondClass X86ToArmFloatCond(CondClass X86);
   // kSolve: SolveFromNothingLive, which also narrows LoadNZCV reads and, with
@@ -2483,6 +2484,67 @@ void DeadFlagCalculationEliminination::FoldShiftedALU(IREmitter* IREmit, IRListV
   }
 }
 
+void DeadFlagCalculationEliminination::FoldSignExtendingLoads(IREmitter* IREmit, IRListView& CurrentIR) {
+  for (auto [Block, _] : CurrentIR.GetBlocks()) {
+    auto Code = CurrentIR.GetCode(Block);
+    for (auto It = Code.begin(); It != Code.end();) {
+      auto [CodeNode, IROp] = It();
+      ++It;
+
+      if (IROp->Op != OP_SBFE) {
+        continue;
+      }
+
+      const auto* Sbfe = IROp->C<IR::IROp_Sbfe>();
+      if (Sbfe->lsb != 0) {
+        continue;
+      }
+
+      Ref LoadNode = CurrentIR.GetNode(Sbfe->Src);
+      if (LoadNode->GetUses() != 1) {
+        continue;
+      }
+
+      const auto* LoadHeader = CurrentIR.GetOp<IROp_Header>(Sbfe->Src);
+      if (LoadHeader->Op != OP_LOADMEM) {
+        continue;
+      }
+
+      const auto* LoadOp = LoadHeader->C<IR::IROp_LoadMem>();
+      if (LoadOp->Class != RegClass::GPR) {
+        continue;
+      }
+
+      const OpSize LoadSize = LoadHeader->Size;
+      const OpSize DestSize = IROp->Size;
+      const bool SupportedSizes =
+        (LoadSize == OpSize::i8Bit && (DestSize == OpSize::i16Bit || DestSize == OpSize::i32Bit || DestSize == OpSize::i64Bit)) ||
+        (LoadSize == OpSize::i16Bit && (DestSize == OpSize::i32Bit || DestSize == OpSize::i64Bit)) ||
+        (LoadSize == OpSize::i32Bit && DestSize == OpSize::i64Bit);
+      if (!SupportedSizes || Sbfe->Width != IR::OpSizeAsBits(LoadSize)) {
+        continue;
+      }
+
+      // Emit LoadMemSigned at LoadNode's original position so memory ordering
+      // and faulting RIP / fault address semantics remain identical.
+      Ref AddrNode = CurrentIR.GetNode(LoadOp->Addr);
+      Ref OffsetNode = LoadOp->Offset.IsInvalid() ? IREmit->Invalid() : CurrentIR.GetNode(LoadOp->Offset);
+      const OpSize Align = LoadOp->Align;
+      const MemOffsetType OffsetType = LoadOp->OffsetType;
+      const uint8_t OffsetScale = LoadOp->OffsetScale;
+
+      IREmit->SetWriteCursorBefore(LoadNode);
+      Ref NewLoad = IREmit->_LoadMemSigned(DestSize, LoadSize, AddrNode, OffsetNode, Align, OffsetType, OffsetScale);
+
+      if (CodeNode->GetUses() != 0) {
+        IREmit->ReplaceUsesWithAfter(CodeNode, NewLoad, CurrentIR.at(CodeNode));
+      }
+      IREmit->Remove(CodeNode);
+      IREmit->Remove(LoadNode);
+    }
+  }
+}
+
 void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
   FEXCORE_PROFILE_SCOPED("PassManager::DFE");
 
@@ -2561,6 +2623,7 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
 
   FoldVectorBitwise(IREmit, CurrentIR);
   FoldShiftedALU(IREmit, CurrentIR);
+  FoldSignExtendingLoads(IREmit, CurrentIR);
   Narrow32BitBfe(IREmit, CurrentIR);
 
   // The parity optimization works on the deferred raw PF, which APFLG

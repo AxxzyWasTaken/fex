@@ -19633,7 +19633,7 @@
     },
     "Block5": {
       "x86InstructionCount": 368,
-      "ExpectedInstructionCount": 128,
+      "ExpectedInstructionCount": 126,
       "x86Insts": [
         "mov ebx,dword [eax + 0x68]",
         "fld dword [esi + 0x2c]",
@@ -20033,8 +20033,7 @@
         "ldr x30, [sp], #16",
         "fmov s2, s0",
         "str s2, [x8, #8]",
-        "ldr w20, [x8, #56]",
-        "sxtw x20, w20",
+        "ldrsw x20, [x8, #56]",
         "mrs x21, nzcv",
         "mov w22, #0x0",
         "cmp x20, #0x0 (0)",
@@ -20086,8 +20085,7 @@
         "ldr s2, [x8, #56]",
         "str s2, [x8, #4]",
         "str w5, [x8, #56]",
-        "ldr w20, [x8, #56]",
-        "sxtw x20, w20",
+        "ldrsw x20, [x8, #56]",
         "mrs x21, nzcv",
         "cmp x20, #0x0 (0)",
         "csel x23, x23, x22, lt",
