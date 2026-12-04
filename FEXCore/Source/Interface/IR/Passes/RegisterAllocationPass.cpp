@@ -638,6 +638,35 @@ bool ConstrainedRAPass::TryPostRAMerge(Ref LastNode, Ref CodeNode, IROp_Header* 
         return true;
       }
     }
+  } else if (IROp->Op == OP_LOADCONTEXT && LastOp->Op == OP_LOADCONTEXT) {
+    // Thread-private CpuStateFrame accesses cannot fault; require SameGuestOpcode when either
+    // destination is a fixed SRA guest register so GuestOpcode boundaries stay exact.
+    const auto* Load = IROp->C<IROp_LoadContext>();
+    const auto* LastLoad = LastOp->C<IROp_LoadContext>();
+
+    if (LastOp->Size == IROp->Size && LastLoad->Class == Load->Class && IsSupportedMemPairOp(Load->Class, IROp->Size)) {
+      const auto Dst1 = PhysicalRegister(LastNode);
+      const auto Dst2 = PhysicalRegister(CodeNode);
+      const bool BothNonFixed = Dst1.AsRegClass() == Load->Class && Dst2.AsRegClass() == Load->Class;
+
+      if ((SameGuestOpcode || BothNonFixed) && IsRegInClass(Dst1, Load->Class) && IsRegInClass(Dst2, Load->Class) && Dst1 != Dst2) {
+        const int64_t Offset1 = static_cast<int64_t>(LastLoad->Offset);
+        const int64_t Offset2 = static_cast<int64_t>(Load->Offset);
+        if (IsAdjacentMemPairOffset(IROp->Size, Offset1, Offset2)) {
+          IREmit->SetWriteCursorBefore(LastNode);
+          IREmit->_LoadContextPair(IROp->Size, Load->Class, LastLoad->Offset, OrderedNodeWrapper::FromImmediate(Dst1.Raw),
+                                   OrderedNodeWrapper::FromImmediate(Dst2.Raw));
+          IREmit->RemovePostRA(CodeNode);
+          return true;
+        } else if (IsAdjacentMemPairOffset(IROp->Size, Offset2, Offset1)) {
+          IREmit->SetWriteCursorBefore(LastNode);
+          IREmit->_LoadContextPair(IROp->Size, Load->Class, Load->Offset, OrderedNodeWrapper::FromImmediate(Dst2.Raw),
+                                   OrderedNodeWrapper::FromImmediate(Dst1.Raw));
+          IREmit->RemovePostRA(CodeNode);
+          return true;
+        }
+      }
+    }
   } else if ((IROp->Op == OP_DIV || IROp->Op == OP_UDIV) && IROp->Size >= OpSize::i32Bit) {
     // If Upper came from a sign/zero extension, we only need a 64-bit division.
     auto Op = IROp->CW<IR::IROp_Div>();

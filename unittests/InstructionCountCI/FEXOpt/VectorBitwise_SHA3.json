@@ -83,16 +83,15 @@
     },
     "sha3 avx2 256-bit eor3 (vpxor ymm + vpxor ymm)": {
       "x86InstructionCount": 2,
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "x86Insts": [
         "vpxor ymm0, ymm1, ymm2",
         "vpxor ymm0, ymm0, ymm3"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x28, #208]",
-        "ldr q3, [x28, #224]",
-        "eor3 v16.16b, v17.16b, v18.16b, v19.16b",
+        "ldp q2, q3, [x28, #208]",
         "ldr q4, [x28, #240]",
+        "eor3 v16.16b, v17.16b, v18.16b, v19.16b",
         "eor3 v2.16b, v2.16b, v3.16b, v4.16b",
         "str q2, [x28, #192]"
       ]
