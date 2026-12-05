@@ -8,7 +8,7 @@
       "RPRES",
       "AFP"
     ],
-    "BinaryCacheVersion": 49
+    "BinaryCacheVersion": 50
   },
   "Comment": [
     "Instructions that explicitly push against the limits of ARM's loadstore instructions"
@@ -1152,15 +1152,13 @@
         "mov edx, [ebx+ecx*4+0x10]"
       ],
       "x86InstructionCount": 2,
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 6,
       "ExpectedArm64ASM": [
         "add x20, x6, #0x8 (8)",
-        "add x20, x20, x7, lsl #2",
-        "mov w20, w20",
+        "add w20, w20, w7, lsl #2",
         "ldr w4, [x20]",
         "add x20, x6, #0x10 (16)",
-        "add x20, x20, x7, lsl #2",
-        "mov w20, w20",
+        "add w20, w20, w7, lsl #2",
         "ldr w5, [x20]"
       ]
     }

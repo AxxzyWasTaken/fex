@@ -7,6 +7,7 @@ set(TESTS
   Filesystem
   HostFeatures
   InterruptableConditionVariable
+  PatchableDataMasks
   SecureExecution
   StringUtils
   WildcardMatcher)
@@ -25,6 +26,14 @@ add_executable(DirectSyscallPassthrough DirectSyscallPassthrough.cpp)
 target_link_libraries(DirectSyscallPassthrough PRIVATE ${LIBS} CommonTools LinuxEmulation Catch2::Catch2WithMain)
 catch_discover_tests(DirectSyscallPassthrough
   TEST_SUFFIX ".DirectSyscallPassthrough.APITest")
+
+target_include_directories(PatchableDataMasks PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+if (ENABLE_VIXL_DISASSEMBLER)
+  target_compile_definitions(PatchableDataMasks PRIVATE VIXL_DISASSEMBLER=1)
+endif()
+if (ENABLE_VIXL_DISASSEMBLER OR ENABLE_VIXL_SIMULATOR)
+  target_link_libraries(PatchableDataMasks PRIVATE vixl::vixl)
+endif()
 
 add_custom_target(api_tests
   WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
