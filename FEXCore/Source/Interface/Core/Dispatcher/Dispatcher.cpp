@@ -130,14 +130,22 @@ void Dispatcher::EmitDispatcher() {
 
   // As ARM64EC uses this as an entrypoint for both guest calls and host returns, opportunistically try to return
   // using the call-ret stack to avoid unbalancing it.
+  ARMEmitter::ForwardLabel LoopTopECCheck;
+  ARMEmitter::ForwardLabel l_CallRetMiss;
   ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, REG_CALLRET_SP);
   // EC_CALL_CHECKER_PC_REG is REG_PF which isn't touched by any of the above
   sub(ARMEmitter::Size::i64Bit, TMP1, EC_CALL_CHECKER_PC_REG, TMP1);
-  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &LoopTop);
+  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &l_CallRetMiss);
 
   // If the entry at the TOS is for the target address, pop it and return to the JIT code
   add(ARMEmitter::Size::i64Bit, REG_CALLRET_SP, REG_CALLRET_SP, 0x10);
   ret(TMP2);
+
+  (void)Bind(&l_CallRetMiss);
+  // State.rip was just stored from EC_CALL_CHECKER_PC_REG; move directly into RipReg while
+  // keeping the PEB->EcCodeBitMap check because ExitToX64 enters without check_target_ec.
+  mov(RipReg, EC_CALL_CHECKER_PC_REG);
+  (void)b(&LoopTopECCheck);
 
   // Enter JIT
 #endif
@@ -152,6 +160,7 @@ void Dispatcher::EmitDispatcher() {
   ldr(RipReg, STATE_PTR(CpuStateFrame, State.rip));
 
 #ifdef ARCHITECTURE_arm64ec
+  (void)Bind(&LoopTopECCheck);
   // Clobbers TMP1/2
   // Check the EC code bitmap incase we need to exit the JIT to call into native code.
   ARMEmitter::ForwardLabel l_NotECCode;
