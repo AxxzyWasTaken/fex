@@ -7,6 +7,7 @@ set(TESTS
   Filesystem
   HostFeatures
   InterruptableConditionVariable
+  LazyAFP
   PatchableDataMasks
   SecureExecution
   StringUtils
