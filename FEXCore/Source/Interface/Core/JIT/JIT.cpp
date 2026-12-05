@@ -503,6 +503,8 @@ void Arm64JITCore::Op_Unhandled(const IR::IROp_Header* IROp, IR::Ref Node) {
 #endif
       break;
     }
+    // Fallback ABI calls spill/fill static regs (clearing FPCR.NEP|AH and AFPActive when LazyAFP is active).
+    InvalidateBlockAFPEnsured();
   }
 }
 
@@ -642,6 +644,7 @@ Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::In
   , HostSupportsAVX256 {ctx->HostFeatures.SupportsAVX() && ctx->HostFeatures.SupportsSVE256()}
   , HostSupportsRPRES {ctx->HostFeatures.SupportsRPRES != 0 && ctx->HostFeatures.SupportsAFP != 0}
   , HostSupportsAFP {ctx->HostFeatures.SupportsAFP != 0}
+  , HostLazyAFP {ctx->HostFeatures.SupportsAFP != 0 && ctx->HostFeatures.ProcessFeatures.LazyAFP != 0}
   , HostSupportsAPFLG {ctx->HostFeatures.SupportsAPFLG != 0}
   , HostSupportsSHA3 {ctx->HostFeatures.SupportsSHA3 != 0}
   , CTX {ctx}
@@ -814,6 +817,19 @@ void Arm64JITCore::EmitSuspendInterruptCheck() {
 #endif
 }
 
+void Arm64JITCore::EnsureAFPActive() {
+  if (!HostLazyAFP || BlockAFPEnsured) {
+    return;
+  }
+  BlockAFPEnsured = true;
+  PendingAFPColdStubs.emplace_back();
+  auto& Stub = PendingAFPColdStubs.back();
+  // Hot path: 2 instructions, not-taken branch when AFP is already active; preserves all RA regs (incl. LR) and NZCV.
+  ldrb(TMP1.W(), STATE, offsetof(FEXCore::Core::CpuStateFrame, AFPActive));
+  cbz_OrRestart(ARMEmitter::Size::i32Bit, TMP1, &Stub.ColdLabel);
+  BindOrRestart(&Stub.ResumeLabel);
+}
+
 void Arm64JITCore::EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF) {
   // Get the address of the JITCodeHeader and store in to the core state.
   // Two instruction cost, each 1 cycle.
@@ -936,6 +952,8 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   JumpTargets.clear();
   CallReturnTargets.clear();
   PendingJumpThunks.clear();
+  PendingAFPColdStubs.clear();
+  BlockAFPEnsured = false;
   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
   Relocations.resize(PrevNumAllocations, FEXCore::CPU::Relocation::Default()); // Discard any relocations generated from a previous attempt
 
@@ -997,6 +1015,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
     LOGMAN_THROW_A_FMT(BlockIROp->Header.Op == IR::OP_CODEBLOCK, "IR type failed to be a code block");
 #endif
+    InvalidateBlockAFPEnsured();
 
     auto BlockStartHostCode = GetCursorAddress<uint8_t*>();
     {
@@ -1074,6 +1093,42 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     b_OrRestart(PendingTargetLabel);
   }
   PendingTargetLabel = nullptr;
+
+  if (PendingCallReturnTargetLabel) {
+    b_OrRestart(PendingCallReturnTargetLabel);
+    PendingCallReturnTargetLabel = nullptr;
+  }
+
+  if (!PendingAFPColdStubs.empty()) {
+    auto EmitEnableAFPBody = [&]() {
+      // Set AFPActive = 1 BEFORE msr fpcr so FPCR.NEP|AH == 1 is never observed with AFPActive == 0.
+      movz(ARMEmitter::Size::i32Bit, TMP1, 1);
+      strb(TMP1.W(), STATE, offsetof(FEXCore::Core::CpuStateFrame, AFPActive));
+      mrs(TMP1, ARMEmitter::SystemRegister::FPCR);
+      orr(ARMEmitter::Size::i64Bit, TMP1, TMP1,
+          (1U << 2) |   // NEP
+            (1U << 1)); // AH
+      msr(ARMEmitter::SystemRegister::FPCR, TMP1);
+    };
+
+    if (PendingAFPColdStubs.size() == 1 || RequiresFarARM64Jumps) {
+      for (auto& Stub : PendingAFPColdStubs) {
+        BindOrRestart(&Stub.ColdLabel);
+        EmitEnableAFPBody();
+        b_OrRestart(&Stub.ResumeLabel);
+      }
+    } else {
+      ARMEmitter::ForwardLabel SharedEnableAFP;
+      for (auto& Stub : PendingAFPColdStubs) {
+        BindOrRestart(&Stub.ColdLabel);
+        adr_OrRestart(TMP2, &Stub.ResumeLabel);
+        b_OrRestart(&SharedEnableAFP);
+      }
+      BindOrRestart(&SharedEnableAFP);
+      EmitEnableAFPBody();
+      br(TMP2);
+    }
+  }
 
   ARMEmitter::ForwardLabel l_ExitLink;
   for (auto& PendingJumpThunk : PendingJumpThunks) {

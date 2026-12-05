@@ -151,6 +151,7 @@ CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostFeatures::HostTypeEnum 
   HostFeatures.ProcessFeatures.Is64BitMode = HostType == FEXCore::HostFeatures::HostTypeEnum::Arm64ec;
   // arm64ec supports synchronous faults without a double-fault dance.
   HostFeatures.ProcessFeatures.SupportsFaultFreeSynchronousFaults = HostType == FEXCore::HostFeatures::HostTypeEnum::Arm64ec;
+  HostFeatures.ProcessFeatures.LazyAFP = HostType == FEXCore::HostFeatures::HostTypeEnum::Arm64ec && HostFeatures.SupportsAFP;
 
   return HostFeatures;
 }

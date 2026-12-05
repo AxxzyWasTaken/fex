@@ -455,6 +455,9 @@ DEF_OP(Thunk) {
     .NZCV = false,
     .FPCR = !IsNoFPLeaf,
   });
+  if (!IsNoFPLeaf) {
+    InvalidateBlockAFPEnsured();
+  }
 
   if (CTX->Config.NeedsPendingInterruptFaultCheck) {
     str(ARMEmitter::XReg::zr, STATE, offsetof(FEXCore::Core::CpuStateFrame, InSyscallInfo));
@@ -577,6 +580,7 @@ DEF_OP(XGetBV) {
   }
 
   FillStaticRegs();
+  InvalidateBlockAFPEnsured();
 
   PopDynamicRegs();
 

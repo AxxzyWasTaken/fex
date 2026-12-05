@@ -63,7 +63,8 @@ struct HostFeatures {
     uint8_t SupportsSVE128 : 1 {};
     uint8_t SupportsSVE256 : 1 {};
 
-    uint8_t pad : 1 {};
+    // ARM64EC lazy FEAT_AFP codegen (blocks guard FPCR.NEP|AH on demand).
+    uint8_t LazyAFP : 1 {};
   };
   static_assert(sizeof(ProcessFeaturesHash) == 1);
 
