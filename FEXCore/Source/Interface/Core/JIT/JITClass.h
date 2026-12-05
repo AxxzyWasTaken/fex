@@ -161,6 +161,16 @@ private:
   };
   fextl::vector<PendingL1ColdStub> PendingL1ColdStubs;
 
+#ifdef _WIN32
+  struct PendingExternalEntryStub {
+    uint64_t GuestRIP;
+    uint32_t GuestEntryOffset;
+    ARMEmitter::BiDirectionalLabel* InternalTarget;
+  };
+  fextl::vector<PendingExternalEntryStub> PendingExternalEntryStubs;
+  fextl::vector<uint8_t> IsCallReturnBlock;
+#endif
+
   Utils::PoolBufferWithTimedRetirement<uint8_t*, 5000, 500> TempCodeBufferAllocator;
 
   static uint64_t ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEXCore::Context::ExitFunctionLinkData* Record);
@@ -700,7 +710,7 @@ private:
 
   [[nodiscard]] bool HasLiveCallerSavedDynamicRegsAfter(IR::Ref Node) const;
 
-  void EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF);
+  void EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF, bool EmitSuspendCheck = true);
 
   [[nodiscard]] CodeBuffer::CodeBufferAllocation AllocateCodeBufferInSharedCache(size_t Size);
 
