@@ -195,7 +195,7 @@
         "HasSideEffects": true
       },
 
-      "GPR = ValidateCode GPR:$crc, GPR:$Address, u8:$CodeLength": {
+      "GPR = ValidateCode GPR:$crc, GPR:$Address, u32:$CodeLength": {
         "HasSideEffects": true,
         "HasDest": true,
         "DestSize": "OpSize::i64Bit"
@@ -296,6 +296,7 @@
       },
       "MonoBackpatcherWrite OpSize:$Size, GPR:$Value, GPR:$Addr": {
         "HasSideEffects": true,
+        "CodeMayChange": true,
         "Desc": [ "Writes and invalidates the target address with the invalidation mutex locked. This is a fault-avoiding",
                   "replacement for the atomic SMC writes used in the mono callsite backpatcher." ],
         "EmitValidation": [
@@ -329,12 +330,14 @@
       },
       "Syscall": {
         "HasSideEffects": true,
+        "CodeMayChange": true,
         "Desc": ["Dispatches a guest syscall through to the SyscallHandler class"
                 ]
       },
 
       "Thunk GPR:$ArgPtr, SHA256Sum:$ThunkNameHash": {
-        "HasSideEffects": true
+        "HasSideEffects": true,
+        "CodeMayChange": true
       },
 
       "CPUID i8:$InstSize": {
@@ -577,6 +580,7 @@
                 ],
         "Inline": ["Zero", "", "Mem"],
         "HasSideEffects": true,
+        "CodeMayChange": true,
         "DestSize": "Size"
       },
 
@@ -587,6 +591,7 @@
                 ],
         "Inline": ["Zero", "Zero"],
         "HasSideEffects": true,
+        "CodeMayChange": true,
         "DestSize": "Size"
       },
 
@@ -595,6 +600,7 @@
                   "specifically for use in the X87 SVE Ldst optimization." ],
         "DestSize": "RegisterSize",
         "HasSideEffects": true,
+        "CodeMayChange": true,
         "ElementSize": "ElementSize"
       },
       "FPR = LoadMemX87SVEOptPredicate OpSize:#RegisterSize, OpSize:#ElementSize, GPR:$Addr": {
@@ -617,6 +623,7 @@
                 ],
         "Inline": ["Zero", "", "Memtso"],
         "HasSideEffects": true,
+        "CodeMayChange": true,
         "DestSize": "Size"
       },
 
@@ -632,6 +639,7 @@
         "Desc": ["Does a masked store similar to VPMASKMOV/VMASKMOV where the upper bit of each element",
                  "determines whether or not that element will be stored to memory"],
         "HasSideEffects": true,
+        "CodeMayChange": true,
         "ImplicitFlagClobber": true,
         "DestSize": "RegisterSize",
         "ElementSize": "ElementSize"
@@ -683,6 +691,7 @@
         "Desc": ["Does a memory store of a single element of a vector.",
                  "Matches arm64 st1 semantics"],
         "HasSideEffects": true,
+        "CodeMayChange": true,
         "DestSize": "RegisterSize",
         "ElementSize": "ElementSize"
       },
@@ -699,6 +708,7 @@
         ],
         "TiedSource": 1,
         "HasSideEffects": true,
+        "CodeMayChange": true,
         "DestSize": "Size"
       },
       "PushTwo OpSize:#Size, OpSize:$ValueSize, GPR:$Value1, GPR:$Value2, GPR:$Addr": {
@@ -706,7 +716,8 @@
           "Push two values to the address, incrementing the pointer in the place.",
           "Fused post-RA so doesn't have a destination."
         ],
-        "HasSideEffects": true
+        "HasSideEffects": true,
+        "CodeMayChange": true
       },
       "GPR = RMWHandle GPR:$Value": {
         "Desc": [
@@ -736,6 +747,7 @@
                 ],
         "Inline": ["", "", "Zero", "", "Any"],
         "HasSideEffects": true,
+        "CodeMayChange": true,
         "DestSize": "OpSize::i64Bit"
       },
       "GPR:$DstAddress, GPR:$SrcAddress = MemCpy i1:$IsAtomic, OpSize:$Size, GPR:$Dest, GPR:$Src, GPR:$Length, GPR:$Direction": {
@@ -744,6 +756,7 @@
                 ],
         "Inline": ["", "", "", "Any"],
         "HasSideEffects": true,
+        "CodeMayChange": true,
         "DestSize": "OpSize::i64Bit"
       },
       "CacheLineClear GPR:$Addr, i1:$Serialize": {
@@ -766,7 +779,8 @@
                  "It is specifically non-temporal and weakly ordered",
                  "This matches CLZero behaviour"
                 ],
-        "HasSideEffects": true
+        "HasSideEffects": true,
+        "CodeMayChange": true
       },
       "Fence FenceType:$Fence": {
         "Desc": ["Does a memory fence operation of the desired type",
@@ -776,7 +790,8 @@
                  "FenceType::Inst: Instruction barrier. Ensures all instructions after this point will be explicitly fetched",
                  "Ensures the memory operations are globally visible"
                 ],
-        "HasSideEffects": true
+        "HasSideEffects": true,
+        "CodeMayChange": true
       },
       "Prefetch i1:$ForStore, i1:$Stream, i8:$CacheLevel, GPR:$Addr, GPR:$Offset, MemOffsetType:$OffsetType, u8:$OffsetScale": {
         "Desc": ["Does a cacheline prefetch operation"
@@ -792,6 +807,7 @@
                  "Specifically weak-memory model ordered to match x86 non-temporal stores."
         ],
         "HasSideEffects": true,
+        "CodeMayChange": true,
         "DestSize": "RegisterSize",
         "EmitValidation": [
           "RegisterSize == FEXCore::IR::OpSize::i128Bit || RegisterSize == FEXCore::IR::OpSize::i256Bit",
@@ -804,6 +820,7 @@
                  "Specifically weak-memory model ordered to match x86 non-temporal stores."
         ],
         "HasSideEffects": true,
+        "CodeMayChange": true,
         "DestSize": "RegisterSize",
         "EmitValidation": [
           "RegisterSize == FEXCore::IR::OpSize::i128Bit",
@@ -838,6 +855,7 @@
     "Atomic": {
       "GPR = CAS OpSize:#Size, GPR:$Expected, GPR:$Desired, GPR:$Addr": {
         "HasSideEffects": true,
+        "CodeMayChange": true,
         "Desc": ["Does a compare and swap of values to a memory location",
                  "This mostly matches the C++ atomic_compare_exchange_strong function",
                  "Dest = atomic_compare_exchange_strong(%Addr, %Expected, %Desired)",
@@ -861,6 +879,7 @@
                  "Returns the lower & upper halves of the value in memory."
                 ],
         "HasSideEffects": true,
+        "CodeMayChange": true,
         "DestSize": "Size",
         "EmitValidation": [
           "Size == FEXCore::IR::OpSize::i32Bit || Size == FEXCore::IR::OpSize::i64Bit"
@@ -868,6 +887,7 @@
       },
       "GPR = AtomicSwap OpSize:#Size, GPR:$Value, GPR:$Addr": {
         "HasSideEffects": true,
+        "CodeMayChange": true,
         "Desc": ["Atomic integer swap"
                 ],
         "DestSize": "Size",
@@ -877,6 +897,7 @@
       },
       "GPR = AtomicFetchAdd OpSize:#Size, GPR:$Value, GPR:$Addr": {
         "HasSideEffects": true,
+        "CodeMayChange": true,
         "Desc": ["Atomic integer fetch and add",
                  "Atomically fetches %Addr and adds %value to the memory location",
                  "Dest is the value prior to operating on the value in memory",
@@ -889,6 +910,7 @@
       },
       "GPR = AtomicFetchSub OpSize:#Size, GPR:$Value, GPR:$Addr": {
         "HasSideEffects": true,
+        "CodeMayChange": true,
         "Desc": ["Atomic integer fetch and sub",
                  "Atomically fetches %Addr and subtracts %value to the memory location",
                  "Dest is the value prior to operating on the value in memory",
@@ -901,6 +923,7 @@
       },
       "GPR = AtomicFetchAnd OpSize:#Size, GPR:$Value, GPR:$Addr": {
         "HasSideEffects": true,
+        "CodeMayChange": true,
         "Desc": ["Atomic integer fetch and binary and",
                  "Atomically fetches %Addr and binary ands %value to the memory location",
                  "Dest is the value prior to operating on the value in memory",
@@ -913,6 +936,7 @@
       },
       "GPR = AtomicFetchCLR OpSize:#Size, GPR:$Value, GPR:$Addr": {
         "HasSideEffects": true,
+        "CodeMayChange": true,
         "Desc": ["Atomic integer fetch and binary clear",
                  "Atomically fetches %Addr and binary clears %value to the memory location",
                  "Dest is the value prior to operating on the value in memory",
@@ -927,6 +951,7 @@
       },
       "GPR = AtomicFetchOr OpSize:#Size, GPR:$Value, GPR:$Addr": {
         "HasSideEffects": true,
+        "CodeMayChange": true,
         "Desc": ["Atomic integer fetch and binary or",
                  "Atomically fetches %Addr and binary ors %value to the memory location",
                  "Dest is the value prior to operating on the value in memory",
@@ -939,6 +964,7 @@
       },
       "GPR = AtomicFetchXor OpSize:#Size, GPR:$Value, GPR:$Addr": {
         "HasSideEffects": true,
+        "CodeMayChange": true,
         "Desc": ["Atomic integer fetch and binary exclusive or",
                  "Atomically fetches %Addr and binary exclusive ors %value to the memory location",
                  "Dest is the value prior to operating on the value in memory",
@@ -951,6 +977,7 @@
       },
       "GPR = AtomicFetchNeg OpSize:#Size, GPR:$Addr": {
         "HasSideEffects": true,
+        "CodeMayChange": true,
         "Desc": ["Atomic integer fetch and two's complement negate",
                  "Dest is the value prior to operating on the value in memory",
                  "IR layout must match NonFetch-variant, otherwise DCE IR optimization breaks!"
@@ -3111,6 +3138,7 @@
           "Float: 80-bit, 64-bit, or 32-bit"
         ],
         "HasSideEffects": true,
+        "CodeMayChange": true,
         "X87": true
       },
       "StoreStackToStack u8:$StackLocation": {

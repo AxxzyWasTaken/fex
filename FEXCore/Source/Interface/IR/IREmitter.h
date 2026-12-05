@@ -535,6 +535,7 @@ protected:
 
   // Overriden by dispatcher, stubbed for IR tests
   virtual void RecordX87Use() {}
+  virtual void RecordCodeMayChange() {}
   virtual void ChgStateX87_MMX() {}
   virtual void ChgStateMMX_X87() {}
   virtual void SaveNZCV(IROps Op) {}
