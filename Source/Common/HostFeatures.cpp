@@ -622,6 +622,14 @@ void FetchHostFeatures(FEX::CPUFeatures& Features, FEXCore::HostFeatures& HostFe
   HandleErrata(&HostFeatures, MIDR);
   OverrideFeatures(&HostFeatures, ForceSVEWidth());
 
+  // ARMv8.7 FEAT_RPRES only increases FRECPE/FRSQRTE precision from 8-bit to 12-bit
+  // when FPCR.AH == 1 (FEAT_AFP). When SupportsAFP is false (either unsupported by the
+  // host or disabled via HostFeatures), FEX never sets FPCR.AH, so hardware FRECPE/FRSQRTE
+  // falls back to 8-bit precision which does not satisfy x86 RCP/RSQRT accuracy requirements.
+  if (!HostFeatures.SupportsAFP) {
+    HostFeatures.SupportsRPRES = false;
+  }
+
 #if defined(ARCHITECTURE_arm64) && !defined(_WIN32) && !defined(VIXL_SIMULATOR)
   if (HostFeatures.SupportsAPFLG && !HostFeatures.IsInstCountCI) {
     constexpr int PR_AURORA_SET_X86_FLAGS = 0x41555006;
