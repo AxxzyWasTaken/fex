@@ -55,6 +55,7 @@ struct AddrCacheKey {
 
 struct AddrBaseCache {
   static constexpr size_t MaxEntries = 4;
+  static constexpr size_t MaxAnchorEntries = 2;
   static constexpr uint32_t MaxWindow = 10;
 
   struct Entry {
@@ -63,13 +64,31 @@ struct AddrBaseCache {
     uint32_t LastUseInstIndex {};
   };
 
+  struct AnchorKey {
+    uint32_t BaseVer {};
+    uint8_t BaseGPR {AddressMode::InvalidGPR};
+    IR::OpSize GPRSize {};
+    int64_t AnchorOffset {};
+
+    bool operator==(const AnchorKey&) const = default;
+  };
+
+  struct AnchorEntry {
+    AnchorKey Key {};
+    Ref Value {nullptr};
+    uint32_t LastUseInstIndex {};
+  };
+
   std::array<Entry, MaxEntries> Entries {};
   size_t Count {};
+  std::array<AnchorEntry, MaxAnchorEntries> AnchorEntries {};
+  size_t AnchorCount {};
   std::array<uint32_t, 16> GPRVersion {};
   uint32_t SegVersion {};
 
   void Reset() {
     Count = 0;
+    AnchorCount = 0;
   }
 
   void InvalidateGPR(uint8_t GPR) {
@@ -133,6 +152,57 @@ struct AddrBaseCache {
       Entries[j] = Entries[j - 1];
     }
     Entries[0] = Entry {
+      .Key = Key,
+      .Value = Value,
+      .LastUseInstIndex = CurInstIndex,
+    };
+  }
+
+  [[nodiscard]]
+  bool IsAnchorLive(const AnchorEntry& E, uint32_t CurInstIndex) const {
+    if ((CurInstIndex - E.LastUseInstIndex) > MaxWindow) {
+      return false;
+    }
+    if (E.Key.BaseGPR >= GPRVersion.size() || E.Key.BaseVer != GPRVersion[E.Key.BaseGPR]) {
+      return false;
+    }
+    return true;
+  }
+
+  [[nodiscard]]
+  Ref LookupAnchor(const AnchorKey& Key, uint32_t CurInstIndex) {
+    for (size_t i = 0; i < AnchorCount; ++i) {
+      if (AnchorEntries[i].Key == Key) {
+        if ((CurInstIndex - AnchorEntries[i].LastUseInstIndex) > MaxWindow) {
+          return nullptr;
+        }
+        AnchorEntry Hit = AnchorEntries[i];
+        Hit.LastUseInstIndex = CurInstIndex;
+        for (size_t j = i; j > 0; --j) {
+          AnchorEntries[j] = AnchorEntries[j - 1];
+        }
+        AnchorEntries[0] = Hit;
+        return Hit.Value;
+      }
+    }
+    return nullptr;
+  }
+
+  void InsertAnchor(const AnchorKey& Key, Ref Value, uint32_t CurInstIndex) {
+    size_t EvictIdx = AnchorCount < MaxAnchorEntries ? AnchorCount : (MaxAnchorEntries - 1);
+    for (size_t i = 0; i < AnchorCount; ++i) {
+      if (AnchorEntries[i].Key == Key || !IsAnchorLive(AnchorEntries[i], CurInstIndex)) {
+        EvictIdx = i;
+        break;
+      }
+    }
+    if (EvictIdx == AnchorCount && AnchorCount < MaxAnchorEntries) {
+      ++AnchorCount;
+    }
+    for (size_t j = EvictIdx; j > 0; --j) {
+      AnchorEntries[j] = AnchorEntries[j - 1];
+    }
+    AnchorEntries[0] = AnchorEntry {
       .Key = Key,
       .Value = Value,
       .LastUseInstIndex = CurInstIndex,

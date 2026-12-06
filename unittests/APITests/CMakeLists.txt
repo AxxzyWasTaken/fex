@@ -1,4 +1,5 @@
 set(TESTS
+  AddrCacheAnchor
   Allocator
   ArgumentParser
   ExtendedVolatileMetadata
@@ -29,6 +30,7 @@ target_link_libraries(DirectSyscallPassthrough PRIVATE ${LIBS} CommonTools Linux
 catch_discover_tests(DirectSyscallPassthrough
   TEST_SUFFIX ".DirectSyscallPassthrough.APITest")
 
+target_include_directories(AddrCacheAnchor PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(PatchableDataMasks PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(RegisterAllocationSpillSlots PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 if (ENABLE_VIXL_DISASSEMBLER)
