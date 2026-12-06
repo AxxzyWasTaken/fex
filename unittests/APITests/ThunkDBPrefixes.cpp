@@ -191,6 +191,26 @@ TEST_CASE("ThunksDBFedoraLayoutPreserved") {
   }
 }
 
+TEST_CASE("ThunksDBTraditionalSplitWithAuxLib32Preserved") {
+  ThunkTestEnv Env;
+  std::filesystem::create_directories(Env.RootFS / "usr/lib");
+  std::filesystem::create_directories(Env.RootFS / "usr/lib64");
+  std::filesystem::create_directories(Env.RootFS / "usr/lib32");
+
+  {
+    auto FM = Env.CreateFileManager(true);
+    CHECK(FM.GetEmulatedPath("/usr/lib64/libvulkan.so.1", false) == Env.GuestLib64File);
+    CHECK(FM.GetEmulatedPath("/usr/lib/libvulkan.so.1", false) != Env.GuestLib64File);
+  }
+
+  {
+    auto FM = Env.CreateFileManager(false);
+    CHECK(FM.GetEmulatedPath("/usr/lib/libvulkan.so.1", false) == Env.GuestLib32File);
+    CHECK(FM.GetEmulatedPath("/usr/lib32/libvulkan.so.1", false) != Env.GuestLib32File);
+    CHECK(FM.GetEmulatedPath("/usr/lib64/libvulkan.so.1", false) != Env.GuestLib32File);
+  }
+}
+
 TEST_CASE("ThunksDBMultiarchLayoutPreserved") {
   ThunkTestEnv Env;
   std::filesystem::create_directories(Env.RootFS / "usr/lib/x86_64-linux-gnu");

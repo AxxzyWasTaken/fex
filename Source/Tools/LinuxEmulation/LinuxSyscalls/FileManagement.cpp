@@ -52,6 +52,13 @@ bool FileManager::RootFSPathExists(const char* Filepath) const {
   return FHU::Filesystem::ExistsAt(RootFSFD, RootFSFD == AT_FDCWD ? Filepath : Filepath + 1);
 }
 
+bool FileManager::RootFSPathIsRealDirectory(const char* Filepath) const {
+  LOGMAN_THROW_A_FMT(Filepath && Filepath[0] == '/', "Filepath needs to be absolute");
+  const char* Lookup = RootFSFD == AT_FDCWD ? Filepath : Filepath + 1;
+  struct stat Buffer {};
+  return ::fstatat(RootFSFD, Lookup, &Buffer, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(Buffer.st_mode);
+}
+
 bool FileManager::RootFSPathIsSymlinkTo(const char* Filepath, std::string_view TargetA, std::string_view TargetB) const {
   LOGMAN_THROW_A_FMT(Filepath && Filepath[0] == '/', "Filepath needs to be absolute");
   const char* Lookup = RootFSFD == AT_FDCWD ? Filepath : Filepath + 1;
@@ -77,10 +84,11 @@ void FileManager::LoadThunkDatabase(fextl::unordered_map<fextl::string, ThunkDBO
 
     // If the thunksDB file exists then we need to check the rootfs library layout:
     // - Multiarch (Debian/Ubuntu/SteamRT): /usr/lib/{x86_64,i386}-linux-gnu
+    // - Traditional split (Fedora/openSUSE): distinct real /usr/lib64 (64-bit) and /usr/lib (32-bit)
     // - Arch-style (Arch/Void/Alpine): /usr/lib for 64-bit (lib64 -> lib symlink or absent) and /usr/lib32 for 32-bit
-    // - Traditional split (Fedora/openSUSE): /usr/lib64 for 64-bit and /usr/lib for 32-bit
     const bool RootFSIsMultiarch = RootFSPathExists("/usr/lib/x86_64-linux-gnu/") || RootFSPathExists("/usr/lib/i386-linux-gnu/");
-    const bool RootFSIsArchLayout = !RootFSIsMultiarch &&
+    const bool RootFSHasRealLib64Dir = RootFSPathIsRealDirectory("/usr/lib64");
+    const bool RootFSIsArchLayout = !RootFSIsMultiarch && !RootFSHasRealLib64Dir &&
       (RootFSPathExists("/usr/lib32/") || RootFSPathIsSymlinkTo("/usr/lib64", "lib", "/usr/lib") ||
        (Is64BitMode() && !RootFSPathExists("/usr/lib64/") && RootFSPathExists("/usr/lib/")));
 
