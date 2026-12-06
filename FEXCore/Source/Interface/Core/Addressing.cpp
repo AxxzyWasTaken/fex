@@ -10,6 +10,41 @@ namespace FEXCore::IR {
 
 Ref LoadEffectiveAddress(IREmitter* IREmit, const AddressMode& A, IR::OpSize GPRSize, bool AddSegmentBase, bool AllowUpperGarbage,
                          const AddrCacheContext* CacheCtx) {
+  if (!A.Base && A.BaseGPR == AddressMode::RIPAnchorGPR) {
+    // 4 KB page-aligned RIP-relative anchor lookup for LEA / fallback address calculation.
+    // On cache hit, reuse the page anchor with a 1-instruction ADD; on miss, emit the exact
+    // EntrypointOffset directly so single accesses never regress.
+    Ref Base = nullptr;
+    int64_t Residual = A.Offset;
+    if (CacheCtx && CacheCtx->Cache && A.Cacheable && GPRSize == OpSize::i64Bit) {
+      const AddrBaseCache::AnchorKey Key {
+        .BaseVer = 0,
+        .BaseGPR = AddressMode::RIPAnchorGPR,
+        .GPRSize = GPRSize,
+        .AnchorOffset = A.RIPAnchorOffset,
+      };
+      if (Ref Anchor = CacheCtx->Cache->LookupAnchor(Key, CacheCtx->InstIndex)) {
+        Base = Anchor;
+      } else {
+        Base = IREmit->_EntrypointOffset(GPRSize, A.RIPAnchorOffset + A.Offset);
+        if (A.Offset == 0) {
+          CacheCtx->Cache->InsertAnchor(Key, Base, CacheCtx->InstIndex);
+        }
+        Residual = 0;
+      }
+    } else {
+      Base = IREmit->_EntrypointOffset(GPRSize, A.RIPAnchorOffset + A.Offset);
+      Residual = 0;
+    }
+
+    AddressMode Resolved = A;
+    Resolved.Base = Base;
+    Resolved.BaseGPR = AddressMode::InvalidGPR;
+    Resolved.Offset = Residual;
+    Resolved.Cacheable = false;
+    return LoadEffectiveAddress(IREmit, Resolved, GPRSize, AddSegmentBase, AllowUpperGarbage, CacheCtx);
+  }
+
   const bool HasSeg = AddSegmentBase && A.Segment != nullptr;
   const bool HasBase = A.HasBase();
   const bool HasIndex = A.HasIndex();
@@ -144,6 +179,52 @@ AddressMode SelectAddressMode(IREmitter* IREmit, const AddressMode& A, IR::OpSiz
   const auto AccessSizeAsImm = OpSizeToSize(AccessSize);
   const bool OffsetIsSIMM9 = A.Offset && A.Offset >= -256 && A.Offset <= 255;
   const bool OffsetIsUnsignedScaled = A.Offset > 0 && (A.Offset & (AccessSizeAsImm - 1)) == 0 && (A.Offset / AccessSizeAsImm) <= 4095;
+
+  // 4 KB page-aligned RIP-relative anchor caching for 64-bit IAT/global loads & stores.
+  // Because page-aligned relocation shifts Entry by multiples of 4096, PageResidual = (TargetAddr & 0xFFF)
+  // is relocation-invariant. On a miss, only split when PageResidual folds directly into [anchor, #imm]
+  // (0 extra instructions vs exact EntrypointOffset); on a hit, every subsequent access to the same 4 KB
+  // page drops from 3-insn mov/movk/movk + ldr (4 insns) to 1-insn ldr [anchor, #imm] (or add + ldr = 2 insns).
+  if (!A.Base && A.BaseGPR == AddressMode::RIPAnchorGPR && !Is32Bit && GPRSizeMatchesAddrSize && !A.HasIndex() && !A.Segment &&
+      CacheCtx && CacheCtx->Cache && A.Cacheable) {
+    const AddrBaseCache::AnchorKey Key {
+      .BaseVer = 0,
+      .BaseGPR = AddressMode::RIPAnchorGPR,
+      .GPRSize = GPRSize,
+      .AnchorOffset = A.RIPAnchorOffset,
+    };
+    const bool FitsMemImm = (A.Offset == 0) || (AtomicTSO && !Vector && HostSupportsTSOImm9 && OffsetIsSIMM9) ||
+                            (!AtomicTSO && (OffsetIsSIMM9 || OffsetIsUnsignedScaled));
+    Ref Anchor = CacheCtx->Cache->LookupAnchor(Key, CacheCtx->InstIndex);
+    if (Anchor) {
+      if (FitsMemImm) {
+        return {
+          .Base = Anchor,
+          .Index = A.Offset != 0 ? IREmit->Constant(A.Offset) : IREmit->Invalid(),
+          .IndexType = MemOffsetType::SXTX,
+          .IndexScale = 1,
+        };
+      }
+      return {
+        .Base = IREmit->Add(GPRSize, Anchor, static_cast<uint64_t>(A.Offset)),
+        .Index = IREmit->Invalid(),
+      };
+    }
+    if (FitsMemImm) {
+      Anchor = IREmit->_EntrypointOffset(GPRSize, A.RIPAnchorOffset);
+      CacheCtx->Cache->InsertAnchor(Key, Anchor, CacheCtx->InstIndex);
+      return {
+        .Base = Anchor,
+        .Index = A.Offset != 0 ? IREmit->Constant(A.Offset) : IREmit->Invalid(),
+        .IndexType = MemOffsetType::SXTX,
+        .IndexScale = 1,
+      };
+    }
+    return {
+      .Base = IREmit->_EntrypointOffset(GPRSize, A.RIPAnchorOffset + A.Offset),
+      .Index = IREmit->Invalid(),
+    };
+  }
 
   if ((AtomicTSO && !Vector && HostSupportsTSOImm9 && OffsetIsSIMM9) || (!AtomicTSO && (OffsetIsSIMM9 || OffsetIsUnsignedScaled))) {
     // Peel off the offset

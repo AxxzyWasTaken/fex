@@ -23,10 +23,13 @@ struct AddressMode {
 
   // Metadata for intra-block SIB/segment base CSE (valid only when Cacheable is true).
   static constexpr uint8_t InvalidGPR = 0xFF;
+  static constexpr uint8_t RIPAnchorGPR = 0xFE;
   uint8_t BaseGPR = InvalidGPR;
   uint8_t IndexGPR = InvalidGPR;
   uint8_t SegmentPrefix = 0;
   bool Cacheable = false;
+  // Signed offset from block Entry to a 4 KB page-aligned RIP-relative anchor (when BaseGPR == RIPAnchorGPR).
+  int64_t RIPAnchorOffset = 0;
 
   [[nodiscard]]
   bool HasBase() const {
@@ -55,6 +58,7 @@ struct AddrCacheKey {
 
 struct AddrBaseCache {
   static constexpr size_t MaxEntries = 4;
+  static constexpr size_t MaxRIPAnchorEntries = 2;
   static constexpr uint32_t MaxWindow = 10;
 
   struct Entry {
@@ -63,13 +67,31 @@ struct AddrBaseCache {
     uint32_t LastUseInstIndex {};
   };
 
+  struct AnchorKey {
+    uint32_t BaseVer {};
+    uint8_t BaseGPR {AddressMode::InvalidGPR};
+    IR::OpSize GPRSize {};
+    int64_t AnchorOffset {};
+
+    bool operator==(const AnchorKey&) const = default;
+  };
+
+  struct AnchorEntry {
+    AnchorKey Key {};
+    Ref Value {nullptr};
+    uint32_t LastUseInstIndex {};
+  };
+
   std::array<Entry, MaxEntries> Entries {};
   size_t Count {};
+  std::array<AnchorEntry, MaxRIPAnchorEntries> RIPAnchorEntries {};
+  size_t RIPAnchorCount {};
   std::array<uint32_t, 16> GPRVersion {};
   uint32_t SegVersion {};
 
   void Reset() {
     Count = 0;
+    RIPAnchorCount = 0;
   }
 
   void InvalidateGPR(uint8_t GPR) {
@@ -133,6 +155,51 @@ struct AddrBaseCache {
       Entries[j] = Entries[j - 1];
     }
     Entries[0] = Entry {
+      .Key = Key,
+      .Value = Value,
+      .LastUseInstIndex = CurInstIndex,
+    };
+  }
+  [[nodiscard]]
+  Ref LookupAnchor(const AnchorKey& Key, uint32_t CurInstIndex) {
+    if (Key.BaseGPR != AddressMode::RIPAnchorGPR) {
+      return nullptr;
+    }
+    for (size_t i = 0; i < RIPAnchorCount; ++i) {
+      if (RIPAnchorEntries[i].Key == Key) {
+        if ((CurInstIndex - RIPAnchorEntries[i].LastUseInstIndex) > MaxWindow) {
+          return nullptr;
+        }
+        AnchorEntry Hit = RIPAnchorEntries[i];
+        Hit.LastUseInstIndex = CurInstIndex;
+        for (size_t j = i; j > 0; --j) {
+          RIPAnchorEntries[j] = RIPAnchorEntries[j - 1];
+        }
+        RIPAnchorEntries[0] = Hit;
+        return Hit.Value;
+      }
+    }
+    return nullptr;
+  }
+
+  void InsertAnchor(const AnchorKey& Key, Ref Value, uint32_t CurInstIndex) {
+    if (Key.BaseGPR != AddressMode::RIPAnchorGPR) {
+      return;
+    }
+    size_t EvictIdx = RIPAnchorCount < MaxRIPAnchorEntries ? RIPAnchorCount : (MaxRIPAnchorEntries - 1);
+    for (size_t i = 0; i < RIPAnchorCount; ++i) {
+      if (RIPAnchorEntries[i].Key == Key || (CurInstIndex - RIPAnchorEntries[i].LastUseInstIndex) > MaxWindow) {
+        EvictIdx = i;
+        break;
+      }
+    }
+    if (EvictIdx == RIPAnchorCount && RIPAnchorCount < MaxRIPAnchorEntries) {
+      ++RIPAnchorCount;
+    }
+    for (size_t j = EvictIdx; j > 0; --j) {
+      RIPAnchorEntries[j] = RIPAnchorEntries[j - 1];
+    }
+    RIPAnchorEntries[0] = AnchorEntry {
       .Key = Key,
       .Value = Value,
       .LastUseInstIndex = CurInstIndex,
