@@ -2,6 +2,7 @@ set(TESTS
   Allocator
   ArgumentParser
   Arm64ECFastLeaves
+  ColdBranchStubs
   ExtendedVolatileMetadata
   fextl_function
   FileMappingBaseAddress
@@ -37,6 +38,7 @@ catch_discover_tests(ThunkDBPrefixes
   TEST_SUFFIX ".ThunkDBPrefixes.APITest")
 
 target_include_directories(Arm64ECFastLeaves PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(ColdBranchStubs PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(PatchableDataMasks PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(RIPAnchorAndCfinv PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(TinyLeafInline PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
