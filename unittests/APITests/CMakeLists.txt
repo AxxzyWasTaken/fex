@@ -1,6 +1,7 @@
 set(TESTS
   Allocator
   ArgumentParser
+  Arm64ECFastLeaves
   ExtendedVolatileMetadata
   fextl_function
   FileMappingBaseAddress
@@ -28,12 +29,17 @@ target_link_libraries(DirectSyscallPassthrough PRIVATE ${LIBS} CommonTools Linux
 catch_discover_tests(DirectSyscallPassthrough
   TEST_SUFFIX ".DirectSyscallPassthrough.APITest")
 
+target_include_directories(Arm64ECFastLeaves PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(PatchableDataMasks PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 if (ENABLE_VIXL_DISASSEMBLER)
   target_compile_definitions(PatchableDataMasks PRIVATE VIXL_DISASSEMBLER=1)
 endif()
 if (ENABLE_VIXL_DISASSEMBLER OR ENABLE_VIXL_SIMULATOR)
+  target_link_libraries(Arm64ECFastLeaves PRIVATE vixl::vixl)
   target_link_libraries(PatchableDataMasks PRIVATE vixl::vixl)
+endif()
+if (ENABLE_VIXL_SIMULATOR)
+  target_compile_definitions(Arm64ECFastLeaves PRIVATE VIXL_SIMULATOR=1)
 endif()
 
 add_custom_target(api_tests

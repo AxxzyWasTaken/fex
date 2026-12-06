@@ -954,6 +954,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   PendingJumpThunks.clear();
   PendingAFPColdStubs.clear();
   BlockAFPEnsured = false;
+  BlockHasArm64ECFastLeaf = false;
   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
   Relocations.resize(PrevNumAllocations, FEXCore::CPU::Relocation::Default()); // Discard any relocations generated from a previous attempt
 
@@ -1284,6 +1285,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 
   DebugData->HostCodeSize = CodeData.Size;
   DebugData->Relocations = &Relocations;
+  CodeData.SkipDiskCache = BlockHasArm64ECFastLeaf;
 
   this->IR = nullptr;
 
