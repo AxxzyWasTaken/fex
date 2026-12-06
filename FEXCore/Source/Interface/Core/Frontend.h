@@ -79,6 +79,10 @@ public:
   // Protect: write-protect each page the block decodes from before reading it, for blocks whose pages get added to the
   // lookup cache.
   // IsFileBacked: true when the entry resides in a file-backed executable mapping rather than anonymous JIT memory.
+  bool IsCurrentBlockFileBacked() const {
+    return IsFileBacked;
+  }
+
   void SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC, uint64_t MaxInst, bool Protect = false,
                                       bool IsFileBacked = false);
   void DecodeLoop(const uint8_t* InstStream, uint64_t GuestPause = 0);

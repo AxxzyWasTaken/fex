@@ -216,6 +216,9 @@ namespace DiskCache {
     bool IsValidating() const {
       return Validation;
     }
+    bool IsAnonCachingEnabled() const {
+      return AnonCaching;
+    }
 
   private:
     bool OpenCacheDB(const fextl::string& CacheDBName, bool ReadOnly);
@@ -258,7 +261,7 @@ namespace DiskCache {
   // The current version of the diskcache.
   // This must be changed any time codegen changes occur!
   // Be aware of the impact of changing this frequently!
-  static constexpr uint16_t FormatVersion = 51;
+  static constexpr uint16_t FormatVersion = 52;
 
   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
 
