@@ -39,6 +39,7 @@ target_link_options(smc-1-dynamic.${BITNESS} PRIVATE -z execstack)
 
 if(BITNESS EQUAL 64)
   target_link_libraries(concurrent_compile.${BITNESS} PRIVATE pthread)
+  target_link_libraries(code_buffer_reuse_mt.${BITNESS} PRIVATE pthread)
 endif()
 
 target_link_libraries(smc-mt-1.${BITNESS} PRIVATE pthread)
