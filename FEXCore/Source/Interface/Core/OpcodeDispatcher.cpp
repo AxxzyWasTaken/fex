@@ -4613,6 +4613,15 @@ AddressMode OpDispatchBuilder::DecodeAddress(const X86Tables::DecodedOp& Op, con
       if (Operand.IsRIPRelative() && Operand.Data.RIPLiteral.PatchableDisp) {
         A.Base = _PatchableGuestRIP(OpSize::i64Bit, Op->PC + Op->InstSize + static_cast<int32_t>(Operand.Data.RIPLiteral.Value),
                                     Op->PC + Operand.Data.RIPLiteral.DispOffset, 4);
+      } else if (!A.Segment) {
+        const int64_t TargetOffs =
+          static_cast<int64_t>(Op->PC + Op->InstSize - Entry) + static_cast<int32_t>(Operand.Data.RIPLiteral.Value);
+        const uint64_t TargetAddr = Entry + static_cast<uint64_t>(TargetOffs);
+        const int64_t PageResidual = static_cast<int64_t>(TargetAddr & 0xFFFULL);
+        A.BaseGPR = AddressMode::RIPAnchorGPR;
+        A.RIPAnchorOffset = TargetOffs - PageResidual;
+        A.Offset = PageResidual;
+        A.Cacheable = true;
       } else {
         A.Base = GetRelocatedPC(Op, static_cast<int32_t>(Operand.Data.RIPLiteral.Value));
       }

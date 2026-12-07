@@ -9,8 +9,10 @@ set(TESTS
   InterruptableConditionVariable
   LazyAFP
   PatchableDataMasks
+  RIPAnchorAndCfinv
   SecureExecution
   StringUtils
+  TinyLeafInline
   WildcardMatcher)
 
 list(APPEND LIBS Common FEXCore FEXCore_Base JemallocLibs)
@@ -34,6 +36,8 @@ catch_discover_tests(ThunkDBPrefixes
   TEST_SUFFIX ".ThunkDBPrefixes.APITest")
 
 target_include_directories(PatchableDataMasks PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(RIPAnchorAndCfinv PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(TinyLeafInline PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 if (ENABLE_VIXL_DISASSEMBLER)
   target_compile_definitions(PatchableDataMasks PRIVATE VIXL_DISASSEMBLER=1)
 endif()
