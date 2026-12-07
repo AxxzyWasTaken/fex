@@ -1333,8 +1333,7 @@ void ContextImpl::RetireOldCodeBuffers(FEXCore::Core::InternalThreadState* Threa
   // duration of this function only; the memory itself is released once the last thread leaves a generation.
   fextl::vector<fextl::shared_ptr<CPU::CodeBuffer>> Retired;
   // Replaced generations that no thread runs anymore would otherwise be gone already, with the blocks to reuse.
-  auto KeepAlive = std::move(Replaced);
-  Replaced.clear();
+  auto KeepAlive = TakeReplaced();
   {
     std::scoped_lock lk2 {CodeBufferListLock};
     const auto* Latest = GetLatestIfAllocated();
