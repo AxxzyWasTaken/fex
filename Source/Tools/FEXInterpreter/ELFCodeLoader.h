@@ -421,6 +421,9 @@ public:
       // Update the thread persona.
       auto ThreadObject = static_cast<FEX::HLE::ThreadStateObject*>(Thread->FrontendPtr);
       ThreadObject->persona = Personality;
+      if (Personality & READ_IMPLIES_EXEC) {
+        FEX::HLE::_SyscallHandler->ReadImpliesExecPersona = true;
+      }
     }
 
     // What about ASLR and such ?

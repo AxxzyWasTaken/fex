@@ -25,6 +25,7 @@ namespace FEXCore::Frontend {
 class Decoder final {
 public:
   static constexpr size_t MAX_INST_SIZE = 15;
+  static constexpr size_t MAX_INLINED_LEAF_BODY_INSNS = 4;
 
   // CRC of the bytes an SMC check validates for Inst, which starts at GuestCode: the decoder's CRC of its own copy, or for an
   // instruction too long for that copy (a FEX thunk), whose InstCRC is 0, the CRC of the guest bytes.
@@ -65,12 +66,23 @@ public:
     fextl::vector<DataMask> DataMasks;
   };
 
+  struct InlinedLeafCall final {
+    uint64_t TargetRIP {};
+    uint64_t Size {};
+    uint8_t NumBodyInstructions {};
+    bool HasMemoryAccess {};
+    bool IsDiskCacheWindowed {};
+    std::array<FEXCore::X86Tables::DecodedInst, MAX_INLINED_LEAF_BODY_INSNS> BodyInstructions {};
+  };
+
   struct DecodedBlockInformation final {
     uint64_t TotalInstructionCount;
     bool Is64BitMode {};
+    bool HasNonDiskCacheableInline {};
     fextl::vector<DecodedBlocks> Blocks;
     fextl::set<uint64_t> EntryPoints;
     fextl::set<uint64_t> CodePages; // Start addresses of all pages touching the block
+    fextl::robin_map<uint64_t, InlinedLeafCall> InlinedLeaves;
   };
 
   Decoder(FEXCore::Core::InternalThreadState* Thread);
@@ -79,6 +91,17 @@ public:
   // Protect: write-protect each page the block decodes from before reading it, for blocks whose pages get added to the
   // lookup cache.
   // IsFileBacked: true when the entry resides in a file-backed executable mapping rather than anonymous JIT memory.
+  bool IsCurrentBlockFileBacked() const {
+    return IsFileBacked;
+  }
+
+  bool IsProtectingCodePages() const {
+    return ProtectCodePages;
+  }
+
+  void SetAllowTinyLeafInlining(bool Allow) {
+    AllowTinyLeafInlining = Allow;
+  }
   void SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC, uint64_t MaxInst, bool Protect = false,
                                       bool IsFileBacked = false);
   void DecodeLoop(const uint8_t* InstStream, uint64_t GuestPause = 0);
@@ -124,6 +147,8 @@ private:
   DecodedBlockStatus DecodeInstruction(uint64_t PC);
 
   void BranchTargetInMultiblockRange();
+  bool TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t CallPC, uint64_t NextRIP, uint64_t TargetRIP,
+                             bool WantsDataMasks, bool BlockForceFullSMC);
   bool IsBranchMonoTailcall(uint64_t NumInstructions) const;
   bool InstCanContinue() const;
 
@@ -162,6 +187,7 @@ private:
   uint64_t LastRecordedCodePage {~0ULL};
   bool ProtectCodePages {};
   bool IsFileBacked {};
+  bool AllowTinyLeafInlining {true};
   fextl::set<uint64_t> ProtectedCodePages;
   bool EntryBlock {};
   bool FinalInstruction {};

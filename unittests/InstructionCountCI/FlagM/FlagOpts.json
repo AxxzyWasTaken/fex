@@ -9,7 +9,7 @@
       "SVE256",
       "AFP"
     ],
-    "BinaryCacheVersion": 51
+    "BinaryCacheVersion": 54
   },
   "Instructions": {
     "Chained add": {
@@ -411,7 +411,7 @@
         "ldrb w20, [x11]",
         "cmp w20, #0x0 (0)",
         "b.eq #+0x4",
-        "subs w26, w7, w7",
+        "negs w26, wzr",
         "mov w7, #0x0"
       ]
     },
@@ -447,7 +447,7 @@
         "uxtb w20, w7",
         "cmp w20, #0x0 (0)",
         "b.eq #+0x4",
-        "subs w26, w4, w4",
+        "negs w26, wzr",
         "mov w4, #0x0"
       ]
     },
@@ -464,7 +464,7 @@
         "uxtb w20, w7",
         "cmp w20, #0x80 (128)",
         "b.lo #+0x4",
-        "subs w26, w4, w4",
+        "negs w26, wzr",
         "mov w4, #0x0"
       ]
     },
@@ -482,7 +482,7 @@
         "lsl w0, w7, #24",
         "cmp w0, w20, lsl #24",
         "b.lt #+0x4",
-        "subs w26, w4, w4",
+        "negs w26, wzr",
         "mov w4, #0x0"
       ]
     },
@@ -501,7 +501,7 @@
         "lsl w0, w21, #24",
         "cmp w0, w20, lsl #24",
         "b.lt #+0x4",
-        "subs w26, w4, w4",
+        "negs w26, wzr",
         "mov w4, #0x0"
       ]
     },
@@ -550,7 +550,7 @@
         "ldrh w20, [x11]",
         "cmp w20, #0x1000 (4096)",
         "b.ls #+0x4",
-        "subs w26, w4, w4",
+        "negs w26, wzr",
         "mov w4, #0x0"
       ]
     },
@@ -568,7 +568,7 @@
         "ldrh w21, [x11]",
         "cmp w21, w20",
         "b.ls #+0x4",
-        "subs w26, w4, w4",
+        "negs w26, wzr",
         "mov w4, #0x0"
       ]
     },
