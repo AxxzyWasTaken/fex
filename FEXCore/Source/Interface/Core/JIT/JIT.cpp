@@ -593,6 +593,16 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
   // Lock here is necessary to prevent simultaneous linking and delinking
   auto lk = Thread->LookupCache->AcquireWriteLock();
 
+  // CodeInvalidationMutex was dropped since HostCode was looked up. If RetireOldCodeBuffers ran meanwhile, this generation's
+  // links are already severed and its blocks get copied elsewhere by ReuseRetiredBlock, so a branch patched in now would land
+  // at a stale relative target in the copy. If invalidation ran, HostCode is gone. Either way, look the target up again.
+  const auto& BlockList = Thread->LookupCache->Shared->BlockList;
+  auto BlockIt = BlockList.find(GuestRip);
+  if (static_cast<Arm64JITCore*>(Thread->CPUBackend.get())->CurrentCodeBuffer->Retired || BlockIt == BlockList.end() ||
+      BlockIt->second.HostCode != HostCode) {
+    return Frame->Pointers.DispatcherLoopTop;
+  }
+
   // For non-calls, this would extend into the block's code, however that's fine as an out-of-range adr would never
   // be generated avoiding any false positives.
   uintptr_t KnownCallMarkerAddr = CallerAddress - 0x8;
@@ -619,7 +629,7 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
     std::atomic_ref<uint64_t>(Record->HostCode).store(HostCode, std::memory_order::seq_cst);
 #ifdef ARCHITECTURE_arm64
     // Make memory write visible to other threads reading the same location
-    asm volatile("dc cvau, %0; dsb ish" : : "r"(Record->HostCode) :);
+    asm volatile("dc cvau, %0; dsb ish" : : "r"(&Record->HostCode) :);
 #endif
 
     uint32_t LdrInst = 0;
@@ -953,7 +963,11 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   CallReturnTargets.clear();
   PendingJumpThunks.clear();
   PendingAFPColdStubs.clear();
+#ifdef ARCHITECTURE_arm64ec
+  PendingQPCFallbackStubs.clear();
+#endif
   BlockAFPEnsured = false;
+  BlockHasArm64ECFastLeaf = false;
   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
   Relocations.resize(PrevNumAllocations, FEXCore::CPU::Relocation::Default()); // Discard any relocations generated from a previous attempt
 
@@ -1130,6 +1144,36 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     }
   }
 
+#ifdef ARCHITECTURE_arm64ec
+  for (auto& Stub : PendingQPCFallbackStubs) {
+    BindOrRestart(&Stub.ColdLabel);
+    if (Stub.PushCallRet) {
+      // Direct CALL site elided CallRetStack on the hot path; push it here before delegating
+      // to Frame->Pointers.FastLeafQPC (FastLeaf_QPC for shift32/no_ecv, or LeafFallbackEC
+      // when revoked/unready/suspended). GuestReturnRIP is already on the guest stack at [RSP].
+      ARMEmitter::ForwardLabel l_StubReturn;
+      ldr(TMP1, StaticRegisters[X86State::REG_RSP].X(), 0);
+      (void)adr(TMP2, &l_StubReturn);
+      stp<ARMEmitter::IndexType::PRE>(TMP1, TMP2, REG_CALLRET_SP, -0x10);
+      InsertGuestRIPMove(EC_CALL_CHECKER_PC_REG, Stub.NewRIP);
+      ldr(TMP2, STATE_PTR(CpuStateFrame, Pointers.FastLeafQPC));
+      blr(TMP2);
+      (void)Bind(&l_StubReturn);
+      b_OrRestart(&Stub.CallReturnLabel);
+    } else {
+      // Tail JMP site: caller already pushed HW RAS and CallRetStack.
+      InsertGuestRIPMove(EC_CALL_CHECKER_PC_REG, Stub.NewRIP);
+      ldr(TMP2, STATE_PTR(CpuStateFrame, Pointers.FastLeafQPC));
+      br(TMP2);
+
+      // CallRetStack mismatch on inline QPC tail-JMP return: x9 holds popped GuestReturnRIP.
+      BindOrRestart(&Stub.RetMissLabel);
+      str(EC_CALL_CHECKER_PC_REG, STATE_PTR(CpuStateFrame, State.rip));
+      ldr(TMP2, STATE_PTR(CpuStateFrame, Pointers.DispatcherLoopTop));
+      br(TMP2);
+    }
+  }
+#endif
   ARMEmitter::ForwardLabel l_ExitLink;
   for (auto& PendingJumpThunk : PendingJumpThunks) {
     // Align as 64-bit atomics are used on the HostCode field.
@@ -1284,6 +1328,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 
   DebugData->HostCodeSize = CodeData.Size;
   DebugData->Relocations = &Relocations;
+  CodeData.SkipDiskCache = BlockHasArm64ECFastLeaf;
 
   this->IR = nullptr;
 

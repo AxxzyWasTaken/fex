@@ -13,7 +13,7 @@
       "CSSC",
       "MOPS"
     ],
-    "BinaryCacheVersion": 52
+    "BinaryCacheVersion": 57
   },
   "Comment": [
     "Verify DeadFlagCalculationElimination::FoldShiftedALU folds single-use constant",
@@ -297,10 +297,10 @@
       ],
       "ExpectedArm64ASM": [
         "lsl w4, w4, #3",
-        "eor w27, w4, w6",
-        "adds w4, w4, w6",
-        "eor x27, x27, x4",
-        "mov x26, x4"
+        "eor x27, x4, x6",
+        "adds w26, w4, w6",
+        "cfinv",
+        "mov x4, x26"
       ]
     },
     "overwritten shift input reg blocks fold": {
@@ -314,9 +314,9 @@
         "test rsi, rdi"
       ],
       "ExpectedArm64ASM": [
-        "lsl w4, w6, #3",
+        "mov w4, w6",
         "add w6, w6, #0x1 (1)",
-        "add w4, w4, w7",
+        "add w4, w7, w4, lsl #3",
         "ands x26, x10, x11",
         "cfinv"
       ]
@@ -333,10 +333,10 @@
       "ExpectedArm64ASM": [
         "lsl w4, w4, #2",
         "ld1r {v16.4s}, [x11]",
-        "str q1, [x28, #192]",
         "add w4, w4, w6",
         "ands x26, x10, x11",
-        "cfinv"
+        "cfinv",
+        "stp xzr, xzr, [x28, #192]"
       ]
     }
   }

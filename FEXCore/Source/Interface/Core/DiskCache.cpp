@@ -1010,10 +1010,10 @@ namespace DiskCache {
   bool DiskCache::Store(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region, uint64_t GuestRIP,
                         uint64_t GuestCodeKey, std::span<const uint8_t> GuestCode, const CPU::CPUBackend::CompiledCode& CompiledCode,
                         std::span<const FEXCore::CPU::Relocation> Relocations, const Frontend::Decoder::DecodedBlockInformation* DecodedBlockInfo) {
-    if (!IsWritingDiskCache()) {
+    if (!IsWritingDiskCache() || CompiledCode.SkipDiskCache) {
       return false;
     }
-    if (!DecodedBlockInfo) {
+    if (!DecodedBlockInfo || DecodedBlockInfo->HasNonDiskCacheableInline) {
       return false;
     }
     for (const auto& SubBlock : DecodedBlockInfo->Blocks) {
@@ -1197,6 +1197,38 @@ namespace DiskCache {
       ExactGuestCodeExtents.reserve(2);
       ExactGuestCodeExtents.push_back(0);
       ExactGuestCodeExtents.push_back(GuestCode.size());
+    }
+
+    if (!DecodedBlockInfo->InlinedLeaves.empty()) {
+      fextl::vector<std::pair<uint32_t, uint32_t>> Intervals;
+      Intervals.reserve(ExactGuestCodeExtents.size() / 2 + DecodedBlockInfo->InlinedLeaves.size());
+      for (uint32_t i = 0; i < ExactGuestCodeExtents.size(); i += 2) {
+        if (ExactGuestCodeExtents[i + 1] != 0) {
+          Intervals.emplace_back(ExactGuestCodeExtents[i], ExactGuestCodeExtents[i] + ExactGuestCodeExtents[i + 1]);
+        }
+      }
+      for (const auto& [CallPC, Leaf] : DecodedBlockInfo->InlinedLeaves) {
+        if (!Leaf.IsDiskCacheWindowed || Leaf.TargetRIP < GuestRIP || Leaf.TargetRIP + Leaf.Size > GuestRIP + GuestCode.size()) {
+          return false;
+        }
+        Intervals.emplace_back(static_cast<uint32_t>(Leaf.TargetRIP - GuestRIP),
+                               static_cast<uint32_t>(Leaf.TargetRIP + Leaf.Size - GuestRIP));
+      }
+      std::sort(Intervals.begin(), Intervals.end());
+      ExactGuestCodeExtents.clear();
+      for (const auto& [Begin, End] : Intervals) {
+        if (!ExactGuestCodeExtents.empty()) {
+          const uint32_t PrevEnd = ExactGuestCodeExtents[ExactGuestCodeExtents.size() - 2] + ExactGuestCodeExtents.back();
+          if (Begin <= PrevEnd) {
+            if (End > PrevEnd) {
+              ExactGuestCodeExtents.back() = End - ExactGuestCodeExtents[ExactGuestCodeExtents.size() - 2];
+            }
+            continue;
+          }
+        }
+        ExactGuestCodeExtents.push_back(Begin);
+        ExactGuestCodeExtents.push_back(End - Begin);
+      }
     }
 
     uint64_t GuestFootprint = XXH3_64bits(ExactGuestCodeExtents.data(), ExactGuestCodeExtents.size() * sizeof(uint32_t));
