@@ -611,27 +611,30 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
   if (!HasCustomIR) {
     const auto* GuestCode = reinterpret_cast<const uint8_t*>(GuestRIP);
 
-    Thread->FrontendDecoder->DecodeLoop(GuestCode);
+    for (int Attempt = 0; Attempt < 2; ++Attempt) {
+      bool RetryWithoutTinyLeafInline {false};
 
-    const auto* BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
-    const auto& CodeBlocks = BlockInfo->Blocks;
+      Thread->FrontendDecoder->DecodeLoop(GuestCode);
 
-    Thread->OpDispatcher->BeginFunction(GuestRIP, &CodeBlocks, BlockInfo->TotalInstructionCount, BlockInfo->Is64BitMode,
-                                        AreMonoHacksActive() && MonoBackpatcherBlock.load(std::memory_order_relaxed) == GuestRIP);
+      const auto* BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
+      const auto& CodeBlocks = BlockInfo->Blocks;
 
-    const auto GPRSize = Thread->OpDispatcher->GetGPROpSize();
+      Thread->OpDispatcher->BeginFunction(GuestRIP, &CodeBlocks, BlockInfo->TotalInstructionCount, BlockInfo->Is64BitMode,
+                                          AreMonoHacksActive() && MonoBackpatcherBlock.load(std::memory_order_relaxed) == GuestRIP);
+
+      const auto GPRSize = Thread->OpDispatcher->GetGPROpSize();
 
 #ifdef ZYDIS_DISASSEMBLER
-    const auto ZydisMachineMode = Config.Is64BitMode ? ZYDIS_MACHINE_MODE_LONG_64 : ZYDIS_MACHINE_MODE_LEGACY_32;
-    if (FEXCore::Config::Get_X86DISASSEMBLE()) {
-      const uint64_t DecodedMin = Thread->FrontendDecoder->DecodedMinAddress;
-      const uint64_t DecodedMax = Thread->FrontendDecoder->DecodedMaxAddress;
-      LogMan::Msg::IFmt("Guest x86 Begin (RIP={:#x}, {:#x}-{:#x})", GuestRIP, DecodedMin, DecodedMax);
-    }
+      const auto ZydisMachineMode = Config.Is64BitMode ? ZYDIS_MACHINE_MODE_LONG_64 : ZYDIS_MACHINE_MODE_LEGACY_32;
+      if (FEXCore::Config::Get_X86DISASSEMBLE()) {
+        const uint64_t DecodedMin = Thread->FrontendDecoder->DecodedMinAddress;
+        const uint64_t DecodedMax = Thread->FrontendDecoder->DecodedMaxAddress;
+        LogMan::Msg::IFmt("Guest x86 Begin (RIP={:#x}, {:#x}-{:#x})", GuestRIP, DecodedMin, DecodedMax);
+      }
 #endif
 
-    for (size_t j = 0; j < CodeBlocks.size(); ++j) {
-      const auto& Block = CodeBlocks[j];
+      for (size_t j = 0; j < CodeBlocks.size() && !RetryWithoutTinyLeafInline; ++j) {
+        const auto& Block = CodeBlocks[j];
 
       // Dispatch failures and invalid instructions terminate only the decoded
       // block that contains them. Other block targets in the same multiblock
@@ -772,44 +775,110 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
         }
 
         if (TableInfo && TableInfo->OpcodeDispatcher.OpDispatch) {
-          auto Fn = TableInfo->OpcodeDispatcher.OpDispatch;
-          Thread->OpDispatcher->ResetHandledLock();
-          Thread->OpDispatcher->ResetDecodeFailure();
-          Thread->OpDispatcher->ResetCodeMayChange();
-          IR::ForceTSOMode ForceTSO = IR::ForceTSOMode::NoOverride;
-          if (BlockInForceTSOValidRange) {
-            if (InstForceTSOIt != ForceTSOInstructions.end() && *InstForceTSOIt == InstAddress) {
-              ForceTSO = IR::ForceTSOMode::ForceEnabled;
+          auto LeafIt = (DecodedInfo->OP == 0xE8 && (TableInfo->Flags & X86Tables::InstFlags::FLAGS_CALL) && !BlockInfo->InlinedLeaves.empty()) ?
+                          BlockInfo->InlinedLeaves.find(InstAddress) :
+                          BlockInfo->InlinedLeaves.end();
+          if (LeafIt != BlockInfo->InlinedLeaves.end()) {
+            const auto& Leaf = LeafIt->second;
+            if (Leaf.HasMemoryAccess) {
+              // Preserve exact architectural guest RSP and [RSP] = NextRIP before executing any
+              // potentially-faulting memory load so SEH/VEH/SIGSEGV unwinding sees exact callee state.
+              Thread->OpDispatcher->EmitInlinedLeafPushReturn(DecodedInfo);
             } else {
-              ForceTSO = IR::ForceTSOMode::ForceDisabled;
+              // Preserve architectural x86 CALL return-address write to [RSP - 8] without
+              // adjusting RSP twice; a fault on [RSP - 8] attributes to the CALL RIP.
+              Thread->OpDispatcher->EmitInlinedLeafWriteReturn(DecodedInfo);
             }
-          } else if (DecodedInfo->Flags & X86Tables::DecodeFlags::FLAG_FORCE_TSO) {
-            ForceTSO = IR::ForceTSOMode::ForceEnabled;
-          }
 
-          Thread->OpDispatcher->SetForceTSO(ForceTSO);
-          std::invoke(Fn, Thread->OpDispatcher, DecodedInfo);
-          if (Thread->OpDispatcher->HadDecodeFailure()) {
-            HadDispatchError = true;
-          } else {
-            if (Thread->OpDispatcher->HasHandledLock() != IsLocked) {
-              HadDispatchError = true;
-              LogMan::Msg::EFmt("Missing LOCK HANDLER at 0x{:x}{{'{}'}}", InstAddress, TableInfo->Name ?: "UND");
+            for (uint8_t k = 0; k < Leaf.NumBodyInstructions; ++k) {
+              const auto* LeafInst = &Leaf.BodyInstructions[k];
+              const auto* LeafTableInfo = LeafInst->TableInfo;
+              const bool LeafSideEffects = Leaf.HasMemoryAccess || Thread->OpDispatcher->CanHaveSideEffects(LeafTableInfo, LeafInst);
+              Thread->OpDispatcher->FlushRegisterCache(true, false, !LeafSideEffects);
+              if (ExtendedDebugInfo || LeafSideEffects) {
+                Thread->OpDispatcher->_GuestOpcode(LeafInst->PC - GuestRIP);
+              }
+
+              Thread->OpDispatcher->ResetHandledLock();
+              Thread->OpDispatcher->ResetDecodeFailure();
+              Thread->OpDispatcher->ResetCodeMayChange();
+
+              IR::ForceTSOMode LeafForceTSO = IR::ForceTSOMode::NoOverride;
+              if (ForceTSOValidRanges.Contains({LeafInst->PC, LeafInst->PC + LeafInst->InstSize})) {
+                LeafForceTSO = ForceTSOInstructions.contains(LeafInst->PC) ? IR::ForceTSOMode::ForceEnabled : IR::ForceTSOMode::ForceDisabled;
+              } else if (LeafInst->Flags & X86Tables::DecodeFlags::FLAG_FORCE_TSO) {
+                LeafForceTSO = IR::ForceTSOMode::ForceEnabled;
+              }
+
+              Thread->OpDispatcher->SetForceTSO(LeafForceTSO);
+              std::invoke(LeafTableInfo->OpcodeDispatcher.OpDispatch, Thread->OpDispatcher, LeafInst);
+              if (Thread->OpDispatcher->HadDecodeFailure()) {
+                RetryWithoutTinyLeafInline = true;
+                break;
+              }
+              ++TotalInstructions;
+            }
+
+            if (RetryWithoutTinyLeafInline) {
+              // Abort this compile pass without committing partial leaf IR or Push(NextRIP)
+              // and re-compile cleanly with tiny-leaf inlining disabled.
+              break;
+            }
+
+            if (Leaf.HasMemoryAccess) {
+              // Leaf is verified read-only (no memory writes), so [RSP] cannot have been modified.
+              Thread->OpDispatcher->EmitInlinedLeafPopReturn();
             }
             BlockInstructionsLength += DecodedInfo->InstSize;
             TotalInstructionsLength += DecodedInfo->InstSize;
             ++TotalInstructions;
 
-            // The instructions after one that can change code need a check of their own, as do the ones after bytes that were not
-            // all checked.
-            if (Thread->OpDispatcher->CodeMayHaveChanged() || ValidateSize != DecodedInfo->InstSize) {
-              InlineCheck = nullptr;
-              InlineCheckCRC = nullptr;
+            if (BlockInForceTSOValidRange) {
+              InstForceTSOIt =
+                std::find_if(InstForceTSOIt, ForceTSOInstructions.end(), [&](auto Val) { return Val >= Block.Entry + BlockInstructionsLength; });
+            }
+          } else {
+            auto Fn = TableInfo->OpcodeDispatcher.OpDispatch;
+            Thread->OpDispatcher->ResetHandledLock();
+            Thread->OpDispatcher->ResetDecodeFailure();
+            Thread->OpDispatcher->ResetCodeMayChange();
+            IR::ForceTSOMode ForceTSO = IR::ForceTSOMode::NoOverride;
+            if (BlockInForceTSOValidRange) {
+              if (InstForceTSOIt != ForceTSOInstructions.end() && *InstForceTSOIt == InstAddress) {
+                ForceTSO = IR::ForceTSOMode::ForceEnabled;
+              } else {
+                ForceTSO = IR::ForceTSOMode::ForceDisabled;
+              }
+            } else if (DecodedInfo->Flags & X86Tables::DecodeFlags::FLAG_FORCE_TSO) {
+              ForceTSO = IR::ForceTSOMode::ForceEnabled;
             }
 
-            // Walk InstForceTSOIt forward past the handled instruction
-            InstForceTSOIt =
-              std::find_if(InstForceTSOIt, ForceTSOInstructions.end(), [&](auto Val) { return Val >= Block.Entry + BlockInstructionsLength; });
+            Thread->OpDispatcher->SetForceTSO(ForceTSO);
+            std::invoke(Fn, Thread->OpDispatcher, DecodedInfo);
+            if (Thread->OpDispatcher->HadDecodeFailure()) {
+              HadDispatchError = true;
+            } else {
+              if (Thread->OpDispatcher->HasHandledLock() != IsLocked) {
+                HadDispatchError = true;
+                LogMan::Msg::EFmt("Missing LOCK HANDLER at 0x{:x}{{'{}'}}", InstAddress, TableInfo->Name ?: "UND");
+              }
+              BlockInstructionsLength += DecodedInfo->InstSize;
+              TotalInstructionsLength += DecodedInfo->InstSize;
+              ++TotalInstructions;
+
+              // The instructions after one that can change code need a check of their own, as do the ones after bytes that were not
+              // all checked.
+              if (Thread->OpDispatcher->CodeMayHaveChanged() || ValidateSize != DecodedInfo->InstSize) {
+                InlineCheck = nullptr;
+                InlineCheckCRC = nullptr;
+              }
+
+              if (BlockInForceTSOValidRange) {
+                // Walk InstForceTSOIt forward past the handled instruction
+                InstForceTSOIt =
+                  std::find_if(InstForceTSOIt, ForceTSOInstructions.end(), [&](auto Val) { return Val >= Block.Entry + BlockInstructionsLength; });
+              }
+            }
           }
         } else {
           // Invalid instruction
@@ -864,13 +933,28 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
       }
     }
 
+      if (RetryWithoutTinyLeafInline) {
+        const bool Protect = Thread->FrontendDecoder->IsProtectingCodePages();
+        const bool FileBacked = Thread->FrontendDecoder->IsCurrentBlockFileBacked();
+        Thread->FrontendDecoder->DelayedDisownBuffer();
+        Thread->OpDispatcher->DelayedDisownBuffer();
+        Thread->OpDispatcher->ResetWorkingList();
+        TotalInstructions = 0;
+        TotalInstructionsLength = 0;
+        Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst, Protect, FileBacked);
+        Thread->FrontendDecoder->SetAllowTinyLeafInlining(false);
+        continue;
+      }
+
 #ifdef ZYDIS_DISASSEMBLER
-    if (FEXCore::Config::Get_X86DISASSEMBLE()) {
-      LogMan::Msg::IFmt("Guest x86 End");
-    }
+      if (FEXCore::Config::Get_X86DISASSEMBLE()) {
+        LogMan::Msg::IFmt("Guest x86 End");
+      }
 #endif
 
-    Thread->OpDispatcher->Finalize();
+      Thread->OpDispatcher->Finalize();
+      break;
+    }
   }
 
   Thread->FrontendDecoder->DelayedDisownBuffer();
@@ -1133,7 +1217,7 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
 
   // Disk Cache
   if (!CodeCache.IsGeneratingCache) {
-    if (DiskCacheGuestCodeKey) {
+    if (DiskCacheGuestCodeKey && !CompiledCode.SkipDiskCache) {
       std::span<const FEXCore::CPU::Relocation> Relocations;
       if (DebugData && DebugData->Relocations) {
         Relocations = *DebugData->Relocations;
@@ -1249,8 +1333,7 @@ void ContextImpl::RetireOldCodeBuffers(FEXCore::Core::InternalThreadState* Threa
   // duration of this function only; the memory itself is released once the last thread leaves a generation.
   fextl::vector<fextl::shared_ptr<CPU::CodeBuffer>> Retired;
   // Replaced generations that no thread runs anymore would otherwise be gone already, with the blocks to reuse.
-  auto KeepAlive = std::move(Replaced);
-  Replaced.clear();
+  auto KeepAlive = TakeReplaced();
   {
     std::scoped_lock lk2 {CodeBufferListLock};
     const auto* Latest = GetLatestIfAllocated();

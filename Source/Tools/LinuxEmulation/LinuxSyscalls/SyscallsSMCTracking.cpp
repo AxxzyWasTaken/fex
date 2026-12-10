@@ -756,11 +756,31 @@ int SyscallHandler::OpenCodeMapFile() {
 uint64_t SyscallHandler::GuestMprotect(FEXCore::Core::InternalThreadState* Thread, void* addr, size_t len, int prot) {
   uint64_t Result {};
 
+  // The decoder reads guest code only from pages QueryGuestExecutableRange allows. A block covering any other page depends on
+  // that page only being unable to run: an entry there raises SIGSEGV, and an instruction stops before it. So invalidation
+  // changes nothing unless a page in the range could be decoded before or after this mprotect. Cached code is loaded per
+  // file section, without that check.
+  const bool ReadImpliesExec = ReadImpliesExecPersona;
+  const auto Decodable = [ReadImpliesExec](VMATracking::VMAProt Prot) {
+    return Prot.Executable || (ReadImpliesExec && Prot.Readable);
+  };
+  bool Invalidate = EnableCodeCaching || Decodable(VMATracking::VMAProt::fromProt(prot));
+
   {
     auto lk = FEXCore::GuardSignalDeferringSection(VMATracking.Mutex, Thread);
     Result = ::mprotect(addr, len, HostProtection(prot));
     if (Result == -1) {
       return -errno;
+    }
+
+    const auto Base = reinterpret_cast<uint64_t>(addr);
+    for (auto It = VMATracking.VMAs.lower_bound(Base + FEXCore::AlignUp(len, FEXCore::Utils::FEX_PAGE_SIZE));
+         !Invalidate && It != VMATracking.VMAs.begin();) {
+      --It;
+      if (It->first + It->second.Length <= Base) {
+        break;
+      }
+      Invalidate = Decodable(It->second.Prot);
     }
 
     TrackMprotect(Thread, addr, len, prot);
@@ -769,7 +789,9 @@ uint64_t SyscallHandler::GuestMprotect(FEXCore::Core::InternalThreadState* Threa
     }
   }
 
-  InvalidateCodeRangeIfNecessary(Thread, reinterpret_cast<uint64_t>(addr), len, false);
+  if (Invalidate) {
+    InvalidateCodeRangeIfNecessary(Thread, reinterpret_cast<uint64_t>(addr), len, false);
+  }
 
   // Prepare for delayed code cache load after ld/Wine is done applying relocations.
   // Hooking into mprotect is a reliable heuristic that matches behavior of ld (for ELF) and Wine (for PE).

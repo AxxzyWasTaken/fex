@@ -243,6 +243,9 @@ ThreadManager::CreateThread(const FEXCore::Core::CPUState* NewThreadState, uint6
     ThreadStateObject->persona = InheritThread->persona;
   } else {
     ThreadStateObject->persona = ::personality(0xffffffff);
+    if (ThreadStateObject->persona & READ_IMPLIES_EXEC) {
+      FEX::HLE::_SyscallHandler->ReadImpliesExecPersona = true;
+    }
   }
 
   ++IdleWaitRefCount;

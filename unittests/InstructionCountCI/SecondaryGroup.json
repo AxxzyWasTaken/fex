@@ -12,7 +12,7 @@
       "FLAGM2",
       "TPIDRRO"
     ],
-    "BinaryCacheVersion": 53
+    "BinaryCacheVersion": 55
   },
   "Instructions": {
     "sgdt [rax]": {
@@ -1627,8 +1627,8 @@
         "stp q28, q29, [x4, #352]",
         "stp q30, q31, [x4, #384]",
         "ldr w20, [x28, #972]",
-        "mov w21, #0xffc0",
-        "and w20, w20, #0xffc0",
+        "mov w21, #0xffff",
+        "and w20, w20, #0xffff",
         "stp w20, w21, [x4, #24]"
       ]
     },
@@ -1728,7 +1728,7 @@
         "ldp q28, q29, [x4, #352]",
         "ldp q30, q31, [x4, #384]",
         "ldr w20, [x4, #24]",
-        "and w20, w20, #0xffc0",
+        "and w20, w20, #0xffff",
         "str w20, [x28, #972]",
         "ubfx w21, w20, #13, #3",
         "rbit w1, w21",
@@ -1759,7 +1759,7 @@
       "Comment": "GROUP15 0x0F 0xAE /2",
       "ExpectedArm64ASM": [
         "ldr w20, [x4]",
-        "and w20, w20, #0xffc0",
+        "and w20, w20, #0xffff",
         "str w20, [x28, #972]",
         "ubfx w21, w20, #13, #3",
         "rbit w1, w21",
@@ -1791,7 +1791,7 @@
       "Comment": "GROUP15 0x0F 0xAE /3",
       "ExpectedArm64ASM": [
         "ldr w20, [x28, #972]",
-        "and w20, w20, #0xffc0",
+        "and w20, w20, #0xffff",
         "str w20, [x4]"
       ]
     },
@@ -1909,8 +1909,8 @@
         "cbnz x20, #+0x8",
         "b #+0x14",
         "ldr w20, [x28, #972]",
-        "mov w21, #0xffc0",
-        "and w20, w20, #0xffc0",
+        "mov w21, #0xffff",
+        "and w20, w20, #0xffff",
         "stp w20, w21, [x4, #24]",
         "ubfx x20, x4, #0, #3",
         "str x20, [x4, #512]"
@@ -2089,7 +2089,7 @@
         "cbnz x20, #+0x8",
         "b #+0x34",
         "ldr w20, [x4, #24]",
-        "and w20, w20, #0xffc0",
+        "and w20, w20, #0xffff",
         "str w20, [x28, #972]",
         "ubfx w21, w20, #13, #3",
         "rbit w1, w21",

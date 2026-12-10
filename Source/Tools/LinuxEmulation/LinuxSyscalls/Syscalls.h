@@ -332,6 +332,8 @@ public:
   constexpr static size_t LDT_ENTRY_SIZE = sizeof(FEXCore::Core::CPUState::gdt_segment);
 
   VMATracking::VMATracking VMATracking;
+  // Set once any thread's persona has READ_IMPLIES_EXEC, under which the decoder also runs readable pages. Never cleared.
+  std::atomic<bool> ReadImpliesExecPersona {false};
 
   const uint64_t CodeCacheConfigId = 0; // TODO: Make unique to active configuration
 
