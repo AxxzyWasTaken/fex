@@ -4,6 +4,7 @@
 #include "Interface/Context/Context.h"
 #include "Interface/Core/CPUBackend.h"
 #include "Interface/Core/Dispatcher/Dispatcher.h"
+#include "Interface/Core/Dispatcher/Arm64ECFastLeaves.h"
 #include "Interface/Core/LookupCache.h"
 #include "Utils/MemberFunctionToPointer.h"
 
@@ -133,14 +134,22 @@ void Dispatcher::EmitDispatcher() {
 
   // As ARM64EC uses this as an entrypoint for both guest calls and host returns, opportunistically try to return
   // using the call-ret stack to avoid unbalancing it.
+  ARMEmitter::ForwardLabel LoopTopECCheck;
+  ARMEmitter::ForwardLabel l_CallRetMiss;
   ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, REG_CALLRET_SP);
   // EC_CALL_CHECKER_PC_REG is REG_PF which isn't touched by any of the above
   sub(ARMEmitter::Size::i64Bit, TMP1, EC_CALL_CHECKER_PC_REG, TMP1);
-  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &LoopTop);
+  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &l_CallRetMiss);
 
   // If the entry at the TOS is for the target address, pop it and return to the JIT code
   add(ARMEmitter::Size::i64Bit, REG_CALLRET_SP, REG_CALLRET_SP, 0x10);
   ret(TMP2);
+
+  (void)Bind(&l_CallRetMiss);
+  // State.rip was just stored from EC_CALL_CHECKER_PC_REG; move directly into RipReg while
+  // keeping the PEB->EcCodeBitMap check because ExitToX64 enters without check_target_ec.
+  mov(RipReg, EC_CALL_CHECKER_PC_REG);
+  (void)b(&LoopTopECCheck);
 
   // Enter JIT
 #endif
@@ -155,6 +164,7 @@ void Dispatcher::EmitDispatcher() {
   ldr(RipReg, STATE_PTR(CpuStateFrame, State.rip));
 
 #ifdef ARCHITECTURE_arm64ec
+  (void)Bind(&LoopTopECCheck);
   // Clobbers TMP1/2
   // Check the EC code bitmap incase we need to exit the JIT to call into native code.
   ARMEmitter::ForwardLabel l_NotECCode;
@@ -1041,6 +1051,19 @@ void Dispatcher::EmitDispatcher() {
     }
   }
 
+#ifdef ARCHITECTURE_arm64ec
+  {
+    const Arm64ECFastLeafOffsets Offsets {
+      .SuspendDoorbell = offsetof(FEXCore::Core::CpuStateFrame, SuspendDoorbell),
+      .CallRetSP = offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp),
+      .StateRIP = offsetof(FEXCore::Core::CpuStateFrame, State.rip),
+      .ExitFunctionEC = offsetof(FEXCore::Core::CpuStateFrame, Pointers.ExitFunctionEC),
+      .DispatcherLoopTop = offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop),
+      .WineQpcArm64Info = offsetof(FEXCore::Core::CpuStateFrame, Pointers.WineQpcArm64Info),
+    };
+    Arm64ECFastLeaves = EmitArm64ECFastLeaves(*this, Offsets, CTX->HostFeatures.SupportsAtomics);
+  }
+#endif
   (void)Bind(&l_CTX);
   dc64(reinterpret_cast<uintptr_t>(CTX));
   (void)Bind(&l_Sleep);
@@ -3117,6 +3140,13 @@ void Dispatcher::InitThreadPointers(FEXCore::Core::InternalThreadState* Thread) 
     Ptrs.F64FYL2XP1Handler = F64FYL2XP1HandlerAddress;
     Ptrs.F64FPREMHandler = F64FPREMHandlerAddress;
     Ptrs.F64FPREM1Handler = F64FPREM1HandlerAddress;
+#ifdef ARCHITECTURE_arm64ec
+    Ptrs.DirectCallECLeaf0Arg = Arm64ECFastLeaves.DirectCallECLeaf0Arg;
+    Ptrs.DirectCallECLeaf1Arg = Arm64ECFastLeaves.DirectCallECLeaf1Arg;
+    Ptrs.FastLeafQPC = Arm64ECFastLeaves.FastLeafQPC;
+    Ptrs.FastLeafEnterCS = Arm64ECFastLeaves.FastLeafEnterCS;
+    Ptrs.FastLeafLeaveCS = Arm64ECFastLeaves.FastLeafLeaveCS;
+#endif
 
     // Fill in the fallback handlers
     InterpreterOps::FillFallbackIndexPointers(Ptrs.FallbackHandlerPointers, &ABIPointers[0]);
@@ -3167,6 +3197,9 @@ SignalDelegatorConfig Dispatcher::MakeSignalDelegatorConfig() const {
 
     .SRAGPRMapping = GetSRAGPRMapping(),
     .SRAFPRMapping = GetSRAFPRMapping(),
+#ifdef ARCHITECTURE_arm64ec
+    .Arm64ECFastLeaves = Arm64ECFastLeaves,
+#endif
   };
 }
 

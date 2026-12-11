@@ -503,6 +503,8 @@ void Arm64JITCore::Op_Unhandled(const IR::IROp_Header* IROp, IR::Ref Node) {
 #endif
       break;
     }
+    // Fallback ABI calls spill/fill static regs (clearing FPCR.NEP|AH and AFPActive when LazyAFP is active).
+    InvalidateBlockAFPEnsured();
   }
 }
 
@@ -591,6 +593,16 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
   // Lock here is necessary to prevent simultaneous linking and delinking
   auto lk = Thread->LookupCache->AcquireWriteLock();
 
+  // CodeInvalidationMutex was dropped since HostCode was looked up. If RetireOldCodeBuffers ran meanwhile, this generation's
+  // links are already severed and its blocks get copied elsewhere by ReuseRetiredBlock, so a branch patched in now would land
+  // at a stale relative target in the copy. If invalidation ran, HostCode is gone. Either way, look the target up again.
+  const auto& BlockList = Thread->LookupCache->Shared->BlockList;
+  auto BlockIt = BlockList.find(GuestRip);
+  if (static_cast<Arm64JITCore*>(Thread->CPUBackend.get())->CurrentCodeBuffer->Retired || BlockIt == BlockList.end() ||
+      BlockIt->second.HostCode != HostCode) {
+    return Frame->Pointers.DispatcherLoopTop;
+  }
+
   // For non-calls, this would extend into the block's code, however that's fine as an out-of-range adr would never
   // be generated avoiding any false positives.
   uintptr_t KnownCallMarkerAddr = CallerAddress - 0x8;
@@ -617,7 +629,7 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
     std::atomic_ref<uint64_t>(Record->HostCode).store(HostCode, std::memory_order::seq_cst);
 #ifdef ARCHITECTURE_arm64
     // Make memory write visible to other threads reading the same location
-    asm volatile("dc cvau, %0; dsb ish" : : "r"(Record->HostCode) :);
+    asm volatile("dc cvau, %0; dsb ish" : : "r"(&Record->HostCode) :);
 #endif
 
     uint32_t LdrInst = 0;
@@ -640,9 +652,11 @@ Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::In
   , HostSupportsSVE128 {ctx->HostFeatures.SupportsSVE128()}
   , HostSupportsSVE256 {ctx->HostFeatures.SupportsSVE256()}
   , HostSupportsAVX256 {ctx->HostFeatures.SupportsAVX() && ctx->HostFeatures.SupportsSVE256()}
-  , HostSupportsRPRES {ctx->HostFeatures.SupportsRPRES != 0}
+  , HostSupportsRPRES {ctx->HostFeatures.SupportsRPRES != 0 && ctx->HostFeatures.SupportsAFP != 0}
   , HostSupportsAFP {ctx->HostFeatures.SupportsAFP != 0}
+  , HostLazyAFP {ctx->HostFeatures.SupportsAFP != 0 && ctx->HostFeatures.ProcessFeatures.LazyAFP != 0}
   , HostSupportsAPFLG {ctx->HostFeatures.SupportsAPFLG != 0}
+  , HostSupportsSHA3 {ctx->HostFeatures.SupportsSHA3 != 0}
   , CTX {ctx}
   , TempCodeBufferAllocator(ctx->CPUBackendAllocator, 0) {
 
@@ -813,6 +827,19 @@ void Arm64JITCore::EmitSuspendInterruptCheck() {
 #endif
 }
 
+void Arm64JITCore::EnsureAFPActive() {
+  if (!HostLazyAFP || BlockAFPEnsured) {
+    return;
+  }
+  BlockAFPEnsured = true;
+  PendingAFPColdStubs.emplace_back();
+  auto& Stub = PendingAFPColdStubs.back();
+  // Hot path: 2 instructions, not-taken branch when AFP is already active; preserves all RA regs (incl. LR) and NZCV.
+  ldrb(TMP1.W(), STATE, offsetof(FEXCore::Core::CpuStateFrame, AFPActive));
+  cbz_OrRestart(ARMEmitter::Size::i32Bit, TMP1, &Stub.ColdLabel);
+  BindOrRestart(&Stub.ResumeLabel);
+}
+
 void Arm64JITCore::EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF) {
   // Get the address of the JITCodeHeader and store in to the core state.
   // Two instruction cost, each 1 cycle.
@@ -935,6 +962,12 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   JumpTargets.clear();
   CallReturnTargets.clear();
   PendingJumpThunks.clear();
+  PendingAFPColdStubs.clear();
+#ifdef ARCHITECTURE_arm64ec
+  PendingQPCFallbackStubs.clear();
+#endif
+  BlockAFPEnsured = false;
+  BlockHasArm64ECFastLeaf = false;
   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
   Relocations.resize(PrevNumAllocations, FEXCore::CPU::Relocation::Default()); // Discard any relocations generated from a previous attempt
 
@@ -996,6 +1029,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
     LOGMAN_THROW_A_FMT(BlockIROp->Header.Op == IR::OP_CODEBLOCK, "IR type failed to be a code block");
 #endif
+    InvalidateBlockAFPEnsured();
 
     auto BlockStartHostCode = GetCursorAddress<uint8_t*>();
     {
@@ -1074,6 +1108,72 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   }
   PendingTargetLabel = nullptr;
 
+  if (PendingCallReturnTargetLabel) {
+    b_OrRestart(PendingCallReturnTargetLabel);
+    PendingCallReturnTargetLabel = nullptr;
+  }
+
+  if (!PendingAFPColdStubs.empty()) {
+    auto EmitEnableAFPBody = [&]() {
+      // Set AFPActive = 1 BEFORE msr fpcr so FPCR.NEP|AH == 1 is never observed with AFPActive == 0.
+      movz(ARMEmitter::Size::i32Bit, TMP1, 1);
+      strb(TMP1.W(), STATE, offsetof(FEXCore::Core::CpuStateFrame, AFPActive));
+      mrs(TMP1, ARMEmitter::SystemRegister::FPCR);
+      orr(ARMEmitter::Size::i64Bit, TMP1, TMP1,
+          (1U << 2) |   // NEP
+            (1U << 1)); // AH
+      msr(ARMEmitter::SystemRegister::FPCR, TMP1);
+    };
+
+    if (PendingAFPColdStubs.size() == 1 || RequiresFarARM64Jumps) {
+      for (auto& Stub : PendingAFPColdStubs) {
+        BindOrRestart(&Stub.ColdLabel);
+        EmitEnableAFPBody();
+        b_OrRestart(&Stub.ResumeLabel);
+      }
+    } else {
+      ARMEmitter::ForwardLabel SharedEnableAFP;
+      for (auto& Stub : PendingAFPColdStubs) {
+        BindOrRestart(&Stub.ColdLabel);
+        adr_OrRestart(TMP2, &Stub.ResumeLabel);
+        b_OrRestart(&SharedEnableAFP);
+      }
+      BindOrRestart(&SharedEnableAFP);
+      EmitEnableAFPBody();
+      br(TMP2);
+    }
+  }
+
+#ifdef ARCHITECTURE_arm64ec
+  for (auto& Stub : PendingQPCFallbackStubs) {
+    BindOrRestart(&Stub.ColdLabel);
+    if (Stub.PushCallRet) {
+      // Direct CALL site elided CallRetStack on the hot path; push it here before delegating
+      // to Frame->Pointers.FastLeafQPC (FastLeaf_QPC for shift32/no_ecv, or LeafFallbackEC
+      // when revoked/unready/suspended). GuestReturnRIP is already on the guest stack at [RSP].
+      ARMEmitter::ForwardLabel l_StubReturn;
+      ldr(TMP1, StaticRegisters[X86State::REG_RSP].X(), 0);
+      (void)adr(TMP2, &l_StubReturn);
+      stp<ARMEmitter::IndexType::PRE>(TMP1, TMP2, REG_CALLRET_SP, -0x10);
+      InsertGuestRIPMove(EC_CALL_CHECKER_PC_REG, Stub.NewRIP);
+      ldr(TMP2, STATE_PTR(CpuStateFrame, Pointers.FastLeafQPC));
+      blr(TMP2);
+      (void)Bind(&l_StubReturn);
+      b_OrRestart(&Stub.CallReturnLabel);
+    } else {
+      // Tail JMP site: caller already pushed HW RAS and CallRetStack.
+      InsertGuestRIPMove(EC_CALL_CHECKER_PC_REG, Stub.NewRIP);
+      ldr(TMP2, STATE_PTR(CpuStateFrame, Pointers.FastLeafQPC));
+      br(TMP2);
+
+      // CallRetStack mismatch on inline QPC tail-JMP return: x9 holds popped GuestReturnRIP.
+      BindOrRestart(&Stub.RetMissLabel);
+      str(EC_CALL_CHECKER_PC_REG, STATE_PTR(CpuStateFrame, State.rip));
+      ldr(TMP2, STATE_PTR(CpuStateFrame, Pointers.DispatcherLoopTop));
+      br(TMP2);
+    }
+  }
+#endif
   ARMEmitter::ForwardLabel l_ExitLink;
   for (auto& PendingJumpThunk : PendingJumpThunks) {
     // Align as 64-bit atomics are used on the HostCode field.
@@ -1228,6 +1328,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 
   DebugData->HostCodeSize = CodeData.Size;
   DebugData->Relocations = &Relocations;
+  CodeData.SkipDiskCache = BlockHasArm64ECFastLeaf;
 
   this->IR = nullptr;
 

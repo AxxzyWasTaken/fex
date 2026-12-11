@@ -1,13 +1,19 @@
 set(TESTS
   Allocator
   ArgumentParser
+  Arm64ECFastLeaves
   ExtendedVolatileMetadata
   fextl_function
   FileMappingBaseAddress
   Filesystem
+  HostFeatures
   InterruptableConditionVariable
+  LazyAFP
+  PatchableDataMasks
+  RIPAnchorAndCfinv
   SecureExecution
   StringUtils
+  TinyLeafInline
   WildcardMatcher)
 
 list(APPEND LIBS Common FEXCore FEXCore_Base JemallocLibs)
@@ -25,6 +31,26 @@ target_link_libraries(DirectSyscallPassthrough PRIVATE ${LIBS} CommonTools Linux
 catch_discover_tests(DirectSyscallPassthrough
   TEST_SUFFIX ".DirectSyscallPassthrough.APITest")
 
+add_executable(ThunkDBPrefixes ThunkDBPrefixes.cpp)
+target_link_libraries(ThunkDBPrefixes PRIVATE ${LIBS} CommonTools LinuxEmulation Catch2::Catch2WithMain)
+catch_discover_tests(ThunkDBPrefixes
+  TEST_SUFFIX ".ThunkDBPrefixes.APITest")
+
+target_include_directories(Arm64ECFastLeaves PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(PatchableDataMasks PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(RIPAnchorAndCfinv PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(TinyLeafInline PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+if (ENABLE_VIXL_DISASSEMBLER)
+  target_compile_definitions(PatchableDataMasks PRIVATE VIXL_DISASSEMBLER=1)
+endif()
+if (ENABLE_VIXL_DISASSEMBLER OR ENABLE_VIXL_SIMULATOR)
+  target_link_libraries(Arm64ECFastLeaves PRIVATE vixl::vixl)
+  target_link_libraries(PatchableDataMasks PRIVATE vixl::vixl)
+endif()
+if (ENABLE_VIXL_SIMULATOR)
+  target_compile_definitions(Arm64ECFastLeaves PRIVATE VIXL_SIMULATOR=1)
+endif()
+
 add_custom_target(api_tests
   WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
   USES_TERMINAL
@@ -33,4 +59,4 @@ add_custom_target(api_tests
 foreach(API_TEST ${TESTS})
   add_dependencies(api_tests ${API_TEST})
 endforeach()
-add_dependencies(api_tests DirectSyscallPassthrough)
+add_dependencies(api_tests DirectSyscallPassthrough ThunkDBPrefixes)

@@ -69,9 +69,11 @@ private:
   const bool HostSupportsAVX256 {};
   const bool HostSupportsRPRES {};
   const bool HostSupportsAFP {};
+  const bool HostLazyAFP {};
   // Apple APFLG: guest PF/AF live in NZCV bits 26/27, so 8/16-bit flag
   // operations must leave the x86 values of the narrow result there.
   const bool HostSupportsAPFLG {};
+  const bool HostSupportsSHA3 {};
 
   // APFLG: after a shifted 8/16-bit compare set NZCV, recompute PF/AF with the
   // unshifted 32-bit form (they only depend on the low bits) and put NZCV back
@@ -122,6 +124,29 @@ private:
   };
   fextl::vector<PendingJumpThunk> PendingJumpThunks;
 
+  // Lazy FEAT_AFP state within the current IR CodeBlock (used when HostLazyAFP is true).
+  // True once EnsureAFPActive() has been emitted in the current basic block and no mid-block
+  // SpillStaticRegs/FillStaticRegs or PopRoundingMode has intervened.
+  bool BlockAFPEnsured {};
+  // Set if any exit in the current multiblock targets an ARM64EC fast leaf; prevents DiskCache persistence.
+  bool BlockHasArm64ECFastLeaf {};
+
+  struct PendingAFPColdStub {
+    ARMEmitter::ForwardLabel ColdLabel;
+    ARMEmitter::BackwardLabel ResumeLabel;
+  };
+  fextl::vector<PendingAFPColdStub> PendingAFPColdStubs;
+
+#ifdef ARCHITECTURE_arm64ec
+  struct PendingQPCFallbackStub {
+    ARMEmitter::ForwardLabel ColdLabel;
+    ARMEmitter::ForwardLabel RetMissLabel;
+    ARMEmitter::BackwardLabel CallReturnLabel;
+    uint64_t NewRIP {};
+    bool PushCallRet {};
+  };
+  fextl::vector<PendingQPCFallbackStub> PendingQPCFallbackStubs;
+#endif
   Utils::PoolBufferWithTimedRetirement<uint8_t*, 5000, 500> TempCodeBufferAllocator;
 
   static uint64_t ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEXCore::Context::ExitFunctionLinkData* Record);
@@ -631,8 +656,8 @@ private:
                             ARMEmitter::VRegister Upper, ARMEmitter::VRegister Vector1, ARMEmitter::VRegister Vector2,
                             ARMEmitter::VRegister Addend);
   using ScalarBinaryOpCaller = std::function<void(ARMEmitter::VRegister Dst, ARMEmitter::VRegister Src1, ARMEmitter::VRegister Src2)>;
-  void VFScalarOperation(IR::OpSize OpSize, IR::OpSize ElementSize, bool ZeroUpperBits, ScalarBinaryOpCaller ScalarEmit,
-                         ARMEmitter::VRegister Dst, ARMEmitter::VRegister Vector1, ARMEmitter::VRegister Vector2);
+  void VFScalarOperation(IR::OpSize OpSize, IR::OpSize ElementSize, bool ZeroUpperBits, ScalarBinaryOpCaller ScalarEmit, ARMEmitter::VRegister Dst,
+                         ARMEmitter::VRegister Vector1, ARMEmitter::VRegister Vector2, bool HardwareMergesUpper = true);
   using ScalarUnaryOpCaller = std::function<void(ARMEmitter::VRegister Dst, std::variant<ARMEmitter::VRegister, ARMEmitter::Register> SrcVar)>;
   void VFScalarUnaryOperation(IR::OpSize OpSize, IR::OpSize ElementSize, bool ZeroUpperBits, ScalarUnaryOpCaller ScalarEmit,
                               ARMEmitter::VRegister Dst, ARMEmitter::VRegister Vector1,
@@ -651,6 +676,13 @@ private:
 
   void EmitPendingInterruptFaultCheck();
   void EmitSuspendInterruptCheck();
+
+  // ARM64EC lazy FEAT_AFP: emit a 2-instruction (3 under far jumps) fast-path guard (ldrb + cbz to cold stub)
+  // before the first AFP-dependent op in a basic block so FPCR.NEP|AH are only enabled on demand.
+  void EnsureAFPActive();
+  void InvalidateBlockAFPEnsured() {
+    BlockAFPEnsured = false;
+  }
 
   [[nodiscard]] bool HasLiveCallerSavedDynamicRegsAfter(IR::Ref Node) const;
 

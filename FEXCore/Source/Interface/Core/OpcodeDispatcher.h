@@ -252,9 +252,27 @@ public:
     return false;
   }
 
+  void EmitInlinedLeafPushReturn(const FEXCore::X86Tables::DecodedOp& Op) {
+    const auto GPRSize = GetGPROpSize();
+    Push(GPRSize, GetRelocatedPC(Op));
+  }
+
+  void EmitInlinedLeafWriteReturn(const FEXCore::X86Tables::DecodedOp& Op) {
+    const auto GPRSize = GetGPROpSize();
+    auto SP = LoadGPRRegister(X86State::REG_RSP);
+    auto Offset = Constant(-static_cast<int64_t>(IR::OpSizeToSize(GPRSize)));
+    _StoreMem(RegClass::GPR, GPRSize, GetRelocatedPC(Op), SP, Offset, GPRSize, MemOffsetType::SXTX, 1);
+  }
+
+  void EmitInlinedLeafPopReturn() {
+    const auto GPRSize = GetGPROpSize();
+    auto SP = LoadGPRRegister(X86State::REG_RSP);
+    StoreGPRRegister(X86State::REG_RSP, Add(GPRSize, SP, Constant(IR::OpSizeToSize(GPRSize))));
+  }
+
   static bool CanHaveSideEffects(const FEXCore::X86Tables::X86InstInfo* TableInfo, FEXCore::X86Tables::DecodedOp Op) {
     if (TableInfo) {
-      if (TableInfo->Flags & X86Tables::InstFlags::FLAGS_DEBUG_MEM_ACCESS) {
+      if (TableInfo->Flags & (X86Tables::InstFlags::FLAGS_DEBUG_MEM_ACCESS | X86Tables::InstFlags::FLAGS_MEM_OFFSET)) {
         // If it is marked as having memory access then always say it has a side-effect.
         // Not always true but better to be safe.
         return true;
@@ -274,7 +292,8 @@ public:
       }
 
       // This isn't guaranteed that all of these types will access memory, but be safe.
-      return Operand.IsGPRDirect() || Operand.IsGPRIndirect() || Operand.IsRIPRelative() || Operand.IsSIB();
+      return Operand.IsGPRDirect() || Operand.IsGPRIndirect() || Operand.IsGPRIndirectRelocation() || Operand.IsRIPRelative() ||
+             Operand.IsRIPRelativeRelocation() || Operand.IsSIB() || Operand.IsSIBRelocation();
     };
 
     CanHaveSideEffects |= HasPotentialMemoryAccess(Op->Dest);
@@ -327,6 +346,15 @@ public:
 
   void ResetHandledLock() {
     HandledLock = false;
+  }
+
+  // Set when an instruction emits an op after which guest code may differ: it writes guest memory, or it is a fence that
+  // makes other threads' writes to code visible (SERIALIZE).
+  void ResetCodeMayChange() {
+    MayHaveChangedCode = false;
+  }
+  bool CodeMayHaveChanged() const {
+    return MayHaveChangedCode;
   }
   bool HasHandledLock() const {
     return HandledLock;
@@ -1221,6 +1249,7 @@ public:
         DefIndex = 0;
       }
       RegCache.Index = 0;
+      AddrCache.Reset();
     }
 
     if (!MMXOnly) {
@@ -1314,6 +1343,10 @@ protected:
     CurrentHeader->HasX87 = true;
   }
 
+  void RecordCodeMayChange() override {
+    MayHaveChangedCode = true;
+  }
+
   void SaveNZCV(IROps Op = OP_DUMMY) override {
     /* Some opcodes are conservatively marked as clobbering flags, but in fact
      * do not clobber flags in certain conditions. Check for that here as an
@@ -1397,6 +1430,7 @@ private:
 
   fextl::map<uint64_t, JumpTargetInfo> JumpTargets;
   bool HandledLock {false};
+  bool MayHaveChangedCode {false};
   bool DecodeFailure {false};
   bool NeedsBlockEnd {false};
   ForceTSOMode ForceTSO {ForceTSOMode::NoOverride};
@@ -2104,7 +2138,9 @@ private:
   /* Note this range is only valid if MMXState = MMXState_MMX */
   static const int MM0Index = 20;
   static const int MM7Index = 27;
-  /* Gap 28..30 */
+  static const int FSBaseIndex = 28;
+  static const int GSBaseIndex = 29;
+  /* Gap 30 */
   static const int DFIndex = 31;
   static const int FPR0Index = 32;
   static const int FPR15Index = 47;
@@ -2115,6 +2151,8 @@ private:
   static uint32_t CacheIndexToContextOffset(int Index) {
     switch (Index) {
     case MM0Index ... MM7Index: return ARRAY_OFFSETOF(FEXCore::Core::CPUState, mm, Index - MM0Index);
+    case FSBaseIndex: return offsetof(FEXCore::Core::CPUState, fs_cached);
+    case GSBaseIndex: return offsetof(FEXCore::Core::CPUState, gs_cached);
     case AVXHigh0Index ... AVXHigh15Index: return ARRAY_OFFSETOF(FEXCore::Core::CPUState, avx_high, Index - AVXHigh0Index);
     default: return ~0U;
     }
@@ -2163,11 +2201,40 @@ private:
     uint32_t Index;
   } RegCache {};
 
+  AddrBaseCache AddrCache {};
+
+  static Ref MaterializeGPRForAddress(void* Ctx, uint8_t GPR, IR::OpSize GPRSize) {
+    return static_cast<OpDispatchBuilder*>(Ctx)->LoadGPRRegister(GPR, GPRSize);
+  }
+
+  AddrCacheContext MakeAddrCacheContext() {
+    return {
+      .Cache = &AddrCache,
+      .InstIndex = RegCache.Index,
+      .LoadGPR = &OpDispatchBuilder::MaterializeGPRForAddress,
+      .Ctx = this,
+    };
+  }
+
+  Ref LoadEffectiveAddressCached(const AddressMode& A, IR::OpSize GPRSize, bool AddSegmentBase, bool AllowUpperGarbage = false) {
+    const auto CacheCtx = MakeAddrCacheContext();
+    return LoadEffectiveAddress(this, A, GPRSize, AddSegmentBase, AllowUpperGarbage, &CacheCtx);
+  }
+
+  AddressMode SelectAddressModeCached(const AddressMode& A, IR::OpSize GPRSize, bool HostSupportsTSOImm9, bool AtomicTSO, bool Vector,
+                                      IR::OpSize AccessSize) {
+    const auto CacheCtx = MakeAddrCacheContext();
+    return SelectAddressMode(this, A, GPRSize, HostSupportsTSOImm9, AtomicTSO, Vector, AccessSize, &CacheCtx);
+  }
+
   void InvalidateReg(uint8_t Index) {
     uint64_t Bit = (1ull << (uint64_t)Index);
     RegCache.Cached &= ~Bit;
     RegCache.Written &= ~Bit;
     RegCache.LastDef[Index] = nullptr;
+    if (Index >= GPR0Index && Index <= GPR15Index) {
+      AddrCache.InvalidateGPR(Index - GPR0Index);
+    }
   }
 
   Ref LoadRegCache(uint64_t Offset, uint8_t Index, RegClass Class, IR::OpSize Size) {
@@ -2190,6 +2257,8 @@ private:
     if (!(RegCache.Cached & Bit)) {
       if (Index == DFIndex) {
         RegCache.Value[Index] = _LoadDF();
+      } else if (Index == FSBaseIndex || Index == GSBaseIndex) {
+        RegCache.Value[Index] = _LoadContext(Size, Class, Offset);
       } else if ((Index >= MM0Index && Index <= MM7Index) || Index >= AVXHigh0Index) {
         RegCache.Value[Index] = _LoadContext(Size, Class, Offset);
 
@@ -2226,7 +2295,7 @@ private:
   }
 
   RefPair LoadRegCachePair(uint64_t Offset, uint8_t Index, RegClass Class, IR::OpSize Size) {
-    LOGMAN_THROW_A_FMT(Index != DFIndex, "must be pairable");
+    LOGMAN_THROW_A_FMT(Index != DFIndex && Index != FSBaseIndex && Index != GSBaseIndex, "must be pairable");
     LOGMAN_THROW_A_FMT(Size != IR::OpSize::iUnsized, "Invalid size!");
 
     // Try to load a pair into the cache
@@ -2287,6 +2356,9 @@ private:
     RegCache.PrevDefIndex[Index] = RegCache.LastDefIndex[Index];
     RegCache.LastDef[Index] = Value;
     RegCache.LastDefIndex[Index] = RegCache.Index;
+    if (Index >= GPR0Index && Index <= GPR15Index) {
+      AddrCache.InvalidateGPR(Index - GPR0Index);
+    }
   }
 
   void InvalidateHighAVXRegisters() {
@@ -2743,7 +2815,7 @@ private:
 
   Ref _LoadMemAutoTSO(RegClass Class, OpSize Size, const AddressMode& A, OpSize Align = OpSize::i8Bit) {
     const bool AtomicTSO = IsTSOEnabled(Class) && !A.NonTSO;
-    const auto B = SelectAddressMode(this, A, GetGPROpSize(), CTX->HostFeatures.SupportsTSOImm9, AtomicTSO, Class != RegClass::GPR, Size);
+    const auto B = SelectAddressModeCached(A, GetGPROpSize(), CTX->HostFeatures.SupportsTSOImm9, AtomicTSO, Class != RegClass::GPR, Size);
 
     if (AtomicTSO) {
       return _LoadMemTSO(Class, Size, B.Base, B.Index, Align, B.IndexType, B.IndexScale);
@@ -2769,7 +2841,7 @@ private:
       A.Offset = 0;
     }
 
-    Out.Base = LoadEffectiveAddress(this, A, GetGPROpSize(), true, false);
+    Out.Base = LoadEffectiveAddressCached(A, GetGPROpSize(), true, false);
     return Out;
   }
 
@@ -2806,7 +2878,7 @@ private:
 
   Ref _StoreMemAutoTSO(RegClass Class, OpSize Size, const AddressMode& A, Ref Value, OpSize Align = OpSize::i8Bit) {
     const bool AtomicTSO = IsTSOEnabled(Class) && !A.NonTSO;
-    const auto B = SelectAddressMode(this, A, GetGPROpSize(), CTX->HostFeatures.SupportsTSOImm9, AtomicTSO, Class != RegClass::GPR, Size);
+    const auto B = SelectAddressModeCached(A, GetGPROpSize(), CTX->HostFeatures.SupportsTSOImm9, AtomicTSO, Class != RegClass::GPR, Size);
 
     if (AtomicTSO) {
       return _StoreMemTSO(Class, Size, Value, B.Base, B.Index, Align, B.IndexType, B.IndexScale);

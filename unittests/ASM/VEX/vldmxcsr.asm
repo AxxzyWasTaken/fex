@@ -2,18 +2,19 @@
 {
   "HostFeatures": ["AVX"],
   "RegData": {
-    "RAX": "0xFFC0"
+    "RAX": "0xFFFF"
   }
 }
 %endif
 
 lea rdx, [rel .data]
 
-; Currently we only implement setting the rounding mode and FTZ bit,
+; Every defined bit reads back as written, though only the rounding mode and
+; FTZ bit change how FEX computes,
 ; so load junk into all the bits and check if we set the mode
 ;
-; Result should be the default MXCSR (0x1F80) with the rounding
-; mode bits (bits 13 and 14) and FTZ bit (bit 15) all set.
+; Result should be all 16 bits set, including the rounding
+; mode bits (bits 13 and 14), the FTZ bit (bit 15) and the sticky flags (bits 0-5).
 ;
 ; Essentially just a small test to ensure we are indeed setting and saving
 ; the bits that we do emulate.

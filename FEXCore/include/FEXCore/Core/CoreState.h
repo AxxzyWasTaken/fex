@@ -372,6 +372,31 @@ enum FallbackHandlerIndex {
   OPINDEX_MAX,
 };
 
+struct alignas(64) WineQpcArm64Info {
+  static constexpr uint32_t EXPECTED_VERSION = 1;
+  static constexpr int32_t STATE_DISABLED = -1;
+  static constexpr int32_t STATE_UNKNOWN = 0;
+  static constexpr int32_t STATE_INITING = 1;
+  static constexpr int32_t STATE_READY = 2;
+
+  uint32_t version;  // +0x00: 1
+  int32_t state;     // +0x04: -1=DISABLED, 0=UNKNOWN, 1=INITING, 2=READY
+  uint32_t use_ecv;  // +0x08
+  uint32_t shift64;  // +0x0c
+  uint64_t base_cnt; // +0x10
+  uint64_t mult;     // +0x18
+  int64_t base_qpc;  // +0x20
+  int32_t probes;    // +0x28
+};
+static_assert(offsetof(WineQpcArm64Info, version) == 0x00);
+static_assert(offsetof(WineQpcArm64Info, state) == 0x04);
+static_assert(offsetof(WineQpcArm64Info, use_ecv) == 0x08);
+static_assert(offsetof(WineQpcArm64Info, shift64) == 0x0c);
+static_assert(offsetof(WineQpcArm64Info, base_cnt) == 0x10);
+static_assert(offsetof(WineQpcArm64Info, mult) == 0x18);
+static_assert(offsetof(WineQpcArm64Info, base_qpc) == 0x20);
+static_assert(offsetof(WineQpcArm64Info, probes) == 0x28);
+
 struct FallbackABIInfo {
   uint64_t ABIHandler;
   uint64_t Func;
@@ -442,6 +467,15 @@ struct JITPointers {
 
   // Copy of process-wide named vector constants data.
   alignas(16) uint64_t NamedVectorConstants[FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_CONST_POOL_MAX][2];
+#ifdef ARCHITECTURE_arm64ec
+  // ARM64EC direct-JIT fast-leaf dispatcher stubs & Wine QPC shared metadata.
+  uint64_t DirectCallECLeaf0Arg {};
+  uint64_t DirectCallECLeaf1Arg {};
+  uint64_t FastLeafQPC {};
+  uint64_t FastLeafEnterCS {};
+  uint64_t FastLeafLeaveCS {};
+  uint64_t WineQpcArm64Info {};
+#endif
 };
 
 // Each guest JIT frame has one of these
@@ -489,11 +523,21 @@ struct CpuStateFrame {
 #ifdef _WIN32
   // Set by the kernel on ARM64EC whenever the JIT should cooperatively suspend running guest code.
   uint32_t SuspendDoorbell {};
+  // Non-zero when ARM64EC lazy FEAT_AFP has enabled FPCR.NEP|AH in hardware.
+  // Always 0 when FPCR.NEP|AH are clear (including when AFP is unsupported/disabled).
+  uint8_t AFPActive {};
 #endif
 
   // Pointers that the JIT needs to load to remove relocations
   JITPointers Pointers;
+
+#ifndef _WIN32
+  // Placed after Pointers on non-Win32 builds so Linux CpuStateFrame::Pointers offsets stay unchanged
+  // while allowing host unit tests and InstructionCountCI to exercise lazy FEAT_AFP codegen.
+  uint8_t AFPActive {};
+#endif
 };
+static_assert(offsetof(CpuStateFrame, AFPActive) <= 4095, "AFPActive must fit 12-bit unsigned byte offset");
 static_assert(offsetof(CpuStateFrame, State) == 0, "CPUState must be first member in CpuStateFrame");
 static_assert(offsetof(CpuStateFrame, Pointers) % 8 == 0, "JITPointers need to be aligned to 8 bytes");
 static_assert(offsetof(CpuStateFrame, Pointers) + sizeof(CpuStateFrame::Pointers) <= 32760, "JITPointers maximum pointer needs to be less "

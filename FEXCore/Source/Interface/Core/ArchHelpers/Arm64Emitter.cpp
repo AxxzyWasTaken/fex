@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "Interface/Core/ArchHelpers/Arm64Emitter.h"
 #include "Interface/Core/Dispatcher/Dispatcher.h"
+#include "Interface/Core/JIT/Relocations.h"
 #include "Interface/Context/Context.h"
 
 #include <FEXCore/Core/CoreState.h>
@@ -597,6 +598,116 @@ void Arm64Emitter::LoadConstant(ARMEmitter::Size s, ARMEmitter::Register Reg, ui
   }
 }
 
+namespace {
+  std::pair<uint8_t, uint8_t> CountConstantChunks(uint64_t Value) {
+    uint8_t NonZero = 0;
+    uint8_t NonOnes = 0;
+    for (int i = 0; i < 4; ++i) {
+      const uint16_t Part = static_cast<uint16_t>(Value >> (i * 16));
+      if (Part != 0) {
+        ++NonZero;
+      }
+      if (Part != 0xFFFF) {
+        ++NonOnes;
+      }
+    }
+    return {NonZero, NonOnes};
+  }
+} // namespace
+
+bool Arm64Emitter::CanLoadPatchableConstant(uint64_t Value, uint8_t MaxInsns) {
+  if (MaxInsns < 1 || MaxInsns > 4) {
+    return false;
+  }
+  if (MaxInsns == 4) {
+    return true;
+  }
+  const auto [NonZero, NonOnes] = CountConstantChunks(Value);
+  if (std::min(NonZero, NonOnes) <= MaxInsns) {
+    return true;
+  }
+  return ARMEmitter::Emitter::IsImmLogical(Value, 64);
+}
+
+uint8_t Arm64Emitter::GetPatchableMoveInsns(RelocationTypes Type, uint8_t ValueSize) {
+  switch (Type) {
+  case RelocationTypes::RELOC_GUEST_PATCHABLE_DATA_MOVE:
+    if (ValueSize <= 2) {
+      return 1;
+    }
+    if (ValueSize == 4) {
+      return 2;
+    }
+    return 4;
+  case RelocationTypes::RELOC_GUEST_PATCHABLE_CRC_MOVE: return 2;
+  case RelocationTypes::RELOC_GUEST_PATCHABLE_RIP_MOVE: return 3;
+  default: ERROR_AND_DIE_FMT("Unexpected patchable move relocation type: {}", ToUnderlying(Type));
+  }
+}
+
+uint64_t Arm64Emitter::SignExtendPatchableData(uint64_t Value, uint8_t ValueSize) {
+  switch (ValueSize) {
+  case 1: return static_cast<uint64_t>(static_cast<int64_t>(static_cast<int8_t>(Value)));
+  case 2: return static_cast<uint64_t>(static_cast<int64_t>(static_cast<int16_t>(Value)));
+  case 4: return static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(Value)));
+  default: return Value;
+  }
+}
+
+void Arm64Emitter::LoadPatchableConstant(ARMEmitter::Register Reg, uint64_t Value, uint8_t MaxInsns) {
+  LOGMAN_THROW_A_FMT(MaxInsns >= 1 && MaxInsns <= 4, "LoadPatchableConstant MaxInsns={} out of range [1, 4]", MaxInsns);
+
+  const auto StartOffset = GetCursorOffset();
+  const auto [NonZero, NonOnes] = CountConstantChunks(Value);
+  uint8_t Emitted = 0;
+
+  if (NonZero == 0) {
+    movz(ARMEmitter::Size::i64Bit, Reg, 0);
+    Emitted = 1;
+  } else if (NonOnes == 0) {
+    movn(ARMEmitter::Size::i64Bit, Reg, 0);
+    Emitted = 1;
+  } else if (std::min(NonZero, NonOnes) > 1 && ARMEmitter::Emitter::IsImmLogical(Value, 64)) {
+    orr(ARMEmitter::Size::i64Bit, Reg, ARMEmitter::Reg::zr, Value);
+    Emitted = 1;
+  } else if (NonZero <= NonOnes) {
+    LOGMAN_THROW_A_FMT(NonZero <= MaxInsns, "LoadPatchableConstant {:#x} needs {} movz/movk > MaxInsns={}", Value, NonZero, MaxInsns);
+    for (int i = 0; i < 4; ++i) {
+      const uint16_t Part = static_cast<uint16_t>(Value >> (i * 16));
+      if (Part != 0) {
+        if (Emitted == 0) {
+          movz(ARMEmitter::Size::i64Bit, Reg, Part, i * 16);
+        } else {
+          movk(ARMEmitter::Size::i64Bit, Reg, Part, i * 16);
+        }
+        ++Emitted;
+      }
+    }
+  } else {
+    LOGMAN_THROW_A_FMT(NonOnes <= MaxInsns, "LoadPatchableConstant {:#x} needs {} movn/movk > MaxInsns={}", Value, NonOnes, MaxInsns);
+    for (int i = 0; i < 4; ++i) {
+      const uint16_t Part = static_cast<uint16_t>(Value >> (i * 16));
+      if (Part != 0xFFFF) {
+        if (Emitted == 0) {
+          movn(ARMEmitter::Size::i64Bit, Reg, static_cast<uint16_t>(~Part), i * 16);
+        } else {
+          movk(ARMEmitter::Size::i64Bit, Reg, Part, i * 16);
+        }
+        ++Emitted;
+      }
+    }
+  }
+
+  for (uint8_t i = Emitted; i < MaxInsns; ++i) {
+    nop();
+  }
+
+  const auto EndOffset = GetCursorOffset();
+  LOGMAN_THROW_A_FMT(EndOffset - StartOffset == static_cast<size_t>(MaxInsns) * 4,
+                     "LoadPatchableConstant emitted {} bytes, expected {} (Value={:#x}, MaxInsns={})", EndOffset - StartOffset,
+                     static_cast<size_t>(MaxInsns) * 4, Value, MaxInsns);
+}
+
 void Arm64Emitter::PushCalleeSavedRegisters() {
   // We need to save pairs of registers
   // We save r19-r30
@@ -659,26 +770,62 @@ void Arm64Emitter::PopCalleeSavedRegisters() {
 void Arm64Emitter::FillSpecialRegs(ARMEmitter::Register TmpReg, ARMEmitter::Register TmpReg2, const FillSpecialRegsOptions& Options) {
 #ifndef VIXL_SIMULATOR
   if (Options.SetAFP && EmitterCTX->HostFeatures.SupportsAFP) {
-    // Enable AFP features when filling JIT state.
-    mrs(TmpReg, ARMEmitter::SystemRegister::FPCR);
+    LOGMAN_THROW_A_FMT(TmpReg != TmpReg2, "FillSpecialRegs requires distinct temporary registers");
 
-    // Enable FPCR.NEP and FPCR.AH
-    // NEP(2): Changes ASIMD scalar instructions to insert in to the lower bits of the destination.
-    // AH(1):  Changes NaN behaviour in some instructions. Specifically fmin, fmax.
-    //
-    // Additional interesting AFP bits:
-    // FIZ(0): Flush Inputs to Zero
-    orr(ARMEmitter::Size::i64Bit, TmpReg, TmpReg,
-        (1U << 2) |   // NEP
-          (1U << 1)); // AH
+    if (EmitterCTX->HostFeatures.ProcessFeatures.LazyAFP) {
+      // ARM64EC uses lazy FEAT_AFP: JIT blocks enable FPCR.NEP|AH on demand and track it in
+      // CpuStateFrame::AFPActive. Do not eagerly set NEP|AH here; on FillStaticRegs (SetFIZ == true),
+      // sync FPCR.FIZ (bit 0) with guest MXCSR.DAZ (bit 6) and ensure NEP|AH are clear (matching AFPActive == 0).
+      // On DispatcherLoopTopEnterEC (SetFIZ == false), native code preserves FPCR.FIZ so skip FPCR completely.
+      if (Options.SetFIZ) {
+        ARMEmitter::ForwardLabel SkipFPCR;
+        mrs(TmpReg, ARMEmitter::SystemRegister::FPCR);
+        ldr(TmpReg2.W(), STATE.R(), offsetof(FEXCore::Core::CPUState, mxcsr));
+        ubfx(ARMEmitter::Size::i64Bit, TmpReg2, TmpReg2, 6, 1);
+        eor(ARMEmitter::Size::i64Bit, TmpReg2, TmpReg2, TmpReg);
+        and_(ARMEmitter::Size::i64Bit, TmpReg2, TmpReg2, 7);
+        (void)cbz(ARMEmitter::Size::i64Bit, TmpReg2, &SkipFPCR);
+        eor(ARMEmitter::Size::i64Bit, TmpReg, TmpReg, TmpReg2);
+        msr(ARMEmitter::SystemRegister::FPCR, TmpReg);
+        (void)Bind(&SkipFPCR);
+        strb(ARMEmitter::WReg::zr, STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, AFPActive));
+      }
+    } else {
+      // Enable AFP features when filling JIT state.
+      // NEP(2): Changes ASIMD scalar instructions to insert in to the lower bits of the destination.
+      // AH(1):  Changes NaN behaviour in some instructions. Specifically fmin, fmax.
+      //
+      // Additional interesting AFP bits:
+      // FIZ(0): Flush Inputs to Zero
+      //
+      // Writing FPCR is expensive even when unchanged, so skip the msr if the target bits already match.
+      // NZCV may be live here, so avoid flag-setting instructions.
+      ARMEmitter::ForwardLabel SkipFPCR;
+      mrs(TmpReg, ARMEmitter::SystemRegister::FPCR);
 
-    if (Options.SetFIZ) {
-      // Insert MXCSR.DAZ in to FIZ
-      ldr(TmpReg2.W(), STATE.R(), offsetof(FEXCore::Core::CPUState, mxcsr));
-      bfxil(ARMEmitter::Size::i64Bit, TmpReg, TmpReg2, 6, 1);
+      if (Options.SetFIZ) {
+        // Insert MXCSR.DAZ in to FIZ while enabling NEP and AH.
+        // Diff = (OldFPCR ^ DesiredLow3Bits) & 7; OldFPCR ^ Diff updates only bits [2:0].
+        ldr(TmpReg2.W(), STATE.R(), offsetof(FEXCore::Core::CPUState, mxcsr));
+        ubfx(ARMEmitter::Size::i64Bit, TmpReg2, TmpReg2, 6, 1);
+        orr(ARMEmitter::Size::i64Bit, TmpReg2, TmpReg2,
+            (1U << 2) |   // NEP
+              (1U << 1)); // AH
+        eor(ARMEmitter::Size::i64Bit, TmpReg2, TmpReg2, TmpReg);
+        and_(ARMEmitter::Size::i64Bit, TmpReg2, TmpReg2, 7);
+        (void)cbz(ARMEmitter::Size::i64Bit, TmpReg2, &SkipFPCR);
+        eor(ARMEmitter::Size::i64Bit, TmpReg, TmpReg, TmpReg2);
+        msr(ARMEmitter::SystemRegister::FPCR, TmpReg);
+      } else {
+        orr(ARMEmitter::Size::i64Bit, TmpReg2, TmpReg,
+            (1U << 2) |   // NEP
+              (1U << 1)); // AH
+        eor(ARMEmitter::Size::i64Bit, TmpReg, TmpReg, TmpReg2);
+        (void)cbz(ARMEmitter::Size::i64Bit, TmpReg, &SkipFPCR);
+        msr(ARMEmitter::SystemRegister::FPCR, TmpReg2);
+      }
+      (void)Bind(&SkipFPCR);
     }
-
-    msr(ARMEmitter::SystemRegister::FPCR, TmpReg);
   }
 #endif
 
@@ -712,12 +859,25 @@ void Arm64Emitter::SpillStaticRegs(ARMEmitter::Register TmpReg, SpillStaticRegOp
     //
     // Additional interesting AFP bits:
     // FIZ(0): Flush Inputs to Zero
+    //
+    // Writing FPCR is expensive even when unchanged; skip the msr if all three bits are already clear.
+    // NZCV is live here (spilled immediately below), so avoid flag-setting instructions.
+    ARMEmitter::ForwardLabel DoWriteFPCR;
+    ARMEmitter::ForwardLabel SkipFPCR;
     mrs(TmpReg, ARMEmitter::SystemRegister::FPCR);
+    (void)tbnz(TmpReg, 2, &DoWriteFPCR); // NEP
+    (void)tbnz(TmpReg, 1, &DoWriteFPCR); // AH
+    (void)tbz(TmpReg, 0, &SkipFPCR);     // FIZ
+    (void)Bind(&DoWriteFPCR);
     bic(ARMEmitter::Size::i64Bit, TmpReg, TmpReg,
         (1U << 2) |   // NEP
           (1U << 1) | // AH
           (1U << 0)); // FIZ
     msr(ARMEmitter::SystemRegister::FPCR, TmpReg);
+    (void)Bind(&SkipFPCR);
+    if (EmitterCTX->HostFeatures.ProcessFeatures.LazyAFP) {
+      strb(ARMEmitter::WReg::zr, STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, AFPActive));
+    }
   }
 #endif
 

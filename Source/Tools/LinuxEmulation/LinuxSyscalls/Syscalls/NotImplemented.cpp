@@ -21,9 +21,6 @@ $end_info$
 
 #define REGISTER_SYSCALL_NO_PERM(name) REGISTER_SYSCALL_IMPL(name, [](FEXCore::Core::CpuStateFrame* Frame) -> uint64_t { return -EPERM; });
 
-#define REGISTER_SYSCALL_NO_ACCESS(name) \
-  REGISTER_SYSCALL_IMPL(name, [](FEXCore::Core::CpuStateFrame* Frame) -> uint64_t { return -EACCES; });
-
 namespace FEX::HLE {
 // these are removed/not implemented in the linux kernel we present
 
@@ -47,11 +44,9 @@ void RegisterNotImplemented(FEX::HLE::SyscallHandler* Handler) {
   REGISTER_SYSCALL_NO_PERM(setdomainname);
   REGISTER_SYSCALL_NO_PERM(kexec_load);
   REGISTER_SYSCALL_NO_PERM(finit_module);
-  REGISTER_SYSCALL_NO_PERM(bpf);
   REGISTER_SYSCALL_NO_PERM(lookup_dcookie);
   REGISTER_SYSCALL_NO_PERM(init_module)
   REGISTER_SYSCALL_NO_PERM(delete_module);
   REGISTER_SYSCALL_NO_PERM(quotactl);
-  REGISTER_SYSCALL_NO_ACCESS(perf_event_open);
 }
 } // namespace FEX::HLE

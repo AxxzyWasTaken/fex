@@ -74,6 +74,12 @@ struct ThreadStats {
   uint64_t AccumulatedDiskCacheHitCount;
   uint64_t AccumulatedDiskCacheMissCount;
   uint64_t AccumulatedDiskCacheLookupTime;
+
+  // Host code bytes emitted by the JIT
+  uint64_t AccumulatedJITBytes;
+
+  // Blocks copied from a retired code buffer instead of compiled again
+  uint64_t AccumulatedJITReuseCount;
   uint64_t Padding;
 };
 

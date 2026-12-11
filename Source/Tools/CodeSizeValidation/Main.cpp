@@ -560,6 +560,8 @@ int main(int argc, char** argv, char** const envp) {
     FEATURE_BF16 = (1U << 20),
     FEATURE_TPIDRRO = (1U << 21),
     FEATURE_APFLG = (1U << 22),
+    FEATURE_SHA3 = (1U << 23),
+    FEATURE_LAZYAFP = (1U << 24),
   };
 
   uint64_t SVEWidth = 0;
@@ -627,6 +629,9 @@ int main(int argc, char** argv, char** const envp) {
   }
   if (TestHeaderData->EnabledHostFeatures & FEATURE_APFLG) {
     HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::ENABLEAPFLG);
+  }
+  if (TestHeaderData->EnabledHostFeatures & FEATURE_SHA3) {
+    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::ENABLESHA3);
   }
 
   if (TestHeaderData->EnabledHostFeatures & FEATURE_TSO) {
@@ -701,6 +706,9 @@ int main(int argc, char** argv, char** const envp) {
   if (TestHeaderData->DisabledHostFeatures & FEATURE_APFLG) {
     HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::DISABLEAPFLG);
   }
+  if (TestHeaderData->DisabledHostFeatures & FEATURE_SHA3) {
+    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::DISABLESHA3);
+  }
 
   if (TestHeaderData->DisabledHostFeatures & FEATURE_TSO) {
     FEXCore::Config::Set(FEXCore::Config::ConfigOption::CONFIG_TSOENABLED, "0");
@@ -719,6 +727,9 @@ int main(int argc, char** argv, char** const envp) {
   {
     auto HostFeatures = FEX::FetchHostFeatures(TestHeaderData->Bitness == 64);
     HostFeatures.IsInstCountCI = true;
+    if (TestHeaderData->EnabledHostFeatures & FEATURE_LAZYAFP) {
+      HostFeatures.ProcessFeatures.LazyAFP = HostFeatures.SupportsAFP;
+    }
     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
   }
 

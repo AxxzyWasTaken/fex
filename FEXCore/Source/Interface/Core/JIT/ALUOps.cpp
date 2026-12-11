@@ -168,12 +168,10 @@ DEF_OP(AddNZCV) {
   } else if (IROp->Size < IR::OpSize::i32Bit) {
     unsigned Shift = 32 - IR::OpSizeAsBits(IROp->Size);
 
+    // Under APFLG, Flags.cpp emits a separate APFLGFromCompare so RFCE can
+    // eliminate it when PF/AF are dead.
     lsl(ARMEmitter::Size::i32Bit, TMP1, Src1, Shift);
     cmn(EmitSize, TMP1, GetReg(Op->Src2), ARMEmitter::ShiftType::LSL, Shift);
-
-    if (HostSupportsAPFLG) {
-      APFLGFixNarrowCompare(true, Src1, GetReg(Op->Src2));
-    }
   } else {
     cmn(EmitSize, Src1, GetReg(Op->Src2));
   }
@@ -326,11 +324,9 @@ DEF_OP(SubNZCV) {
     }
 
     if (OpSize < IR::OpSize::i32Bit) {
+      // Under APFLG, Flags.cpp emits a separate APFLGFromCompare so RFCE can
+      // eliminate it when PF/AF are dead or when SubNZCV is promoted to 32-bit.
       cmp(EmitSize, ShiftedSrc1, GetReg(Op->Src2), ARMEmitter::ShiftType::LSL, Shift);
-
-      if (HostSupportsAPFLG) {
-        APFLGFixNarrowCompare(false, GetZeroableReg(Op->Src1), GetReg(Op->Src2));
-      }
     } else {
       cmp(EmitSize, ShiftedSrc1, GetReg(Op->Src2));
     }
@@ -1591,6 +1587,60 @@ DEF_OP(Select) {
   uint64_t Const;
   auto cc = MapCC(Op->Cond);
 
+  uint64_t const_true, const_false;
+  bool is_const_true = IsInlineConstant(Op->TrueVal, &const_true);
+  bool is_const_false = IsInlineConstant(Op->FalseVal, &const_false);
+
+  ARMEmitter::Register Dst = GetReg(Node);
+
+  if (CTX->HostFeatures.SupportsCSSC && IsGPR(Op->Cmp1) && !is_const_true && !is_const_false && Op->CompareSize == OpSize &&
+      (OpSize == IR::OpSize::i32Bit || OpSize == IR::OpSize::i64Bit) && !IsInlineConstant(Op->Cmp2, &Const)) {
+    const auto Cmp1 = GetReg(Op->Cmp1);
+    const auto Cmp2 = GetReg(Op->Cmp2);
+    const auto TrueReg = GetReg(Op->TrueVal);
+    const auto FalseReg = GetReg(Op->FalseVal);
+    const bool Direct = TrueReg == Cmp1 && FalseReg == Cmp2;
+    const bool Swapped = TrueReg == Cmp2 && FalseReg == Cmp1;
+
+    if (Direct || Swapped) {
+      switch (Op->Cond) {
+      case IR::CondClass::SLT:
+      case IR::CondClass::SLE:
+        if (Direct) {
+          smin(EmitSize, Dst, Cmp1, Cmp2);
+        } else {
+          smax(EmitSize, Dst, Cmp1, Cmp2);
+        }
+        return;
+      case IR::CondClass::SGT:
+      case IR::CondClass::SGE:
+        if (Direct) {
+          smax(EmitSize, Dst, Cmp1, Cmp2);
+        } else {
+          smin(EmitSize, Dst, Cmp1, Cmp2);
+        }
+        return;
+      case IR::CondClass::ULT:
+      case IR::CondClass::ULE:
+        if (Direct) {
+          umin(EmitSize, Dst, Cmp1, Cmp2);
+        } else {
+          umax(EmitSize, Dst, Cmp1, Cmp2);
+        }
+        return;
+      case IR::CondClass::UGT:
+      case IR::CondClass::UGE:
+        if (Direct) {
+          umax(EmitSize, Dst, Cmp1, Cmp2);
+        } else {
+          umin(EmitSize, Dst, Cmp1, Cmp2);
+        }
+        return;
+      default: break;
+      }
+    }
+  }
+
   if (IsGPR(Op->Cmp1)) {
     const auto Src1 = GetReg(Op->Cmp1);
 
@@ -1601,6 +1651,7 @@ DEF_OP(Select) {
       cmp(CompareEmitSize, Src1, Src2);
     }
   } else if (IsFPR(Op->Cmp1)) {
+    EnsureAFPActive();
     const auto Src1 = GetVReg(Op->Cmp1);
     const auto Src2 = GetVReg(Op->Cmp2);
     fcmp(Op->CompareSize == IR::OpSize::i64Bit ? ARMEmitter::ScalarRegSize::i64Bit : ARMEmitter::ScalarRegSize::i32Bit, Src1, Src2);
@@ -1608,13 +1659,7 @@ DEF_OP(Select) {
     LOGMAN_MSG_A_FMT("Select: Expected GPR or FPR");
   }
 
-  uint64_t const_true, const_false;
-  bool is_const_true = IsInlineConstant(Op->TrueVal, &const_true);
-  bool is_const_false = IsInlineConstant(Op->FalseVal, &const_false);
-
   uint64_t all_ones = OpSize == IR::OpSize::i64Bit ? 0xffff'ffff'ffff'ffffull : 0xffff'ffffull;
-
-  ARMEmitter::Register Dst = GetReg(Node);
 
   if (is_const_true || is_const_false) {
     if (is_const_false != true || is_const_true != true || !(const_true == 1 || const_true == all_ones) || const_false != 0) {
@@ -1629,6 +1674,68 @@ DEF_OP(Select) {
   } else {
     csel(EmitSize, Dst, GetReg(Op->TrueVal), GetReg(Op->FalseVal), cc);
   }
+}
+
+DEF_OP(SMin) {
+  LOGMAN_THROW_A_FMT(CTX->HostFeatures.SupportsCSSC, "Need CSSC for SMin");
+  auto Op = IROp->C<IR::IROp_SMin>();
+  const auto EmitSize = ConvertSize(IROp);
+
+  uint64_t Const;
+  if (IsInlineConstant(Op->Src2, &Const)) {
+    const int64_t SignedImm = IROp->Size == IR::OpSize::i32Bit ? static_cast<int32_t>(Const) : static_cast<int64_t>(Const);
+    smin(EmitSize, GetReg(Node), GetReg(Op->Src1), SignedImm);
+  } else {
+    smin(EmitSize, GetReg(Node), GetReg(Op->Src1), GetReg(Op->Src2));
+  }
+}
+
+DEF_OP(SMax) {
+  LOGMAN_THROW_A_FMT(CTX->HostFeatures.SupportsCSSC, "Need CSSC for SMax");
+  auto Op = IROp->C<IR::IROp_SMax>();
+  const auto EmitSize = ConvertSize(IROp);
+
+  uint64_t Const;
+  if (IsInlineConstant(Op->Src2, &Const)) {
+    const int64_t SignedImm = IROp->Size == IR::OpSize::i32Bit ? static_cast<int32_t>(Const) : static_cast<int64_t>(Const);
+    smax(EmitSize, GetReg(Node), GetReg(Op->Src1), SignedImm);
+  } else {
+    smax(EmitSize, GetReg(Node), GetReg(Op->Src1), GetReg(Op->Src2));
+  }
+}
+
+DEF_OP(UMin) {
+  LOGMAN_THROW_A_FMT(CTX->HostFeatures.SupportsCSSC, "Need CSSC for UMin");
+  auto Op = IROp->C<IR::IROp_UMin>();
+  const auto EmitSize = ConvertSize(IROp);
+
+  uint64_t Const;
+  if (IsInlineConstant(Op->Src2, &Const)) {
+    const uint64_t UnsignedImm = IROp->Size == IR::OpSize::i32Bit ? static_cast<uint32_t>(Const) : Const;
+    umin(EmitSize, GetReg(Node), GetReg(Op->Src1), UnsignedImm);
+  } else {
+    umin(EmitSize, GetReg(Node), GetReg(Op->Src1), GetReg(Op->Src2));
+  }
+}
+
+DEF_OP(UMax) {
+  LOGMAN_THROW_A_FMT(CTX->HostFeatures.SupportsCSSC, "Need CSSC for UMax");
+  auto Op = IROp->C<IR::IROp_UMax>();
+  const auto EmitSize = ConvertSize(IROp);
+
+  uint64_t Const;
+  if (IsInlineConstant(Op->Src2, &Const)) {
+    const uint64_t UnsignedImm = IROp->Size == IR::OpSize::i32Bit ? static_cast<uint32_t>(Const) : Const;
+    umax(EmitSize, GetReg(Node), GetReg(Op->Src1), UnsignedImm);
+  } else {
+    umax(EmitSize, GetReg(Node), GetReg(Op->Src1), GetReg(Op->Src2));
+  }
+}
+
+DEF_OP(Abs) {
+  LOGMAN_THROW_A_FMT(CTX->HostFeatures.SupportsCSSC, "Need CSSC for Abs");
+  auto Op = IROp->C<IR::IROp_Abs>();
+  abs(ConvertSize(IROp), GetReg(Node), GetReg(Op->Src));
 }
 
 DEF_OP(NZCVSelect) {
@@ -1733,6 +1840,7 @@ DEF_OP(VExtractToGPR) {
 }
 
 DEF_OP(Float_ToGPR_ZS) {
+  EnsureAFPActive();
   auto Op = IROp->C<IR::IROp_Float_ToGPR_ZS>();
 
   ARMEmitter::Register Dst = GetReg(Node);
@@ -1746,6 +1854,7 @@ DEF_OP(Float_ToGPR_ZS) {
 }
 
 DEF_OP(Float_ToGPR_S) {
+  EnsureAFPActive();
   auto Op = IROp->C<IR::IROp_Float_ToGPR_S>();
 
   ARMEmitter::Register Dst = GetReg(Node);
@@ -1761,6 +1870,7 @@ DEF_OP(Float_ToGPR_S) {
 }
 
 DEF_OP(FCmp) {
+  EnsureAFPActive();
   auto Op = IROp->C<IR::IROp_FCmp>();
   const auto EmitSubSize = Op->ElementSize == IR::OpSize::i64Bit ? ARMEmitter::ScalarRegSize::i64Bit : ARMEmitter::ScalarRegSize::i32Bit;
 

@@ -29,6 +29,7 @@ $end_info$
 #include <FEXCore/Utils/SignalScopeGuards.h>
 
 #include "Windows/Common/Allocator.h"
+#include "Windows/Common/Arm64ECFPCRState.h"
 #include "Windows/Common/EnvironmentVariablesHandling.h"
 #include "Windows/Common/FEXUnixLib.h"
 #include "Common/CallRetStack.h"
@@ -50,8 +51,11 @@ $end_info$
 #include "BTInterface.h"
 #include "Windows/Common/SHMStats.h"
 
+#include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <type_traits>
 #include <mutex>
 #include <optional>
@@ -76,6 +80,9 @@ extern void* ExitFunctionSuspendPoint;
 extern void* ExitFunctionSuspendResumePoint;
 extern uint64_t SyscallTable[];
 extern uint64_t SyscallTableEnd[];
+
+static_assert(offsetof(FEXCore::Core::CpuStateFrame, SuspendDoorbell) == 0x530, "Module.S ExitFunctionEC SuspendDoorbell offset mismatch");
+static_assert(offsetof(FEXCore::Core::CpuStateFrame, AFPActive) == 0x534, "Module.S ExitFunctionEC AFPActive offset mismatch");
 
 void* X64ReturnInstr; // See Module.S
 uintptr_t NtDllBase;
@@ -360,6 +367,250 @@ void HandleImageMap(uint64_t Address, bool MainImage = false) {
 void HandleImageUnmap(uint64_t Address, uint64_t Size) {
   ImageTracker->HandleImageUnmap(Address, Size);
 }
+
+struct FastLeafEntry {
+  uint64_t NativeECAddr {};
+  uint64_t FFSAddr {};
+  uint32_t VerifiedBodySize {};
+  FEXCore::HLE::Arm64ECFastLeafKind Kind {FEXCore::HLE::Arm64ECFastLeafKind::None};
+  std::atomic<bool> Active {false};
+};
+
+constexpr size_t MAX_ARM64EC_FAST_LEAVES = 32;
+std::array<FastLeafEntry, MAX_ARM64EC_FAST_LEAVES> FastLeafEntries {};
+std::atomic<size_t> FastLeafCount {0};
+std::atomic<uint64_t> WineQpcArm64InfoPtr {0};
+std::atomic<uint64_t> FastQPCNativeECAddr {0};
+std::atomic<uint8_t> RevokedFastLeafMask {0};
+
+bool IsPageExecuteRead(uintptr_t Addr, size_t* AvailRegionBytes = nullptr) {
+  MEMORY_BASIC_INFORMATION Info {};
+  if (!::VirtualQuery(reinterpret_cast<LPCVOID>(Addr), &Info, sizeof(Info))) {
+    return false;
+  }
+  if (Info.State != MEM_COMMIT || (Info.Protect & 0xFF) != PAGE_EXECUTE_READ) {
+    return false;
+  }
+  if (AvailRegionBytes) {
+    const uintptr_t RegionEnd = reinterpret_cast<uintptr_t>(Info.BaseAddress) + Info.RegionSize;
+    *AvailRegionBytes = RegionEnd > Addr ? (RegionEnd - Addr) : 0;
+  }
+  return true;
+}
+
+bool IsPcInRegisteredDirectLeaf(uint64_t Pc, uint64_t TargetNativeECAddr) {
+  const size_t Count = FastLeafCount.load(std::memory_order_acquire);
+  for (size_t i = 0; i < Count; ++i) {
+    const auto& Entry = FastLeafEntries[i];
+    if ((Entry.Kind == FEXCore::HLE::Arm64ECFastLeafKind::Direct0Arg || Entry.Kind == FEXCore::HLE::Arm64ECFastLeafKind::Direct1Arg) &&
+        Entry.NativeECAddr == TargetNativeECAddr && Entry.VerifiedBodySize != 0 && Pc >= Entry.NativeECAddr &&
+        Pc < Entry.NativeECAddr + Entry.VerifiedBodySize) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool RegisterNtDllFastLeaf(HMODULE NtDll, const char* Name, FEXCore::HLE::Arm64ECFastLeafKind Kind) {
+  const bool IsDirectLeaf =
+    Kind == FEXCore::HLE::Arm64ECFastLeafKind::Direct0Arg || Kind == FEXCore::HLE::Arm64ECFastLeafKind::Direct1Arg;
+  const auto FailRegistration = [&]() {
+    if (!IsDirectLeaf) {
+      RevokedFastLeafMask.fetch_or(static_cast<uint8_t>(1U << FEXCore::ToUnderlying(Kind)), std::memory_order_release);
+    }
+    return false;
+  };
+
+  if (!NtDllRedirectionLUT || NtDllRedirectionLUTSize == 0) {
+    return FailRegistration();
+  }
+
+  const uintptr_t FFS = reinterpret_cast<uintptr_t>(GetProcAddress(NtDll, Name));
+  if (!FFS || FFS < NtDllBase || (FFS - NtDllBase) >= NtDllRedirectionLUTSize) {
+    return FailRegistration();
+  }
+
+  const uint32_t DestRVA = NtDllRedirectionLUT[FFS - NtDllBase];
+  if (!DestRVA) {
+    return FailRegistration();
+  }
+  const uintptr_t NativeEC = NtDllBase + DestRVA;
+  if (NativeEC >= (1ULL << 47) || !RtlIsEcCode(NativeEC)) {
+    return FailRegistration();
+  }
+
+  size_t NativeAvailBytes = 0;
+  if (!IsPageExecuteRead(FFS) || !IsPageExecuteRead(NativeEC, &NativeAvailBytes)) {
+    return FailRegistration();
+  }
+
+  // Verify unmodified 14-byte ARM64EC .hexpthk fast-forward sequence:
+  //   48 8b c4          mov rax, rsp
+  //   48 89 58 20       mov [rax + 0x20], rbx
+  //   55                push rbp
+  //   5d                pop rbp
+  //   e9 <rel32>        jmp NativeEC
+  static constexpr uint8_t ExpectedFFS[10] = {0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x20, 0x55, 0x5D, 0xE9};
+  if (std::memcmp(reinterpret_cast<const void*>(FFS), ExpectedFFS, sizeof(ExpectedFFS)) != 0) {
+    return FailRegistration();
+  }
+  int32_t Rel32 {};
+  std::memcpy(&Rel32, reinterpret_cast<const void*>(FFS + sizeof(ExpectedFFS)), sizeof(Rel32));
+  if (static_cast<uint64_t>(static_cast<int64_t>(FFS + 14) + static_cast<int64_t>(Rel32)) != NativeEC) {
+    return FailRegistration();
+  }
+
+  uint32_t VerifiedBodySize = 0;
+  if (IsDirectLeaf) {
+    if ((NativeEC & 3U) != 0) {
+      return false;
+    }
+    const size_t MaxInsns = std::min<size_t>(64, NativeAvailBytes / sizeof(uint32_t));
+    const size_t BodyBytes = FEXCore::VerifyArm64ECPureLeaf(reinterpret_cast<const uint32_t*>(NativeEC), MaxInsns);
+    if (BodyBytes == 0) {
+      LogMan::Msg::DFmt("FEX: Rejecting ARM64EC direct leaf {} (failed pure-leaf instruction verifier)", Name);
+      return false;
+    }
+    VerifiedBodySize = static_cast<uint32_t>(BodyBytes);
+  }
+
+  const size_t Idx = FastLeafCount.load(std::memory_order_relaxed);
+  if (Idx >= MAX_ARM64EC_FAST_LEAVES) {
+    return false;
+  }
+  FastLeafEntries[Idx].NativeECAddr = NativeEC;
+  FastLeafEntries[Idx].FFSAddr = FFS;
+  FastLeafEntries[Idx].VerifiedBodySize = VerifiedBodySize;
+  FastLeafEntries[Idx].Kind = Kind;
+  FastLeafEntries[Idx].Active.store(true, std::memory_order_release);
+  FastLeafCount.store(Idx + 1, std::memory_order_release);
+  if (Kind == FEXCore::HLE::Arm64ECFastLeafKind::FastQPC) {
+    FastQPCNativeECAddr.store(NativeEC, std::memory_order_release);
+  }
+  return true;
+}
+
+void InitArm64ECFastLeaves(HMODULE NtDll) {
+  const auto* QpcInfo = reinterpret_cast<const FEXCore::Core::WineQpcArm64Info*>(GetProcAddress(NtDll, "__wine_qpc_arm64_info"));
+  if (QpcInfo && QpcInfo->version == FEXCore::Core::WineQpcArm64Info::EXPECTED_VERSION) {
+    WineQpcArm64InfoPtr.store(reinterpret_cast<uint64_t>(QpcInfo), std::memory_order_release);
+    RegisterNtDllFastLeaf(NtDll, "RtlQueryPerformanceCounter", FEXCore::HLE::Arm64ECFastLeafKind::FastQPC);
+  } else {
+    RevokedFastLeafMask.fetch_or(static_cast<uint8_t>(1U << FEXCore::ToUnderlying(FEXCore::HLE::Arm64ECFastLeafKind::FastQPC)),
+                                 std::memory_order_release);
+  }
+
+  // FastEnterCS / FastLeaveCS assume Wine's RTL_CRITICAL_SECTION.LockCount
+  // encoding (-1 unlocked -> 0 uncontended locked); native Windows uses bit 0
+  // (-1 -> -2). Restrict these synthetic paths to Wine runtimes.
+  if (GetProcAddress(NtDll, "wine_get_version") != nullptr) {
+    RegisterNtDllFastLeaf(NtDll, "RtlEnterCriticalSection", FEXCore::HLE::Arm64ECFastLeafKind::FastEnterCS);
+    RegisterNtDllFastLeaf(NtDll, "RtlLeaveCriticalSection", FEXCore::HLE::Arm64ECFastLeafKind::FastLeaveCS);
+  }
+
+  static constexpr const char* Direct0ArgExports[] = {
+    "NtGetTickCount",
+    "RtlGetLastWin32Error",
+    "RtlSetLastWin32Error",
+    "RtlGetLastNtStatus",
+  };
+  for (const char* Name : Direct0ArgExports) {
+    RegisterNtDllFastLeaf(NtDll, Name, FEXCore::HLE::Arm64ECFastLeafKind::Direct0Arg);
+  }
+
+  static constexpr const char* Direct1ArgExports[] = {
+    "RtlQueryPerformanceFrequency",
+    "RtlTryEnterCriticalSection",
+    "RtlIsCriticalSectionLocked",
+    "RtlIsCriticalSectionLockedByThread",
+    "RtlTryAcquireSRWLockExclusive",
+    "RtlTryAcquireSRWLockShared",
+    "RtlInitializeSRWLock",
+    "RtlInitializeConditionVariable",
+  };
+  for (const char* Name : Direct1ArgExports) {
+    RegisterNtDllFastLeaf(NtDll, Name, FEXCore::HLE::Arm64ECFastLeafKind::Direct1Arg);
+  }
+
+  LogMan::Msg::IFmt("FEX: Registered {} ARM64EC fast-leaf ntdll exports (qpc_info={})", FastLeafCount.load(std::memory_order_relaxed),
+                    WineQpcArm64InfoPtr.load(std::memory_order_relaxed) != 0);
+}
+
+FEXCore::HLE::Arm64ECFastLeafKind ClassifyArm64ECFastLeaf(uint64_t NativeECAddress) {
+  const uint8_t Revoked = RevokedFastLeafMask.load(std::memory_order_acquire);
+  const size_t Count = FastLeafCount.load(std::memory_order_acquire);
+  for (size_t i = 0; i < Count; ++i) {
+    const auto& Entry = FastLeafEntries[i];
+    if (Entry.NativeECAddr == NativeECAddress && Entry.Active.load(std::memory_order_acquire)) {
+      if (Revoked & static_cast<uint8_t>(1U << FEXCore::ToUnderlying(Entry.Kind))) {
+        return FEXCore::HLE::Arm64ECFastLeafKind::None;
+      }
+      return Entry.Kind;
+    }
+  }
+  return FEXCore::HLE::Arm64ECFastLeafKind::None;
+}
+
+void ApplyFastLeafPointersToFrame(FEXCore::Core::CpuStateFrame* Frame) {
+  if (!Frame || !SignalDelegator) {
+    return;
+  }
+  const auto& Addrs = SignalDelegator->GetConfig().Arm64ECFastLeaves;
+  const uint8_t Revoked = RevokedFastLeafMask.load(std::memory_order_acquire);
+  const auto IsRevoked = [&](FEXCore::HLE::Arm64ECFastLeafKind Kind) {
+    return (Revoked & static_cast<uint8_t>(1U << FEXCore::ToUnderlying(Kind))) != 0;
+  };
+
+  Frame->Pointers.WineQpcArm64Info =
+    IsRevoked(FEXCore::HLE::Arm64ECFastLeafKind::FastQPC) ? 0 : WineQpcArm64InfoPtr.load(std::memory_order_acquire);
+  if (Addrs.LeafFallbackEC) {
+    Frame->Pointers.DirectCallECLeaf0Arg =
+      IsRevoked(FEXCore::HLE::Arm64ECFastLeafKind::Direct0Arg) ? Addrs.LeafFallbackEC : Addrs.DirectCallECLeaf0Arg;
+    Frame->Pointers.DirectCallECLeaf1Arg =
+      IsRevoked(FEXCore::HLE::Arm64ECFastLeafKind::Direct1Arg) ? Addrs.LeafFallbackEC : Addrs.DirectCallECLeaf1Arg;
+    Frame->Pointers.FastLeafQPC =
+      (IsRevoked(FEXCore::HLE::Arm64ECFastLeafKind::FastQPC) || !Frame->Pointers.WineQpcArm64Info) ? Addrs.LeafFallbackEC : Addrs.FastLeafQPC;
+    Frame->Pointers.FastLeafEnterCS =
+      IsRevoked(FEXCore::HLE::Arm64ECFastLeafKind::FastEnterCS) ? Addrs.LeafFallbackEC : Addrs.FastLeafEnterCS;
+    Frame->Pointers.FastLeafLeaveCS =
+      IsRevoked(FEXCore::HLE::Arm64ECFastLeafKind::FastLeaveCS) ? Addrs.LeafFallbackEC : Addrs.FastLeafLeaveCS;
+  }
+}
+
+void RevokeArm64ECFastLeavesInRangeLocked(uint64_t Address, uint64_t Size) {
+  const size_t Count = FastLeafCount.load(std::memory_order_acquire);
+  if (Count == 0 || Size == 0) {
+    return;
+  }
+
+  const uint64_t RangeStart = Address & FEXCore::Utils::FEX_PAGE_MASK;
+  const uint64_t RangeEnd = FEXCore::AlignUp(Address + Size, FEXCore::Utils::FEX_PAGE_SIZE);
+  bool AnyRevoked = false;
+
+  for (size_t i = 0; i < Count; ++i) {
+    auto& Entry = FastLeafEntries[i];
+    if (!Entry.Active.load(std::memory_order_acquire)) {
+      continue;
+    }
+    const uint64_t NativePage = Entry.NativeECAddr & FEXCore::Utils::FEX_PAGE_MASK;
+    const uint64_t FFSPage = Entry.FFSAddr & FEXCore::Utils::FEX_PAGE_MASK;
+    if ((NativePage >= RangeStart && NativePage < RangeEnd) || (FFSPage >= RangeStart && FFSPage < RangeEnd)) {
+      Entry.Active.store(false, std::memory_order_release);
+      RevokedFastLeafMask.fetch_or(static_cast<uint8_t>(1U << FEXCore::ToUnderlying(Entry.Kind)), std::memory_order_release);
+      AnyRevoked = true;
+      if (InvalidationTracker) {
+        InvalidationTracker->InvalidateAlignedInterval(FFSPage, FEXCore::Utils::FEX_PAGE_SIZE, false);
+        InvalidationTracker->InvalidateAlignedInterval(NativePage, FEXCore::Utils::FEX_PAGE_SIZE, false);
+      }
+    }
+  }
+
+  if (AnyRevoked) {
+    for (auto& [TID, Thread] : Threads) {
+      ApplyFastLeafPointersToFrame(Thread->CurrentFrame);
+    }
+  }
+}
 } // namespace
 
 namespace Exception {
@@ -605,8 +856,11 @@ static ARM64_NT_CONTEXT StoreStateToPackedECContext(FEXCore::Core::InternalThrea
   ECContext.Cpsr |= (EFlags & (1U << FEXCore::X86State::RFLAG_ZF_RAW_LOC)) ? (1U << 30) : 0;
   ECContext.Cpsr |= (EFlags & (1U << FEXCore::X86State::RFLAG_SF_RAW_LOC)) ? (1U << 31) : 0;
 
-  ECContext.Fpcr = FPCR;
+  // Clear FEX's internal AFP bits (NEP/AH) so native ARM64EC handlers and exception
+  // dispatchers never observe FEX's modified scalar/NaN semantics.
+  ECContext.Fpcr = FEX::Windows::ARM64EC::ClearAFPBits(FPCR);
   ECContext.Fpsr = FPSR;
+  Thread->CurrentFrame->AFPActive = 0;
 
   // TODO: These are super incorrect for debug registers.
   if constexpr (false) {
@@ -734,12 +988,17 @@ public:
   void PreCompile() override {
     ProcessPendingCrossProcessEmulatorWork();
   }
+
+  FEXCore::HLE::Arm64ECFastLeafKind ClassifyArm64ECFastLeaf(uint64_t NativeECAddress) const override {
+    return ::ClassifyArm64ECFastLeaf(NativeECAddress);
+  }
 };
 } // namespace Exception
 
 extern "C" void SyncThreadContext(CONTEXT* Context) {
   ProcessPendingCrossProcessEmulatorWork();
   auto* Thread = GetCPUArea().ThreadState();
+  Thread->CurrentFrame->AFPActive = 0;
   // All other EFlags bits are lost when converting to/from an ARM64EC context, so merge them in from the current JIT state.
   // This is advisable over dropping their values as thread suspend/resume uses this function, and that can happen at any point in guest code.
   static constexpr uint32_t ECValidEFlagsMask {(1U << FEXCore::X86State::RFLAG_OF_RAW_LOC) | (1U << FEXCore::X86State::RFLAG_CF_RAW_LOC) |
@@ -806,6 +1065,8 @@ NTSTATUS ProcessInit() {
   HandleImageMap(reinterpret_cast<uint64_t>(MainModule), true);
 
   HandleImageMap(NtDllBase);
+
+  InitArm64ECFastLeaves(NtDll);
 
   CPUFeatures.emplace(*CTX, SupportsAPFLG);
 
@@ -929,6 +1190,20 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
       return true;
     }
 
+    if (FEXCore::TryReplayArm64ECFastLeafFault(SignalDelegator->GetConfig().Arm64ECFastLeaves, NativeContext->Pc, NativeContext->Lr,
+                                               NativeContext->X0, NativeContext->X9, NativeContext->X17, NativeContext->X13, NativeContext->X14,
+                                               Thread->CurrentFrame->State.callret_sp, CPUArea.Area->InSimulation != 0,
+                                               IsPcInRegisteredDirectLeaf)) {
+      return true;
+    }
+
+    if (const uint64_t QpcNativeAddr = FastQPCNativeECAddr.load(std::memory_order_acquire);
+        QpcNativeAddr != 0 && CPUArea.Area->InSimulation != 0 && CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc) &&
+        FEXCore::TryReplayArm64ECInlineQPCFault(SignalDelegator->GetConfig().Arm64ECFastLeaves, NativeContext->Pc, NativeContext->X9,
+                                                CTX->RestoreRIPFromHostPC(Thread, NativeContext->Pc), QpcNativeAddr, true, true)) {
+      return true;
+    }
+
     std::scoped_lock Lock(ThreadCreationMutex);
     if (InvalidationTracker && InvalidationTracker->HandleRWXAccessViolation(Thread, NativeContext->Pc, FaultAddress)) {
       FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
@@ -936,6 +1211,7 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
           CTX->IsAddressInCurrentBlock(Thread, FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE)) {
         // If we are not patching ourself (single inst block case) and potentially patching the current block, this is inline SMC. Reconstruct the current context (before the SMC write) then single step the write to reduce it to regular SMC.
         Exception::ReconstructThreadState(Thread, *NativeContext);
+        FEX::Windows::ARM64EC::ClearLazyAFPStateOnJITExit(NativeContext->Fpcr, Thread->CurrentFrame->AFPActive);
         LogMan::Msg::DFmt("Handled inline self-modifying code: pc: {:X} rip: {:X} fault: {:X}", NativeContext->Pc,
                           Thread->CurrentFrame->State.rip, FaultAddress);
         NativeContext->Pc = CPUArea.DispatcherLoopTopEnterECFillSRA();
@@ -961,7 +1237,7 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
     NtTerminateProcess(NtCurrentProcess(), 0x42);
   }
 
-  if (!IsJIT && !IsDispatcherAddress(NativeContext->Pc)) {
+  if (!FEX::Windows::ARM64EC::ShouldClearLazyAFPOnExceptionExit(IsJIT, IsDispatcherAddress(NativeContext->Pc))) {
     LogMan::Msg::DFmt("Passing through exception");
     return false;
   }
@@ -982,6 +1258,8 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
     LogMan::Msg::DFmt("Rethrowing onto guest stack: {:X}", NativeContext->Sp);
     return true;
   } else {
+    // Exiting JIT/dispatcher simulation on unexpected exception: clear FEX's AFP bits and tracking flag.
+    FEX::Windows::ARM64EC::ClearLazyAFPStateOnJITExit(NativeContext->Fpcr, Thread->CurrentFrame->AFPActive);
     LogMan::Msg::EFmt("Unexpected exception in JIT code on guest stack");
     return false;
   }
@@ -1131,6 +1409,11 @@ void NotifyMemoryProtect(void* Address, SIZE_T Size, ULONG NewProt, BOOL After, 
     ThreadCreationMutex.lock();
   } else {
     if (!Status) {
+      const ULONG BaseProt = NewProt & 0xFF;
+      if (BaseProt == PAGE_READWRITE || BaseProt == PAGE_WRITECOPY || BaseProt == PAGE_EXECUTE_READWRITE ||
+          BaseProt == PAGE_EXECUTE_WRITECOPY) {
+        RevokeArm64ECFastLeavesInRangeLocked(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
+      }
       InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), NewProt);
     }
     ThreadCreationMutex.unlock();
@@ -1174,6 +1457,7 @@ void FlushInstructionCacheHeavy(const void* Address, SIZE_T Size) {
   }
 
   std::scoped_lock Lock(ThreadCreationMutex);
+  RevokeArm64ECFastLeavesInRangeLocked(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
   InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
 }
 
@@ -1183,6 +1467,7 @@ void BTCpu64FlushInstructionCache(const void* Address, SIZE_T Size) {
   }
 
   std::scoped_lock Lock(ThreadCreationMutex);
+  RevokeArm64ECFastLeavesInRangeLocked(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
   InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
 }
 
@@ -1192,6 +1477,7 @@ void BTCpu64NotifyMemoryDirty(void* Address, SIZE_T Size) {
   }
 
   std::scoped_lock Lock(ThreadCreationMutex);
+  RevokeArm64ECFastLeavesInRangeLocked(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
   InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
 }
 
@@ -1313,6 +1599,9 @@ NTSTATUS ThreadInit() {
   {
     auto ThreadTID = GetCurrentThreadId();
     Threads.emplace(ThreadTID, Thread);
+    // Apply fast-leaf pointers under ThreadCreationMutex alongside Threads.emplace so a
+    // concurrent revoke can never miss this thread or leave it with stale fast pointers.
+    ApplyFastLeafPointersToFrame(Thread->CurrentFrame);
     if (StatAllocHandler) {
       Thread->ThreadStats = StatAllocHandler->AllocateSlot(ThreadTID);
     }

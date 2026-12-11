@@ -63,7 +63,8 @@ struct HostFeatures {
     uint8_t SupportsSVE128 : 1 {};
     uint8_t SupportsSVE256 : 1 {};
 
-    uint8_t pad : 1 {};
+    // ARM64EC lazy FEAT_AFP codegen (blocks guard FPCR.NEP|AH on demand).
+    uint8_t LazyAFP : 1 {};
   };
   static_assert(sizeof(ProcessFeaturesHash) == 1);
 
@@ -127,7 +128,8 @@ struct HostFeatures {
   uint32_t SupportsAPFLG : 1 {}; // [35]
   // Flag if this is InstCountCI
   uint32_t IsInstCountCI : 1 {};  // [36]
-  uint32_t pad           : 27 {}; // [63:37]
+  uint32_t SupportsSHA3  : 1 {};  // [37]
+  uint32_t pad           : 26 {}; // [63:38]
 
   // This affects codegen, but it isn't machine state
   ProcessFeaturesHash ProcessFeatures {};

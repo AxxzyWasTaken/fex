@@ -9,7 +9,11 @@ $end_info$
 #include "FEXCore/IR/IR.h"
 #include "Interface/Core/LookupCache.h"
 
+#include "Interface/Core/JIT/DebugData.h"
 #include "Interface/Core/JIT/JITClass.h"
+#ifdef ARCHITECTURE_arm64ec
+#include "Interface/Core/Dispatcher/Arm64ECFastLeaves.h"
+#endif
 
 #include <FEXCore/Core/Thunks.h>
 #include <FEXCore/Core/X86Enums.h>
@@ -94,16 +98,105 @@ DEF_OP(ExitFunction) {
   if (IsInlineConstant(Op->NewRIP, &NewRIP) || IsInlineEntrypointOffset(Op->NewRIP, &NewRIP)) {
 #ifdef ARCHITECTURE_arm64ec
     if (NewRIP < EC_CODE_BITMAP_MAX_ADDRESS && RtlIsEcCode(NewRIP)) {
-      str(REG_CALLRET_SP, STATE_PTR(CpuStateFrame, State.callret_sp));
-      add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, StaticRegisters[X86State::REG_RSP], 0);
-      if (Op->PatchSiteAddress) {
-        InsertGuestPatchableMove(RelocationTypes::RELOC_GUEST_PATCHABLE_RIP_MOVE, EC_CALL_CHECKER_PC_REG, NewRIP, Op->PatchSiteAddress,
-                                 Op->PatchSiteSize);
-      } else {
-        InsertGuestRIPMove(EC_CALL_CHECKER_PC_REG, NewRIP);
+      const auto LeafKind = (CTX->SyscallHandler && !CTX->CodeCache.IsGeneratingCache) ?
+                              CTX->SyscallHandler->ClassifyArm64ECFastLeaf(NewRIP) :
+                              FEXCore::HLE::Arm64ECFastLeafKind::None;
+      ARMEmitter::ForwardLabel l_CallReturn;
+      const auto Plan = PlanArm64ECFastLeafSite(LeafKind, Op->Hint, !Op->CallReturnBlock.IsInvalid(), RequiresFarARM64Jumps,
+                                                Op->PatchSiteAddress != 0);
+      const bool PushCallRet = Plan.PushCallRet;
+      if (Plan.Dispatch == Arm64ECFastLeafDispatch::InlineQPC) {
+        BlockHasArm64ECFastLeaf = true;
+        if (PushCallRet) {
+          PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
+        }
+        PendingQPCFallbackStubs.emplace_back(PendingQPCFallbackStub {
+          .NewRIP = NewRIP,
+          .PushCallRet = PushCallRet,
+        });
+        auto& QpcStub = PendingQPCFallbackStubs.back();
+        const Arm64ECFastLeafOffsets Offsets {
+          .SuspendDoorbell = offsetof(FEXCore::Core::CpuStateFrame, SuspendDoorbell),
+          .CallRetSP = offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp),
+          .StateRIP = offsetof(FEXCore::Core::CpuStateFrame, State.rip),
+          .ExitFunctionEC = offsetof(FEXCore::Core::CpuStateFrame, Pointers.ExitFunctionEC),
+          .DispatcherLoopTop = offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop),
+          .WineQpcArm64Info = offsetof(FEXCore::Core::CpuStateFrame, Pointers.WineQpcArm64Info),
+        };
+        const uint64_t PrevGuestEntryOffset = DebugData->GuestOpcodes.empty() ? 0 : DebugData->GuestOpcodes.back().GuestEntryOffset;
+        (void)EmitArm64ECInlineQPCFastPath(
+          *this, Offsets, &QpcStub.ColdLabel, PushCallRet, PushCallRet ? nullptr : &QpcStub.RetMissLabel,
+          [&]() { DebugData->GuestOpcodes.push_back({NewRIP - Entry, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin}); },
+          [&]() { DebugData->GuestOpcodes.push_back({PrevGuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin}); });
+        if (PushCallRet) {
+          BindOrRestart(&QpcStub.CallReturnLabel);
+        }
+        return;
       }
-      ldr(TMP2, STATE_PTR(CpuStateFrame, Pointers.ExitFunctionEC));
-      br(TMP2);
+      if (PushCallRet) {
+        // Push before saving REG_CALLRET_SP, switching sp to guest RSP, and writing EC_CALL_CHECKER_PC_REG
+        // (x9 can hold CallReturnAddressReg when SupportsAPFLG reclaims REG_PF). Only push when the return
+        // block is known because DispatcherLoopTopEnterEC does not pop on a miss.
+        auto CallReturnAddressReg = GetReg(Op->CallReturnAddress).X();
+        PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
+        (void)adr(TMP1, &l_CallReturn);
+        stp<ARMEmitter::IndexType::PRE>(CallReturnAddressReg, TMP1, REG_CALLRET_SP, -0x10);
+      }
+      if (Plan.Dispatch == Arm64ECFastLeafDispatch::FastLeafStub) {
+        BlockHasArm64ECFastLeaf = true;
+        // Fast-leaf path stays in InSimulation == 1 (sp = EmulatorStackBase, REG_CALLRET_SP live,
+        // no FPCR msr, no $ientry_thunk, no RetToEntryThunk).
+        if (Op->PatchSiteAddress) {
+          InsertGuestPatchableMove(RelocationTypes::RELOC_GUEST_PATCHABLE_RIP_MOVE, EC_CALL_CHECKER_PC_REG, NewRIP, Op->PatchSiteAddress,
+                                   Op->PatchSiteSize);
+        } else {
+          InsertGuestRIPMove(EC_CALL_CHECKER_PC_REG, NewRIP);
+        }
+        size_t PtrOffset {};
+        switch (LeafKind) {
+        case FEXCore::HLE::Arm64ECFastLeafKind::Direct0Arg:
+          PtrOffset = offsetof(FEXCore::Core::CpuStateFrame, Pointers.DirectCallECLeaf0Arg);
+          break;
+        case FEXCore::HLE::Arm64ECFastLeafKind::Direct1Arg:
+          PtrOffset = offsetof(FEXCore::Core::CpuStateFrame, Pointers.DirectCallECLeaf1Arg);
+          break;
+        case FEXCore::HLE::Arm64ECFastLeafKind::FastQPC:
+          PtrOffset = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafQPC);
+          break;
+        case FEXCore::HLE::Arm64ECFastLeafKind::FastEnterCS:
+          PtrOffset = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafEnterCS);
+          break;
+        case FEXCore::HLE::Arm64ECFastLeafKind::FastLeaveCS:
+          PtrOffset = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafLeaveCS);
+          break;
+        default:
+          PtrOffset = offsetof(FEXCore::Core::CpuStateFrame, Pointers.ExitFunctionEC);
+          break;
+        }
+        ldr(TMP2, STATE.R(), PtrOffset);
+        if (PushCallRet) {
+          // Direct CALL to EC fast leaf: blr keeps CPU HW RAS matched to stub's `ret x11`.
+          blr(TMP2);
+          (void)Bind(&l_CallReturn);
+        } else {
+          // Tail JMP (e.g. ntdll .hexpthk FFS `jmp #Rtl*`): caller already pushed HW RAS & CallRetStack.
+          br(TMP2);
+        }
+      } else {
+        str(REG_CALLRET_SP, STATE_PTR(CpuStateFrame, State.callret_sp));
+        add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, StaticRegisters[X86State::REG_RSP], 0);
+        if (Op->PatchSiteAddress) {
+          InsertGuestPatchableMove(RelocationTypes::RELOC_GUEST_PATCHABLE_RIP_MOVE, EC_CALL_CHECKER_PC_REG, NewRIP, Op->PatchSiteAddress,
+                                   Op->PatchSiteSize);
+        } else {
+          InsertGuestRIPMove(EC_CALL_CHECKER_PC_REG, NewRIP);
+        }
+        ldr(TMP2, STATE_PTR(CpuStateFrame, Pointers.ExitFunctionEC));
+        br(TMP2);
+        if (PushCallRet) {
+          (void)Bind(&l_CallReturn);
+        }
+      }
     } else {
 #endif
       // In order to support direct branches without constantly hitting the L1 cache, we emit a call to a block linker,
@@ -446,6 +539,9 @@ DEF_OP(Thunk) {
     .NZCV = false,
     .FPCR = !IsNoFPLeaf,
   });
+  if (!IsNoFPLeaf) {
+    InvalidateBlockAFPEnsured();
+  }
 
   if (CTX->Config.NeedsPendingInterruptFaultCheck) {
     str(ARMEmitter::XReg::zr, STATE, offsetof(FEXCore::Core::CpuStateFrame, InSyscallInfo));
@@ -568,6 +664,7 @@ DEF_OP(XGetBV) {
   }
 
   FillStaticRegs();
+  InvalidateBlockAFPEnsured();
 
   PopDynamicRegs();
 
