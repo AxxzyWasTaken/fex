@@ -3,10 +3,12 @@ set(TESTS
   Allocator
   ArgumentParser
   Arm64ECFastLeaves
+  CodeBufferAlignment
   ExtendedVolatileMetadata
   fextl_function
   FileMappingBaseAddress
   Filesystem
+  HardwareTSO
   HostFeatures
   InterruptableConditionVariable
   LazyAFP
@@ -15,6 +17,7 @@ set(TESTS
   RIPAnchorAndCfinv
   SecureExecution
   StringUtils
+  SuspendAllThreads
   TinyLeafInline
   WildcardMatcher)
 
@@ -41,6 +44,8 @@ catch_discover_tests(ThunkDBPrefixes
 target_include_directories(AddrCacheAnchor PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(RegisterAllocationSpillSlots PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(Arm64ECFastLeaves PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(CodeBufferAlignment PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(HardwareTSO PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(PatchableDataMasks PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(RIPAnchorAndCfinv PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(TinyLeafInline PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
