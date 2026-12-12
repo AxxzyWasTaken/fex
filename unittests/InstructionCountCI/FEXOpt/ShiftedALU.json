@@ -13,7 +13,7 @@
       "CSSC",
       "MOPS"
     ],
-    "BinaryCacheVersion": 56
+    "BinaryCacheVersion": 57
   },
   "Comment": [
     "Verify DeadFlagCalculationElimination::FoldShiftedALU folds single-use constant",
