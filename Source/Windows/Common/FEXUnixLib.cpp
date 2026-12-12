@@ -174,6 +174,15 @@ bool VirtualMadviseDontNeed(const void* Ptr, size_t Size) {
     return false;
   }
 
+  // Linux rounds the length of MADV_DONTNEED up to the host page size, which can be 16K or 64K under
+  // Wine's 4K view: a page-aligned start with a 4K-multiple size would also zero the rest of the last host
+  // page. Only take the fast path when both ends sit on a 64 KiB boundary (the largest arm64 page size);
+  // the caller then falls back to the exact decommit/recommit.
+  constexpr uintptr_t MaxHostPageMask = 0x10000 - 1;
+  if ((reinterpret_cast<uintptr_t>(Ptr) & MaxHostPageMask) != 0 || (Size & MaxHostPageMask) != 0) {
+    return false;
+  }
+
   FEXUnixLib_Madvise Args {
     .Addr = Ptr,
     .Size = Size,
