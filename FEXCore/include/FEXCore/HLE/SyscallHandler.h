@@ -25,6 +25,9 @@ enum class Arm64ECFastLeafKind : uint8_t {
   FastQPC,     // RtlQueryPerformanceCounter (inline via __wine_qpc_arm64_info)
   FastEnterCS, // RtlEnterCriticalSection (uncontended inline acquire)
   FastLeaveCS, // RtlLeaveCriticalSection (uncontended inline release)
+  // Not a fast leaf yet, but it may become one later in this process (registration was deferred):
+  // compile the normal ExitFunctionEC path and keep the block out of the DiskCache.
+  NoneUncacheable,
 };
 
 struct ExecutableRangeInfo {
