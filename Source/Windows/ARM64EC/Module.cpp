@@ -380,9 +380,30 @@ struct FastLeafEntry {
   uint32_t CodeHashLen {};
   // Set when a revoke covered the native body's page. The body may have changed, and x64 code other than
   // the FFS block may branch to it directly, so this revoke is kind-wide and never undone (as before).
-  bool NativeRevoked {};
+  std::atomic<bool> NativeRevoked {false};
   std::atomic<bool> Active {false};
 };
+
+constexpr size_t FastLeafFFSLength = 14;
+
+struct PageInterval {
+  uint64_t Start;
+  uint64_t End;
+};
+
+PageInterval PageIntervalFor(uint64_t Address, uint64_t Size) {
+  const uint64_t Len = Size ? Size : 1;
+  const uint64_t Start = Address & FEXCore::Utils::FEX_PAGE_MASK;
+  const uint64_t RawEnd = Address + Len;
+  if (RawEnd < Address || RawEnd > (~uint64_t {0} - (FEXCore::Utils::FEX_PAGE_SIZE - 1))) {
+    return {Start, ~uint64_t {0}};
+  }
+  return {Start, FEXCore::AlignUp(RawEnd, FEXCore::Utils::FEX_PAGE_SIZE)};
+}
+
+bool IntervalsOverlap(PageInterval A, PageInterval B) {
+  return A.Start < B.End && A.End > B.Start;
+}
 
 constexpr bool IsDirectLeafKind(FEXCore::HLE::Arm64ECFastLeafKind Kind) {
   return Kind == FEXCore::HLE::Arm64ECFastLeafKind::Direct0Arg || Kind == FEXCore::HLE::Arm64ECFastLeafKind::Direct1Arg;
@@ -395,7 +416,7 @@ uint64_t HashLeafCode(uintptr_t FFS, uintptr_t NativeEC, uint32_t NativeLen) {
       Hash = (Hash ^ Bytes[i]) * 0x100000001b3ULL;
     }
   };
-  Mix(reinterpret_cast<const uint8_t*>(FFS), 14);
+  Mix(reinterpret_cast<const uint8_t*>(FFS), FastLeafFFSLength);
   Mix(reinterpret_cast<const uint8_t*>(NativeEC), NativeLen);
   return Hash;
 }
@@ -448,8 +469,10 @@ bool RegisterFastLeafAtFFS(uintptr_t FFS, uintptr_t NativeEC, const char* Name, 
     return false;
   }
 
+  size_t FFSAvailBytes = 0;
   size_t NativeAvailBytes = 0;
-  if (!IsPageExecuteRead(FFS) || !IsPageExecuteRead(NativeEC, &NativeAvailBytes)) {
+  if (!IsPageExecuteRead(FFS, &FFSAvailBytes) || FFSAvailBytes < FastLeafFFSLength ||
+      !IsPageExecuteRead(NativeEC, &NativeAvailBytes) || NativeAvailBytes < sizeof(uint32_t)) {
     return false;
   }
 
@@ -493,6 +516,7 @@ bool RegisterFastLeafAtFFS(uintptr_t FFS, uintptr_t NativeEC, const char* Name, 
   FastLeafEntries[Idx].Kind = Kind;
   FastLeafEntries[Idx].CodeHashLen = static_cast<uint32_t>(std::min<size_t>(IsDirectLeaf ? VerifiedBodySize : 32, NativeAvailBytes));
   FastLeafEntries[Idx].CodeHash = HashLeafCode(FFS, NativeEC, FastLeafEntries[Idx].CodeHashLen);
+  FastLeafEntries[Idx].NativeRevoked.store(false, std::memory_order_relaxed);
   FastLeafEntries[Idx].Active.store(true, std::memory_order_release);
   FastLeafCount.store(Idx + 1, std::memory_order_release);
   if (Kind == FEXCore::HLE::Arm64ECFastLeafKind::FastQPC) {
@@ -729,14 +753,15 @@ KernelLeafRegistration TryRegisterKernelDirectLeaves(uint64_t NativeECAddress) {
       continue;
     }
     const uintptr_t FFS = Base + RVA;
-    if (!IsPageExecuteRead(FFS)) {
+    size_t FFSAvailBytes = 0;
+    if (!IsPageExecuteRead(FFS, &FFSAvailBytes) || FFSAvailBytes < FastLeafFFSLength) {
       continue;
     }
     // Decode the jmp rel32 at the end of the 14-byte fast-forward sequence; RegisterFastLeafAtFFS
     // re-checks the whole sequence before trusting it.
     int32_t Rel32 {};
     std::memcpy(&Rel32, reinterpret_cast<const void*>(FFS + 10), sizeof(Rel32));
-    const uintptr_t NativeEC = static_cast<uintptr_t>(static_cast<int64_t>(FFS + 14) + static_cast<int64_t>(Rel32));
+    const uintptr_t NativeEC = static_cast<uintptr_t>(static_cast<int64_t>(FFS + FastLeafFFSLength) + static_cast<int64_t>(Rel32));
     if (RegisterFastLeafAtFFS(FFS, NativeEC, Name, FEXCore::HLE::Arm64ECFastLeafKind::Direct0Arg)) {
       ++Registered;
     }
@@ -762,6 +787,9 @@ FEXCore::HLE::Arm64ECFastLeafKind ClassifyArm64ECFastLeaf(uint64_t NativeECAddre
     auto& Entry = FastLeafEntries[i];
     if (Entry.NativeECAddr != NativeECAddress || Entry.Active.load(std::memory_order_acquire)) {
       continue;
+    }
+    if (Entry.NativeRevoked.load(std::memory_order_acquire)) {
+      return FEXCore::HLE::Arm64ECFastLeafKind::None;
     }
     std::unique_lock Lock(ThreadCreationMutex, std::defer_lock);
     if (!TryLockThreadCreationMutexFromJIT(Lock)) {
@@ -809,36 +837,44 @@ void RevokeArm64ECFastLeavesInRangeLocked(uint64_t Address, uint64_t Size) {
     return;
   }
 
-  const uint64_t RangeStart = Address & FEXCore::Utils::FEX_PAGE_MASK;
-  const uint64_t RangeEnd = FEXCore::AlignUp(Address + Size, FEXCore::Utils::FEX_PAGE_SIZE);
+  const PageInterval Range = PageIntervalFor(Address, Size);
   bool AnyRevoked = false;
 
   for (size_t i = 0; i < Count; ++i) {
     auto& Entry = FastLeafEntries[i];
-    if (!Entry.Active.load(std::memory_order_acquire)) {
+    const PageInterval NativeRange = PageIntervalFor(Entry.NativeECAddr, Entry.CodeHashLen);
+    const PageInterval FFSRange = PageIntervalFor(Entry.FFSAddr, FastLeafFFSLength);
+    const bool NativeHit = IntervalsOverlap(NativeRange, Range);
+    const bool FFSHit = IntervalsOverlap(FFSRange, Range);
+    if (!NativeHit && !FFSHit) {
       continue;
     }
-    const uint64_t NativePage = Entry.NativeECAddr & FEXCore::Utils::FEX_PAGE_MASK;
-    const uint64_t FFSPage = Entry.FFSAddr & FEXCore::Utils::FEX_PAGE_MASK;
-    if ((NativePage >= RangeStart && NativePage < RangeEnd) || (FFSPage >= RangeStart && FFSPage < RangeEnd)) {
+
+    const bool WasActive = Entry.Active.load(std::memory_order_acquire);
+    const bool NewNativeRevoke = NativeHit && !Entry.NativeRevoked.load(std::memory_order_acquire);
+    if (!WasActive && !NewNativeRevoke) {
+      continue;
+    }
+
+    if (WasActive) {
       Entry.Active.store(false, std::memory_order_release);
-      // A change that only touches the FFS page (SCP:SL flips two ntdll .hexpthk pages to writable and back
-      // without changing a byte) cannot change what the fast path does: the leaf never runs the FFS, and an
-      // FFS rewrite is caught by the normal x64 code invalidation. So a Direct leaf is revoked on its own
-      // and may be revived (ReviveFastLeafEntryLocked); a stub kind keeps its kind mask, which it is the
-      // only entry of. A change to the native body's page stays kind-wide and permanent.
-      const bool NativeHit = NativePage >= RangeStart && NativePage < RangeEnd;
-      if (NativeHit) {
-        Entry.NativeRevoked = true;
-      }
-      if (NativeHit || !IsDirectLeafKind(Entry.Kind)) {
-        RevokedFastLeafMask.fetch_or(static_cast<uint8_t>(1U << FEXCore::ToUnderlying(Entry.Kind)), std::memory_order_release);
-        AnyRevoked = true;
-      }
-      if (InvalidationTracker) {
-        InvalidationTracker->InvalidateAlignedInterval(FFSPage, FEXCore::Utils::FEX_PAGE_SIZE, false);
-        InvalidationTracker->InvalidateAlignedInterval(NativePage, FEXCore::Utils::FEX_PAGE_SIZE, false);
-      }
+    }
+    // A change that only touches the FFS page (SCP:SL flips two ntdll .hexpthk pages to writable and back
+    // without changing a byte) cannot change what the fast path does: the leaf never runs the FFS, and an
+    // FFS rewrite is caught by the normal x64 code invalidation. So a Direct leaf is revoked on its own
+    // and may be revived (ReviveFastLeafEntryLocked); a stub kind keeps its kind mask, which it is the
+    // only entry of. A change to the native body's page stays kind-wide and permanent, even if the entry
+    // was already inactive from an overlapping FFS revoke.
+    if (NewNativeRevoke) {
+      Entry.NativeRevoked.store(true, std::memory_order_release);
+    }
+    if (NewNativeRevoke || (WasActive && !IsDirectLeafKind(Entry.Kind))) {
+      RevokedFastLeafMask.fetch_or(static_cast<uint8_t>(1U << FEXCore::ToUnderlying(Entry.Kind)), std::memory_order_release);
+      AnyRevoked = true;
+    }
+    if (InvalidationTracker) {
+      InvalidationTracker->InvalidateAlignedInterval(FFSRange.Start, FFSRange.End - FFSRange.Start, false);
+      InvalidationTracker->InvalidateAlignedInterval(NativeRange.Start, NativeRange.End - NativeRange.Start, false);
     }
   }
 
@@ -855,22 +891,30 @@ void RevokeArm64ECFastLeavesInRangeLocked(uint64_t Address, uint64_t Size) {
 // compiled with the slow ExitFunctionEC path in the meantime is recompiled with the fast leaf.
 // Caller holds ThreadCreationMutex (no protection change can be in flight).
 bool ReviveFastLeafEntryLocked(FastLeafEntry& Entry, bool Invalidate) {
-  if (Entry.Active.load(std::memory_order_acquire) || !Entry.CodeHashLen || Entry.NativeRevoked) {
+  if (Entry.Active.load(std::memory_order_acquire) || !Entry.CodeHashLen || Entry.NativeRevoked.load(std::memory_order_acquire)) {
     return false;
   }
-  if (!IsPageExecuteRead(Entry.FFSAddr) || !IsPageExecuteRead(Entry.NativeECAddr) ||
+  const uint8_t KindBit = static_cast<uint8_t>(1U << FEXCore::ToUnderlying(Entry.Kind));
+  if (IsDirectLeafKind(Entry.Kind) && (RevokedFastLeafMask.load(std::memory_order_acquire) & KindBit) != 0) {
+    return false;
+  }
+  size_t FFSAvailBytes = 0;
+  size_t NativeAvailBytes = 0;
+  if (!IsPageExecuteRead(Entry.FFSAddr, &FFSAvailBytes) || FFSAvailBytes < FastLeafFFSLength ||
+      !IsPageExecuteRead(Entry.NativeECAddr, &NativeAvailBytes) || NativeAvailBytes < Entry.CodeHashLen ||
       HashLeafCode(Entry.FFSAddr, Entry.NativeECAddr, Entry.CodeHashLen) != Entry.CodeHash) {
     return false;
   }
   Entry.Active.store(true, std::memory_order_release);
   if (!IsDirectLeafKind(Entry.Kind)) {
-    RevokedFastLeafMask.fetch_and(static_cast<uint8_t>(~(1U << FEXCore::ToUnderlying(Entry.Kind))), std::memory_order_release);
+    RevokedFastLeafMask.fetch_and(static_cast<uint8_t>(~KindBit), std::memory_order_release);
     for (auto& [TID, Thread] : Threads) {
       ApplyFastLeafPointersToFrame(Thread->CurrentFrame);
     }
   }
   if (Invalidate && InvalidationTracker) {
-    InvalidationTracker->InvalidateAlignedInterval(Entry.FFSAddr & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE, false);
+    const PageInterval FFSRange = PageIntervalFor(Entry.FFSAddr, FastLeafFFSLength);
+    InvalidationTracker->InvalidateAlignedInterval(FFSRange.Start, FFSRange.End - FFSRange.Start, false);
   }
   return true;
 }
@@ -880,13 +924,12 @@ void ReviveArm64ECFastLeavesInRangeLocked(uint64_t Address, uint64_t Size) {
   if (Count == 0 || Size == 0) {
     return;
   }
-  const uint64_t RangeStart = Address & FEXCore::Utils::FEX_PAGE_MASK;
-  const uint64_t RangeEnd = FEXCore::AlignUp(Address + Size, FEXCore::Utils::FEX_PAGE_SIZE);
+  const PageInterval Range = PageIntervalFor(Address, Size);
   for (size_t i = 0; i < Count; ++i) {
     auto& Entry = FastLeafEntries[i];
-    const uint64_t NativePage = Entry.NativeECAddr & FEXCore::Utils::FEX_PAGE_MASK;
-    const uint64_t FFSPage = Entry.FFSAddr & FEXCore::Utils::FEX_PAGE_MASK;
-    if ((NativePage >= RangeStart && NativePage < RangeEnd) || (FFSPage >= RangeStart && FFSPage < RangeEnd)) {
+    const PageInterval NativeRange = PageIntervalFor(Entry.NativeECAddr, Entry.CodeHashLen);
+    const PageInterval FFSRange = PageIntervalFor(Entry.FFSAddr, FastLeafFFSLength);
+    if (IntervalsOverlap(NativeRange, Range) || IntervalsOverlap(FFSRange, Range)) {
       ReviveFastLeafEntryLocked(Entry, true);
     }
   }
@@ -1673,12 +1716,10 @@ void NotifyMemoryProtect(void* Address, SIZE_T Size, ULONG NewProt, BOOL After, 
     ThreadCreationMutex.lock();
   } else {
     if (!Status) {
-      const ULONG BaseProt = NewProt & 0xFF;
-      if (BaseProt == PAGE_READWRITE || BaseProt == PAGE_WRITECOPY || BaseProt == PAGE_EXECUTE_READWRITE ||
-          BaseProt == PAGE_EXECUTE_WRITECOPY) {
-        RevokeArm64ECFastLeavesInRangeLocked(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
-      } else {
+      if (NewProt == PAGE_EXECUTE_READ) {
         ReviveArm64ECFastLeavesInRangeLocked(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
+      } else {
+        RevokeArm64ECFastLeavesInRangeLocked(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
       }
       InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), NewProt);
     }
