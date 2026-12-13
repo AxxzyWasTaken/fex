@@ -50,6 +50,13 @@ namespace DiskCache {
   };
 
   static FileMapperFunc FileMapper = nullptr;
+  static FileUnmapperFunc FileUnmapper = nullptr;
+
+  IndexedDB::~IndexedDB() {
+    if (CacheFileMapping) {
+      Unmap(CacheFileMapping, MappingSize);
+    }
+  }
 
   bool FOZFile::Open(const fextl::string& FOZFileName, bool ReadOnly) {
     FileName = FOZFileName;
@@ -176,9 +183,14 @@ namespace DiskCache {
     }
 
     File::File::FileHandleType CacheFileHandle = CacheFOZ.GetHandle();
-    if (FileMapper && CacheFileHandle != (File::File::FileHandleType)-1) {
-      CacheFileMapping = reinterpret_cast<uint8_t*>(FileMapper(CacheFileHandle, ReadOnly ? CacheFOZ.Size() : BIG_MAPPING_SIZE));
-      CacheFileSize = CacheFOZ.Size();
+    if (FileMapper && FileUnmapper && CacheFileHandle != (File::File::FileHandleType)-1) {
+      const auto Size = CacheFOZ.Size();
+      if (Size > 0) {
+        MappingSize = ReadOnly ? static_cast<uint64_t>(Size) : BIG_MAPPING_SIZE;
+        Unmap = FileUnmapper;
+        CacheFileMapping = reinterpret_cast<uint8_t*>(FileMapper(CacheFileHandle, MappingSize));
+        CacheFileSize = Size;
+      }
     }
 
     this->ReadOnly = ReadOnly;
@@ -335,7 +347,7 @@ namespace DiskCache {
     return true;
   }
 
-  bool DiskCache::OpenCacheDB(const fextl::string& CacheDBName) {
+  bool DiskCache::OpenCacheDB(const fextl::string& CacheDBName, bool PreviousGeneration) {
     auto CurDB = fextl::make_unique<IndexedDB>();
     if (!CurDB->Open(CacheDBName, true)) {
       return false;
@@ -343,7 +355,11 @@ namespace DiskCache {
 
     bool FoundMetadata = false;
     CurDB->PopulateIndex(Index, FoundMetadata);
-    ROCacheDBs.push_back(std::move(CurDB));
+    if (PreviousGeneration) {
+      PreviousRWCacheDB = std::move(CurDB);
+    } else {
+      ROCacheDBs.push_back(std::move(CurDB));
+    }
     return true;
   }
 
@@ -395,6 +411,39 @@ namespace DiskCache {
     }
   }
 
+  // The writer has exclusive access to the generations and holds IndexLock.
+  // Remove only entries backed by this DB. Pending stores have no DB yet.
+  void DiskCache::RetireGeneration(IndexedDB* Expired) {
+    std::lock_guard Guard(MemoryLRULock);
+    auto Retire = [&](IndexEntry& Entry) {
+      if (Entry.DB != Expired) {
+        return false;
+      }
+      if (Entry.LRUEntry) {
+        MemoryLRUCurrentSize -= (*Entry.LRUEntry)->Size;
+        MemoryLRU.erase(*Entry.LRUEntry);
+      }
+      return true;
+    };
+    for (auto It = Index.begin(); It != Index.end();) {
+      auto& Head = It->second;
+      if (Head.MoreEntries) {
+        std::erase_if(*Head.MoreEntries, [&](auto& Item) { return Retire(Item.second); });
+      }
+      if (Retire(Head.MainEntry)) {
+        if (!Head.MoreEntries || Head.MoreEntries->empty()) {
+          It = Index.erase(It);
+          continue;
+        }
+        auto First = Head.MoreEntries->begin();
+        Head.MainEntryFootprint = First->first;
+        Head.MainEntry = std::move(First->second);
+        Head.MoreEntries->erase(First);
+      }
+      ++It;
+    }
+  }
+
   bool DiskCache::OpenRWGeneration(uint32_t Generation) {
     auto DB = fextl::make_unique<IndexedDB>();
     if (!DB->Open(RWGenerationPath(RWDBBasePath, Generation), false)) {
@@ -417,8 +466,20 @@ namespace DiskCache {
     }
 
     if (RWCacheDB) {
-      // Index entries still point into the full generation.
-      ROCacheDBs.push_back(std::move(RWCacheDB));
+      // CompileBlock holds this shared across Lookup, including reads after dropping IndexLock.
+      // Fork already takes it exclusively. Never retire an entry under either operation.
+      std::unique_lock Readers(CTX->GetCodeInvalidationMutex());
+      std::lock_guard Guard(IndexLock);
+      if (PreviousRWCacheDB) {
+        RetireGeneration(PreviousRWCacheDB.get());
+        PreviousRWCacheDB.reset();
+      }
+      if (Generation == RWGeneration + 1) {
+        PreviousRWCacheDB = std::move(RWCacheDB);
+      } else {
+        // Another process advanced by multiple generations.
+        RetireGeneration(RWCacheDB.get());
+      }
     }
     RWCacheDB = std::move(DB);
     RWGeneration = Generation;
@@ -446,8 +507,9 @@ namespace DiskCache {
     return RWCacheDB->StoreCacheBlob(UniqueKey, LookupKey, Blob, IndexEntry, IndexBlob) ? RWCacheDB.get() : nullptr;
   }
 
-  FEX_DEFAULT_VISIBILITY void SetFileMapper(FileMapperFunc Func) {
+  FEX_DEFAULT_VISIBILITY void SetFileMapper(FileMapperFunc Func, FileUnmapperFunc Release) {
     FileMapper = Func;
+    FileUnmapper = Release;
   }
 
   static inline void PruneStaleEntries(std::string_view CacheBase, std::string_view MachineBucketHash) {
@@ -490,6 +552,7 @@ namespace DiskCache {
       std::scoped_lock Lock(IndexLock);
       Index.clear();
       ROCacheDBs.clear();
+      PreviousRWCacheDB.reset();
       RWCacheDB.reset();
     }
     {
@@ -567,7 +630,7 @@ namespace DiskCache {
     const auto Newest = NewestRWGeneration(RWDBBasePath);
     OpenRWGeneration(Newest);
     if (Newest > 0) {
-      OpenCacheDB(RWGenerationPath(RWDBBasePath, Newest - 1));
+      OpenCacheDB(RWGenerationPath(RWDBBasePath, Newest - 1), true);
     }
 
     std::string_view RONames = RODBNames();
@@ -587,7 +650,7 @@ namespace DiskCache {
     }
 
     WritingDiskCache = (bool)RWCacheDB;
-    ReadingDiskCache = !ROCacheDBs.empty() || RWCacheDB != nullptr;
+    ReadingDiskCache = !ROCacheDBs.empty() || PreviousRWCacheDB || RWCacheDB;
 
     if (IsWritingDiskCache()) {
       FEXCore::Threads::Flags WriterThreadFlags = {.LowPriority = true, .Internal = true};

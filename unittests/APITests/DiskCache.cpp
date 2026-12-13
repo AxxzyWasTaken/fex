@@ -6,6 +6,7 @@
 
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/Context.h>
+#include <FEXCore/Core/DiskCacheFileMapper.h>
 #include <FEXCore/Core/CoreState.h>
 #include <FEXCore/Core/SignalDelegator.h>
 #include <FEXCore/Debug/InternalThreadState.h>
@@ -14,6 +15,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -46,9 +48,39 @@ public:
   }
 };
 
+// Exercise the mapped read path too. Closing an fd alone leaves its mapped file alive.
+struct MapCacheFiles {
+  static inline unsigned Live {};
+  static inline unsigned Peak {};
+  MapCacheFiles() {
+    Peak = 0;
+    FEXCore::DiskCache::SetFileMapper(
+      [](int FD, uint64_t Size) -> void* {
+        auto* Base = mmap(nullptr, Size, PROT_READ, MAP_SHARED | MAP_NORESERVE, FD, 0);
+        if (Base == MAP_FAILED) {
+          return nullptr;
+        }
+        Peak = std::max(Peak, ++Live);
+        return Base;
+      },
+      [](void* Address, uint64_t Size) {
+        if (munmap(Address, Size) == 0) {
+          --Live;
+        }
+      });
+  }
+  ~MapCacheFiles() {
+    FEXCore::DiskCache::SetFileMapper(nullptr, nullptr);
+  }
+};
+
 // The disk cache's writer thread, as a frontend would create it.
 class PThread final : public FEXCore::Threads::Thread {
 public:
+  // Inspect the cache after the last queued write, before Shutdown clears the index.
+  static inline std::filesystem::path InspectBucket;
+  static inline std::optional<unsigned> DeletedHandles;
+
   pthread_t Handle {};
   bool Joinable = true;
   bool joinable() override {
@@ -56,7 +88,22 @@ public:
   }
   bool join(void** Ret) override {
     Joinable = false;
-    return pthread_join(Handle, Ret) == 0;
+    if (pthread_join(Handle, Ret) != 0) {
+      return false;
+    }
+    if (!InspectBucket.empty()) {
+      unsigned Count = 0;
+      for (const auto& FD : std::filesystem::directory_iterator("/proc/self/fd")) {
+        std::error_code Error;
+        const auto Target = std::filesystem::read_symlink(FD.path(), Error);
+        if (!Error && Target.parent_path() == InspectBucket && Target.string().ends_with(".foz (deleted)")) {
+          ++Count;
+        }
+      }
+      DeletedHandles = Count;
+      InspectBucket.clear();
+    }
+    return true;
   }
   bool detach() override {
     Joinable = false;
@@ -195,13 +242,21 @@ std::set<std::string> CacheFiles(const TempDir& Dir) {
 TEST_CASE("DiskCache - a full generation starts the next one, keeping the newest two") {
   TempDir Dir;
   SetupConfig(Dir, 32 * 1024);
+  MapCacheFiles Mappings;
   {
     Process P;
     constexpr uint32_t Blocks = Process::CodeSize / Process::BlockStride;
     for (uint32_t Index = 0; Index < Blocks; ++Index) {
       P.Compile(Index);
     }
+    PThread::DeletedHandles.reset();
+    PThread::InspectBucket = BucketDir(Dir);
     P.Reopen();
+    REQUIRE(PThread::DeletedHandles.has_value());
+    CHECK(*PThread::DeletedHandles == 0);
+    CHECK(MapCacheFiles::Live == 2);
+    // The next generation must open successfully before the oldest retires.
+    CHECK(MapCacheFiles::Peak == 3);
 
     const auto Files = CacheFiles(Dir);
     REQUIRE(Files.size() == 2);
@@ -228,6 +283,7 @@ TEST_CASE("DiskCache - a full generation starts the next one, keeping the newest
       CHECK(P.Hits(Index));
     }
   }
+  CHECK(MapCacheFiles::Live == 0);
   FEXCore::Config::Shutdown();
 }
 

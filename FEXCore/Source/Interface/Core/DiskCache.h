@@ -168,6 +168,7 @@ namespace DiskCache {
 
   class IndexedDB {
   public:
+    ~IndexedDB();
     bool Open(const fextl::string& CacheDBName, bool ReadOnly);
     void PopulateIndex(Index& CacheIndex, bool& FoundMetadata);
     bool ReadCacheBlob(uint64_t Offset, std::span<uint8_t> OutBlob);
@@ -184,6 +185,8 @@ namespace DiskCache {
 
     FOZFile CacheFOZ;
     uint8_t* CacheFileMapping = nullptr;
+    uint64_t MappingSize {};
+    void (*Unmap)(void*, uint64_t) {};
     std::atomic<uint64_t> CacheFileSize;
     FOZFile IndexFOZ;
     bool ReadOnly = false;
@@ -198,6 +201,7 @@ namespace DiskCache {
     void Shutdown();
     void Reinit(FEXCore::Context::ContextImpl* CTX);
 
+    // Callers hold the code invalidation mutex shared until the last use of the cached entry.
     std::optional<CodeHitData> Lookup(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region, uint64_t GuestRIP,
                                       std::optional<uint64_t>& GuestCodeKey);
     void Validate(uint64_t GuestCodeKey, const CodeHitData& Hit, const CPU::CPUBackend::CompiledCode& CompiledCode,
@@ -226,7 +230,8 @@ namespace DiskCache {
     }
 
   private:
-    bool OpenCacheDB(const fextl::string& CacheDBName);
+    bool OpenCacheDB(const fextl::string& CacheDBName, bool PreviousGeneration = false);
+    void RetireGeneration(IndexedDB* Expired);
     // Makes Generation of the read-write cache the one stores go to.
     bool OpenRWGeneration(uint32_t Generation);
     // Runs on the Writer. Returns the DB the blob was stored in, or nullptr.
@@ -243,6 +248,7 @@ namespace DiskCache {
     fextl::vector<fextl::unique_ptr<IndexedDB>> ROCacheDBs;
     // After Init, RWCacheDB and RWGeneration are only used by the Writer.
     fextl::unique_ptr<IndexedDB> RWCacheDB;
+    fextl::unique_ptr<IndexedDB> PreviousRWCacheDB;
     uint32_t RWGeneration {};
     fextl::string RWDBBasePath;
     fextl::vector<uint8_t> MetadataBlob;
