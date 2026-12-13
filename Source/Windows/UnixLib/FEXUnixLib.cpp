@@ -181,6 +181,11 @@ static NTSTATUS FEXUnixLib_DeleteSHMStatsFileHandler(void* _Args) {
   return STATUS_SUCCESS;
 }
 
+static NTSTATUS FEXUnixLib_UnmapFileHandler(void* _Args) {
+  auto Args = reinterpret_cast<const FEXUnixLib_UnmapFile*>(_Args);
+  return munmap(Args->Address, Args->MapSize) == 0 ? STATUS_SUCCESS : STATUS_INTERNAL_ERROR;
+}
+
 static NTSTATUS FEXUnixLib_MapFileHandler(void* _Args) {
   auto Args = reinterpret_cast<FEXUnixLib_MapFile*>(_Args);
   // could find a way to dedupe with DiskCacheFilemapper in FEXInterpreter but it's barely any code
@@ -258,6 +263,7 @@ extern "C" const unixlib_entry_t __wine_unix_call_funcs[] = {
   FEXUnixLib_CheckSupportsTPIDRRO_CPUHandler,
   FEXUnixLib_EnableAPFLGHandler,
   FEXUnixLib_SetAPFLGControlHandler,
+  FEXUnixLib_UnmapFileHandler,
 };
 
 static_assert(sizeof(__wine_unix_call_funcs) / sizeof(__wine_unix_call_funcs[0]) == ToUnderlying(FEXUnixLibFunctions::MAX));

@@ -43,7 +43,15 @@ public:
 
   FEXCore::HLE::ExecutableRangeInfo QueryExecutableRange(uint64_t Address);
 
+  // Whether memory with protection Prot is executable to the decoder (any readable memory with DEP disabled).
+  bool IsExecutableProt(ULONG Prot);
+  // Whether any part of the range is executable to the decoder, and so may have translated code or a decoder cache entry.
+  bool IntersectsExecutable(uint64_t Address, uint64_t Size);
+
 private:
+  // NOTE: Must be called with IntervalsLock held.
+  bool IsExecutableProtLocked(ULONG Prot) const;
+
   // QueryExecutableRange with IntervalsLock held.
   FEXCore::HLE::ExecutableRangeInfo QueryExecutableRangeLocked(uint64_t Address);
 
