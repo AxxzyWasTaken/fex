@@ -33,6 +33,7 @@ $end_info$
 #include "Windows/Common/EnvironmentVariablesHandling.h"
 #include "Windows/Common/FEXUnixLib.h"
 #include "Windows/Common/SuspendAllThreads.h"
+#include "Windows/Common/MemoryNotifyLock.h"
 #include "Common/CallRetStack.h"
 #include "Common/JITGuardPage.h"
 #include "Common/Config.h"
@@ -148,6 +149,8 @@ struct ThreadCPUArea {
 struct FrontendThreadData {
   FEX::Windows::ScopedHandle ThreadHandle;
   bool InLockedRWXRead {};
+  // Passed from the NotifyMemoryAlloc before-hook to its after-hook.
+  FEX::Windows::MemoryNotifyLock<std::recursive_mutex>::Mode AllocNotifyMode {};
   FrontendThreadData(FEX::Windows::ScopedHandle&& ThreadHandle)
     : ThreadHandle {std::move(ThreadHandle)} {}
 };
@@ -165,6 +168,8 @@ std::optional<FEX::Windows::ImageTracker> ImageTracker;
 std::recursive_mutex ThreadCreationMutex;
 // Map of TIDs to their FEX thread state, `ThreadCreationMutex` must be locked when accessing
 std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*> Threads;
+// Orders the memory notifications, see MemoryNotifyLock.h. Taken before ThreadCreationMutex.
+FEX::Windows::MemoryNotifyLock<std::recursive_mutex> MemoryNotify {ThreadCreationMutex};
 
 std::pair<NTSTATUS, ThreadCPUArea> GetThreadCPUArea(HANDLE Thread) {
   THREAD_BASIC_INFORMATION Info;
@@ -1355,18 +1360,19 @@ NTSTATUS ResetToConsistentState(EXCEPTION_RECORD* Exception, CONTEXT* GuestConte
 }
 
 void NotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot, BOOL After, NTSTATUS Status) {
-  if (!InvalidationTracker || !GetCPUArea().ThreadState()) {
+  auto* ThreadState = GetCPUArea().ThreadState();
+  if (!InvalidationTracker || !ThreadState) {
     return;
   }
 
+  // MEM_RESET(_UNDO) ignores the passed permissions
+  const bool ProtIgnored = (Type & (MEM_RESET | MEM_RESET_UNDO)) != 0;
+  auto& Mode = GetFrontendThreadData(ThreadState)->AllocNotifyMode;
   if (!After) {
-    ThreadCreationMutex.lock();
+    Mode = MemoryNotify.BeginAlloc(*InvalidationTracker, reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), Prot, ProtIgnored);
   } else {
-    // MEM_RESET(_UNDO) ignores the passed permissions
-    if (!Status && !(Type & (MEM_RESET | MEM_RESET_UNDO))) {
-      InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), Prot);
-    }
-    ThreadCreationMutex.unlock();
+    MemoryNotify.EndAlloc(*InvalidationTracker, Mode, reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), Prot,
+                          !Status && !ProtIgnored);
   }
 }
 
@@ -1376,12 +1382,9 @@ void NotifyMemoryFree(void* Address, SIZE_T Size, ULONG FreeType, BOOL After, NT
   }
 
   if (!After) {
-    ThreadCreationMutex.lock();
+    MemoryNotify.BeginFree();
   } else {
-    if (!Status) {
-      InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), true);
-    }
-    ThreadCreationMutex.unlock();
+    MemoryNotify.EndFree(*InvalidationTracker, reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), !Status);
   }
 }
 
@@ -1391,7 +1394,7 @@ void NotifyMemoryProtect(void* Address, SIZE_T Size, ULONG NewProt, BOOL After, 
   }
 
   if (!After) {
-    ThreadCreationMutex.lock();
+    MemoryNotify.LockExclusive();
   } else {
     if (!Status) {
       const ULONG BaseProt = NewProt & 0xFF;
@@ -1401,7 +1404,7 @@ void NotifyMemoryProtect(void* Address, SIZE_T Size, ULONG NewProt, BOOL After, 
       }
       InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), NewProt);
     }
-    ThreadCreationMutex.unlock();
+    MemoryNotify.UnlockExclusive();
   }
 }
 
@@ -1410,10 +1413,10 @@ NTSTATUS NotifyMapViewOfSection(void* Unk1, void* Address, void* Unk2, SIZE_T Si
     return STATUS_SUCCESS;
   }
 
-  {
-    std::scoped_lock Lock(ThreadCreationMutex);
-    HandleImageMap(reinterpret_cast<uint64_t>(Address));
-  }
+  // Exclusive: a free's after-hook for this range may still be pending.
+  MemoryNotify.LockExclusive();
+  HandleImageMap(reinterpret_cast<uint64_t>(Address));
+  MemoryNotify.UnlockExclusive();
 
 
   return STATUS_SUCCESS;
@@ -1514,8 +1517,7 @@ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After
   }
 
   if (After && Status == STATUS_SUCCESS) {
-    std::scoped_lock Lock(ThreadCreationMutex);
-    InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
+    MemoryNotify.NotifyWritten(*InvalidationTracker, reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
   }
 }
 
@@ -1639,6 +1641,8 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
     }
   }
   auto ThreadState = CPUArea.ThreadState();
+  // Memory hooks run by the teardown below must not use the state it frees.
+  CPUArea.ThreadState() = nullptr;
 
   delete GetFrontendThreadData(ThreadState);
 

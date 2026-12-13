@@ -11,6 +11,7 @@ set(TESTS
   HostFeatures
   InterruptableConditionVariable
   LazyAFP
+  MemoryNotifyLock
   PatchableDataMasks
   RIPAnchorAndCfinv
   SecureExecution
