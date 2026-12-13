@@ -51,6 +51,20 @@ FEX_DEFAULT_VISIBILITY void SetupHooks(size_t PageSize, HookPtrs Ptrs);
 FEX_DEFAULT_VISIBILITY void ClearHooks();
 FEX_DEFAULT_VISIBILITY size_t GetHostPageSize();
 
+// Largest arm64 host page size (64 KiB). Linux rounds MADV_DONTNEED length up to the host page
+// size, so under Wine's 4 KiB view a sub-host-page region would zero trailing bytes of the last
+// host page. Require both ends to sit on a 64 KiB boundary before taking the MADV_DONTNEED fast
+// path; unaligned ranges fall back to exact decommit/recommit.
+inline constexpr size_t MadviseDontNeedAlignment = 0x10000;
+
+inline bool IsMadviseDontNeedRangeAligned(const void* Ptr, size_t Size) {
+  if (!Ptr || Size == 0) {
+    return false;
+  }
+  constexpr uintptr_t Mask = MadviseDontNeedAlignment - 1;
+  return (reinterpret_cast<uintptr_t>(Ptr) & Mask) == 0 && (Size & Mask) == 0;
+}
+
 #ifdef _WIN32
 inline void* VirtualAlloc(void* Base, size_t Size, bool Execute = false, bool Commit = true) {
   // Allocate top-down to avoid polluting the lower VA space, as even on 64-bit some programs (i.e. LuaJIT) require allocations below 4GB.
@@ -113,7 +127,7 @@ FEX_DEFAULT_VISIBILITY extern VirtualMadviseDontNeedPtr VirtualMadviseDontNeed;
 inline void VirtualDontNeed(void* Ptr, size_t Size, bool Recommit = true) {
   // When keeping the mapping committed (e.g. CallRetStack SMC reset), prefer atomic MADV_DONTNEED
   // via FEXUnixLib to avoid Wine virtual_mutex contention, VMA churn, and transient PROT_NONE faults.
-  if (Recommit && VirtualMadviseDontNeed && VirtualMadviseDontNeed(Ptr, Size)) {
+  if (Recommit && VirtualMadviseDontNeed && IsMadviseDontNeedRangeAligned(Ptr, Size) && VirtualMadviseDontNeed(Ptr, Size)) {
     return;
   }
 
