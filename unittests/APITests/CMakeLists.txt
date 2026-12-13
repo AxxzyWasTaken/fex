@@ -3,6 +3,7 @@ set(TESTS
   ArgumentParser
   Arm64ECFastLeaves
   CodeBufferAlignment
+  DiskCache
   ExtendedVolatileMetadata
   fextl_function
   FileMappingBaseAddress
@@ -41,6 +42,7 @@ catch_discover_tests(ThunkDBPrefixes
 
 target_include_directories(Arm64ECFastLeaves PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(CodeBufferAlignment PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(DiskCache PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(HardwareTSO PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(PatchableDataMasks PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(RIPAnchorAndCfinv PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")

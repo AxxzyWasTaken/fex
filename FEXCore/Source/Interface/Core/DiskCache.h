@@ -44,7 +44,12 @@ namespace DiskCache {
       uint32_t uncompressed_size;
     };
 
-    struct mesa_index_db_file_entry;
+    struct __attribute__((packed)) mesa_index_db_file_entry {
+      uint64_t hash;
+      uint32_t size;
+      uint64_t last_access_time;
+      uint64_t cache_db_file_offset;
+    };
 
   } // namespace MesaFOZ
 
@@ -221,7 +226,12 @@ namespace DiskCache {
     }
 
   private:
-    bool OpenCacheDB(const fextl::string& CacheDBName, bool ReadOnly);
+    bool OpenCacheDB(const fextl::string& CacheDBName);
+    // Makes Generation of the read-write cache the one stores go to.
+    bool OpenRWGeneration(uint32_t Generation);
+    // Runs on the Writer. Returns the DB the blob was stored in, or nullptr.
+    IndexedDB* StoreToRWCacheDB(const MesaFOZ::foz_payload_key& UniqueKey, uint64_t LookupKey, std::span<const uint8_t> Blob,
+                                MesaFOZ::mesa_index_db_file_entry& IndexEntry, std::span<const uint8_t> IndexBlob);
     uint64_t MakeLookupKey(Core::InternalThreadState* Thread, const uint64_t ModuleOffset, bool Writable, bool MonoBackpatcher);
     IndexEntry* LookupLocked(const uint64_t LookupKey, const XXH128_hash_t& GuestHash, const uint64_t GuestFootprint);
 
@@ -231,10 +241,13 @@ namespace DiskCache {
     FEXCore::Context::ContextImpl* CTX;
     XXH128_hash_t BucketHash;
     fextl::vector<fextl::unique_ptr<IndexedDB>> ROCacheDBs;
+    // After Init, RWCacheDB and RWGeneration are only used by the Writer.
     fextl::unique_ptr<IndexedDB> RWCacheDB;
+    uint32_t RWGeneration {};
+    fextl::string RWDBBasePath;
+    fextl::vector<uint8_t> MetadataBlob;
     Index Index;
     std::mutex IndexLock;
-    bool FoundMetadata = false;
     struct CacheStoreWorkItem;
 
     struct PruneMemoryLRUWorkItem;
