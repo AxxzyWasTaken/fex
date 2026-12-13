@@ -55,9 +55,30 @@ static bool IsInlineSMCCheckSection(const IMAGE_SECTION_HEADER& Section) {
   return Name == ".themida";
 }
 
+bool InvalidationTracker::IsExecutableProtLocked(ULONG Prot) const {
+  return ProtHasExec(Prot) || (DEPDisabled && ProtIsReadable(Prot));
+}
+
+bool InvalidationTracker::IsExecutableProt(ULONG Prot) {
+  std::shared_lock Lock(IntervalsLock);
+  return IsExecutableProtLocked(Prot);
+}
+
+bool InvalidationTracker::IntersectsExecutable(uint64_t Address, uint64_t Size) {
+  // Covers at least the range InvalidateAlignedInterval would invalidate.
+  if (!Address) {
+    Size = std::numeric_limits<uint64_t>::max();
+  }
+  const auto AlignedBase = Address & FEXCore::Utils::FEX_PAGE_MASK;
+  const auto AlignedSize = std::max(Size, (Address - AlignedBase + Size + FEXCore::Utils::FEX_PAGE_SIZE - 1) & FEXCore::Utils::FEX_PAGE_MASK);
+
+  std::shared_lock Lock(IntervalsLock);
+  return XIntervals.Intersect({AlignedBase, AlignedBase + AlignedSize});
+}
+
 bool InvalidationTracker::InsertIfExecutableLocked(FEXCore::IntervalList<uint64_t>::Interval ProtInterval, ULONG Prot) {
   const bool HasExec = ProtHasExec(Prot);
-  const bool EffectiveExec = HasExec || (DEPDisabled && ProtIsReadable(Prot));
+  const bool EffectiveExec = IsExecutableProtLocked(Prot);
   const bool EffectiveRWX = EffectiveExec && ProtIsWritable(Prot);
 
   if (!EffectiveExec) {

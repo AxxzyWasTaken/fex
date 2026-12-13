@@ -5,6 +5,7 @@ set(TESTS
   BlockStartBitmap
   CodeBufferAlignment
   ColdBranchStubs
+  DiskCache
   ExtendedVolatileMetadata
   fextl_function
   FileMappingBaseAddress
@@ -13,6 +14,7 @@ set(TESTS
   HostFeatures
   InterruptableConditionVariable
   LazyAFP
+  MemoryNotifyLock
   PatchableDataMasks
   RIPAnchorAndCfinv
   SecureExecution
@@ -45,6 +47,7 @@ target_include_directories(Arm64ECFastLeaves PRIVATE "${CMAKE_SOURCE_DIR}/FEXCor
 target_include_directories(BlockStartBitmap PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(CodeBufferAlignment PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(ColdBranchStubs PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(DiskCache PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(HardwareTSO PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(PatchableDataMasks PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(RIPAnchorAndCfinv PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")

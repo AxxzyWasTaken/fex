@@ -634,7 +634,10 @@ TEST_CASE("DiskCache store, reload, and bit-identical patching with compact slot
   const uint64_t PC2 = reinterpret_cast<uint64_t>(Guest2.data());
   Harness.Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Harness.Thread, PC2, 500, true, false);
   std::optional<uint64_t> Key2;
-  auto Hit = Harness.Impl()->DiskCache.Lookup(Harness.Thread, std::nullopt, PC2, Key2);
+  auto Hit = [&] {
+    std::shared_lock Lock(Harness.Impl()->GetCodeInvalidationMutex());
+    return Harness.Impl()->DiskCache.Lookup(Harness.Thread, std::nullopt, PC2, Key2);
+  }();
   Harness.Thread->FrontendDecoder->DelayedDisownBuffer();
   REQUIRE(Hit.has_value());
   REQUIRE(Hit->HostCode.size() > 0);

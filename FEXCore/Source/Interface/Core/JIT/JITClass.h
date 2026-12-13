@@ -131,6 +131,7 @@ private:
   bool BlockAFPEnsured {};
   // Set if any exit in the current multiblock targets an ARM64EC fast leaf; prevents DiskCache persistence.
   bool BlockHasArm64ECFastLeaf {};
+  bool BlockSkipDiskCache {};
 
   struct PendingAFPColdStub {
     ARMEmitter::ForwardLabel ColdLabel;

@@ -199,7 +199,8 @@ void DeleteSHMStatsFile() {
 }
 
 void* MapFile(HANDLE FileHandle, uint64_t MapSize) {
-  if (Available() && WineServerHandleToFd) {
+  // An older companion cannot release a retired generation. Use file reads there.
+  if (SupportsFunction(FEXUnixLibFunctions::UnmapFile) && WineServerHandleToFd) {
     FEXUnixLib_MapFile Args {
       .FD = -1,
       .MapSize = MapSize,
@@ -217,6 +218,11 @@ void* MapFile(HANDLE FileHandle, uint64_t MapSize) {
   }
 
   return nullptr;
+}
+
+void UnmapFile(void* Address, uint64_t MapSize) {
+  FEXUnixLib_UnmapFile Args {Address, MapSize};
+  Call(FEXUnixLibFunctions::UnmapFile, &Args);
 }
 
 uint32_t GetPID() {
