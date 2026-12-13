@@ -98,9 +98,12 @@ DEF_OP(ExitFunction) {
   if (IsInlineConstant(Op->NewRIP, &NewRIP) || IsInlineEntrypointOffset(Op->NewRIP, &NewRIP)) {
 #ifdef ARCHITECTURE_arm64ec
     if (NewRIP < EC_CODE_BITMAP_MAX_ADDRESS && RtlIsEcCode(NewRIP)) {
-      const auto LeafKind = (CTX->SyscallHandler && !CTX->CodeCache.IsGeneratingCache) ?
-                              CTX->SyscallHandler->ClassifyArm64ECFastLeaf(NewRIP) :
-                              FEXCore::HLE::Arm64ECFastLeafKind::None;
+      auto LeafKind = (CTX->SyscallHandler && !CTX->CodeCache.IsGeneratingCache) ? CTX->SyscallHandler->ClassifyArm64ECFastLeaf(NewRIP) :
+                                                                                     FEXCore::HLE::Arm64ECFastLeafKind::None;
+      if (LeafKind == FEXCore::HLE::Arm64ECFastLeafKind::NoneUncacheable) {
+        BlockSkipDiskCache = true;
+        LeafKind = FEXCore::HLE::Arm64ECFastLeafKind::None;
+      }
       ARMEmitter::ForwardLabel l_CallReturn;
       const auto Plan = PlanArm64ECFastLeafSite(LeafKind, Op->Hint, !Op->CallReturnBlock.IsInvalid(), RequiresFarARM64Jumps,
                                                 Op->PatchSiteAddress != 0);
