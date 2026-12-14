@@ -300,8 +300,12 @@ public:
   __attribute__((always_inline))
 #endif
   bool UnlockSharedNoFPNeedsWake() {
+#if defined(__clang__) || defined(__GNUC__)
+    const uint32_t Desired = __atomic_sub_fetch(&Futex, READ_OWNER_INCREMENT, __ATOMIC_SEQ_CST);
+#else
     auto AtomicFutex = std::atomic_ref<uint32_t>(Futex);
     const uint32_t Desired = AtomicFutex.fetch_sub(READ_OWNER_INCREMENT) - READ_OWNER_INCREMENT;
+#endif
     return (Desired & WRITE_WAITER_COUNT_MASK) && (Desired & READ_OWNER_COUNT_MASK) == 0;
   }
 
