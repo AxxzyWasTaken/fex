@@ -388,9 +388,11 @@ public:
   }
   bool HostRNGAvailable {};
 
-  FEXCore::Utils::WritePriorityMutex::Mutex CodeInvalidationMutex {};
+  // Isolate on its own 128-byte cache line (Apple Silicon / ARM64) to avoid
+  // false sharing with adjacent fields and EntryCompileLocks[0..30].
+  alignas(128) FEXCore::Utils::WritePriorityMutex::Mutex CodeInvalidationMutex {};
   // Taken while compiling a guest entry, by hash of its RIP. See CompileBlockLocked.
-  std::array<FEXCore::Utils::WritePriorityMutex::Mutex, 1024> EntryCompileLocks {};
+  alignas(128) std::array<FEXCore::Utils::WritePriorityMutex::Mutex, 1024> EntryCompileLocks {};
 
   uint32_t StrictSplitLockMutex {};
 
