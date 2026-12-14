@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: MIT
 #include "Interface/Core/LookupCache.h"
 #include "Interface/Core/SharedCodeBufferManager.h"
+#ifdef ARCHITECTURE_arm64ec
+#include "Interface/Core/Dispatcher/Arm64ECFastLeaves.h"
+#include <CodeEmitter/Emitter.h>
+#include <FEXCore/Core/CoreState.h>
+#endif
 
 #include <FEXCore/fextl/memory.h>
 #include <FEXCore/Utils/AllocatorHooks.h>
@@ -118,8 +123,30 @@ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed) {
   LookupCache = fextl::make_unique<GuestToHostMap>();
 
   CodeBufferEnd = Ptr + UsableSize();
-  CodeBufferOffset = Ptr;
   BlockStarts.Init(reinterpret_cast<uintptr_t>(Ptr), UsableSize());
+
+#ifdef ARCHITECTURE_arm64ec
+  {
+    const Arm64ECTrampolineIslandOffsets Offsets {
+      .CallRetSP = offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp),
+      .ExitFunctionEC = offsetof(FEXCore::Core::CpuStateFrame, Pointers.ExitFunctionEC),
+      .DirectCallECLeaf0Arg = offsetof(FEXCore::Core::CpuStateFrame, Pointers.DirectCallECLeaf0Arg),
+      .DirectCallECLeaf1Arg = offsetof(FEXCore::Core::CpuStateFrame, Pointers.DirectCallECLeaf1Arg),
+      .FastLeafQPC = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafQPC),
+      .FastLeafEnterCS = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafEnterCS),
+      .FastLeafLeaveCS = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafLeaveCS),
+      .FastLeafAcquireSRWEx = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafAcquireSRWEx),
+      .FastLeafAcquireSRWSh = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafAcquireSRWSh),
+      .FastLeafReleaseSRWSh = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafReleaseSRWSh),
+    };
+    ARMEmitter::Emitter Emit(Ptr, Arm64ECTrampolineLayout::TotalAlignedSize);
+    ReservedHeaderBytes = EmitArm64ECTrampolineIsland(Emit, Offsets);
+    LOGMAN_THROW_A_FMT(ReservedHeaderBytes == Arm64ECTrampolineLayout::TotalAlignedSize,
+                       "ARM64EC trampoline island size mismatch");
+    ARMEmitter::Emitter::ClearICache(Ptr, ReservedHeaderBytes);
+  }
+#endif
+  CodeBufferOffset = Ptr + ReservedHeaderBytes;
 }
 
 CodeBuffer::~CodeBuffer() {

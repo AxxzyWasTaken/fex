@@ -1045,6 +1045,17 @@ void Dispatcher::EmitDispatcher() {
   }
 
 #ifdef ARCHITECTURE_arm64ec
+  static_assert(STATE == ARMEmitter::XReg::x28, "Module.S / Arm64ECFastLeaves STATE register mismatch");
+  static_assert(REG_CALLRET_SP == ARMEmitter::XReg::x17, "Module.S / Arm64ECFastLeaves REG_CALLRET_SP register mismatch");
+  static_assert(TMP1 == ARMEmitter::XReg::x10, "Arm64ECTrampolineIsland TMP1 register mismatch");
+  static_assert(TMP2 == ARMEmitter::XReg::x11, "Arm64ECTrampolineIsland TMP2 register mismatch");
+  static_assert(EC_CALL_CHECKER_PC_REG == ARMEmitter::XReg::x9, "Module.S / Arm64ECFastLeaves EC_CALL_CHECKER_PC_REG mismatch");
+  static_assert(TEB_CPU_AREA_OFFSET == 0x1788, "Module.S TEB_CPU_AREA_OFFSET mismatch");
+  static_assert(CPU_AREA_EMULATOR_STACK_BASE_OFFSET == 0x8, "Module.S EmulatorStackBase offset mismatch");
+  static_assert(CPU_AREA_EMULATOR_DATA_OFFSET == 0x30, "Module.S EmulatorData offset mismatch");
+  static_assert(offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp) == 0xb0, "Module.S callret_sp offset mismatch");
+  LOGMAN_THROW_A_FMT(StaticRegisters[X86State::REG_RSP] == ARMEmitter::Reg::r23,
+                     "Module.S / Arm64ECFastLeaves StaticRegisters[REG_RSP] register mismatch");
   {
     const Arm64ECFastLeafOffsets Offsets {
       .SuspendDoorbell = offsetof(FEXCore::Core::CpuStateFrame, SuspendDoorbell),
@@ -3150,6 +3161,9 @@ void Dispatcher::InitThreadPointers(FEXCore::Core::InternalThreadState* Thread) 
     Ptrs.FastLeafQPC = Arm64ECFastLeaves.FastLeafQPC;
     Ptrs.FastLeafEnterCS = Arm64ECFastLeaves.FastLeafEnterCS;
     Ptrs.FastLeafLeaveCS = Arm64ECFastLeaves.FastLeafLeaveCS;
+    Ptrs.FastLeafAcquireSRWEx = Arm64ECFastLeaves.FastLeafAcquireSRWEx;
+    Ptrs.FastLeafAcquireSRWSh = Arm64ECFastLeaves.FastLeafAcquireSRWSh;
+    Ptrs.FastLeafReleaseSRWSh = Arm64ECFastLeaves.FastLeafReleaseSRWSh;
 #endif
 #ifdef _WIN32
     Ptrs.SuspendTrapHandler = SuspendTrapHandlerAddress;

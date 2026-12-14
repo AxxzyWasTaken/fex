@@ -69,13 +69,17 @@ void AbstractCodeCache::UnregisterMappedCodeBuffer(MappedCodeCacheFile& Code) {
 }
 
 bool AbstractCodeCache::IsAddressInMappedCodeBuffer(uintptr_t Address) const {
+  return FindMappedCodeBufferBase(Address) != 0;
+}
+
+uintptr_t AbstractCodeCache::FindMappedCodeBufferBase(uintptr_t Address) const {
   for (const auto* Entry : MappedCodeBuffers) {
     const auto Start = reinterpret_cast<uintptr_t>(Entry->CodeBuffer.data());
     if (Address >= Start && Address < Start + Entry->CodeBuffer.size_bytes()) {
-      return true;
+      return Start;
     }
   }
-  return false;
+  return 0;
 }
 
 uintptr_t AbstractCodeCache::FindBlockHeaderInMappedCodeBuffer(uintptr_t Address) const {
@@ -289,7 +293,8 @@ struct CodeCacheHeader {
   // 1: Initial version
   // 2: Padding code buffer data to enable direct mapping
   // 3: Store sorted block start offsets for JITCodeHeader recovery without InlineJITBlockHeader
-  static constexpr uint32_t CurrentFormatVersion = 3;
+  // 4: Reserve ARM64EC fast-leaf trampoline island at start of CodeBuffer
+  static constexpr uint32_t CurrentFormatVersion = 4;
   uint32_t FormatVersion = CurrentFormatVersion;
   uint8_t FEXVersion[20] = {};
   uint32_t NumBlocks;
@@ -436,14 +441,15 @@ void CodeCache::Validate(const ExecutableFileSectionInfo& Section, fextl::set<ui
   }
 
   auto NewCodeBuffer = ValidationCTX->GetLatest();
-  while (CachedCode.size_bytes() > NewCodeBuffer->UsableSize()) {
+  const size_t ReservedHeader = NewCodeBuffer->ReservedHeaderSize();
+  while (CachedCode.size_bytes() + ReservedHeader > NewCodeBuffer->UsableSize()) {
     ValidationCTX->ClearCodeCache(ValidationThread.get());
     NewCodeBuffer = ValidationCTX->GetLatest();
     LogMan::Msg::IFmt("Increased cache validation code buffer size to {} MiB", NewCodeBuffer->TotalAllocationSize() / 1024 / 1024);
   }
 
   std::span<std::byte> CodeBufferRangeRef =
-    std::as_writable_bytes(std::span {NewCodeBuffer->GetBufferBase(), NewCodeBuffer->GetBufferBase() + NewCodeBuffer->UsableSize()})
+    std::as_writable_bytes(std::span {NewCodeBuffer->GetBufferBase() + ReservedHeader, NewCodeBuffer->GetBufferBase() + NewCodeBuffer->UsableSize()})
       .subspan(0, CachedCode.size_bytes());
 
   while (!GuestBlocks.empty()) {
@@ -458,12 +464,15 @@ void CodeCache::Validate(const ExecutableFileSectionInfo& Section, fextl::set<ui
   NewRelocations.erase(std::remove_if(NewRelocations.begin(), NewRelocations.end(), [](const CPU::Relocation& Reloc) {
     return Reloc.Header.Type != CPU::RelocationTypes::RELOC_NAMED_SYMBOL_LITERAL && Reloc.Header.Type != CPU::RelocationTypes::RELOC_NAMED_THUNK_MOVE;
   }));
-  (void)ApplyCodeRelocations(Section.FileStartVA, CodeBufferRangeRef, NewRelocations, false);
+  (void)ApplyCodeRelocations(Section.FileStartVA,
+                             std::as_writable_bytes(std::span {NewCodeBuffer->GetBufferBase(), NewCodeBuffer->GetBufferBase() + NewCodeBuffer->UsableSize()}),
+                             NewRelocations, false);
 
-  if (NewCodeBuffer->AllocatedSpaceUsed() <= CodeBufferRangeRef.size()) {
+  const size_t EmittedBlockBytes = NewCodeBuffer->AllocatedSpaceUsed() - ReservedHeader;
+  if (EmittedBlockBytes <= CodeBufferRangeRef.size()) {
     // Reference compilation produced fewer bytes than our cache, so validation is going to fail.
     // Make sure we don't output any garbage bytes though.
-    CodeBufferRangeRef = CodeBufferRangeRef.subspan(0, NewCodeBuffer->AllocatedSpaceUsed());
+    CodeBufferRangeRef = CodeBufferRangeRef.subspan(0, EmittedBlockBytes);
   }
 
   auto [Mismatch, _] = std::mismatch(CodeBufferRangeRef.begin(), CodeBufferRangeRef.end(), CachedCode.begin());
@@ -479,7 +488,8 @@ void CodeCache::Validate(const ExecutableFileSectionInfo& Section, fextl::set<ui
         const uintptr_t HeaderAddr =
           (i == 0) ?
             Code.FindBlockStart(reinterpret_cast<uintptr_t>(Code.CodeBuffer.data()) + *BlockIt) :
-            NewCodeBuffer->FindBlockStart(reinterpret_cast<uintptr_t>(NewCodeBuffer->GetBufferBase()) + (*BlockIt - FirstBlockHeaderOffset));
+            NewCodeBuffer->FindBlockStart(reinterpret_cast<uintptr_t>(NewCodeBuffer->GetBufferBase()) + ReservedHeader +
+                                          (*BlockIt - FirstBlockHeaderOffset));
         if (HeaderAddr == 0) {
           LogMan::Msg::EFmt("Failed to locate JITCodeHeader for mismatch block {}", i);
           continue;

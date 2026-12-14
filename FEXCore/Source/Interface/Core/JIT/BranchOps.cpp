@@ -172,6 +172,15 @@ DEF_OP(ExitFunction) {
         case FEXCore::HLE::Arm64ECFastLeafKind::FastLeaveCS:
           PtrOffset = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafLeaveCS);
           break;
+        case FEXCore::HLE::Arm64ECFastLeafKind::FastAcquireSRWEx:
+          PtrOffset = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafAcquireSRWEx);
+          break;
+        case FEXCore::HLE::Arm64ECFastLeafKind::FastAcquireSRWSh:
+          PtrOffset = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafAcquireSRWSh);
+          break;
+        case FEXCore::HLE::Arm64ECFastLeafKind::FastReleaseSRWSh:
+          PtrOffset = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafReleaseSRWSh);
+          break;
         default:
           PtrOffset = offsetof(FEXCore::Core::CpuStateFrame, Pointers.ExitFunctionEC);
           break;
@@ -195,9 +204,12 @@ DEF_OP(ExitFunction) {
           InsertGuestRIPMove(EC_CALL_CHECKER_PC_REG, NewRIP);
         }
         ldr(TMP2, STATE_PTR(CpuStateFrame, Pointers.ExitFunctionEC));
-        br(TMP2);
         if (PushCallRet) {
+          // Direct CALL to EC export: blr keeps CPU HW RAS matched to RetToEntryThunk / DispatcherLoopTopEnterEC `ret`.
+          blr(TMP2);
           (void)Bind(&l_CallReturn);
+        } else {
+          br(TMP2);
         }
       }
     } else {
