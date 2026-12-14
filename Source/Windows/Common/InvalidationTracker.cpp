@@ -37,7 +37,7 @@ InvalidationTracker::InvalidationTracker(FEXCore::Context::Context& CTX, const s
 
 static uint64_t GetSMCFaultClockTicks() {
 #ifdef ARCHITECTURE_arm64
-  return FEXCore::Utils::SpinWaitLock::GetCycleCounter();
+  return FEXCore::Utils::SpinWaitLock::GetCycleCounterRelaxed();
 #else
   return 0;
 #endif
