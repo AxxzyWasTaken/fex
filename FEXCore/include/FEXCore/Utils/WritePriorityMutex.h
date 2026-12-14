@@ -432,6 +432,9 @@ private:
         if (AtomicFutex.compare_exchange_strong(Expected, Desired, std::memory_order_acq_rel, std::memory_order_acquire)) {
           return true;
         }
+      } else if ((Expected & WRITE_WAITER_COUNT_MASK) != 0) {
+        // Another writer is already queued on the futex; join the queue instead of churning WFE.
+        break;
       }
 
       if ((Iter & 3U) == 3U && (FEXCore::Utils::SpinWaitLock::GetCycleCounterRelaxed() - Begin) >= Duration) {
@@ -466,6 +469,11 @@ private:
         if (AtomicFutex.compare_exchange_strong(Expected, Desired, std::memory_order_acq_rel, std::memory_order_acquire)) {
           return true;
         }
+      }
+
+      if ((Expected & READ_WAITER_BIT) != 0 && (Expected & (WRITE_OWNED_BIT | WRITE_WAITER_COUNT_MASK)) != 0) {
+        // Readers are already queued waiting for a writer; sleep on futex instead of spinning WFE.
+        break;
       }
 
       if ((Iter & 3U) == 3U && (FEXCore::Utils::SpinWaitLock::GetCycleCounterRelaxed() - Begin) >= Duration) {
