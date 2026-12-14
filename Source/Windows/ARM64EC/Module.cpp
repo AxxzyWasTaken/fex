@@ -149,8 +149,9 @@ struct ThreadCPUArea {
 struct FrontendThreadData {
   FEX::Windows::ScopedHandle ThreadHandle;
   bool InLockedRWXRead {};
-  // Passed from the NotifyMemoryAlloc before-hook to its after-hook.
+  // Passed from the NotifyMemoryAlloc / NotifyMemoryProtect before-hooks to their after-hooks.
   FEX::Windows::MemoryNotifyLock<std::recursive_mutex>::Mode AllocNotifyMode {};
+  FEX::Windows::MemoryNotifyLock<std::recursive_mutex>::Mode ProtectNotifyMode {};
   FrontendThreadData(FEX::Windows::ScopedHandle&& ThreadHandle)
     : ThreadHandle {std::move(ThreadHandle)} {}
 };
@@ -1711,22 +1712,23 @@ void NotifyMemoryFree(void* Address, SIZE_T Size, ULONG FreeType, BOOL After, NT
 }
 
 void NotifyMemoryProtect(void* Address, SIZE_T Size, ULONG NewProt, BOOL After, NTSTATUS Status) {
-  if (!InvalidationTracker || !GetCPUArea().ThreadState()) {
+  auto* ThreadState = GetCPUArea().ThreadState();
+  if (!InvalidationTracker || !ThreadState) {
     return;
   }
 
+  auto& Mode = GetFrontendThreadData(ThreadState)->ProtectNotifyMode;
   if (!After) {
-    MemoryNotify.LockExclusive();
+    Mode = MemoryNotify.BeginProtect(*InvalidationTracker, reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), NewProt);
   } else {
-    if (!Status) {
-      if (NewProt == PAGE_EXECUTE_READ) {
-        ReviveArm64ECFastLeavesInRangeLocked(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
-      } else {
-        RevokeArm64ECFastLeavesInRangeLocked(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
-      }
-      InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), NewProt);
-    }
-    MemoryNotify.UnlockExclusive();
+    MemoryNotify.EndProtect(*InvalidationTracker, Mode, reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), NewProt, !Status,
+                            [&] {
+                              if (NewProt == PAGE_EXECUTE_READ) {
+                                ReviveArm64ECFastLeavesInRangeLocked(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
+                              } else {
+                                RevokeArm64ECFastLeavesInRangeLocked(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
+                              }
+                            });
   }
 }
 

@@ -3,6 +3,7 @@
 
 #include <FEXCore/Utils/IntervalList.h>
 #include <FEXCore/HLE/SyscallHandler.h>
+#include "HotSMCPageTracker.h"
 #include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
@@ -63,7 +64,7 @@ private:
   void DisableSMCDetection();
   void InvalidateIntervalInternal(uint64_t Address, uint64_t Size);
   // NOTE: This assumed CodeInvalidationMutex is locked by the caller
-  void InvalidateIntervalInternalLocked(uint64_t Address, uint64_t Size);
+  bool InvalidateIntervalInternalLocked(uint64_t Address, uint64_t Size);
 
   // NOTE: If ForWriteLocked is true then this assumes CodeInvalidationMutex is locked by the caller,
   // and any code in the range will be invalidated before protection as RWX, otherwise protects as RX if false.
@@ -83,6 +84,7 @@ private:
   FEXCore::IntervalList<uint64_t> RWXIntervals;
   // Writable code ranges that are never trapped, code from them is validated inline instead.
   FEXCore::IntervalList<uint64_t> InlineSMCIntervals;
+  HotSMCPageTracker SMCFaultTracker;
   std::shared_mutex IntervalsLock;
   FEXCore::Context::Context& CTX;
   const std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*>& Threads;

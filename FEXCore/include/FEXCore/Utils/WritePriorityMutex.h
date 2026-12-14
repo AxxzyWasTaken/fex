@@ -248,17 +248,24 @@ public:
     auto AtomicFutex = std::atomic_ref<uint32_t>(Futex);
     uint32_t Expected = AtomicFutex.load(std::memory_order_relaxed);
 
-    // Exclusively owned or has a list of waiting owners. Can't pass.
-    if ((Expected & WRITE_OWNED_BIT) || (Expected & WRITE_WAITER_COUNT_MASK)) {
-      return false;
+    // Retry boundedly when only the reader count changed so concurrent readers
+    // succeed in L1 instead of entering Attempt_WFE_ReadLock (isb; mrs CNTVCT_EL0; wfe).
+    for (uint32_t Attempt = 0; Attempt < MAX_READER_CAS_RETRIES; ++Attempt) {
+      // Exclusively owned or has a list of waiting owners. Can't pass.
+      if ((Expected & (WRITE_OWNED_BIT | WRITE_WAITER_COUNT_MASK)) != 0) {
+        return false;
+      }
+
+      // Try to add reader.
+      uint32_t Desired = Expected + READ_OWNER_INCREMENT;
+      LOGMAN_THROW_A_FMT((Desired & READ_OWNER_COUNT_MASK) != 0, "Overflow in read-owners!");
+
+      if (AtomicFutex.compare_exchange_strong(Expected, Desired, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        return true;
+      }
     }
 
-    // Try to add reader.
-    uint32_t Desired = Expected + READ_OWNER_INCREMENT;
-    LOGMAN_THROW_A_FMT((Desired & READ_OWNER_COUNT_MASK) != 0, "Overflow in read-owners!");
-
-    // Uncontended mutex check
-    return AtomicFutex.compare_exchange_strong(Expected, Desired, std::memory_order_acq_rel, std::memory_order_acquire);
+    return false;
   }
 
   // Non-blocking shared lock without assertions or logging, safe to call from NoFP/NoSIMD code.
@@ -269,16 +276,22 @@ public:
     auto AtomicFutex = std::atomic_ref<uint32_t>(Futex);
     uint32_t Expected = AtomicFutex.load(std::memory_order_relaxed);
 
-    if ((Expected & WRITE_OWNED_BIT) || (Expected & WRITE_WAITER_COUNT_MASK)) {
-      return false;
+    for (uint32_t Attempt = 0; Attempt < MAX_NOFP_READER_CAS_RETRIES; ++Attempt) {
+      if ((Expected & (WRITE_OWNED_BIT | WRITE_WAITER_COUNT_MASK)) != 0) {
+        return false;
+      }
+
+      uint32_t Desired = Expected + READ_OWNER_INCREMENT;
+      if ((Desired & READ_OWNER_COUNT_MASK) == 0) {
+        return false;
+      }
+
+      if (AtomicFutex.compare_exchange_strong(Expected, Desired, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        return true;
+      }
     }
 
-    uint32_t Desired = Expected + READ_OWNER_INCREMENT;
-    if ((Desired & READ_OWNER_COUNT_MASK) == 0) {
-      return false;
-    }
-
-    return AtomicFutex.compare_exchange_strong(Expected, Desired, std::memory_order_acq_rel, std::memory_order_acquire);
+    return false;
   }
 
   // Shared unlock without assertions, logging, or libc/PLT calls, safe to call from NoFP/NoSIMD code.
@@ -421,9 +434,10 @@ private:
     uint32_t Desired {};
 
     while ((Now - Begin) < Duration) {
-      if ((Expected & WRITE_OWNED_BIT) == 0 && (Expected & WRITE_WAITER_COUNT_MASK) == 0) {
-        // If no write-owner and no write-waiting, try and acquire.
-
+      // Retry reader-vs-reader CAS races immediately after a writer releases the lock
+      // before re-entering OneShotWFEBitComparison + GetCycleCounter().
+      for (uint32_t Attempt = 0; Attempt < MAX_READER_CAS_RETRIES && (Expected & (WRITE_OWNED_BIT | WRITE_WAITER_COUNT_MASK)) == 0;
+           ++Attempt) {
         Desired = Expected + READ_OWNER_INCREMENT;
         LOGMAN_THROW_A_FMT((Desired & READ_OWNER_COUNT_MASK) != 0, "Overflow in read-owners!");
         if (AtomicFutex.compare_exchange_strong(Expected, Desired, std::memory_order_acq_rel, std::memory_order_acquire)) {
@@ -455,6 +469,10 @@ private:
   constexpr static uint32_t FUTEX_BITSET_WAIT_READERS = 1U << 0;
   // Wait for writers to drain.
   constexpr static uint32_t FUTEX_BITSET_WAIT_WRITERS = 1U << 1;
+
+  // Bounded CAS retry counts for reader-vs-reader contention (writer priority is checked each attempt).
+  constexpr static uint32_t MAX_READER_CAS_RETRIES = 16;
+  constexpr static uint32_t MAX_NOFP_READER_CAS_RETRIES = 8;
 
   // Only spin on WFE for 0.01ms (10k ns).
   constexpr static uint64_t CYCLECOUNT_DIVISOR = 1'000'000'000ULL / 10'000U;

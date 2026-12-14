@@ -47,7 +47,9 @@ private:
 };
 
 struct GuestToHostMap {
-  FEXCore::Utils::WritePriorityMutex::Mutex Lock {};
+  // Isolate Lock on its own 128-byte cache line (Apple Silicon / ARM64) to avoid
+  // false sharing with BlockLinks_mbr and lookup tables.
+  alignas(128) FEXCore::Utils::WritePriorityMutex::Mutex Lock {};
 
   [[nodiscard]]
   LookupCacheWriteLockToken AcquireWriteLock() {
@@ -80,7 +82,7 @@ struct GuestToHostMap {
   // walking each block member and destructing objects.
   //
   // This makes `BlockLinks` look like a raw pointer that could memory leak, but since it is backed by the MBR, it won't.
-  fextl::pmr::named_monotonic_page_buffer_resource BlockLinks_mbr;
+  alignas(128) fextl::pmr::named_monotonic_page_buffer_resource BlockLinks_mbr;
   using BlockLinksMapType = std::pmr::map<BlockLinkTag, FEXCore::Context::BlockDelinkerFunc>;
   fextl::unique_ptr<std::pmr::polymorphic_allocator<std::byte>> BlockLinks_pma;
   BlockLinksMapType* BlockLinks;
@@ -440,25 +442,30 @@ public:
     return Shared->HasCodePage(Address, lk);
   }
 
-  // Appends a list of Block {Address} to CodePages [Start, Start + Length)
-  // Returns true if new pages are marked as containing code
-  bool AddBlockExecutableRange(FEXCore::Core::InternalThreadState* Thread, auto& Addresses, uint64_t Start, uint64_t Length) {
+  // Acquires GuestToHostMap::Lock exclusively while recording lock-wait telemetry.
+  [[nodiscard]]
+  LookupCacheWriteLockToken AcquireWriteLock(FEXCore::Core::InternalThreadState* Thread) {
     std::optional<FEXCore::SHMStats::AccumulationBlock<uint64_t>> LockTime(
       Thread->ThreadStats ? &Thread->ThreadStats->AccumulatedCacheWriteLockTime : nullptr);
-    auto lk = Shared->AcquireWriteLock();
-    LockTime.reset();
+    return Shared->AcquireWriteLock();
+  }
 
+  // Appends a list of Block {Address} to CodePages [Start, Start + Length) with the write lock held.
+  // Returns true if new pages are marked as containing code.
+  bool AddBlockExecutableRange(auto& Addresses, uint64_t Start, uint64_t Length, const LookupCacheWriteLockToken& lk) {
     return Shared->AddBlockExecutableRange(Addresses, Start, Length, lk);
   }
 
-  // Adds to Guest -> Host code mapping
-  void AddBlockMapping(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, std::span<const uint64_t> CodePages, void* HostCode,
-                       uint64_t BlockBegin = 0) {
-    std::optional<FEXCore::SHMStats::AccumulationBlock<uint64_t>> LockTime(
-      Thread->ThreadStats ? &Thread->ThreadStats->AccumulatedCacheWriteLockTime : nullptr);
-    auto lk = Shared->AcquireWriteLock();
-    LockTime.reset();
+  // Appends a list of Block {Address} to CodePages [Start, Start + Length)
+  // Returns true if new pages are marked as containing code
+  bool AddBlockExecutableRange(FEXCore::Core::InternalThreadState* Thread, auto& Addresses, uint64_t Start, uint64_t Length) {
+    auto lk = AcquireWriteLock(Thread);
+    return AddBlockExecutableRange(Addresses, Start, Length, lk);
+  }
 
+  // Adds to Guest -> Host code mapping with the write lock held.
+  void AddBlockMapping(uint64_t Address, std::span<const uint64_t> CodePages, void* HostCode, const LookupCacheWriteLockToken& lk,
+                       uint64_t BlockBegin = 0) {
     const auto& Entry = Shared->AddBlockMapping(Address, CodePages, HostCode, lk, BlockBegin);
 
     // There is no need to update L1 or L2, they will get updated on first lookup
@@ -466,10 +473,22 @@ public:
     CacheBlockMapping(Address, Entry, true, lk);
   }
 
+  // Adds to Guest -> Host code mapping
+  void AddBlockMapping(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, std::span<const uint64_t> CodePages, void* HostCode,
+                       uint64_t BlockBegin = 0) {
+    auto lk = AcquireWriteLock(Thread);
+    AddBlockMapping(Address, CodePages, HostCode, lk, BlockBegin);
+  }
+
+  // Records a compiled block with the write lock held.
+  void AddBlockRecord(uint64_t Begin, uint64_t Size, std::span<const uint64_t> Entries, const LookupCacheWriteLockToken& lk) {
+    Shared->AddBlockRecord(Begin, Size, Entries, lk);
+  }
+
   // Records a compiled block, so that it can be copied into the next generation instead of being compiled again
   void AddBlockRecord(uint64_t Begin, uint64_t Size, std::span<const uint64_t> Entries) {
     auto lk = Shared->AcquireWriteLock();
-    Shared->AddBlockRecord(Begin, Size, Entries, lk);
+    AddBlockRecord(Begin, Size, Entries, lk);
   }
 
   // Invalidates L1/L2 for a given guest block

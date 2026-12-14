@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <limits>
 #include <mutex>
 #include <shared_mutex>
 
@@ -33,7 +34,7 @@ public:
   explicit MemoryNotifyLock(ThreadMutexT& ThreadMutex)
     : ThreadMutex {ThreadMutex} {}
 
-  // For hooks that may add executable memory: protection changes and image mappings.
+  // For hooks that may add executable memory: executable/exec-intersecting protection changes and image mappings.
   void LockExclusive() {
     OrderMutex.lock();
     ThreadMutex.lock();
@@ -91,6 +92,51 @@ public:
       Tracker.InvalidateAlignedInterval(Address, Size, true);
     }
     OrderMutex.unlock_shared();
+  }
+
+  // NtProtectVirtualMemory before-hook, with the requested range. Returns the mode to pass to EndProtect.
+  template<typename TrackerT>
+  Mode BeginProtect(TrackerT& Tracker, uint64_t Address, uint64_t Size, uint32_t Prot) {
+    OrderMutex.lock_shared();
+    // Non-executable protection changes over memory not tracked as executable cannot add executable memory
+    // or affect translated code or ARM64EC fast leaves. Holding OrderMutex shared prevents any concurrent
+    // hook from adding executable memory (or toggling DEP) until the system call completes. Making executable
+    // memory non-executable stays exclusive so it cannot interleave with an SMC fault restoring write access.
+    if (Address && Size && Size <= (std::numeric_limits<uint64_t>::max() - Address) && !Tracker.IsExecutableProt(Prot) &&
+        !Tracker.IntersectsExecutable(Address, Size)) {
+      return Mode::Shared;
+    }
+    OrderMutex.unlock_shared();
+    LockExclusive();
+    return Mode::Exclusive;
+  }
+
+  // NtProtectVirtualMemory after-hook, with the protected range. Apply is set if the call succeeded.
+  // OnApplyLocked runs under ThreadMutex right before HandleMemoryProtectionNotification when updating.
+  template<typename TrackerT, typename OnApplyLockedFn>
+  void EndProtect(TrackerT& Tracker, Mode M, uint64_t Address, uint64_t Size, uint32_t Prot, bool Apply,
+                  OnApplyLockedFn&& OnApplyLocked) {
+    if (M == Mode::Exclusive) {
+      if (Apply) {
+        OnApplyLocked();
+        Tracker.HandleMemoryProtectionNotification(Address, Size, Prot);
+      }
+      UnlockExclusive();
+      return;
+    }
+
+    // Defensive check if the kernel/Wine returned a wider range overlapping tracked executable memory.
+    if (Apply && Tracker.IntersectsExecutable(Address, Size)) {
+      std::scoped_lock Lock(ThreadMutex);
+      OnApplyLocked();
+      Tracker.HandleMemoryProtectionNotification(Address, Size, Prot);
+    }
+    OrderMutex.unlock_shared();
+  }
+
+  template<typename TrackerT>
+  void EndProtect(TrackerT& Tracker, Mode M, uint64_t Address, uint64_t Size, uint32_t Prot, bool Apply) {
+    EndProtect(Tracker, M, Address, Size, Prot, Apply, [] {});
   }
 
   // After memory was written behind the JIT's back (NtReadFile). Needs no ordering: code decoded from the range once
