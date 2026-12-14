@@ -270,7 +270,8 @@ void InvalidationTracker::HandleImageMap(std::string_view Name, uint64_t Address
 
 InvalidationTracker::ContainingSectionInfo InvalidationTracker::QueryContainingSection(uint64_t Address) {
   MEMORY_BASIC_INFORMATION Info;
-  if (NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(Address), MemoryBasicInformation, &Info, sizeof(Info), nullptr)) {
+  if (NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(Address), MemoryBasicInformation, &Info, sizeof(Info), nullptr) ||
+      Info.State == MEM_FREE || !Info.AllocationBase) {
     return {Address, 0, false};
   }
 
@@ -302,7 +303,8 @@ InvalidationTracker::ContainingSectionInfo InvalidationTracker::QueryContainingS
 
 InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::InvalidateContainingSection(uint64_t Address, bool Free) {
   MEMORY_BASIC_INFORMATION Info;
-  if (NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(Address), MemoryBasicInformation, &Info, sizeof(Info), nullptr)) {
+  if (NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(Address), MemoryBasicInformation, &Info, sizeof(Info), nullptr) ||
+      Info.State == MEM_FREE || !Info.AllocationBase) {
     return {Address, 0};
   }
 
@@ -311,7 +313,7 @@ InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::Inva
 
   while (!NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(SectionBase + SectionSize), MemoryBasicInformation, &Info,
                                sizeof(Info), nullptr) &&
-         reinterpret_cast<uint64_t>(Info.AllocationBase) == SectionBase) {
+         reinterpret_cast<uint64_t>(Info.AllocationBase) == SectionBase && Info.RegionSize != 0) {
     SectionSize += Info.RegionSize;
   }
 

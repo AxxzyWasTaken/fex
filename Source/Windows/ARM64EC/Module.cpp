@@ -370,11 +370,17 @@ bool InitSyscalls() {
   return true;
 }
 
+bool AsciiIEquals(const char* A, const char* B);
+void RegisterKernelFastQPCAtImageMapLocked(uintptr_t Base, const char* ModuleName);
+
 void HandleImageMap(uint64_t Address, bool MainImage = false) {
   fextl::string ModulePath = FEX::Windows::GetSectionFilePath(Address);
   fextl::string ModuleName = fextl::string {FEX::Windows::BaseName(ModulePath)};
   InvalidationTracker->HandleImageMap(ModuleName, Address);
   ImageTracker->HandleImageMap(ModulePath, Address, MainImage);
+  if (!MainImage && (AsciiIEquals(ModuleName.c_str(), "kernelbase.dll") || AsciiIEquals(ModuleName.c_str(), "kernel32.dll"))) {
+    RegisterKernelFastQPCAtImageMapLocked(static_cast<uintptr_t>(Address), ModuleName.c_str());
+  }
 }
 
 void HandleImageUnmap(uint64_t Address, uint64_t Size) {
@@ -590,6 +596,12 @@ void InitArm64ECFastLeaves(HMODULE NtDll) {
   if (QpcInfo && QpcInfo->version == FEXCore::Core::WineQpcArm64Info::EXPECTED_VERSION) {
     WineQpcArm64InfoPtr.store(reinterpret_cast<uint64_t>(QpcInfo), std::memory_order_release);
     RegisterNtDllFastLeaf(NtDll, "RtlQueryPerformanceCounter", FEXCore::HLE::Arm64ECFastLeafKind::FastQPC);
+    if (HMODULE KernelBase = ::GetModuleHandleW(L"kernelbase.dll")) {
+      RegisterKernelFastQPCAtImageMapLocked(reinterpret_cast<uintptr_t>(KernelBase), "kernelbase.dll");
+    }
+    if (HMODULE Kernel32 = ::GetModuleHandleW(L"kernel32.dll")) {
+      RegisterKernelFastQPCAtImageMapLocked(reinterpret_cast<uintptr_t>(Kernel32), "kernel32.dll");
+    }
   } else {
     RevokedFastLeafMask.fetch_or(1U << FEXCore::ToUnderlying(FEXCore::HLE::Arm64ECFastLeafKind::FastQPC),
                                  std::memory_order_release);
@@ -733,6 +745,45 @@ bool TryLockThreadCreationMutexFromJIT(std::unique_lock<std::recursive_mutex>& L
   return Lock.owns_lock();
 }
 
+void RegisterKernelFastQPCAtImageMapLocked(uintptr_t Base, const char* ModuleName) {
+  const uint32_t FastQPCBit = 1U << FEXCore::ToUnderlying(FEXCore::HLE::Arm64ECFastLeafKind::FastQPC);
+  if (WineQpcArm64InfoPtr.load(std::memory_order_acquire) == 0 ||
+      (RevokedFastLeafMask.load(std::memory_order_acquire) & FastQPCBit) != 0) {
+    return;
+  }
+
+  MEMORY_BASIC_INFORMATION Info {};
+  if (!::VirtualQuery(reinterpret_cast<LPCVOID>(Base), &Info, sizeof(Info)) || Info.Type != MEM_IMAGE ||
+      reinterpret_cast<uintptr_t>(Info.AllocationBase) != Base) {
+    return;
+  }
+
+  bool IsForwarder = false;
+  const uintptr_t RVA = FindExportRVA(Base, "QueryPerformanceCounter", &IsForwarder);
+  if (!RVA || IsForwarder) {
+    return;
+  }
+  const uintptr_t FFS = Base + RVA;
+  size_t FFSAvailBytes = 0;
+  if (!IsPageExecuteRead(FFS, &FFSAvailBytes) || FFSAvailBytes < FastLeafFFSLength) {
+    return;
+  }
+  int32_t Rel32 {};
+  std::memcpy(&Rel32, reinterpret_cast<const void*>(FFS + 10), sizeof(Rel32));
+  const uintptr_t NativeEC = static_cast<uintptr_t>(static_cast<int64_t>(FFS + FastLeafFFSLength) + static_cast<int64_t>(Rel32));
+
+  const size_t Count = FastLeafCount.load(std::memory_order_acquire);
+  for (size_t i = 0; i < Count; ++i) {
+    if (FastLeafEntries[i].FFSAddr == FFS && FastLeafEntries[i].NativeECAddr == NativeEC) {
+      return;
+    }
+  }
+
+  if (RegisterFastLeafAtFFS(FFS, NativeEC, "QueryPerformanceCounter", FEXCore::HLE::Arm64ECFastLeafKind::FastQPC)) {
+    LogMan::Msg::IFmt("FEX: Registered ARM64EC FastQPC in {} at image map", ModuleName);
+  }
+}
+
 enum class KernelLeafRegistration { NotKernel, Registered, AlreadyDone, Deferred };
 
 // Registers KernelDirectLeafExports for kernel32/kernelbase the first time the JIT classifies a
@@ -812,15 +863,6 @@ KernelLeafRegistration TryRegisterKernelDirectLeaves(uint64_t NativeECAddress) {
   };
 
   size_t Registered = 0;
-  // On Wine with __wine_qpc_arm64_info, kernelbase!QueryPerformanceCounter simply calls
-  // RtlQueryPerformanceCounter(counter) and returns TRUE (identical ABI/semantics to FastQPC).
-  if (WineQpcArm64InfoPtr.load(std::memory_order_acquire) != 0 &&
-      (RevokedFastLeafMask.load(std::memory_order_acquire) &
-       (1U << FEXCore::ToUnderlying(FEXCore::HLE::Arm64ECFastLeafKind::FastQPC))) == 0) {
-    if (RegisterKernelExport("QueryPerformanceCounter", FEXCore::HLE::Arm64ECFastLeafKind::FastQPC)) {
-      ++Registered;
-    }
-  }
   for (const char* Name : KernelDirect0ArgLeafExports) {
     if (RegisterKernelExport(Name, FEXCore::HLE::Arm64ECFastLeafKind::Direct0Arg)) {
       ++Registered;
@@ -969,6 +1011,15 @@ bool ReviveFastLeafEntryLocked(FastLeafEntry& Entry, bool Invalidate) {
   if (IsDirectLeafKind(Entry.Kind) && (RevokedFastLeafMask.load(std::memory_order_acquire) & KindBit) != 0) {
     return false;
   }
+  const size_t Count = FastLeafCount.load(std::memory_order_acquire);
+  if (!IsDirectLeafKind(Entry.Kind)) {
+    for (size_t i = 0; i < Count; ++i) {
+      const auto& Other = FastLeafEntries[i];
+      if (Other.Kind == Entry.Kind && Other.NativeRevoked.load(std::memory_order_acquire)) {
+        return false;
+      }
+    }
+  }
   size_t FFSAvailBytes = 0;
   size_t NativeAvailBytes = 0;
   if (!IsPageExecuteRead(Entry.FFSAddr, &FFSAvailBytes) || FFSAvailBytes < FastLeafFFSLength ||
@@ -977,15 +1028,37 @@ bool ReviveFastLeafEntryLocked(FastLeafEntry& Entry, bool Invalidate) {
     return false;
   }
   Entry.Active.store(true, std::memory_order_release);
+  bool KindRestored = IsDirectLeafKind(Entry.Kind);
   if (!IsDirectLeafKind(Entry.Kind)) {
-    RevokedFastLeafMask.fetch_and(~KindBit, std::memory_order_release);
-    for (auto& [TID, Thread] : Threads) {
-      ApplyFastLeafPointersToFrame(Thread->CurrentFrame);
+    bool AllActive = true;
+    for (size_t i = 0; i < Count; ++i) {
+      const auto& Other = FastLeafEntries[i];
+      if (Other.Kind == Entry.Kind && !Other.Active.load(std::memory_order_acquire)) {
+        AllActive = false;
+        break;
+      }
+    }
+    if (AllActive) {
+      RevokedFastLeafMask.fetch_and(~KindBit, std::memory_order_release);
+      for (auto& [TID, Thread] : Threads) {
+        ApplyFastLeafPointersToFrame(Thread->CurrentFrame);
+      }
+      KindRestored = true;
     }
   }
-  if (Invalidate && InvalidationTracker) {
-    const PageInterval FFSRange = PageIntervalFor(Entry.FFSAddr, FastLeafFFSLength);
-    InvalidationTracker->InvalidateAlignedInterval(FFSRange.Start, FFSRange.End - FFSRange.Start, false);
+  if (Invalidate && InvalidationTracker && KindRestored) {
+    if (IsDirectLeafKind(Entry.Kind)) {
+      const PageInterval FFSRange = PageIntervalFor(Entry.FFSAddr, FastLeafFFSLength);
+      InvalidationTracker->InvalidateAlignedInterval(FFSRange.Start, FFSRange.End - FFSRange.Start, false);
+    } else {
+      for (size_t i = 0; i < Count; ++i) {
+        const auto& Other = FastLeafEntries[i];
+        if (Other.Kind == Entry.Kind) {
+          const PageInterval FFSRange = PageIntervalFor(Other.FFSAddr, FastLeafFFSLength);
+          InvalidationTracker->InvalidateAlignedInterval(FFSRange.Start, FFSRange.End - FFSRange.Start, false);
+        }
+      }
+    }
   }
   return true;
 }

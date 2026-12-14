@@ -341,4 +341,14 @@ TEST_CASE("MemoryNotifyLock - non-executable section unmap skips exclusive threa
   P.Lock.EndUnmap(P.T, Mode);
   CHECK(P.T.EndUnmaps == 2);
   CHECK(P.T.UnlockedUpdates == 0);
+
+  // Already-unmapped / MEM_FREE query (Size == 0): stays on shared path even when XIntervals are populated.
+  P.T.QueryContainingSectionResult = {Base, 0, false};
+  Mode = P.Lock.BeginUnmap(P.T, Base, [&] { ++ExclusiveCalls; });
+  CHECK(Mode == decltype(P.Lock)::Mode::Shared);
+  CHECK(ExclusiveCalls == 2);
+  CHECK(P.ThreadMutex.Acquisitions == 2);
+  P.Lock.EndUnmap(P.T, Mode);
+  CHECK(P.T.EndUnmaps == 2);
+  CHECK(P.T.UnlockedUpdates == 0);
 }
