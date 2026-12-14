@@ -268,6 +268,38 @@ void InvalidationTracker::HandleImageMap(std::string_view Name, uint64_t Address
   }
 }
 
+InvalidationTracker::ContainingSectionInfo InvalidationTracker::QueryContainingSection(uint64_t Address) {
+  MEMORY_BASIC_INFORMATION Info;
+  if (NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(Address), MemoryBasicInformation, &Info, sizeof(Info), nullptr)) {
+    return {Address, 0, false};
+  }
+
+  const auto SectionBase = reinterpret_cast<uint64_t>(Info.AllocationBase);
+  const auto QueryRegionBase = reinterpret_cast<uint64_t>(Info.BaseAddress);
+  auto SectionSize = QueryRegionBase + Info.RegionSize - SectionBase;
+  bool HasExecutableOrImage = Info.Type == MEM_IMAGE || IsExecutableProt(Info.Protect);
+
+  uint64_t PrefixAddr = SectionBase;
+  while (PrefixAddr < QueryRegionBase) {
+    MEMORY_BASIC_INFORMATION PreInfo;
+    if (NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(PrefixAddr), MemoryBasicInformation, &PreInfo, sizeof(PreInfo), nullptr) ||
+        reinterpret_cast<uint64_t>(PreInfo.AllocationBase) != SectionBase || PreInfo.RegionSize == 0) {
+      break;
+    }
+    HasExecutableOrImage |= (PreInfo.Type == MEM_IMAGE || IsExecutableProt(PreInfo.Protect));
+    PrefixAddr += PreInfo.RegionSize;
+  }
+
+  while (!NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(SectionBase + SectionSize), MemoryBasicInformation, &Info,
+                               sizeof(Info), nullptr) &&
+         reinterpret_cast<uint64_t>(Info.AllocationBase) == SectionBase && Info.RegionSize != 0) {
+    HasExecutableOrImage |= (Info.Type == MEM_IMAGE || IsExecutableProt(Info.Protect));
+    SectionSize += Info.RegionSize;
+  }
+
+  return {SectionBase, SectionSize, HasExecutableOrImage};
+}
+
 InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::InvalidateContainingSection(uint64_t Address, bool Free) {
   MEMORY_BASIC_INFORMATION Info;
   if (NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(Address), MemoryBasicInformation, &Info, sizeof(Info), nullptr)) {

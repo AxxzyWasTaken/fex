@@ -139,6 +139,32 @@ public:
     EndProtect(Tracker, M, Address, Size, Prot, Apply, [] {});
   }
 
+  // NtUnmapViewOfSection before-hook. Non-executable, non-image views that do not intersect tracked
+  // executable memory stay on the shared OrderMutex fast path (blocking concurrent Protect/MapView/DEP
+  // changes until EndUnmap) without acquiring ThreadMutex or CodeInvalidationMutex exclusively.
+  template<typename TrackerT, typename OnExclusiveLockedFn>
+  Mode BeginUnmap(TrackerT& Tracker, uint64_t Address, OnExclusiveLockedFn&& OnExclusiveLocked) {
+    OrderMutex.lock_shared();
+    const auto Info = Tracker.QueryContainingSection(Address);
+    if (!Info.HasExecutableOrImage && (!Info.SectionSize || !Tracker.IntersectsExecutable(Info.SectionStart, Info.SectionSize))) {
+      return Mode::Shared;
+    }
+    OrderMutex.unlock_shared();
+    LockExclusive();
+    OnExclusiveLocked();
+    return Mode::Exclusive;
+  }
+
+  template<typename TrackerT>
+  void EndUnmap(TrackerT& Tracker, Mode M) {
+    if (M == Mode::Exclusive) {
+      Tracker.EndSectionUnmap();
+      UnlockExclusive();
+      return;
+    }
+    OrderMutex.unlock_shared();
+  }
+
   // After memory was written behind the JIT's back (NtReadFile). Needs no ordering: code decoded from the range once
   // it is tracked as executable sees the written data, as the write had finished before this check.
   template<typename TrackerT>
