@@ -692,19 +692,21 @@ bool ConstrainedRAPass::TryPostRAMerge(Ref LastNode, Ref CodeNode, IROp_Header* 
     }
   } else if (IROp->Op == OP_LOADMEM && LastOp->Op == OP_LOADMEM) {
     // Allow intra-instruction pairing for all supported sizes, and cross-instruction
-    // pairing (ascending or descending contiguous 16-byte offsets) for 128-bit vector
-    // loads using a thread-private stack/frame base (RSP/RBP — e.g. Windows x64
-    // xmm6-xmm15 epilogues). Restricting cross-instruction pairing to RSP/RBP avoids
-    // HW-TSO cross-thread ordering hazards and non-stack SEH fault attribution issues.
+    // pairing (ascending or descending contiguous offsets) for 128-bit vector and
+    // 64-bit GPR loads using the thread-private RSP stack base (e.g. Windows x64
+    // xmm6-xmm15 and callee-saved GPR epilogues / stack reloads). Restricting
+    // cross-instruction pairing strictly to RSP (never RBP) avoids HW-TSO cross-thread
+    // ordering hazards and non-stack SEH fault attribution issues.
     // LoadMemTSO is never paired.
     const auto* Load = IROp->C<IROp_LoadMem>();
     const auto* LastLoad = LastOp->C<IROp_LoadMem>();
-    const bool Is128BitFPR = Load->Class == RegClass::FPR && IROp->Size == OpSize::i128Bit;
+    const bool IsStackPairable = (Load->Class == RegClass::FPR && IROp->Size == OpSize::i128Bit) ||
+                                 (Load->Class == RegClass::GPR && IROp->Size == OpSize::i64Bit);
 
     if (LastOp->Size == IROp->Size && LastLoad->Class == Load->Class && IsSupportedMemPairOp(Load->Class, IROp->Size) &&
         LastLoad->Addr.IsImmediate() && Load->Addr.IsImmediate()) {
       const auto Base = PhysicalRegister(Load->Addr);
-      const bool AllowCrossInst = Is128BitFPR && IsStackBaseReg(Base);
+      const bool AllowCrossInst = IsStackPairable && IsStackBaseReg(Base);
       if (SameGuestOpcode || AllowCrossInst) {
         const auto Dst1 = PhysicalRegister(LastNode);
         const auto Dst2 = PhysicalRegister(CodeNode);
@@ -736,19 +738,21 @@ bool ConstrainedRAPass::TryPostRAMerge(Ref LastNode, Ref CodeNode, IROp_Header* 
     }
   } else if (IROp->Op == OP_STOREMEM && LastOp->Op == OP_STOREMEM) {
     // Allow intra-instruction pairing for all supported sizes, and cross-instruction
-    // pairing (ascending or descending contiguous 16-byte offsets) for 128-bit vector
-    // stores using a thread-private stack/frame base (RSP/RBP — e.g. Windows x64
-    // xmm6-xmm15 prologues). Restricting cross-instruction pairing to RSP/RBP avoids
-    // HW-TSO cross-thread ordering hazards and non-stack SEH fault attribution issues.
+    // pairing (ascending or descending contiguous offsets) for 128-bit vector and
+    // 64-bit GPR stores using the thread-private RSP stack base (e.g. Windows x64
+    // xmm6-xmm15 and callee-saved GPR prologues / stack spills). Restricting
+    // cross-instruction pairing strictly to RSP (never RBP) avoids HW-TSO cross-thread
+    // ordering hazards and non-stack SEH fault attribution issues.
     // StoreMemTSO is never paired.
     const auto* Store = IROp->C<IROp_StoreMem>();
     const auto* LastStore = LastOp->C<IROp_StoreMem>();
-    const bool Is128BitFPR = Store->Class == RegClass::FPR && IROp->Size == OpSize::i128Bit;
+    const bool IsStackPairable = (Store->Class == RegClass::FPR && IROp->Size == OpSize::i128Bit) ||
+                                 (Store->Class == RegClass::GPR && IROp->Size == OpSize::i64Bit);
 
     if (LastOp->Size == IROp->Size && LastStore->Class == Store->Class && IsSupportedMemPairOp(Store->Class, IROp->Size) &&
         LastStore->Addr.IsImmediate() && Store->Addr.IsImmediate()) {
       const auto Base = PhysicalRegister(Store->Addr);
-      const bool AllowCrossInst = Is128BitFPR && IsStackBaseReg(Base);
+      const bool AllowCrossInst = IsStackPairable && IsStackBaseReg(Base);
       if (SameGuestOpcode || AllowCrossInst) {
         int64_t Offset1 {};
         int64_t Offset2 {};

@@ -53,6 +53,97 @@ struct QMemCounts {
   size_t SingleStoreQ {};
 };
 
+struct XMemCounts {
+  size_t LdpX {};
+  size_t StpX {};
+  size_t SingleLoadX {};
+  size_t SingleStoreX {};
+  size_t DmbIshld {};
+  size_t DmbIsh {};
+  size_t DmbIshst {};
+  size_t DmbSystem {};
+};
+
+XMemCounts CountXMemInsnsForBase(const FEXCore::CPU::CPUBackend::CompiledCode& Code, uint64_t GuestRIP, uint8_t BaseArmReg) {
+  REQUIRE(Code.BlockBegin != nullptr);
+  REQUIRE(Code.EntryPoints.contains(GuestRIP));
+  const auto* Header = reinterpret_cast<const FEXCore::CPU::CPUBackend::JITCodeHeader*>(Code.BlockBegin);
+  const uint8_t* EntryPtr = Code.EntryPoints.at(GuestRIP);
+  const uint8_t* CodeEnd = Code.BlockBegin + Header->OffsetToBlockTail;
+  REQUIRE(CodeEnd > EntryPtr);
+
+  const uint32_t* Insns = reinterpret_cast<const uint32_t*>(EntryPtr);
+  const size_t Count = static_cast<size_t>(CodeEnd - EntryPtr) / 4;
+  XMemCounts Res {};
+  for (size_t i = 0; i < Count; ++i) {
+    const uint32_t W = Insns[i];
+    const uint8_t Rn = static_cast<uint8_t>((W >> 5) & 0x1FU);
+    if (Rn == BaseArmReg) {
+      if ((W & 0xFFC00000U) == 0xA9400000U) {
+        ++Res.LdpX; // ldp xT1, xT2, [Xn, #simm7*8]
+      } else if ((W & 0xFFC00000U) == 0xA9000000U) {
+        ++Res.StpX; // stp xT1, xT2, [Xn, #simm7*8]
+      } else if ((W & 0xFFE00C00U) == 0xF8400000U || (W & 0xFFC00000U) == 0xF9400000U) {
+        ++Res.SingleLoadX; // ldur x / ldr x (unsigned offset)
+      } else if ((W & 0xFFE00C00U) == 0xF8000000U || (W & 0xFFC00000U) == 0xF9000000U) {
+        ++Res.SingleStoreX; // stur x / str x (unsigned offset)
+      }
+    }
+    if (W == 0xD50339BFU) {
+      ++Res.DmbIshld;
+    } else if (W == 0xD5033BBFU) {
+      ++Res.DmbIsh;
+    } else if (W == 0xD5033ABFU) {
+      ++Res.DmbIshst;
+    } else if (W == 0xD5033DBFU || W == 0xD5033EBFU || W == 0xD5033FBFU) {
+      ++Res.DmbSystem;
+    }
+  }
+  return Res;
+}
+
+void AppendMovMemToGpr64(fextl::vector<uint8_t>& Out, uint8_t Gpr, uint8_t BaseReg, int32_t Disp) {
+  const uint8_t Rex = static_cast<uint8_t>(0x48 | (Gpr >= 8 ? 0x04 : 0x00) | (BaseReg >= 8 ? 0x01 : 0x00));
+  Out.push_back(Rex);
+  Out.push_back(0x8B); // mov r64, r/m64
+  if (Disp >= -128 && Disp <= 127) {
+    Out.push_back(static_cast<uint8_t>(0x40 | ((Gpr & 7) << 3) | (BaseReg & 7)));
+    if ((BaseReg & 7) == 4) {
+      Out.push_back(0x24);
+    }
+    Out.push_back(static_cast<uint8_t>(static_cast<int8_t>(Disp)));
+  } else {
+    Out.push_back(static_cast<uint8_t>(0x80 | ((Gpr & 7) << 3) | (BaseReg & 7)));
+    if ((BaseReg & 7) == 4) {
+      Out.push_back(0x24);
+    }
+    for (int i = 0; i < 4; ++i) {
+      Out.push_back(static_cast<uint8_t>((static_cast<uint32_t>(Disp) >> (i * 8)) & 0xFF));
+    }
+  }
+}
+
+void AppendMovGpr64ToMem(fextl::vector<uint8_t>& Out, uint8_t BaseReg, int32_t Disp, uint8_t Gpr) {
+  const uint8_t Rex = static_cast<uint8_t>(0x48 | (Gpr >= 8 ? 0x04 : 0x00) | (BaseReg >= 8 ? 0x01 : 0x00));
+  Out.push_back(Rex);
+  Out.push_back(0x89); // mov r/m64, r64
+  if (Disp >= -128 && Disp <= 127) {
+    Out.push_back(static_cast<uint8_t>(0x40 | ((Gpr & 7) << 3) | (BaseReg & 7)));
+    if ((BaseReg & 7) == 4) {
+      Out.push_back(0x24);
+    }
+    Out.push_back(static_cast<uint8_t>(static_cast<int8_t>(Disp)));
+  } else {
+    Out.push_back(static_cast<uint8_t>(0x80 | ((Gpr & 7) << 3) | (BaseReg & 7)));
+    if ((BaseReg & 7) == 4) {
+      Out.push_back(0x24);
+    }
+    for (int i = 0; i < 4; ++i) {
+      Out.push_back(static_cast<uint8_t>((static_cast<uint32_t>(Disp) >> (i * 8)) & 0xFF));
+    }
+  }
+}
+
 QMemCounts CountQMemInsns(const FEXCore::CPU::CPUBackend::CompiledCode& Code, uint64_t GuestRIP) {
   REQUIRE(Code.BlockBegin != nullptr);
   REQUIRE(Code.EntryPoints.contains(GuestRIP));
@@ -235,6 +326,15 @@ struct VectorMemPairEnv {
     Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, CodeRIP(), 256, false, false);
     auto Res = Impl()->CompileCode(Thread, CodeRIP(), 256);
     return CountQMemInsns(Res.CompiledCode, CodeRIP());
+  }
+
+  XMemCounts CompileAndCountX(const fextl::vector<uint8_t>& Bytes, uint8_t X86BaseReg) {
+    std::memset(Mem, 0xCC, PageSize);
+    std::memcpy(Mem, Bytes.data(), Bytes.size());
+    Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, CodeRIP(), 256, false, false);
+    auto Res = Impl()->CompileCode(Thread, CodeRIP(), 256);
+    const auto SigCfg = Impl()->Dispatcher->MakeSignalDelegatorConfig();
+    return CountXMemInsnsForBase(Res.CompiledCode, CodeRIP(), SigCfg.SRAGPRMapping[X86BaseReg]);
   }
 
   void RunGuest(const fextl::vector<uint8_t>& Bytes, uint64_t BasePtr) {
@@ -461,5 +561,153 @@ TEST_CASE("VectorMemPair - Range, alignment, aliasing, and VectorTSO safety guar
     CHECK(Counts.StpQ == 0);
     CHECK(Counts.SingleLoadQ == 2);
     CHECK(Counts.SingleStoreQ == 2);
+  }
+}
+
+TEST_CASE("VectorMemPair - Cross-instruction 64-bit GPR RSP stack pairing, RBP negative test, and ISH fences") {
+  SECTION("64-bit GPR ascending positive-offset RSP prologue/epilogue pair into stp/ldp x") {
+    VectorMemPairEnv Env;
+    fextl::vector<uint8_t> Code;
+    // Save rbx(3), rbp(5), rsi(6), rdi(7) to [rsp+0x20 .. +0x38]
+    AppendMovGpr64ToMem(Code, /*rsp=*/4, 0x20, 3);
+    AppendMovGpr64ToMem(Code, /*rsp=*/4, 0x28, 5);
+    AppendMovGpr64ToMem(Code, /*rsp=*/4, 0x30, 6);
+    AppendMovGpr64ToMem(Code, /*rsp=*/4, 0x38, 7);
+    // Reload into r12(12), r13(13), r14(14), r15(15)
+    AppendMovMemToGpr64(Code, 12, /*rsp=*/4, 0x20);
+    AppendMovMemToGpr64(Code, 13, /*rsp=*/4, 0x28);
+    AppendMovMemToGpr64(Code, 14, /*rsp=*/4, 0x30);
+    AppendMovMemToGpr64(Code, 15, /*rsp=*/4, 0x38);
+    Code.push_back(0xC3);
+
+    const auto Counts = Env.CompileAndCountX(Code, FEXCore::X86State::REG_RSP);
+    CHECK(Counts.StpX == 2);
+    CHECK(Counts.SingleStoreX == 0);
+    CHECK(Counts.LdpX == 2);
+    CHECK(Counts.SingleLoadX == 0);
+
+#ifdef VIXL_SIMULATOR
+    uint8_t* Base = Env.DataMid();
+    auto* Frame = Env.Thread->CurrentFrame;
+    Frame->State.gregs[FEXCore::X86State::REG_RBX] = 0x1111'2222'3333'4444ULL;
+    Frame->State.gregs[FEXCore::X86State::REG_RSI] = 0x5555'6666'7777'8888ULL;
+    Frame->State.gregs[FEXCore::X86State::REG_R12] = 0;
+    Frame->State.gregs[FEXCore::X86State::REG_R13] = 0;
+    Frame->State.gregs[FEXCore::X86State::REG_R14] = 0;
+    Frame->State.gregs[FEXCore::X86State::REG_R15] = 0;
+
+    Env.RunGuest(Code, reinterpret_cast<uint64_t>(Base));
+
+    CHECK(Frame->State.gregs[FEXCore::X86State::REG_R12] == 0x1111'2222'3333'4444ULL);
+    CHECK(Frame->State.gregs[FEXCore::X86State::REG_R13] == reinterpret_cast<uint64_t>(Base)); // RBP = Base
+    CHECK(Frame->State.gregs[FEXCore::X86State::REG_R14] == 0x5555'6666'7777'8888ULL);
+    CHECK(Frame->State.gregs[FEXCore::X86State::REG_R15] == reinterpret_cast<uint64_t>(Base)); // RDI = Base
+#endif
+  }
+
+  SECTION("64-bit GPR descending negative-offset RSP loads and stores pair into ldp/stp x") {
+    VectorMemPairEnv Env;
+    fextl::vector<uint8_t> Code;
+    AppendMovGpr64ToMem(Code, /*rsp=*/4, -16, 3);
+    AppendMovGpr64ToMem(Code, /*rsp=*/4, -24, 6);
+    AppendMovGpr64ToMem(Code, /*rsp=*/4, -32, 12);
+    AppendMovGpr64ToMem(Code, /*rsp=*/4, -40, 13);
+    AppendMovMemToGpr64(Code, 14, /*rsp=*/4, -16);
+    AppendMovMemToGpr64(Code, 15, /*rsp=*/4, -24);
+    AppendMovMemToGpr64(Code, 8, /*rsp=*/4, -32);
+    AppendMovMemToGpr64(Code, 9, /*rsp=*/4, -40);
+    Code.push_back(0xC3);
+
+    const auto Counts = Env.CompileAndCountX(Code, FEXCore::X86State::REG_RSP);
+    CHECK(Counts.StpX == 2);
+    CHECK(Counts.SingleStoreX == 0);
+    CHECK(Counts.LdpX == 2);
+    CHECK(Counts.SingleLoadX == 0);
+
+#ifdef VIXL_SIMULATOR
+    uint8_t* Base = Env.DataMid();
+    auto* Frame = Env.Thread->CurrentFrame;
+    Frame->State.gregs[FEXCore::X86State::REG_RBX] = 0xAAAA'0000'0000'0001ULL;
+    Frame->State.gregs[FEXCore::X86State::REG_RSI] = 0xBBBB'0000'0000'0002ULL;
+    Frame->State.gregs[FEXCore::X86State::REG_R12] = 0xCCCC'0000'0000'0003ULL;
+    Frame->State.gregs[FEXCore::X86State::REG_R13] = 0xDDDD'0000'0000'0004ULL;
+
+    Env.RunGuest(Code, reinterpret_cast<uint64_t>(Base));
+
+    CHECK(Frame->State.gregs[FEXCore::X86State::REG_R14] == 0xAAAA'0000'0000'0001ULL);
+    CHECK(Frame->State.gregs[FEXCore::X86State::REG_R15] == 0xBBBB'0000'0000'0002ULL);
+    CHECK(Frame->State.gregs[FEXCore::X86State::REG_R8] == 0xCCCC'0000'0000'0003ULL);
+    CHECK(Frame->State.gregs[FEXCore::X86State::REG_R9] == 0xDDDD'0000'0000'0004ULL);
+#endif
+  }
+
+  SECTION("RBP-based 64-bit GPR loads and stores are NEVER cross-instruction paired") {
+    VectorMemPairEnv Env;
+    fextl::vector<uint8_t> Code;
+    AppendMovGpr64ToMem(Code, /*rbp=*/5, 0x20, 3);
+    AppendMovGpr64ToMem(Code, /*rbp=*/5, 0x28, 6);
+    AppendMovMemToGpr64(Code, 12, /*rbp=*/5, -16);
+    AppendMovMemToGpr64(Code, 13, /*rbp=*/5, -24);
+    Code.push_back(0xC3);
+
+    const auto Counts = Env.CompileAndCountX(Code, FEXCore::X86State::REG_RBP);
+    CHECK(Counts.StpX == 0);
+    CHECK(Counts.LdpX == 0);
+    CHECK(Counts.SingleStoreX == 2);
+    CHECK(Counts.SingleLoadX == 2);
+  }
+
+  SECTION("64-bit GPR RSP aliasing, alignment, and range boundary guards") {
+    VectorMemPairEnv Env;
+
+    // Duplicate destination (rbx, rbx) -> must NOT pair
+    fextl::vector<uint8_t> DupDst;
+    AppendMovMemToGpr64(DupDst, 3, /*rsp=*/4, 0x20);
+    AppendMovMemToGpr64(DupDst, 3, /*rsp=*/4, 0x28);
+    DupDst.push_back(0xC3);
+    const auto DupCounts = Env.CompileAndCountX(DupDst, FEXCore::X86State::REG_RSP);
+    CHECK(DupCounts.LdpX == 0);
+    CHECK(DupCounts.SingleLoadX == 2);
+
+    // Unaligned 8-byte offsets (+0x24, +0x2c) -> must NOT pair
+    fextl::vector<uint8_t> Unaligned;
+    AppendMovMemToGpr64(Unaligned, 3, /*rsp=*/4, 0x24);
+    AppendMovMemToGpr64(Unaligned, 6, /*rsp=*/4, 0x2c);
+    Unaligned.push_back(0xC3);
+    const auto UnalignedCounts = Env.CompileAndCountX(Unaligned, FEXCore::X86State::REG_RSP);
+    CHECK(UnalignedCounts.LdpX == 0);
+    CHECK(UnalignedCounts.SingleLoadX == 2);
+
+    // Boundary in-range (+504, +512) -> paired; out-of-range (+512, +520) -> NOT paired
+    fextl::vector<uint8_t> InRange;
+    AppendMovMemToGpr64(InRange, 3, /*rsp=*/4, 504);
+    AppendMovMemToGpr64(InRange, 6, /*rsp=*/4, 512);
+    InRange.push_back(0xC3);
+    const auto InRangeCounts = Env.CompileAndCountX(InRange, FEXCore::X86State::REG_RSP);
+    CHECK(InRangeCounts.LdpX == 1);
+    CHECK(InRangeCounts.SingleLoadX == 0);
+
+    fextl::vector<uint8_t> OutRange;
+    AppendMovMemToGpr64(OutRange, 3, /*rsp=*/4, 512);
+    AppendMovMemToGpr64(OutRange, 6, /*rsp=*/4, 520);
+    OutRange.push_back(0xC3);
+    const auto OutRangeCounts = Env.CompileAndCountX(OutRange, FEXCore::X86State::REG_RSP);
+    CHECK(OutRangeCounts.LdpX == 0);
+    CHECK(OutRangeCounts.SingleLoadX == 2);
+  }
+
+  SECTION("x86 LFENCE/MFENCE/SFENCE emit inner-shareable dmb ishld/ish/ishst") {
+    VectorMemPairEnv Env;
+    fextl::vector<uint8_t> Code {
+      0x0F, 0xAE, 0xE8, // lfence
+      0x0F, 0xAE, 0xF0, // mfence
+      0x0F, 0xAE, 0xF8, // sfence
+      0xC3,             // ret
+    };
+    const auto Counts = Env.CompileAndCountX(Code, FEXCore::X86State::REG_RSP);
+    CHECK(Counts.DmbIshld == 1);
+    CHECK(Counts.DmbIsh == 1);
+    CHECK(Counts.DmbIshst == 1);
+    CHECK(Counts.DmbSystem == 0);
   }
 }
