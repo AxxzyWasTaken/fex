@@ -1048,6 +1048,20 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
   };
 }
 
+#if defined(ARCHITECTURE_arm64ec) && !defined(VIXL_SIMULATOR) && defined(ARCHITECTURE_arm64)
+uintptr_t ContextImpl::CompleteNoFPDeferredWakes(FEXCore::Core::CpuStateFrame* Frame, uintptr_t TaggedResult) {
+  if (TaggedResult & NOFP_WAKE_SHARED_LOCK) {
+    if (auto* Shared = Frame->Thread->LookupCache->Shared) {
+      Shared->Lock.WakeWriterAfterNoFP();
+    }
+  }
+  if (TaggedResult & NOFP_WAKE_CODE_MUTEX) {
+    CodeInvalidationMutex.WakeWriterAfterNoFP();
+  }
+  return TaggedResult & ~NOFP_WAKE_MASK;
+}
+#endif
+
 uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst) {
   const auto HostCode = CompileBlockLocked(Frame, GuestRIP, MaxInst);
 

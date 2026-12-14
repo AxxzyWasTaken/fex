@@ -441,8 +441,14 @@ public:
   [[nodiscard]]
   CompileCodeResult CompileCode(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst = 0);
   uintptr_t CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst = 0);
-#if !defined(_WIN32) && !defined(ARCHITECTURE_arm64ec) && !defined(VIXL_SIMULATOR) && defined(ARCHITECTURE_arm64)
+#if (!defined(_WIN32) || defined(ARCHITECTURE_arm64ec)) && !defined(VIXL_SIMULATOR) && defined(ARCHITECTURE_arm64)
+  static constexpr uintptr_t NOFP_WAKE_CODE_MUTEX = 1ULL << 0;
+  static constexpr uintptr_t NOFP_WAKE_SHARED_LOCK = 1ULL << 1;
+  static constexpr uintptr_t NOFP_WAKE_MASK = NOFP_WAKE_CODE_MUTEX | NOFP_WAKE_SHARED_LOCK;
   uintptr_t LookupBlockNoFP(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP);
+#ifdef ARCHITECTURE_arm64ec
+  uintptr_t CompleteNoFPDeferredWakes(FEXCore::Core::CpuStateFrame* Frame, uintptr_t TaggedResult);
+#endif
 #endif
   uintptr_t CompileSingleStep(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP);
 

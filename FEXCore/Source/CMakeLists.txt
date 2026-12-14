@@ -76,7 +76,7 @@ set(SRCS
 
 if (ARCHITECTURE_arm64)
   list(APPEND SRCS Utils/ArchHelpers/Arm64.cpp)
-  if (NOT WIN32 AND NOT MINGW AND NOT ARCHITECTURE_arm64ec AND NOT ENABLE_VIXL_SIMULATOR)
+  if (((NOT WIN32 AND NOT MINGW) OR ARCHITECTURE_arm64ec) AND NOT ENABLE_VIXL_SIMULATOR)
     list(APPEND SRCS Interface/Core/LookupBlockNoFP.cpp)
     set_source_files_properties(Interface/Core/LookupBlockNoFP.cpp PROPERTIES
       COMPILE_OPTIONS "-mgeneral-regs-only;-mno-outline-atomics")
