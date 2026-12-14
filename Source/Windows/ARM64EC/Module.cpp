@@ -596,6 +596,7 @@ void InitArm64ECFastLeaves(HMODULE NtDll) {
     "RtlGetLastWin32Error",
     "RtlSetLastWin32Error",
     "RtlGetLastNtStatus",
+    "RtlGetCurrentProcessorNumber",
   };
   for (const char* Name : Direct0ArgExports) {
     RegisterNtDllFastLeaf(NtDll, Name, FEXCore::HLE::Arm64ECFastLeafKind::Direct0Arg);
@@ -610,6 +611,7 @@ void InitArm64ECFastLeaves(HMODULE NtDll) {
     "RtlTryAcquireSRWLockShared",
     "RtlInitializeSRWLock",
     "RtlInitializeConditionVariable",
+    "RtlGetCurrentProcessorNumberEx",
   };
   for (const char* Name : Direct1ArgExports) {
     RegisterNtDllFastLeaf(NtDll, Name, FEXCore::HLE::Arm64ECFastLeafKind::Direct1Arg);
@@ -642,7 +644,9 @@ FEXCore::HLE::Arm64ECFastLeafKind LookupArm64ECFastLeaf(uint64_t NativeECAddress
 // VerifyArm64ECPureLeaf at registration, so a different implementation is simply not registered.
 // The argument, if any, is an integer (never dereferenced as a pointer), hence Direct0Arg.
 constexpr const char* KernelDirectLeafExports[] = {
-  "TlsGetValue", "GetCurrentThreadId", "GetCurrentProcessId", "GetLastError", "GetCurrentThread", "GetCurrentProcess", "GetProcessHeap",
+  "TlsGetValue", "GetCurrentThreadId", "GetCurrentProcessId", "GetLastError", "SetLastError",
+  "GetCurrentThread", "GetCurrentProcess", "GetProcessHeap", "GetTickCount", "GetTickCount64",
+  "FlsGetValue", "GetCurrentProcessorNumber",
 };
 
 struct KernelLeafModule {
@@ -1403,6 +1407,10 @@ NTSTATUS ProcessInit() {
     if (TSOEnabled() && FEX::Windows::UnixLib::TryEnableHardwareTSO()) {
       HostFeatures.SupportsHardwareTSO = true;
     }
+    LogMan::Msg::IFmt("FEX: ARM64EC features: UnixLib={} HardwareTSO={} APFLG={} AFP={} LazyAFP={} RPRES={} FlagM2={} ECV={} FastRetToEntry={}",
+                      FEX::Windows::UnixLib::Available(), HostFeatures.SupportsHardwareTSO, HostFeatures.SupportsAPFLG,
+                      HostFeatures.SupportsAFP, HostFeatures.ProcessFeatures.LazyAFP, HostFeatures.SupportsRPRES,
+                      HostFeatures.SupportsFlagM2, HostFeatures.SupportsECV, AllowFastRetToEntry);
     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
   }
 
@@ -1872,6 +1880,9 @@ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After
 NTSTATUS ThreadInit() {
   if (CPUFeatures) {
     CPUFeatures->EnableAPFLGForCurrentThread();
+  }
+  if (CTX && CTX->IsHardwareTSOSupported()) {
+    FEX::Windows::UnixLib::TryEnableHardwareTSO();
   }
 
   std::scoped_lock Lock(ThreadCreationMutex);
