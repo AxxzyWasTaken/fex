@@ -588,58 +588,69 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
   ExpectedKnownCallMarkerEmit.adr(TMP1, 0xC);
 
   // Guard the LookupCache lock with the code invalidation mutex, to avoid issues with forking
+  // and to prevent concurrent invalidation/retirement (which take CodeInvalidationMutex exclusively).
   auto lk_inval = GuardSignalDeferringSection<std::shared_lock>(static_cast<Context::ContextImpl*>(Thread->CTX)->CodeInvalidationMutex, Thread);
 
-  // Lock here is necessary to prevent simultaneous linking and delinking
-  auto lk = Thread->LookupCache->AcquireWriteLock();
+  void* ClearICacheAddr = nullptr;
+  {
+    // Shared read lock on GuestToHostMap::Lock suffices to read BlockList safely without blocking
+    // concurrent L3 lookup readers; BlockLinksLock serializes BlockLinks insertion and code patching.
+    auto* SharedMap = Thread->LookupCache->Shared;
+    auto ReadLk = SharedMap->AcquireReadLock();
 
-  // CodeInvalidationMutex was dropped since HostCode was looked up. If RetireOldCodeBuffers ran meanwhile, this generation's
-  // links are already severed and its blocks get copied elsewhere by ReuseRetiredBlock, so a branch patched in now would land
-  // at a stale relative target in the copy. If invalidation ran, HostCode is gone. Either way, look the target up again.
-  const auto& BlockList = Thread->LookupCache->Shared->BlockList;
-  auto BlockIt = BlockList.find(GuestRip);
-  if (static_cast<Arm64JITCore*>(Thread->CPUBackend.get())->CurrentCodeBuffer->Retired || BlockIt == BlockList.end() ||
-      BlockIt->second.HostCode != HostCode) {
-    return Frame->Pointers.DispatcherLoopTop;
-  }
-
-  // For non-calls, this would extend into the block's code, however that's fine as an out-of-range adr would never
-  // be generated avoiding any false positives.
-  uintptr_t KnownCallMarkerAddr = CallerAddress - 0x8;
-  uint32_t KnownCallMarkerInst = *reinterpret_cast<uint32_t*>(KnownCallMarkerAddr);
-  if (ARMEmitter::Emitter::IsInt26(BranchOffset)) {
-    // Directly patch the callsite with the appropriate branch instruction.
-    uint32_t BranchInst = 0;
-    ARMEmitter::Emitter BranchEmit(reinterpret_cast<uint8_t*>(&BranchInst), 4);
-
-    if (KnownCallMarkerInst == ExpectedKnownCallMarkerInst) {
-      BranchEmit.bl(BranchOffset);
-      Thread->LookupCache->AddBlockLink(
-        GuestRip, Record, [](FEXCore::Context::ExitFunctionLinkData* Record) { DirectBlockDelinker(Record, true); }, lk);
-    } else {
-      BranchEmit.b(BranchOffset);
-      Thread->LookupCache->AddBlockLink(
-        GuestRip, Record, [](FEXCore::Context::ExitFunctionLinkData* Record) { DirectBlockDelinker(Record, false); }, lk);
+    // CodeInvalidationMutex was dropped since HostCode was looked up. If RetireOldCodeBuffers ran meanwhile, this generation's
+    // links are already severed and its blocks get copied elsewhere by ReuseRetiredBlock, so a branch patched in now would land
+    // at a stale relative target in the copy. If invalidation ran, HostCode is gone. Either way, look the target up again.
+    const auto& BlockList = SharedMap->BlockList;
+    auto BlockIt = BlockList.find(GuestRip);
+    if (static_cast<Arm64JITCore*>(Thread->CPUBackend.get())->CurrentCodeBuffer->Retired || BlockIt == BlockList.end() ||
+        BlockIt->second.HostCode != HostCode) {
+      return Frame->Pointers.DispatcherLoopTop;
     }
 
-    std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(CallerAddress)).store(BranchInst, std::memory_order::relaxed);
-    ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(CallerAddress), 4);
-  } else {
-    // This case is common between calls and jumps as the thunk callsite can be left untouched.
-    std::atomic_ref<uint64_t>(Record->HostCode).store(HostCode, std::memory_order::seq_cst);
+    // For non-calls, this would extend into the block's code, however that's fine as an out-of-range adr would never
+    // be generated avoiding any false positives.
+    uintptr_t KnownCallMarkerAddr = CallerAddress - 0x8;
+    uint32_t KnownCallMarkerInst = *reinterpret_cast<uint32_t*>(KnownCallMarkerAddr);
+
+    std::lock_guard LinksLk(SharedMap->BlockLinksLock);
+    if (ARMEmitter::Emitter::IsInt26(BranchOffset)) {
+      // Directly patch the callsite with the appropriate branch instruction.
+      uint32_t BranchInst = 0;
+      ARMEmitter::Emitter BranchEmit(reinterpret_cast<uint8_t*>(&BranchInst), 4);
+
+      if (KnownCallMarkerInst == ExpectedKnownCallMarkerInst) {
+        BranchEmit.bl(BranchOffset);
+        SharedMap->AddBlockLinkLocked(
+          GuestRip, Record, [](FEXCore::Context::ExitFunctionLinkData* Record) { DirectBlockDelinker(Record, true); });
+      } else {
+        BranchEmit.b(BranchOffset);
+        SharedMap->AddBlockLinkLocked(
+          GuestRip, Record, [](FEXCore::Context::ExitFunctionLinkData* Record) { DirectBlockDelinker(Record, false); });
+      }
+
+      std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(CallerAddress)).store(BranchInst, std::memory_order::relaxed);
+      ClearICacheAddr = reinterpret_cast<void*>(CallerAddress);
+    } else {
+      // This case is common between calls and jumps as the thunk callsite can be left untouched.
+      std::atomic_ref<uint64_t>(Record->HostCode).store(HostCode, std::memory_order::seq_cst);
 #ifdef ARCHITECTURE_arm64
-    // Make memory write visible to other threads reading the same location
-    asm volatile("dc cvau, %0; dsb ish" : : "r"(&Record->HostCode) :);
+      // Make memory write visible to other threads reading the same location
+      asm volatile("dc cvau, %0; dsb ish" : : "r"(&Record->HostCode) :);
 #endif
 
-    uint32_t LdrInst = 0;
-    ARMEmitter::Emitter LdrEmit(reinterpret_cast<uint8_t*>(&LdrInst), 4);
-    LdrEmit.ldr(TMP1, reinterpret_cast<uint64_t>(&Record->HostCode) - JumpThunkStartAddress);
-    std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(JumpThunkStartAddress)).store(LdrInst, std::memory_order::relaxed);
-    ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(JumpThunkStartAddress), 4);
+      uint32_t LdrInst = 0;
+      ARMEmitter::Emitter LdrEmit(reinterpret_cast<uint8_t*>(&LdrInst), 4);
+      LdrEmit.ldr(TMP1, reinterpret_cast<uint64_t>(&Record->HostCode) - JumpThunkStartAddress);
+      std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(JumpThunkStartAddress)).store(LdrInst, std::memory_order::relaxed);
+      ClearICacheAddr = reinterpret_cast<void*>(JumpThunkStartAddress);
 
-    Thread->LookupCache->AddBlockLink(GuestRip, Record, IndirectBlockDelinker, lk);
+      SharedMap->AddBlockLinkLocked(GuestRip, Record, IndirectBlockDelinker);
+    }
   }
+
+  // Flush icache outside BlockLinksLock and GuestToHostMap::Lock while still protected by CodeInvalidationMutex shared.
+  ARMEmitter::Emitter::ClearICache(ClearICacheAddr, 4);
 
   return HostCode;
 }

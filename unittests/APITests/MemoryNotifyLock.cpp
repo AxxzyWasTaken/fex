@@ -66,6 +66,22 @@ struct Tracker {
     }
     ++Invalidations;
   }
+  struct ContainingSectionInfo {
+    uint64_t SectionStart;
+    uint64_t SectionSize;
+    bool HasExecutableOrImage;
+  };
+  ContainingSectionInfo QueryContainingSectionResult {};
+  std::atomic<uint64_t> EndUnmaps {};
+
+  ContainingSectionInfo QueryContainingSection(uint64_t) const {
+    return QueryContainingSectionResult;
+  }
+  void EndSectionUnmap() {
+    UnlockedUpdates += CheckedMutex::Depth == 0;
+    ++EndUnmaps;
+  }
+
   void InvalidateAlignedInterval(uint64_t Address, uint64_t Size, bool Free) {
     UnlockedUpdates += CheckedMutex::Depth == 0;
     if (Free) {
@@ -284,4 +300,55 @@ TEST_CASE("MemoryNotifyLock - concurrent alloc, free and protect keep tracking e
     CHECK(MismatchedRounds == 0);
     CHECK(P.T.UnlockedUpdates == 0);
   }
+}
+
+TEST_CASE("MemoryNotifyLock - non-executable section unmap skips exclusive thread lock while executable unmap takes it") {
+  Process P;
+
+  // Non-executable, non-image section: stays on shared OrderMutex fast path (zero ThreadMutex acquisitions).
+  P.T.QueryContainingSectionResult = {Base, PageSize * 2, false};
+  uint64_t ExclusiveCalls = 0;
+  auto Mode = P.Lock.BeginUnmap(P.T, Base, [&] { ++ExclusiveCalls; });
+  CHECK(Mode == decltype(P.Lock)::Mode::Shared);
+  CHECK(ExclusiveCalls == 0);
+  CHECK(P.ThreadMutex.Acquisitions == 0);
+  P.Lock.EndUnmap(P.T, Mode);
+  CHECK(P.T.EndUnmaps == 0);
+  CHECK(P.ThreadMutex.Acquisitions == 0);
+
+  // Executable or image section: upgrades to exclusive LockExclusive and runs EndSectionUnmap.
+  P.T.QueryContainingSectionResult = {Base, PageSize * 2, true};
+  Mode = P.Lock.BeginUnmap(P.T, Base, [&] {
+    CHECK(CheckedMutex::Depth > 0);
+    ++ExclusiveCalls;
+  });
+  CHECK(Mode == decltype(P.Lock)::Mode::Exclusive);
+  CHECK(ExclusiveCalls == 1);
+  CHECK(P.ThreadMutex.Acquisitions == 1);
+  P.Lock.EndUnmap(P.T, Mode);
+  CHECK(P.T.EndUnmaps == 1);
+  CHECK(P.T.UnlockedUpdates == 0);
+
+  // Section overlapping tracked XIntervals also upgrades to exclusive even if current query reports non-exec.
+  P.T.X.Insert({Base, Base + PageSize});
+  P.T.QueryContainingSectionResult = {Base, PageSize * 2, false};
+  Mode = P.Lock.BeginUnmap(P.T, Base, [&] {
+    CHECK(CheckedMutex::Depth > 0);
+    ++ExclusiveCalls;
+  });
+  CHECK(Mode == decltype(P.Lock)::Mode::Exclusive);
+  CHECK(ExclusiveCalls == 2);
+  P.Lock.EndUnmap(P.T, Mode);
+  CHECK(P.T.EndUnmaps == 2);
+  CHECK(P.T.UnlockedUpdates == 0);
+
+  // Already-unmapped / MEM_FREE query (Size == 0): stays on shared path even when XIntervals are populated.
+  P.T.QueryContainingSectionResult = {Base, 0, false};
+  Mode = P.Lock.BeginUnmap(P.T, Base, [&] { ++ExclusiveCalls; });
+  CHECK(Mode == decltype(P.Lock)::Mode::Shared);
+  CHECK(ExclusiveCalls == 2);
+  CHECK(P.ThreadMutex.Acquisitions == 2);
+  P.Lock.EndUnmap(P.T, Mode);
+  CHECK(P.T.EndUnmaps == 2);
+  CHECK(P.T.UnlockedUpdates == 0);
 }

@@ -51,6 +51,11 @@ struct GuestToHostMap {
   // false sharing with BlockLinks_mbr and lookup tables.
   alignas(128) FEXCore::Utils::WritePriorityMutex::Mutex Lock {};
 
+  // Dedicated mutex for BlockLinks so ExitFunctionLink only needs a shared read lock
+  // on Lock (never blocking concurrent L3 lookup readers).
+  // Lock ordering: always acquire Lock before BlockLinksLock when both are held.
+  alignas(128) std::mutex BlockLinksLock {};
+
   [[nodiscard]]
   LookupCacheWriteLockToken AcquireWriteLock() {
     return LookupCacheWriteLockToken {Lock};
@@ -151,10 +156,13 @@ struct GuestToHostMap {
 
   bool Erase(uint64_t Address, const LookupCacheWriteLockToken&) {
     // Sever any links to this block
-    auto lower = BlockLinks->lower_bound({Address, nullptr});
-    auto upper = BlockLinks->upper_bound({Address, reinterpret_cast<FEXCore::Context::ExitFunctionLinkData*>(UINTPTR_MAX)});
-    for (auto it = lower; it != upper; it = BlockLinks->erase(it)) {
-      it->second(it->first.HostLink);
+    {
+      std::lock_guard LinksLk(BlockLinksLock);
+      auto lower = BlockLinks->lower_bound({Address, nullptr});
+      auto upper = BlockLinks->upper_bound({Address, reinterpret_cast<FEXCore::Context::ExitFunctionLinkData*>(UINTPTR_MAX)});
+      for (auto it = lower; it != upper; it = BlockLinks->erase(it)) {
+        it->second(it->first.HostLink);
+      }
     }
 
     // Remove from BlockList
@@ -191,6 +199,10 @@ struct GuestToHostMap {
     Blocks.insert_or_assign(Begin, BlockRecord {Size, fextl::vector<uint64_t>(Entries.begin(), Entries.end())});
   }
 
+  void AddBlockRecord(uint64_t Begin, uint64_t Size, fextl::vector<uint64_t>&& Entries, const LookupCacheWriteLockToken&) {
+    Blocks.insert_or_assign(Begin, BlockRecord {Size, std::move(Entries)});
+  }
+
   // Removes the retired block containing the entry point Address from the reuse tables and returns it, if it is still valid.
   std::optional<ReusableBlock> TakeReusableBlock(uint64_t Address, const LookupCacheWriteLockToken&) {
     auto It = ReuseBlockList.find(Address);
@@ -221,9 +233,15 @@ struct GuestToHostMap {
     ReuseBlocks.clear();
   }
 
-  void AddBlockLink(uint64_t GuestDestination, FEXCore::Context::ExitFunctionLinkData* HostLink,
-                    const FEXCore::Context::BlockDelinkerFunc& delinker, const LookupCacheWriteLockToken&) {
+  void AddBlockLinkLocked(uint64_t GuestDestination, FEXCore::Context::ExitFunctionLinkData* HostLink,
+                          const FEXCore::Context::BlockDelinkerFunc& delinker) {
     BlockLinks->insert({{GuestDestination, HostLink}, delinker});
+  }
+
+  void AddBlockLink(uint64_t GuestDestination, FEXCore::Context::ExitFunctionLinkData* HostLink,
+                    const FEXCore::Context::BlockDelinkerFunc& delinker, const LookupCacheBaseLockToken&) {
+    std::lock_guard LinksLk(BlockLinksLock);
+    AddBlockLinkLocked(GuestDestination, HostLink, delinker);
   }
 
   bool AddBlockExecutableRange(const std::ranges::input_range auto& Addresses, uint64_t Start, uint64_t Length, const LookupCacheWriteLockToken&) {
@@ -336,7 +354,7 @@ public:
 #if defined(__clang__) || defined(__GNUC__)
   __attribute__((always_inline, flatten))
 #endif
-  uintptr_t TryFindBlockNoFP(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) {
+  uintptr_t TryFindBlockNoFP(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, bool* OutWakeSharedLock = nullptr) {
     // Try L1, no lock needed (rare here since NoBlock is entered after an L1 miss).
     auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[HashL1Index(Address) & L1PointerMask];
     if (L1Entry.GuestCode == Address && L1Entry.HostCode) [[unlikely]] {
@@ -346,6 +364,8 @@ public:
     if (!Shared->Lock.TryLockSharedNoFP()) [[unlikely]] {
       return 0;
     }
+
+#define FEX_UNLOCK_SHARED_NOFP()                                        do {                                                                    if (OutWakeSharedLock) {                                                *OutWakeSharedLock = Shared->Lock.UnlockSharedNoFPNeedsWake();      } else {                                                                Shared->Lock.UnlockSharedNoFP();                                    }                                                                   } while (0)
 
     uintptr_t HostPtr {};
     bool FromL3 = false;
@@ -370,7 +390,7 @@ public:
       // Try L3 (shared GuestToHostMap::BlockList)
       auto It = Shared->BlockList.find(Address);
       if (It == Shared->BlockList.end()) {
-        Shared->Lock.UnlockSharedNoFP();
+        FEX_UNLOCK_SHARED_NOFP();
         return 0;
       }
 
@@ -378,7 +398,7 @@ public:
       // Require an existing L2 page backing when L2 is enabled; otherwise fall back once
       // so CacheBlockMapping can allocate or clear L2 cleanly.
       if (!Entry.HostCode || (L2Enabled && !L2Slot)) {
-        Shared->Lock.UnlockSharedNoFP();
+        FEX_UNLOCK_SHARED_NOFP();
         return 0;
       }
 
@@ -388,7 +408,7 @@ public:
       for (const auto CodePage : Entry.CodePages) {
         auto PageIt = CachedCodePages.find(CodePage >> 12);
         if (PageIt == CachedCodePages.end() || !PageIt->second.contains(Address)) {
-          Shared->Lock.UnlockSharedNoFP();
+          FEX_UNLOCK_SHARED_NOFP();
           return 0;
         }
       }
@@ -407,11 +427,11 @@ public:
 #ifdef ARCHITECTURE_arm64
         const uint64_t Freq = FEXCore::Utils::SpinWaitLock::CycleCounterFrequency;
         if (Freq != 0 && (ReadSampleCounter() - LastPeriodTicks) >= (Freq * SamplePeriodSeconds)) {
-          Shared->Lock.UnlockSharedNoFP();
+          FEX_UNLOCK_SHARED_NOFP();
           return 0;
         }
 #else
-        Shared->Lock.UnlockSharedNoFP();
+        FEX_UNLOCK_SHARED_NOFP();
         return 0;
 #endif
       }
@@ -426,7 +446,8 @@ public:
     if (TrackDynamicL1) {
       L2L3CacheHits = NextHits;
     }
-    Shared->Lock.UnlockSharedNoFP();
+    FEX_UNLOCK_SHARED_NOFP();
+#undef FEX_UNLOCK_SHARED_NOFP
 
     FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedCacheMissCount, 1);
     return HostPtr;
@@ -485,6 +506,10 @@ public:
     Shared->AddBlockRecord(Begin, Size, Entries, lk);
   }
 
+  void AddBlockRecord(uint64_t Begin, uint64_t Size, fextl::vector<uint64_t>&& Entries, const LookupCacheWriteLockToken& lk) {
+    Shared->AddBlockRecord(Begin, Size, std::move(Entries), lk);
+  }
+
   // Records a compiled block, so that it can be copied into the next generation instead of being compiled again
   void AddBlockRecord(uint64_t Begin, uint64_t Size, std::span<const uint64_t> Entries) {
     auto lk = Shared->AcquireWriteLock();
@@ -540,7 +565,7 @@ public:
   }
 
   void AddBlockLink(uint64_t GuestDestination, FEXCore::Context::ExitFunctionLinkData* HostLink,
-                    const FEXCore::Context::BlockDelinkerFunc& delinker, const LookupCacheWriteLockToken& lk) {
+                    const FEXCore::Context::BlockDelinkerFunc& delinker, const LookupCacheBaseLockToken& lk) {
     Shared->AddBlockLink(GuestDestination, HostLink, delinker, lk);
   }
 

@@ -31,6 +31,12 @@ public:
     uint64_t SectionStart;
     uint64_t SectionSize;
   };
+  struct ContainingSectionInfo {
+    uint64_t SectionStart;
+    uint64_t SectionSize;
+    bool HasExecutableOrImage;
+  };
+  ContainingSectionInfo QueryContainingSection(uint64_t Address);
   // With Free set, the section is being unmapped: call EndSectionUnmap once the unmap has returned.
   InvalidateContainingSectionResult InvalidateContainingSection(uint64_t Address, bool Free);
   void EndSectionUnmap();

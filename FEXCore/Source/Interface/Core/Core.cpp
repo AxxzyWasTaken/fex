@@ -1048,6 +1048,20 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
   };
 }
 
+#if defined(ARCHITECTURE_arm64ec) && !defined(VIXL_SIMULATOR) && defined(ARCHITECTURE_arm64)
+uintptr_t ContextImpl::CompleteNoFPDeferredWakes(FEXCore::Core::CpuStateFrame* Frame, uintptr_t TaggedResult) {
+  if (TaggedResult & NOFP_WAKE_SHARED_LOCK) {
+    if (auto* Shared = Frame->Thread->LookupCache->Shared) {
+      Shared->Lock.WakeWriterAfterNoFP();
+    }
+  }
+  if (TaggedResult & NOFP_WAKE_CODE_MUTEX) {
+    CodeInvalidationMutex.WakeWriterAfterNoFP();
+  }
+  return TaggedResult & ~NOFP_WAKE_MASK;
+}
+#endif
+
 uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst) {
   const auto HostCode = CompileBlockLocked(Frame, GuestRIP, MaxInst);
 
@@ -1262,7 +1276,7 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
     for (auto [GuestAddr, HostAddr] : CompiledCode.EntryPoints) {
       Thread->LookupCache->AddBlockMapping(GuestAddr, CodePages, HostAddr, WriteLock, reinterpret_cast<uint64_t>(CompiledCode.BlockBegin));
     }
-    Thread->LookupCache->AddBlockRecord(reinterpret_cast<uint64_t>(CompiledCode.BlockBegin), CompiledCode.Size, EntryRIPs, WriteLock);
+    Thread->LookupCache->AddBlockRecord(reinterpret_cast<uint64_t>(CompiledCode.BlockBegin), CompiledCode.Size, std::move(EntryRIPs), WriteLock);
   }
 
   // Clear any relocations that might have been generated
@@ -1328,7 +1342,7 @@ uintptr_t ContextImpl::ReuseRetiredBlock(FEXCore::Core::InternalThreadState* Thr
         HostCode = reinterpret_cast<uintptr_t>(NewHost);
       }
     }
-    Thread->LookupCache->AddBlockRecord(Begin, Block->Size, EntryRIPs, WriteLock);
+    Thread->LookupCache->AddBlockRecord(Begin, Block->Size, std::move(EntryRIPs), WriteLock);
   }
   FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedJITReuseCount, 1);
   return HostCode;

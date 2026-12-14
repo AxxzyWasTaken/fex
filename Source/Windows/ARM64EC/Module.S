@@ -105,12 +105,12 @@ ExitFunctionSuspendResumePoint:
   // Either return to an exit thunk (return to ARM64EC function) or call an entry thunk (call to ARM64EC function).
   // It is assumed that a 'blr x16' instruction is only ever used to call into x86 code from an exit thunk, and that all
   // exported ARM64EC functions have a 4-byte offset to their entry thunk immediately before their first instruction.
-  mov x17, x9
+  ldursw x23, [x9, #-0x4] // Load either the entry thunk offset or the calling instruction (hoisted to hide latency).
   mov w16, #0x200
   movk w16, #0xd63f, lsl 16 // blr x16
-  ldursw x23, [x17, #-0x4] // Load either the entry thunk offset or the calling instruction.
+  mov x17, x9
   cmp w23, w16
-  beq ret_sp_aligned
+  beq ret_to_exit_thunk
 
   and x23, x23, #-0x4
   add x17, x17, x23 // Resolve entry thunk address.
@@ -122,6 +122,11 @@ ExitFunctionSuspendResumePoint:
 
 ret_sp_aligned:
   br x17
+
+ret_to_exit_thunk:
+  // Returning to the instruction immediately after `blr x16` (ExitToX64) in an ARM64EC
+  // exit thunk; use `ret x17` to pop the matching entry from the CPU hardware RAS.
+  ret x17
 
 ret_sp_misaligned:
   // In the case of the x64 caller leaving sp only 8-byte aligned, leave the return address on the stack to keep 16-byte

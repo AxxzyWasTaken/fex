@@ -240,3 +240,41 @@ TEST_CASE("LookupCache - batched GuestToHostMap write lock registers and invalid
     CHECK(Map->FindBlock(Entries[1], ReadLock) == nullptr);
   }
 }
+
+TEST_CASE("WritePriorityMutex - UnlockSharedNoFPNeedsWake defers writer wakeup cleanly") {
+  FEXCore::Utils::WritePriorityMutex::Mutex Mutex;
+
+  // Uncontended reader unlock needs no writer wakeup.
+  REQUIRE(Mutex.TryLockSharedNoFP());
+  CHECK_FALSE(Mutex.UnlockSharedNoFPNeedsWake());
+
+  // With a blocked writer waiting, the final NoFP reader reports NeedsWake and WakeWriterAfterNoFP unblocks it.
+  REQUIRE(Mutex.TryLockSharedNoFP());
+  std::atomic<bool> WriterAcquired {false};
+  std::thread Writer([&] {
+    Mutex.lock();
+    WriterAcquired.store(true, std::memory_order_release);
+    Mutex.unlock();
+  });
+
+  bool SawWriterWaiting = false;
+  for (int i = 0; i < 1000000; ++i) {
+    if (!Mutex.TryLockSharedNoFP()) {
+      SawWriterWaiting = true;
+      break;
+    }
+    if (Mutex.UnlockSharedNoFPNeedsWake()) {
+      Mutex.WakeWriterAfterNoFP();
+    }
+    std::this_thread::yield();
+  }
+  CHECK(SawWriterWaiting);
+  CHECK_FALSE(WriterAcquired.load(std::memory_order_acquire));
+
+  const bool NeedsWake = Mutex.UnlockSharedNoFPNeedsWake();
+  CHECK(NeedsWake);
+  Mutex.WakeWriterAfterNoFP();
+
+  Writer.join();
+  CHECK(WriterAcquired.load(std::memory_order_acquire));
+}
