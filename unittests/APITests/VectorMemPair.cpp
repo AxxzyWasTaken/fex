@@ -351,8 +351,8 @@ struct VectorMemPairEnv {
 };
 } // namespace
 
-TEST_CASE("VectorMemPair - Negative-offset 7x xmm epilogue and prologue pair into ldp/stp q") {
-  SECTION("7x descending negative-offset epilogue (xmm6..xmm12 from [rsp - 32 .. -128])") {
+TEST_CASE("VectorMemPair - Ascending RSP xmm accesses pair into ldp/stp q; descending do not") {
+  SECTION("7x descending negative-offset epilogue is NOT paired to preserve Hardware-TSO order") {
     VectorMemPairEnv Env;
     fextl::vector<uint8_t> Code;
     for (int i = 0; i < 7; ++i) {
@@ -361,8 +361,8 @@ TEST_CASE("VectorMemPair - Negative-offset 7x xmm epilogue and prologue pair int
     Code.push_back(0xC3); // ret
 
     const auto Counts = Env.CompileAndCount(Code);
-    CHECK(Counts.LdpQ == 3);
-    CHECK(Counts.SingleLoadQ == 1);
+    CHECK(Counts.LdpQ == 0);
+    CHECK(Counts.SingleLoadQ == 7);
 
 #ifdef VIXL_SIMULATOR
     uint8_t* Base = Env.DataMid();
@@ -386,7 +386,7 @@ TEST_CASE("VectorMemPair - Negative-offset 7x xmm epilogue and prologue pair int
 #endif
   }
 
-  SECTION("7x descending negative-offset prologue (xmm6..xmm12 to [rsp - 32 .. -128])") {
+  SECTION("7x descending negative-offset prologue is NOT paired to preserve Hardware-TSO order") {
     VectorMemPairEnv Env;
     fextl::vector<uint8_t> Code;
     for (int i = 0; i < 7; ++i) {
@@ -395,8 +395,8 @@ TEST_CASE("VectorMemPair - Negative-offset 7x xmm epilogue and prologue pair int
     Code.push_back(0xC3); // ret
 
     const auto Counts = Env.CompileAndCount(Code);
-    CHECK(Counts.StpQ == 3);
-    CHECK(Counts.SingleStoreQ == 1);
+    CHECK(Counts.StpQ == 0);
+    CHECK(Counts.SingleStoreQ == 7);
 
 #ifdef VIXL_SIMULATOR
     uint8_t* Base = Env.DataMid();
@@ -605,7 +605,7 @@ TEST_CASE("VectorMemPair - Cross-instruction 64-bit GPR RSP stack pairing, RBP n
 #endif
   }
 
-  SECTION("64-bit GPR descending negative-offset RSP loads and stores pair into ldp/stp x") {
+  SECTION("64-bit GPR descending negative-offset RSP loads and stores are NOT paired to preserve Hardware-TSO order") {
     VectorMemPairEnv Env;
     fextl::vector<uint8_t> Code;
     AppendMovGpr64ToMem(Code, /*rsp=*/4, -16, 3);
@@ -619,10 +619,10 @@ TEST_CASE("VectorMemPair - Cross-instruction 64-bit GPR RSP stack pairing, RBP n
     Code.push_back(0xC3);
 
     const auto Counts = Env.CompileAndCountX(Code, FEXCore::X86State::REG_RSP);
-    CHECK(Counts.StpX == 2);
-    CHECK(Counts.SingleStoreX == 0);
-    CHECK(Counts.LdpX == 2);
-    CHECK(Counts.SingleLoadX == 0);
+    CHECK(Counts.StpX == 0);
+    CHECK(Counts.SingleStoreX == 4);
+    CHECK(Counts.LdpX == 0);
+    CHECK(Counts.SingleLoadX == 4);
 
 #ifdef VIXL_SIMULATOR
     uint8_t* Base = Env.DataMid();

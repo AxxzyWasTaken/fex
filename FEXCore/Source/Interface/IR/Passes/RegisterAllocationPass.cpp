@@ -691,13 +691,15 @@ bool ConstrainedRAPass::TryPostRAMerge(Ref LastNode, Ref CodeNode, IROp_Header* 
       return true;
     }
   } else if (IROp->Op == OP_LOADMEM && LastOp->Op == OP_LOADMEM) {
-    // Allow intra-instruction pairing for all supported sizes, and cross-instruction
-    // pairing (ascending or descending contiguous offsets) for 128-bit vector and
-    // 64-bit GPR loads using the thread-private RSP stack base (e.g. Windows x64
-    // xmm6-xmm15 and callee-saved GPR epilogues / stack reloads). Restricting
-    // cross-instruction pairing strictly to RSP (never RBP) avoids HW-TSO cross-thread
-    // ordering hazards and non-stack SEH fault attribution issues.
-    // LoadMemTSO is never paired.
+    // Allow intra-instruction pairing for all supported sizes, and ascending-only
+    // cross-instruction pairing (Offset1 then Offset2 = Offset1 + Size) for 128-bit
+    // vector and 64-bit GPR loads using the RSP stack base (e.g. Windows x64
+    // xmm6-xmm15 and callee-saved GPR epilogues / stack reloads). Keeping pairing
+    // strictly ascending guarantees Rt1 always corresponds to the earlier x86 access
+    // and Rt2 to the later one, preserving x86-TSO / C++11 release-acquire order on
+    // Apple Silicon Hardware TSO hosts even for escaped stack synchronization structs.
+    // Restricting cross-instruction pairing to RSP (never RBP) also avoids non-stack
+    // SEH fault attribution issues. LoadMemTSO is never paired.
     const auto* Load = IROp->C<IROp_LoadMem>();
     const auto* LastLoad = LastOp->C<IROp_LoadMem>();
     const bool IsStackPairable = (Load->Class == RegClass::FPR && IROp->Size == OpSize::i128Bit) ||
@@ -726,24 +728,20 @@ bool ConstrainedRAPass::TryPostRAMerge(Ref LastNode, Ref CodeNode, IROp_Header* 
                                  OrderedNodeWrapper::FromImmediate(Dst1.Raw), OrderedNodeWrapper::FromImmediate(Dst2.Raw));
             IREmit->RemovePostRA(CodeNode);
             return true;
-          } else if (AllowCrossInst && IsAdjacentMemPairOffset(IROp->Size, Offset2, Offset1)) {
-            IREmit->SetWriteCursorBefore(LastNode);
-            IREmit->_LoadMemPair(Load->Class, IROp->Size, Load->Addr, static_cast<uint32_t>(static_cast<int32_t>(Offset2)),
-                                 OrderedNodeWrapper::FromImmediate(Dst2.Raw), OrderedNodeWrapper::FromImmediate(Dst1.Raw));
-            IREmit->RemovePostRA(CodeNode);
-            return true;
           }
         }
       }
     }
   } else if (IROp->Op == OP_STOREMEM && LastOp->Op == OP_STOREMEM) {
-    // Allow intra-instruction pairing for all supported sizes, and cross-instruction
-    // pairing (ascending or descending contiguous offsets) for 128-bit vector and
-    // 64-bit GPR stores using the thread-private RSP stack base (e.g. Windows x64
-    // xmm6-xmm15 and callee-saved GPR prologues / stack spills). Restricting
-    // cross-instruction pairing strictly to RSP (never RBP) avoids HW-TSO cross-thread
-    // ordering hazards and non-stack SEH fault attribution issues.
-    // StoreMemTSO is never paired.
+    // Allow intra-instruction pairing for all supported sizes, and ascending-only
+    // cross-instruction pairing (Offset1 then Offset2 = Offset1 + Size) for 128-bit
+    // vector and 64-bit GPR stores using the RSP stack base (e.g. Windows x64
+    // xmm6-xmm15 and callee-saved GPR prologues / stack spills). Keeping pairing
+    // strictly ascending guarantees Rt1 always corresponds to the earlier x86 access
+    // and Rt2 to the later one, preserving x86-TSO / C++11 release-acquire order on
+    // Apple Silicon Hardware TSO hosts even for escaped stack synchronization structs.
+    // Restricting cross-instruction pairing to RSP (never RBP) also avoids non-stack
+    // SEH fault attribution issues. StoreMemTSO is never paired.
     const auto* Store = IROp->C<IROp_StoreMem>();
     const auto* LastStore = LastOp->C<IROp_StoreMem>();
     const bool IsStackPairable = (Store->Class == RegClass::FPR && IROp->Size == OpSize::i128Bit) ||
@@ -765,12 +763,6 @@ bool ConstrainedRAPass::TryPostRAMerge(Ref LastNode, Ref CodeNode, IROp_Header* 
             IREmit->SetWriteCursorBefore(LastNode);
             IREmit->_StoreMemPair(Store->Class, IROp->Size, LastStore->Value, Store->Value, Store->Addr,
                                   static_cast<uint32_t>(static_cast<int32_t>(Offset1)));
-            IREmit->RemovePostRA(CodeNode);
-            return true;
-          } else if (AllowCrossInst && IsAdjacentMemPairOffset(IROp->Size, Offset2, Offset1)) {
-            IREmit->SetWriteCursorBefore(LastNode);
-            IREmit->_StoreMemPair(Store->Class, IROp->Size, Store->Value, LastStore->Value, Store->Addr,
-                                  static_cast<uint32_t>(static_cast<int32_t>(Offset2)));
             IREmit->RemovePostRA(CodeNode);
             return true;
           }

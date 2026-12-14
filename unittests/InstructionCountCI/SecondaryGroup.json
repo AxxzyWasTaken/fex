@@ -1920,7 +1920,7 @@
       "ExpectedInstructionCount": 1,
       "Comment": "GROUP15 0x0F 0xAE /5",
       "ExpectedArm64ASM": [
-        "dmb ld"
+        "dmb ishld"
       ]
     },
     "xrstor [rax]": {
@@ -2107,7 +2107,7 @@
       "ExpectedInstructionCount": 1,
       "Comment": "GROUP15 0x0F 0xAE /6",
       "ExpectedArm64ASM": [
-        "dmb sy"
+        "dmb ish"
       ]
     },
     "clwb [rax]": {
@@ -2121,7 +2121,7 @@
       "ExpectedInstructionCount": 1,
       "Comment": "GROUP15 0x0F 0xAE /7",
       "ExpectedArm64ASM": [
-        "dmb st"
+        "dmb ishst"
       ]
     },
     "clflush [rax]": {
