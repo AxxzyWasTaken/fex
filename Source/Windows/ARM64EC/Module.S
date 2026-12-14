@@ -13,6 +13,34 @@ DispatchJump:
 .globl RetToEntryThunk
 RetToEntryThunk:
   mov x9, lr
+  // Fast return to x86-64 JIT via CallRetStack[0] when FillSpecialRegs is a no-op
+  // (non-SVE + LazyAFP/no-AFP, enabled at ProcessInit). Uses only volatile registers
+  // (x9, x10, x11, x12, x16, x17) before setting InSimulation = 1, with CallRetSP in
+  // x17 so CallRetStack::HandleAccessViolation resets the exact base register on guard fault.
+  adrp x10, RetToEntryFastReturnEnabled
+  ldr w10, [x10, #:lo12:RetToEntryFastReturnEnabled]
+  cbz w10, check_target_ec
+
+  ldr x10, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
+  cbz x10, check_target_ec
+  ldr x16, [x10, #0x30] // EmulatorData[0] = CpuStateFrame* (STATE)
+  cbz x16, check_target_ec
+  ldr x17, [x16, #0xb0] // CpuStateFrame::State.callret_sp (verified by static_assert)
+  ldp x11, x12, [x17] // x11 = CallRetStack[0].GuestRIP, x12 = HostRetPC
+  sub x11, x11, x9
+  cbnz x11, check_target_ec
+  cbz x12, check_target_ec
+
+  // HIT: CallRetStack holds only compiled JIT x86-64 return blocks.
+  // Load EmulatorStackBase before setting InSimulation = 1 so no memory access follows it.
+  ldr x11, [x10, #0x8] // ChpeV2CpuAreaInfo->EmulatorStackBase
+  mov w9, #1
+  strb w9, [x10, #0x0] // ChpeV2CpuAreaInfo->InSimulation = 1
+  mov x28, x16 // STATE = CpuStateFrame*
+  mov x23, sp // StaticRegisters[REG_RSP] = guest RSP
+  mov sp, x11 // sp = EmulatorStackBase
+  add x17, x17, #0x10 // Pop REG_CALLRET_SP
+  ret x12 // HW-RAS-matched return to l_CallReturn
 
 check_target_ec:
   // Check if target is in fact x86 code
@@ -56,17 +84,19 @@ BeginSimulation:
 .global ExitFunctionEC
 ExitFunctionEC:
   // Lazy FEAT_AFP: only clear FPCR.NEP|AH when JIT actually enabled them.
-  // Avoids both mrs fpcr and msr fpcr on the fast path (and whenever AFP is disabled).
-  // Shares the same cache line as SuspendDoorbell (0x530).
+  // Interleave TEB->ChpeV2CpuAreaInfo load (x16) with CpuStateFrame::AFPActive load (w17)
+  // to hide load-use latency while preserving strict exception/suspend ordering:
+  //   1. Clear FPCR.NEP|AH and AFPActive BEFORE clearing InSimulation = 0.
+  //   2. Check SuspendDoorbell AFTER clearing InSimulation = 0.
   ldrb w17, [x28, #0x534] // CpuStateFrame::AFPActive (verified by static_assert in Module.cpp)
+  ldr x16, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo (hoisted to hide load latency)
   cbz w17, 1f
   mrs x17, fpcr
   and x17, x17, #~6 // NEP + AH (preserve FIZ = MXCSR.DAZ)
   msr fpcr, x17
   strb wzr, [x28, #0x534] // CpuStateFrame::AFPActive = 0
 1:
-  ldr x17, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
-  strb wzr, [x17, #0x0] // ChpeV2CpuAreaInfo->InSimulation
+  strb wzr, [x16, #0x0] // ChpeV2CpuAreaInfo->InSimulation
   ldr w17, [x28, #0x530] // CpuStateFrame::SuspendDoorbell (verified by static_assert in Module.cpp)
   cbnz w17, ExitFunctionSuspendPoint
 

@@ -195,9 +195,12 @@ DEF_OP(ExitFunction) {
           InsertGuestRIPMove(EC_CALL_CHECKER_PC_REG, NewRIP);
         }
         ldr(TMP2, STATE_PTR(CpuStateFrame, Pointers.ExitFunctionEC));
-        br(TMP2);
         if (PushCallRet) {
+          // Direct CALL to EC export: blr keeps CPU HW RAS matched to RetToEntryThunk / DispatcherLoopTopEnterEC `ret`.
+          blr(TMP2);
           (void)Bind(&l_CallReturn);
+        } else {
+          br(TMP2);
         }
       }
     } else {

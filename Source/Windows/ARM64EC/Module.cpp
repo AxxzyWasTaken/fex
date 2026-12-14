@@ -83,11 +83,16 @@ extern void* ExitFunctionSuspendResumePoint;
 extern uint64_t SyscallTable[];
 extern uint64_t SyscallTableEnd[];
 
+static_assert(offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp) == 0xb0, "Module.S RetToEntryThunk callret_sp offset mismatch");
 static_assert(offsetof(FEXCore::Core::CpuStateFrame, SuspendDoorbell) == 0x530, "Module.S ExitFunctionEC SuspendDoorbell offset mismatch");
 static_assert(offsetof(FEXCore::Core::CpuStateFrame, AFPActive) == 0x534, "Module.S ExitFunctionEC AFPActive offset mismatch");
+static_assert(offsetof(CHPE_V2_CPU_AREA_INFO, InSimulation) == 0x0, "Module.S InSimulation offset mismatch");
+static_assert(offsetof(CHPE_V2_CPU_AREA_INFO, EmulatorStackBase) == 0x8, "Module.S EmulatorStackBase offset mismatch");
+static_assert(offsetof(CHPE_V2_CPU_AREA_INFO, EmulatorData) == 0x30, "Module.S EmulatorData[0] offset mismatch");
 
 void* X64ReturnInstr; // See Module.S
 uintptr_t NtDllBase;
+uint32_t RetToEntryFastReturnEnabled; // Non-zero when RetToEntryThunk can fast-return via CallRetStack[0]
 
 // Exports on ARM64EC point to x64 fast forward sequences to allow for redirecting to the JIT if functions are hotpatched. This LUT is from their addresses to the relative addresses of the native code exports.
 uint32_t* NtDllRedirectionLUT;
@@ -1376,10 +1381,12 @@ NTSTATUS ProcessInit() {
   }
 
   bool SupportsAPFLG = false;
+  bool AllowFastRetToEntry = false;
   {
     auto HostFeatures = FEX::Windows::CPUFeatures::FetchHostFeatures(IsWine, FEXCore::HostFeatures::HostTypeEnum::Arm64ec,
                                                                      FEX::Windows::UnixLib::GetPID(), ProbeWineAPFLGCPSR);
     SupportsAPFLG = HostFeatures.SupportsAPFLG;
+    AllowFastRetToEntry = !HostFeatures.SupportsSVE() && (!HostFeatures.SupportsAFP || HostFeatures.ProcessFeatures.LazyAFP);
     FEX_CONFIG_OPT(TSOEnabled, TSOENABLED);
     if (TSOEnabled() && FEX::Windows::UnixLib::TryEnableHardwareTSO()) {
       HostFeatures.SupportsHardwareTSO = true;
@@ -1390,6 +1397,11 @@ NTSTATUS ProcessInit() {
   CTX->SetSignalDelegator(SignalDelegator.get());
   CTX->SetSyscallHandler(SyscallHandler.get());
   CTX->InitCore();
+  // Enable RetToEntryThunk CallRetStack-first fast return only when FillSpecialRegs is a no-op
+  // (no SVE predicates, no eager FPCR write) and guest RSP matches Module.S's x23 mapping.
+  if (AllowFastRetToEntry && SignalDelegator->GetConfig().SRAGPRMapping[FEXCore::X86State::REG_RSP] == 23) {
+    RetToEntryFastReturnEnabled = 1;
+  }
   Exception::HandlerConfig.emplace(*CTX);
   InvalidationTracker.emplace(*CTX, Threads);
   ImageTracker.emplace(*CTX, false);

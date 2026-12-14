@@ -1127,4 +1127,101 @@ TEST_CASE("Arm64ECFastLeaves - Inline FastLeaf_QPC fast path, cold fallbacks, Re
 
   munmap(CodeBuf, InlineBufSize);
 }
+
+TEST_CASE("Arm64ECFastLeaves - Per-CodeBuffer trampoline island routes ExitFunctionEC and fast leaves") {
+  static constexpr size_t BufSize = 4096;
+  static constexpr uint64_t GuestTargetEC = 0x0000'7FF8'1122'3340ULL;
+
+  struct TrampMockFrame {
+    uint64_t CallRetSP {};
+    uint64_t ExitFunctionEC {};
+    uint64_t DirectCallECLeaf0Arg {};
+    uint64_t DirectCallECLeaf1Arg {};
+    uint64_t FastLeafQPC {};
+    uint64_t FastLeafEnterCS {};
+    uint64_t FastLeafLeaveCS {};
+  };
+
+  uint8_t* CodeBuf = static_cast<uint8_t*>(mmap(nullptr, BufSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  REQUIRE(CodeBuf != MAP_FAILED);
+
+  ARMEmitter::Emitter Emit(CodeBuf, BufSize);
+  const FEXCore::CPU::Arm64ECTrampolineIslandOffsets Offsets {
+    .CallRetSP = offsetof(TrampMockFrame, CallRetSP),
+    .ExitFunctionEC = offsetof(TrampMockFrame, ExitFunctionEC),
+    .DirectCallECLeaf0Arg = offsetof(TrampMockFrame, DirectCallECLeaf0Arg),
+    .DirectCallECLeaf1Arg = offsetof(TrampMockFrame, DirectCallECLeaf1Arg),
+    .FastLeafQPC = offsetof(TrampMockFrame, FastLeafQPC),
+    .FastLeafEnterCS = offsetof(TrampMockFrame, FastLeafEnterCS),
+    .FastLeafLeaveCS = offsetof(TrampMockFrame, FastLeafLeaveCS),
+  };
+  const size_t IslandSize = FEXCore::CPU::EmitArm64ECTrampolineIsland(Emit, Offsets);
+  REQUIRE(IslandSize == FEXCore::CPU::Arm64ECTrampolineLayout::TotalAlignedSize);
+  REQUIRE((IslandSize & 15U) == 0);
+
+  auto EmitSentinel = [&](uint32_t Tag) -> uint64_t {
+    const uint64_t Addr = Emit.GetCursorAddress<uint64_t>();
+    Emit.movz(ARMEmitter::XReg::x20, Tag);
+    Emit.br(ARMEmitter::XReg::x21);
+    return Addr;
+  };
+
+  TrampMockFrame Frame {};
+  Frame.ExitFunctionEC = EmitSentinel(1);
+  Frame.DirectCallECLeaf0Arg = EmitSentinel(2);
+  Frame.DirectCallECLeaf1Arg = EmitSentinel(3);
+  Frame.FastLeafQPC = EmitSentinel(4);
+  Frame.FastLeafEnterCS = EmitSentinel(5);
+  Frame.FastLeafLeaveCS = EmitSentinel(6);
+
+  using Kind = FEXCore::HLE::Arm64ECFastLeafKind;
+  struct Case {
+    Kind LeafKind;
+    uint32_t ExpectedTag;
+    bool SwitchesSP;
+  };
+  const Case Cases[] = {
+    {Kind::None, 1, true},
+    {Kind::NoneUncacheable, 1, true},
+    {Kind::Direct0Arg, 2, false},
+    {Kind::Direct1Arg, 3, false},
+    {Kind::FastQPC, 4, false},
+    {Kind::FastEnterCS, 5, false},
+    {Kind::FastLeaveCS, 6, false},
+  };
+
+  const uint64_t GuestSP = 0x0000'0000'5555'1000ULL;
+  const uint64_t CallRetSP = 0x0000'0000'6666'2000ULL;
+
+  for (const auto& C : Cases) {
+    Frame.CallRetSP = 0;
+    vixl::aarch64::Decoder Decoder;
+    FastLeafSimulator Sim(&Decoder);
+    const uint64_t InitialSP = static_cast<uint64_t>(Sim.ReadXRegister(31, vixl::aarch64::Reg31IsStackPointer));
+    const uint64_t EndSimAddr = reinterpret_cast<uint64_t>(vixl::aarch64::Simulator::kEndOfSimAddress);
+    Sim.WriteXRegister(0, 0xABCD1234ULL);
+    Sim.WriteXRegister(10, GuestTargetEC); // TMP1 = ic_guest_rip
+    Sim.WriteXRegister(17, CallRetSP);
+    Sim.WriteXRegister(20, 0);
+    Sim.WriteXRegister(21, EndSimAddr);
+    Sim.WriteXRegister(23, GuestSP);
+    Sim.WriteXRegister(28, reinterpret_cast<uint64_t>(&Frame));
+    const uintptr_t Entry = reinterpret_cast<uintptr_t>(CodeBuf) + FEXCore::CPU::Arm64ECTrampolineLayout::OffsetOf(C.LeafKind);
+    Sim.RunFrom(reinterpret_cast<const vixl::aarch64::Instruction*>(Entry));
+
+    CHECK(static_cast<uint32_t>(Sim.ReadXRegister(20)) == C.ExpectedTag);
+    CHECK(static_cast<uint64_t>(Sim.ReadXRegister(0)) == 0xABCD1234ULL);
+    CHECK(static_cast<uint64_t>(Sim.ReadXRegister(9)) == GuestTargetEC);
+    CHECK(static_cast<uint64_t>(Sim.ReadXRegister(17)) == CallRetSP);
+    if (C.SwitchesSP) {
+      CHECK(static_cast<uint64_t>(Sim.ReadXRegister(31, vixl::aarch64::Reg31IsStackPointer)) == GuestSP);
+      CHECK(Frame.CallRetSP == CallRetSP);
+    } else {
+      CHECK(static_cast<uint64_t>(Sim.ReadXRegister(31, vixl::aarch64::Reg31IsStackPointer)) == InitialSP);
+      CHECK(Frame.CallRetSP == 0);
+    }
+  }
+
+  munmap(CodeBuf, BufSize);
+}
 #endif

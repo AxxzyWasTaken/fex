@@ -51,6 +51,82 @@ struct Arm64ECFastLeafOffsets {
   size_t WineQpcArm64Info {};
 };
 
+struct Arm64ECTrampolineIslandOffsets {
+  size_t CallRetSP {};
+  size_t ExitFunctionEC {};
+  size_t DirectCallECLeaf0Arg {};
+  size_t DirectCallECLeaf1Arg {};
+  size_t FastLeafQPC {};
+  size_t FastLeafEnterCS {};
+  size_t FastLeafLeaveCS {};
+};
+
+struct Arm64ECTrampolineLayout {
+  static constexpr size_t ExitTrampolineOffset = 0;
+  static constexpr size_t ExitTrampolineSize = 20; // 5 instructions
+  static constexpr size_t LeafTrampolineSize = 12; // 3 instructions
+
+  static constexpr size_t Direct0ArgOffset = ExitTrampolineOffset + ExitTrampolineSize;
+  static constexpr size_t Direct1ArgOffset = Direct0ArgOffset + LeafTrampolineSize;
+  static constexpr size_t FastQPCOffset = Direct1ArgOffset + LeafTrampolineSize;
+  static constexpr size_t FastEnterCSOffset = FastQPCOffset + LeafTrampolineSize;
+  static constexpr size_t FastLeaveCSOffset = FastEnterCSOffset + LeafTrampolineSize;
+  static constexpr size_t RawSize = FastLeaveCSOffset + LeafTrampolineSize;
+  static constexpr size_t TotalAlignedSize = (RawSize + 15U) & ~size_t {15U};
+
+  static constexpr size_t OffsetOf(FEXCore::HLE::Arm64ECFastLeafKind Kind) {
+    switch (Kind) {
+    case FEXCore::HLE::Arm64ECFastLeafKind::Direct0Arg: return Direct0ArgOffset;
+    case FEXCore::HLE::Arm64ECFastLeafKind::Direct1Arg: return Direct1ArgOffset;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastQPC: return FastQPCOffset;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastEnterCS: return FastEnterCSOffset;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastLeaveCS: return FastLeaveCSOffset;
+    case FEXCore::HLE::Arm64ECFastLeafKind::None:
+    case FEXCore::HLE::Arm64ECFastLeafKind::NoneUncacheable:
+    default: return ExitTrampolineOffset;
+    }
+  }
+};
+
+// Emit the position-independent per-CodeBuffer ARM64EC indirect-call trampoline island at offset 0.
+// Every PIC PatchSite in the CodeBuffer is within +-128 MiB of offset 0 and enters via `bl` (CALL)
+// or `b` (JMP) with TMP1 (x10) = GuestRip, InSimulation == 1, sp == EmulatorStackBase,
+// REG_CALLRET_SP (x17) live, and guest RSP in x23.
+inline size_t EmitArm64ECTrampolineIsland(ARMEmitter::Emitter& Emit, const Arm64ECTrampolineIslandOffsets& Offsets) {
+  using namespace ARMEmitter;
+
+  constexpr auto StateReg = XReg::x28;
+  constexpr auto GuestRSP = XReg::x23;
+  constexpr auto CallRetSP = XReg::x17;
+
+  const uintptr_t Base = Emit.GetCursorAddress<uintptr_t>();
+
+  // Offset 0 (20 bytes): standard ExitFunctionEC trampoline (spill CallRetSP, switch sp to guest RSP).
+  Emit.str(CallRetSP, StateReg, Offsets.CallRetSP);
+  Emit.add(Size::i64Bit, Reg::rsp, GuestRSP.R(), 0);
+  Emit.mov(XReg::x9, XReg::x10);
+  Emit.ldr(XReg::x11, StateReg, Offsets.ExitFunctionEC);
+  Emit.br(XReg::x11);
+
+  const auto EmitLeafTramp = [&](size_t PtrOffset) {
+    Emit.mov(XReg::x9, XReg::x10);
+    Emit.ldr(XReg::x11, StateReg, PtrOffset);
+    Emit.br(XReg::x11);
+  };
+
+  EmitLeafTramp(Offsets.DirectCallECLeaf0Arg);
+  EmitLeafTramp(Offsets.DirectCallECLeaf1Arg);
+  EmitLeafTramp(Offsets.FastLeafQPC);
+  EmitLeafTramp(Offsets.FastLeafEnterCS);
+  EmitLeafTramp(Offsets.FastLeafLeaveCS);
+
+  while ((Emit.GetCursorAddress<uintptr_t>() - Base) < Arm64ECTrampolineLayout::TotalAlignedSize) {
+    Emit.nop();
+  }
+
+  return Emit.GetCursorAddress<uintptr_t>() - Base;
+}
+
 // Emit the ARM64EC direct-JIT fast-leaf stubs (DirectCallECLeaf0Arg/1Arg, FastLeaf_QPC,
 // FastLeaf_EnterCS, FastLeaf_LeaveCS) using the exact ARM64EC register ABI:
 //   x0  = guest RCX (arg0)

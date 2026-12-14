@@ -305,6 +305,8 @@ public:
   void UnregisterMappedCodeBuffer(MappedCodeCacheFile&);
   bool IsAddressInMappedCodeBuffer(uintptr_t Address) const;
   [[nodiscard]]
+  uintptr_t FindMappedCodeBufferBase(uintptr_t Address) const;
+  [[nodiscard]]
   uintptr_t FindBlockHeaderInMappedCodeBuffer(uintptr_t Address) const;
 };
 

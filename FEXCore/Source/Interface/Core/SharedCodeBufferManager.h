@@ -179,10 +179,15 @@ struct CodeBuffer {
     return CodeBufferOffset - Ptr;
   }
 
-  // Trivially reset the allocator.
+  // Returns the number of immutable bytes reserved at offset 0 (e.g. ARM64EC trampoline island).
+  size_t ReservedHeaderSize() const {
+    return ReservedHeaderBytes;
+  }
+
+  // Trivially reset the allocator (preserving any immutable offset-0 trampoline island).
   void Reset() {
     BlockStarts.Reset(AllocatedSpaceUsed());
-    CodeBufferOffset = Ptr;
+    CodeBufferOffset = Ptr + ReservedHeaderBytes;
   }
 
   // Returns the base of the buffer.
@@ -213,6 +218,7 @@ private:
   uint8_t* CodeBufferEnd;
   size_t UsableBytes;
   size_t AllocatedSize; // UsableBytes + trailing guard region; see UsableSize()
+  size_t ReservedHeaderBytes {};
 
   // Code buffer allocation information.
   std::atomic<uint8_t*> CodeBufferOffset {};
