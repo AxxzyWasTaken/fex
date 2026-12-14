@@ -13,6 +13,7 @@ set(TESTS
   Filesystem
   HardwareTSO
   HostFeatures
+  HotSMCPageTracker
   InterruptableConditionVariable
   LazyAFP
   MemoryNotifyLock
