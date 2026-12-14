@@ -11,6 +11,7 @@ $end_info$
 #include "Interface/IR/RegisterAllocationData.h"
 #include "Interface/IR/Passes.h"
 #include "Interface/Core/CPUID.h"
+#include <FEXCore/Core/X86Enums.h>
 #include <FEXCore/IR/IR.h>
 #include <FEXCore/Utils/EnumUtils.h>
 #include <FEXCore/Utils/LogManager.h>
@@ -609,6 +610,10 @@ static bool IsRegInClass(PhysicalRegister Reg, RegClass Class) {
   return false;
 }
 
+static bool IsStackBaseReg(PhysicalRegister Reg) {
+  return !Reg.IsInvalid() && Reg.AsRegClass() == RegClass::GPRFixed && Reg.Reg == X86State::REG_RSP;
+}
+
 static bool IsSupportedMemPairOp(RegClass Class, OpSize Size) {
   if (Class == RegClass::GPR) {
     return Size == OpSize::i32Bit || Size == OpSize::i64Bit;
@@ -685,60 +690,83 @@ bool ConstrainedRAPass::TryPostRAMerge(Ref LastNode, Ref CodeNode, IROp_Header* 
       IREmit->RemovePostRA(CodeNode);
       return true;
     }
-  } else if (SameGuestOpcode && IROp->Op == OP_LOADMEM && LastOp->Op == OP_LOADMEM) {
-    // Only merge memory accesses originating from the same guest instruction so a
-    // page-boundary fault on the second access cannot change observable x86
-    // retirement or faulting RIP state across guest instructions.
+  } else if (IROp->Op == OP_LOADMEM && LastOp->Op == OP_LOADMEM) {
+    // Allow intra-instruction pairing for all supported sizes, and ascending-only
+    // cross-instruction pairing (Offset1 then Offset2 = Offset1 + Size) for 128-bit
+    // vector and 64-bit GPR loads using the RSP stack base (e.g. Windows x64
+    // xmm6-xmm15 and callee-saved GPR epilogues / stack reloads). Keeping pairing
+    // strictly ascending guarantees Rt1 always corresponds to the earlier x86 access
+    // and Rt2 to the later one, preserving x86-TSO / C++11 release-acquire order on
+    // Apple Silicon Hardware TSO hosts even for escaped stack synchronization structs.
+    // Restricting cross-instruction pairing to RSP (never RBP) also avoids non-stack
+    // SEH fault attribution issues. LoadMemTSO is never paired.
     const auto* Load = IROp->C<IROp_LoadMem>();
     const auto* LastLoad = LastOp->C<IROp_LoadMem>();
+    const bool IsStackPairable = (Load->Class == RegClass::FPR && IROp->Size == OpSize::i128Bit) ||
+                                 (Load->Class == RegClass::GPR && IROp->Size == OpSize::i64Bit);
 
     if (LastOp->Size == IROp->Size && LastLoad->Class == Load->Class && IsSupportedMemPairOp(Load->Class, IROp->Size) &&
         LastLoad->Addr.IsImmediate() && Load->Addr.IsImmediate()) {
       const auto Base = PhysicalRegister(Load->Addr);
-      const auto Dst1 = PhysicalRegister(LastNode);
-      const auto Dst2 = PhysicalRegister(CodeNode);
+      const bool AllowCrossInst = IsStackPairable && IsStackBaseReg(Base);
+      if (SameGuestOpcode || AllowCrossInst) {
+        const auto Dst1 = PhysicalRegister(LastNode);
+        const auto Dst2 = PhysicalRegister(CodeNode);
 
-      int64_t Offset1 {};
-      int64_t Offset2 {};
-      // Require distinct destinations (ldp with Rt1 == Rt2 is CONSTRAINED UNPREDICTABLE),
-      // neither destination aliasing Base (Dst1 == Base breaks RAW; Dst2 == Base risks base
-      // corruption on Data Abort restart), and ascending adjacency to preserve access order.
-      if (PhysicalRegister(LastLoad->Addr) == Base && IsRegInClass(Base, RegClass::GPR) && IsRegInClass(Dst1, Load->Class) &&
-          IsRegInClass(Dst2, Load->Class) && Dst1 != Dst2 && Dst1 != Base && Dst2 != Base &&
-          ExtractMemConstOffset(IR, LastLoad->Offset, LastLoad->OffsetType, LastLoad->OffsetScale, Offset1) &&
-          ExtractMemConstOffset(IR, Load->Offset, Load->OffsetType, Load->OffsetScale, Offset2) &&
-          IsAdjacentMemPairOffset(IROp->Size, Offset1, Offset2)) {
-        IREmit->SetWriteCursorBefore(LastNode);
-        IREmit->_LoadMemPair(Load->Class, IROp->Size, Load->Addr, static_cast<uint32_t>(static_cast<int32_t>(Offset1)),
-                             OrderedNodeWrapper::FromImmediate(Dst1.Raw), OrderedNodeWrapper::FromImmediate(Dst2.Raw));
-        IREmit->RemovePostRA(CodeNode);
-        return true;
+        int64_t Offset1 {};
+        int64_t Offset2 {};
+        // Require distinct destinations (ldp with Rt1 == Rt2 is CONSTRAINED UNPREDICTABLE),
+        // neither destination aliasing Base (Dst1 == Base breaks RAW; Dst2 == Base risks base
+        // corruption on Data Abort restart), and contiguous aligned 7-bit scaled offsets.
+        if (PhysicalRegister(LastLoad->Addr) == Base && IsRegInClass(Base, RegClass::GPR) && IsRegInClass(Dst1, Load->Class) &&
+            IsRegInClass(Dst2, Load->Class) && Dst1 != Dst2 && Dst1 != Base && Dst2 != Base &&
+            ExtractMemConstOffset(IR, LastLoad->Offset, LastLoad->OffsetType, LastLoad->OffsetScale, Offset1) &&
+            ExtractMemConstOffset(IR, Load->Offset, Load->OffsetType, Load->OffsetScale, Offset2)) {
+          if (IsAdjacentMemPairOffset(IROp->Size, Offset1, Offset2)) {
+            IREmit->SetWriteCursorBefore(LastNode);
+            IREmit->_LoadMemPair(Load->Class, IROp->Size, Load->Addr, static_cast<uint32_t>(static_cast<int32_t>(Offset1)),
+                                 OrderedNodeWrapper::FromImmediate(Dst1.Raw), OrderedNodeWrapper::FromImmediate(Dst2.Raw));
+            IREmit->RemovePostRA(CodeNode);
+            return true;
+          }
+        }
       }
     }
-  } else if (SameGuestOpcode && IROp->Op == OP_STOREMEM && LastOp->Op == OP_STOREMEM) {
-    // Only merge stores originating from the same guest instruction to preserve
-    // exact per-instruction faulting RIP and retirement boundaries.
+  } else if (IROp->Op == OP_STOREMEM && LastOp->Op == OP_STOREMEM) {
+    // Allow intra-instruction pairing for all supported sizes, and ascending-only
+    // cross-instruction pairing (Offset1 then Offset2 = Offset1 + Size) for 128-bit
+    // vector and 64-bit GPR stores using the RSP stack base (e.g. Windows x64
+    // xmm6-xmm15 and callee-saved GPR prologues / stack spills). Keeping pairing
+    // strictly ascending guarantees Rt1 always corresponds to the earlier x86 access
+    // and Rt2 to the later one, preserving x86-TSO / C++11 release-acquire order on
+    // Apple Silicon Hardware TSO hosts even for escaped stack synchronization structs.
+    // Restricting cross-instruction pairing to RSP (never RBP) also avoids non-stack
+    // SEH fault attribution issues. StoreMemTSO is never paired.
     const auto* Store = IROp->C<IROp_StoreMem>();
     const auto* LastStore = LastOp->C<IROp_StoreMem>();
+    const bool IsStackPairable = (Store->Class == RegClass::FPR && IROp->Size == OpSize::i128Bit) ||
+                                 (Store->Class == RegClass::GPR && IROp->Size == OpSize::i64Bit);
 
     if (LastOp->Size == IROp->Size && LastStore->Class == Store->Class && IsSupportedMemPairOp(Store->Class, IROp->Size) &&
         LastStore->Addr.IsImmediate() && Store->Addr.IsImmediate()) {
       const auto Base = PhysicalRegister(Store->Addr);
-
-      int64_t Offset1 {};
-      int64_t Offset2 {};
-      // Require ascending adjacency to preserve store order; non-writeback stp permits
-      // Value1 == Value2 (including xzr/wzr) and Value == Base.
-      if (PhysicalRegister(LastStore->Addr) == Base && IsRegInClass(Base, RegClass::GPR) &&
-          IsValidStoreMemPairValue(IR, Store->Class, LastStore->Value) && IsValidStoreMemPairValue(IR, Store->Class, Store->Value) &&
-          ExtractMemConstOffset(IR, LastStore->Offset, LastStore->OffsetType, LastStore->OffsetScale, Offset1) &&
-          ExtractMemConstOffset(IR, Store->Offset, Store->OffsetType, Store->OffsetScale, Offset2) &&
-          IsAdjacentMemPairOffset(IROp->Size, Offset1, Offset2)) {
-        IREmit->SetWriteCursorBefore(LastNode);
-        IREmit->_StoreMemPair(Store->Class, IROp->Size, LastStore->Value, Store->Value, Store->Addr,
-                              static_cast<uint32_t>(static_cast<int32_t>(Offset1)));
-        IREmit->RemovePostRA(CodeNode);
-        return true;
+      const bool AllowCrossInst = IsStackPairable && IsStackBaseReg(Base);
+      if (SameGuestOpcode || AllowCrossInst) {
+        int64_t Offset1 {};
+        int64_t Offset2 {};
+        // Non-writeback stp permits Value1 == Value2 (including xzr/wzr) and Value == Base.
+        if (PhysicalRegister(LastStore->Addr) == Base && IsRegInClass(Base, RegClass::GPR) &&
+            IsValidStoreMemPairValue(IR, Store->Class, LastStore->Value) && IsValidStoreMemPairValue(IR, Store->Class, Store->Value) &&
+            ExtractMemConstOffset(IR, LastStore->Offset, LastStore->OffsetType, LastStore->OffsetScale, Offset1) &&
+            ExtractMemConstOffset(IR, Store->Offset, Store->OffsetType, Store->OffsetScale, Offset2)) {
+          if (IsAdjacentMemPairOffset(IROp->Size, Offset1, Offset2)) {
+            IREmit->SetWriteCursorBefore(LastNode);
+            IREmit->_StoreMemPair(Store->Class, IROp->Size, LastStore->Value, Store->Value, Store->Addr,
+                                  static_cast<uint32_t>(static_cast<int32_t>(Offset1)));
+            IREmit->RemovePostRA(CodeNode);
+            return true;
+          }
+        }
       }
     }
   } else if (IROp->Op == OP_LOADCONTEXT && LastOp->Op == OP_LOADCONTEXT) {
