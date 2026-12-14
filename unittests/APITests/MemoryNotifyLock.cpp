@@ -148,12 +148,15 @@ struct Process {
     K.Set(Address, Size, NoAccess);
     Lock.EndFree(T, Address, Size, true);
   }
+  std::atomic<uint64_t> ProtectCallbacks {};
+
   void Protect(uint64_t Address, uint64_t Size, uint32_t Prot) {
-    Lock.LockExclusive();
-    if (K.Protect(Address, Size, Prot)) {
-      T.HandleMemoryProtectionNotification(Address, Size, Prot);
-    }
-    Lock.UnlockExclusive();
+    const auto Mode = Lock.BeginProtect(T, Address, Size, Prot);
+    const bool Success = K.Protect(Address, Size, Prot);
+    Lock.EndProtect(T, Mode, Address, Size, Prot, Success, [&] {
+      T.UnlockedUpdates += CheckedMutex::Depth == 0;
+      ++ProtectCallbacks;
+    });
   }
 
   // Number of pages whose tracked executability differs from the memory's.
@@ -172,10 +175,13 @@ TEST_CASE("MemoryNotifyLock - non-executable memory takes neither ThreadMutex no
   Process P;
   P.Alloc(Base, 2 * PageSize, ReadWrite);
   P.Alloc(0, PageSize, ReadWrite);
+  P.Protect(Base, 2 * PageSize, ReadWrite);
+  P.Protect(Base, PageSize, NoAccess);
   P.Lock.NotifyWritten(P.T, Base, 2 * PageSize);
   P.Free(Base, 2 * PageSize);
   CHECK(P.ThreadMutex.Acquisitions == 0);
   CHECK(P.T.Invalidations == 0);
+  CHECK(P.ProtectCallbacks == 0);
   CHECK(P.Mismatches() == 0);
 }
 
@@ -197,6 +203,24 @@ TEST_CASE("MemoryNotifyLock - executable and RWX memory is tracked and invalidat
   CHECK(P.ThreadMutex.Acquisitions == Before + 1);
   CHECK_FALSE(P.T.X.Query(Base + PageSize).Enclosed);
 
+  // Non-exec -> exec and exec -> non-exec Protect both take exclusive lock and invoke callback.
+  const auto BeforeProtectExec = P.ThreadMutex.Acquisitions.load();
+  const auto BeforeCallbacks = P.ProtectCallbacks.load();
+  P.Protect(Base + PageSize, PageSize, ExecuteRead);
+  CHECK(P.ThreadMutex.Acquisitions == BeforeProtectExec + 1);
+  CHECK(P.ProtectCallbacks == BeforeCallbacks + 1);
+  CHECK(P.T.X.Query(Base + PageSize).Enclosed);
+
+  P.Protect(Base + PageSize, PageSize, ReadWrite);
+  CHECK(P.ThreadMutex.Acquisitions == BeforeProtectExec + 2);
+  CHECK(P.ProtectCallbacks == BeforeCallbacks + 2);
+  CHECK_FALSE(P.T.X.Query(Base + PageSize).Enclosed);
+
+  // Subsequent non-exec Protect on the now-non-exec page uses the shared fast path.
+  P.Protect(Base + PageSize, PageSize, ReadWrite);
+  CHECK(P.ThreadMutex.Acquisitions == BeforeProtectExec + 2);
+  CHECK(P.ProtectCallbacks == BeforeCallbacks + 2);
+
   P.Free(Base, 2 * PageSize);
   CHECK_FALSE(P.T.X.Query(Base).Enclosed);
   CHECK(P.T.UnlockedUpdates == 0);
@@ -208,9 +232,11 @@ TEST_CASE("MemoryNotifyLock - DEP disabled makes readable allocations executable
   P.T.DEPDisabled = true;
   P.Alloc(0, PageSize, ReadWrite);
   CHECK(P.T.X.Query(Base).Enclosed);
+  P.Protect(Base, PageSize, ReadWrite);
+  CHECK(P.ProtectCallbacks == 1);
   P.Lock.NotifyWritten(P.T, Base, PageSize);
   P.Free(Base, PageSize);
-  CHECK(P.T.Invalidations == 3);
+  CHECK(P.T.Invalidations == 4);
   CHECK(P.T.UnlockedUpdates == 0);
   CHECK(P.Mismatches() == 0);
 }

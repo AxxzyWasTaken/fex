@@ -103,11 +103,34 @@ bool InvalidationTracker::InsertIfExecutableLocked(FEXCore::IntervalList<uint64_
 void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, uint64_t Size, ULONG Prot) {
   const auto AlignedBase = Address & FEXCore::Utils::FEX_PAGE_MASK;
   const auto AlignedSize = (Address - AlignedBase + Size + FEXCore::Utils::FEX_PAGE_SIZE - 1) & FEXCore::Utils::FEX_PAGE_MASK;
+  if (AlignedSize == 0) {
+    return;
+  }
 
   const bool NeedsInvalidate = [&]() {
     std::unique_lock Lock(IntervalsLock);
 
     FEXCore::IntervalList<uint64_t>::Interval ProtInterval {AlignedBase, AlignedBase + AlignedSize};
+
+    // Pure non-writable executable -> non-writable executable no-ops (e.g. RX -> RX)
+    // cannot have been written to, cannot untrap an RWX page, and cannot have cached
+    // NOEXEC stubs, so skip acquiring CodeInvalidationMutex exclusively.
+    const bool HasExec = ProtHasExec(Prot);
+    const bool EffectiveExec = IsExecutableProtLocked(Prot);
+    const bool EffectiveRWX = EffectiveExec && ProtIsWritable(Prot);
+    if (EffectiveExec && !EffectiveRWX) {
+      const auto XQuery = XIntervals.Query(ProtInterval.Offset);
+      if (XQuery.Enclosed && XQuery.Interval.End >= ProtInterval.End && !RWXIntervals.Intersect(ProtInterval)) {
+        const bool WantDEPPromoted = DEPDisabled && !HasExec;
+        const bool DEPMatch = WantDEPPromoted ? ([&]() {
+          const auto DEPQuery = DEPPromotedIntervals.Query(ProtInterval.Offset);
+          return DEPQuery.Enclosed && DEPQuery.Interval.End >= ProtInterval.End;
+        }()) : !DEPPromotedIntervals.Intersect(ProtInterval);
+        if (DEPMatch) {
+          return false;
+        }
+      }
+    }
 
     if (InsertIfExecutableLocked(ProtInterval, Prot)) {
       return true;
@@ -456,10 +479,14 @@ void InvalidationTracker::InvalidateIntervalInternal(uint64_t Address, uint64_t 
 }
 
 void InvalidationTracker::InvalidateIntervalInternalLocked(uint64_t Address, uint64_t Size) {
-  // NOTE: This assumes CodeInvalidationMutex is locked by the caller
-  CTX.InvalidateCodeBuffersCodeRange(Address, Size);
-  for (auto Thread : Threads) {
-    CTX.InvalidateThreadCachedCodeRange(Thread.second, Address, Size);
+  // NOTE: This assumes CodeInvalidationMutex is locked by the caller.
+  // CachedCodePages is always a subset of live CodeBuffers' CodePages, and Frontend::Decoder resets
+  // ExecutableRangeBase/End on every SetupDecodeInstructionsAtEntry(), so per-thread cache invalidation
+  // (which takes GuestToHostMap::Lock per thread) is only needed if a CodeBuffer invalidated code here.
+  if (CTX.InvalidateCodeBuffersCodeRange(Address, Size)) {
+    for (auto Thread : Threads) {
+      CTX.InvalidateThreadCachedCodeRange(Thread.second, Address, Size);
+    }
   }
 }
 
