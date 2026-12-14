@@ -432,12 +432,12 @@ uint64_t HashLeafCode(uintptr_t FFS, uintptr_t NativeEC, uint32_t NativeLen) {
   return Hash;
 }
 
-constexpr size_t MAX_ARM64EC_FAST_LEAVES = 48;
+constexpr size_t MAX_ARM64EC_FAST_LEAVES = 64;
 std::array<FastLeafEntry, MAX_ARM64EC_FAST_LEAVES> FastLeafEntries {};
 std::atomic<size_t> FastLeafCount {0};
 std::atomic<uint64_t> WineQpcArm64InfoPtr {0};
 std::atomic<uint64_t> FastQPCNativeECAddr {0};
-std::atomic<uint8_t> RevokedFastLeafMask {0};
+std::atomic<uint32_t> RevokedFastLeafMask {0};
 
 bool IsPageExecuteRead(uintptr_t Addr, size_t* AvailRegionBytes = nullptr) {
   MEMORY_BASIC_INFORMATION Info {};
@@ -542,7 +542,7 @@ bool RegisterNtDllFastLeaf(HMODULE NtDll, const char* Name, FEXCore::HLE::Arm64E
     Kind == FEXCore::HLE::Arm64ECFastLeafKind::Direct0Arg || Kind == FEXCore::HLE::Arm64ECFastLeafKind::Direct1Arg;
   const auto FailRegistration = [&]() {
     if (!IsDirectLeaf) {
-      RevokedFastLeafMask.fetch_or(static_cast<uint8_t>(1U << FEXCore::ToUnderlying(Kind)), std::memory_order_release);
+      RevokedFastLeafMask.fetch_or(1U << FEXCore::ToUnderlying(Kind), std::memory_order_release);
     }
     return false;
   };
@@ -573,16 +573,22 @@ void InitArm64ECFastLeaves(HMODULE NtDll) {
     WineQpcArm64InfoPtr.store(reinterpret_cast<uint64_t>(QpcInfo), std::memory_order_release);
     RegisterNtDllFastLeaf(NtDll, "RtlQueryPerformanceCounter", FEXCore::HLE::Arm64ECFastLeafKind::FastQPC);
   } else {
-    RevokedFastLeafMask.fetch_or(static_cast<uint8_t>(1U << FEXCore::ToUnderlying(FEXCore::HLE::Arm64ECFastLeafKind::FastQPC)),
+    RevokedFastLeafMask.fetch_or(1U << FEXCore::ToUnderlying(FEXCore::HLE::Arm64ECFastLeafKind::FastQPC),
                                  std::memory_order_release);
   }
 
   // FastEnterCS / FastLeaveCS assume Wine's RTL_CRITICAL_SECTION.LockCount
   // encoding (-1 unlocked -> 0 uncontended locked); native Windows uses bit 0
-  // (-1 -> -2). Restrict these synthetic paths to Wine runtimes.
+  // (-1 -> -2). Similarly, FastAcquireSRWEx/Sh and FastReleaseSRWSh assume
+  // Wine's struct srw_lock layout (low16 = exclusive_waiters, high16 = owners).
+  // RtlReleaseSRWLockExclusive is intentionally excluded (Wine unconditionally
+  // wakes shared waiters). Restrict these synthetic paths to Wine runtimes.
   if (GetProcAddress(NtDll, "wine_get_version") != nullptr) {
     RegisterNtDllFastLeaf(NtDll, "RtlEnterCriticalSection", FEXCore::HLE::Arm64ECFastLeafKind::FastEnterCS);
     RegisterNtDllFastLeaf(NtDll, "RtlLeaveCriticalSection", FEXCore::HLE::Arm64ECFastLeafKind::FastLeaveCS);
+    RegisterNtDllFastLeaf(NtDll, "RtlAcquireSRWLockExclusive", FEXCore::HLE::Arm64ECFastLeafKind::FastAcquireSRWEx);
+    RegisterNtDllFastLeaf(NtDll, "RtlAcquireSRWLockShared", FEXCore::HLE::Arm64ECFastLeafKind::FastAcquireSRWSh);
+    RegisterNtDllFastLeaf(NtDll, "RtlReleaseSRWLockShared", FEXCore::HLE::Arm64ECFastLeafKind::FastReleaseSRWSh);
   }
 
   static constexpr const char* Direct0ArgExports[] = {
@@ -614,12 +620,12 @@ void InitArm64ECFastLeaves(HMODULE NtDll) {
 }
 
 FEXCore::HLE::Arm64ECFastLeafKind LookupArm64ECFastLeaf(uint64_t NativeECAddress) {
-  const uint8_t Revoked = RevokedFastLeafMask.load(std::memory_order_acquire);
+  const uint32_t Revoked = RevokedFastLeafMask.load(std::memory_order_acquire);
   const size_t Count = FastLeafCount.load(std::memory_order_acquire);
   for (size_t i = 0; i < Count; ++i) {
     const auto& Entry = FastLeafEntries[i];
     if (Entry.NativeECAddr == NativeECAddress && Entry.Active.load(std::memory_order_acquire)) {
-      if (Revoked & static_cast<uint8_t>(1U << FEXCore::ToUnderlying(Entry.Kind))) {
+      if (Revoked & (1U << FEXCore::ToUnderlying(Entry.Kind))) {
         return FEXCore::HLE::Arm64ECFastLeafKind::None;
       }
       return Entry.Kind;
@@ -821,9 +827,9 @@ void ApplyFastLeafPointersToFrame(FEXCore::Core::CpuStateFrame* Frame) {
     return;
   }
   const auto& Addrs = SignalDelegator->GetConfig().Arm64ECFastLeaves;
-  const uint8_t Revoked = RevokedFastLeafMask.load(std::memory_order_acquire);
+  const uint32_t Revoked = RevokedFastLeafMask.load(std::memory_order_acquire);
   const auto IsRevoked = [&](FEXCore::HLE::Arm64ECFastLeafKind Kind) {
-    return (Revoked & static_cast<uint8_t>(1U << FEXCore::ToUnderlying(Kind))) != 0;
+    return (Revoked & (1U << FEXCore::ToUnderlying(Kind))) != 0;
   };
 
   Frame->Pointers.WineQpcArm64Info =
@@ -839,6 +845,12 @@ void ApplyFastLeafPointersToFrame(FEXCore::Core::CpuStateFrame* Frame) {
       IsRevoked(FEXCore::HLE::Arm64ECFastLeafKind::FastEnterCS) ? Addrs.LeafFallbackEC : Addrs.FastLeafEnterCS;
     Frame->Pointers.FastLeafLeaveCS =
       IsRevoked(FEXCore::HLE::Arm64ECFastLeafKind::FastLeaveCS) ? Addrs.LeafFallbackEC : Addrs.FastLeafLeaveCS;
+    Frame->Pointers.FastLeafAcquireSRWEx =
+      IsRevoked(FEXCore::HLE::Arm64ECFastLeafKind::FastAcquireSRWEx) ? Addrs.LeafFallbackEC : Addrs.FastLeafAcquireSRWEx;
+    Frame->Pointers.FastLeafAcquireSRWSh =
+      IsRevoked(FEXCore::HLE::Arm64ECFastLeafKind::FastAcquireSRWSh) ? Addrs.LeafFallbackEC : Addrs.FastLeafAcquireSRWSh;
+    Frame->Pointers.FastLeafReleaseSRWSh =
+      IsRevoked(FEXCore::HLE::Arm64ECFastLeafKind::FastReleaseSRWSh) ? Addrs.LeafFallbackEC : Addrs.FastLeafReleaseSRWSh;
   }
 }
 
@@ -880,7 +892,7 @@ void RevokeArm64ECFastLeavesInRangeLocked(uint64_t Address, uint64_t Size) {
       Entry.NativeRevoked.store(true, std::memory_order_release);
     }
     if (NewNativeRevoke || (WasActive && !IsDirectLeafKind(Entry.Kind))) {
-      RevokedFastLeafMask.fetch_or(static_cast<uint8_t>(1U << FEXCore::ToUnderlying(Entry.Kind)), std::memory_order_release);
+      RevokedFastLeafMask.fetch_or(1U << FEXCore::ToUnderlying(Entry.Kind), std::memory_order_release);
       AnyRevoked = true;
     }
     if (InvalidationTracker) {
@@ -905,7 +917,7 @@ bool ReviveFastLeafEntryLocked(FastLeafEntry& Entry, bool Invalidate) {
   if (Entry.Active.load(std::memory_order_acquire) || !Entry.CodeHashLen || Entry.NativeRevoked.load(std::memory_order_acquire)) {
     return false;
   }
-  const uint8_t KindBit = static_cast<uint8_t>(1U << FEXCore::ToUnderlying(Entry.Kind));
+  const uint32_t KindBit = 1U << FEXCore::ToUnderlying(Entry.Kind);
   if (IsDirectLeafKind(Entry.Kind) && (RevokedFastLeafMask.load(std::memory_order_acquire) & KindBit) != 0) {
     return false;
   }
@@ -918,7 +930,7 @@ bool ReviveFastLeafEntryLocked(FastLeafEntry& Entry, bool Invalidate) {
   }
   Entry.Active.store(true, std::memory_order_release);
   if (!IsDirectLeafKind(Entry.Kind)) {
-    RevokedFastLeafMask.fetch_and(static_cast<uint8_t>(~KindBit), std::memory_order_release);
+    RevokedFastLeafMask.fetch_and(~KindBit, std::memory_order_release);
     for (auto& [TID, Thread] : Threads) {
       ApplyFastLeafPointersToFrame(Thread->CurrentFrame);
     }

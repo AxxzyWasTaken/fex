@@ -135,6 +135,9 @@ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed) {
       .FastLeafQPC = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafQPC),
       .FastLeafEnterCS = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafEnterCS),
       .FastLeafLeaveCS = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafLeaveCS),
+      .FastLeafAcquireSRWEx = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafAcquireSRWEx),
+      .FastLeafAcquireSRWSh = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafAcquireSRWSh),
+      .FastLeafReleaseSRWSh = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafReleaseSRWSh),
     };
     ARMEmitter::Emitter Emit(Ptr, Arm64ECTrampolineLayout::TotalAlignedSize);
     ReservedHeaderBytes = EmitArm64ECTrampolineIsland(Emit, Offsets);

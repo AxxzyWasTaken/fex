@@ -59,6 +59,9 @@ struct Arm64ECTrampolineIslandOffsets {
   size_t FastLeafQPC {};
   size_t FastLeafEnterCS {};
   size_t FastLeafLeaveCS {};
+  size_t FastLeafAcquireSRWEx {};
+  size_t FastLeafAcquireSRWSh {};
+  size_t FastLeafReleaseSRWSh {};
 };
 
 struct Arm64ECTrampolineLayout {
@@ -71,7 +74,10 @@ struct Arm64ECTrampolineLayout {
   static constexpr size_t FastQPCOffset = Direct1ArgOffset + LeafTrampolineSize;
   static constexpr size_t FastEnterCSOffset = FastQPCOffset + LeafTrampolineSize;
   static constexpr size_t FastLeaveCSOffset = FastEnterCSOffset + LeafTrampolineSize;
-  static constexpr size_t RawSize = FastLeaveCSOffset + LeafTrampolineSize;
+  static constexpr size_t FastAcquireSRWExOffset = FastLeaveCSOffset + LeafTrampolineSize;
+  static constexpr size_t FastAcquireSRWShOffset = FastAcquireSRWExOffset + LeafTrampolineSize;
+  static constexpr size_t FastReleaseSRWShOffset = FastAcquireSRWShOffset + LeafTrampolineSize;
+  static constexpr size_t RawSize = FastReleaseSRWShOffset + LeafTrampolineSize;
   static constexpr size_t TotalAlignedSize = (RawSize + 15U) & ~size_t {15U};
 
   static constexpr size_t OffsetOf(FEXCore::HLE::Arm64ECFastLeafKind Kind) {
@@ -81,6 +87,9 @@ struct Arm64ECTrampolineLayout {
     case FEXCore::HLE::Arm64ECFastLeafKind::FastQPC: return FastQPCOffset;
     case FEXCore::HLE::Arm64ECFastLeafKind::FastEnterCS: return FastEnterCSOffset;
     case FEXCore::HLE::Arm64ECFastLeafKind::FastLeaveCS: return FastLeaveCSOffset;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastAcquireSRWEx: return FastAcquireSRWExOffset;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastAcquireSRWSh: return FastAcquireSRWShOffset;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastReleaseSRWSh: return FastReleaseSRWShOffset;
     case FEXCore::HLE::Arm64ECFastLeafKind::None:
     case FEXCore::HLE::Arm64ECFastLeafKind::NoneUncacheable:
     default: return ExitTrampolineOffset;
@@ -119,6 +128,9 @@ inline size_t EmitArm64ECTrampolineIsland(ARMEmitter::Emitter& Emit, const Arm64
   EmitLeafTramp(Offsets.FastLeafQPC);
   EmitLeafTramp(Offsets.FastLeafEnterCS);
   EmitLeafTramp(Offsets.FastLeafLeaveCS);
+  EmitLeafTramp(Offsets.FastLeafAcquireSRWEx);
+  EmitLeafTramp(Offsets.FastLeafAcquireSRWSh);
+  EmitLeafTramp(Offsets.FastLeafReleaseSRWSh);
 
   while ((Emit.GetCursorAddress<uintptr_t>() - Base) < Arm64ECTrampolineLayout::TotalAlignedSize) {
     Emit.nop();
@@ -283,6 +295,9 @@ inline Arm64ECFastLeafAddresses EmitArm64ECFastLeaves(ARMEmitter::Emitter& Emit,
   if (!SupportsAtomics) {
     Addrs.FastLeafEnterCS = Addrs.LeafFallbackEC;
     Addrs.FastLeafLeaveCS = Addrs.LeafFallbackEC;
+    Addrs.FastLeafAcquireSRWEx = Addrs.LeafFallbackEC;
+    Addrs.FastLeafAcquireSRWSh = Addrs.LeafFallbackEC;
+    Addrs.FastLeafReleaseSRWSh = Addrs.LeafFallbackEC;
     return Addrs;
   }
 
@@ -347,6 +362,80 @@ inline Arm64ECFastLeafAddresses EmitArm64ECFastLeaves(ARMEmitter::Emitter& Emit,
   Emit.movz(WReg::w12, 1);
   Emit.str(WReg::w12, XReg::x0, 0x0c);
   (void)Emit.b(&l_LeafFallbackEC);
+
+  // ---------------------------------------------------------------------------
+  // Wine SRWLock fast leaves (requires FEAT_LSE `casal`, Wine struct srw_lock ABI):
+  //   [15:0]  short exclusive_waiters (bit 0 = exclusive_lock, bits [15:1] = waiters * 2)
+  //   [31:16] unsigned short owners   (0 = unlocked, 1..65535 = shared owners, or 1 if exclusive)
+  // Note: RtlReleaseSRWLockExclusive is intentionally NOT accelerated because Wine
+  // unconditionally invokes RtlWakeAddressAll when exclusive_waiters == 0.
+  // ---------------------------------------------------------------------------
+  AlignCode16();
+  Addrs.FastLeafAcquireSRWEx = Emit.GetCursorAddress<uint64_t>();
+  Emit.ldr(WReg::w10, StateReg, Offsets.SuspendDoorbell);
+  (void)Emit.cbnz(Size::i32Bit, Reg::r10, &l_LeafFallbackEC);
+  // 4-byte alignment check guarantees both natural alignment for 32-bit casal and (x0 & 0xfff) <= 0xffc.
+  Emit.tst(Size::i64Bit, Reg::r0, 3);
+  (void)Emit.b(Condition::CC_NE, &l_LeafFallbackEC);
+  Emit.movz(WReg::w10, 0);          // expected = 0x00000000 (unlocked, 0 waiters)
+  Emit.movz(WReg::w11, 1);          // desired  = 0x00010001 (exclusive_waiters=1, owners=1)
+  Emit.movk(WReg::w11, 1, 16);
+  Addrs.FastLeafAcquireSRWExFaultPC = Emit.GetCursorAddress<uint64_t>();
+  Emit.casal(WReg::w10, WReg::w11, Reg::r0);
+  (void)Emit.cbnz(Size::i32Bit, Reg::r10, &l_LeafFallbackEC);
+  Emit.ldr<IndexType::POST>(XReg::x9, GuestRSP, 8);
+  Emit.ldp<IndexType::POST>(XReg::x10, XReg::x11, CallRetSP, 0x10);
+  Emit.sub(Size::i64Bit, Reg::r10, Reg::r9, Reg::r10);
+  (void)Emit.cbnz(Size::i64Bit, Reg::r10, &l_CallRetMiss);
+  Emit.ret(XReg::x11);
+
+  AlignCode16();
+  Addrs.FastLeafAcquireSRWSh = Emit.GetCursorAddress<uint64_t>();
+  Emit.ldr(WReg::w10, StateReg, Offsets.SuspendDoorbell);
+  (void)Emit.cbnz(Size::i32Bit, Reg::r10, &l_LeafFallbackEC);
+  Emit.tst(Size::i64Bit, Reg::r0, 3);
+  (void)Emit.b(Condition::CC_NE, &l_LeafFallbackEC);
+  Addrs.FastLeafAcquireSRWShFaultPC = Emit.GetCursorAddress<uint64_t>();
+  Emit.ldr(WReg::w10, XReg::x0, 0);
+  Emit.tst(Size::i32Bit, Reg::r10, 0xffff); // exclusive_waiters != 0 (exclusive holder or waiter)
+  (void)Emit.b(Condition::CC_NE, &l_LeafFallbackEC);
+  Emit.add(Size::i32Bit, Reg::r11, Reg::r10, 0x10, /*LSL12=*/true); // owners + 1 (0x00010000)
+  // Because low16 == 0, w11 == 0 iff owners == 0xffff (16-bit overflow guard).
+  (void)Emit.cbz(Size::i32Bit, Reg::r11, &l_LeafFallbackEC);
+  Emit.mov(WReg::w12, WReg::w10);
+  Addrs.FastLeafAcquireSRWShCasFaultPC = Emit.GetCursorAddress<uint64_t>();
+  Emit.casal(WReg::w12, WReg::w11, Reg::r0);
+  Emit.cmp(Size::i32Bit, Reg::r12, Reg::r10);
+  (void)Emit.b(Condition::CC_NE, &l_LeafFallbackEC);
+  Emit.ldr<IndexType::POST>(XReg::x9, GuestRSP, 8);
+  Emit.ldp<IndexType::POST>(XReg::x10, XReg::x11, CallRetSP, 0x10);
+  Emit.sub(Size::i64Bit, Reg::r10, Reg::r9, Reg::r10);
+  (void)Emit.cbnz(Size::i64Bit, Reg::r10, &l_CallRetMiss);
+  Emit.ret(XReg::x11);
+
+  AlignCode16();
+  Addrs.FastLeafReleaseSRWSh = Emit.GetCursorAddress<uint64_t>();
+  Emit.ldr(WReg::w10, StateReg, Offsets.SuspendDoorbell);
+  (void)Emit.cbnz(Size::i32Bit, Reg::r10, &l_LeafFallbackEC);
+  Emit.tst(Size::i64Bit, Reg::r0, 3);
+  (void)Emit.b(Condition::CC_NE, &l_LeafFallbackEC);
+  Addrs.FastLeafReleaseSRWShFaultPC = Emit.GetCursorAddress<uint64_t>();
+  Emit.ldr(WReg::w10, XReg::x0, 0);
+  Emit.tst(Size::i32Bit, Reg::r10, 0xffff); // exclusive waiter or invalid exclusive-owned lock
+  (void)Emit.b(Condition::CC_NE, &l_LeafFallbackEC);
+  // With low16 == 0, w10 == 0 iff owners == 0 (underflow guard).
+  (void)Emit.cbz(Size::i32Bit, Reg::r10, &l_LeafFallbackEC);
+  Emit.sub(Size::i32Bit, Reg::r11, Reg::r10, 0x10, /*LSL12=*/true); // owners - 1 (0x00010000)
+  Emit.mov(WReg::w12, WReg::w10);
+  Addrs.FastLeafReleaseSRWShCasFaultPC = Emit.GetCursorAddress<uint64_t>();
+  Emit.casal(WReg::w12, WReg::w11, Reg::r0);
+  Emit.cmp(Size::i32Bit, Reg::r12, Reg::r10);
+  (void)Emit.b(Condition::CC_NE, &l_LeafFallbackEC);
+  Emit.ldr<IndexType::POST>(XReg::x9, GuestRSP, 8);
+  Emit.ldp<IndexType::POST>(XReg::x10, XReg::x11, CallRetSP, 0x10);
+  Emit.sub(Size::i64Bit, Reg::r10, Reg::r9, Reg::r10);
+  (void)Emit.cbnz(Size::i64Bit, Reg::r10, &l_CallRetMiss);
+  Emit.ret(XReg::x11);
 
   return Addrs;
 }

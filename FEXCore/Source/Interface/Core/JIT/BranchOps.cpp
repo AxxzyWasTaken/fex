@@ -172,6 +172,15 @@ DEF_OP(ExitFunction) {
         case FEXCore::HLE::Arm64ECFastLeafKind::FastLeaveCS:
           PtrOffset = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafLeaveCS);
           break;
+        case FEXCore::HLE::Arm64ECFastLeafKind::FastAcquireSRWEx:
+          PtrOffset = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafAcquireSRWEx);
+          break;
+        case FEXCore::HLE::Arm64ECFastLeafKind::FastAcquireSRWSh:
+          PtrOffset = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafAcquireSRWSh);
+          break;
+        case FEXCore::HLE::Arm64ECFastLeafKind::FastReleaseSRWSh:
+          PtrOffset = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafReleaseSRWSh);
+          break;
         default:
           PtrOffset = offsetof(FEXCore::Core::CpuStateFrame, Pointers.ExitFunctionEC);
           break;

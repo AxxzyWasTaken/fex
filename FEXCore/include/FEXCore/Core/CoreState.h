@@ -477,6 +477,9 @@ struct JITPointers {
   uint64_t FastLeafQPC {};
   uint64_t FastLeafEnterCS {};
   uint64_t FastLeafLeaveCS {};
+  uint64_t FastLeafAcquireSRWEx {};
+  uint64_t FastLeafAcquireSRWSh {};
+  uint64_t FastLeafReleaseSRWSh {};
   uint64_t WineQpcArm64Info {};
 #endif
 
