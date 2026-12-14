@@ -202,3 +202,41 @@ TEST_CASE("WritePriorityMutex - concurrent readers and writers preserve mutual e
   CHECK(ActiveReaders.load() == 0);
   CHECK(ActiveWriters.load() == 0);
 }
+
+TEST_CASE("LookupCache - batched GuestToHostMap write lock registers and invalidates block") {
+  auto Map = fextl::make_unique<FEXCore::GuestToHostMap>();
+  const std::array<uint64_t, 2> Pages {0x10000, 0x11000};
+  const std::array<uint64_t, 2> Entries {0x10000, 0x11020};
+  constexpr uint64_t BlockBegin = 0x500000;
+
+  {
+    auto WriteLock = Map->AcquireWriteLock();
+    for (auto Page : Pages) {
+      Map->AddBlockExecutableRange(Entries, Page, FEXCore::Utils::FEX_PAGE_SIZE, WriteLock);
+    }
+    Map->AddBlockMapping(Entries[0], Pages, reinterpret_cast<void*>(BlockBegin), WriteLock, BlockBegin);
+    Map->AddBlockMapping(Entries[1], Pages, reinterpret_cast<void*>(BlockBegin + 0x40), WriteLock, BlockBegin);
+    Map->AddBlockRecord(BlockBegin, 0x80, Entries, WriteLock);
+  }
+
+  {
+    auto ReadLock = Map->AcquireReadLock();
+    CHECK(Map->HasCodePage(Pages[0], ReadLock));
+    CHECK(Map->HasCodePage(Pages[1], ReadLock));
+    const auto* Entry0 = Map->FindBlock(Entries[0], ReadLock);
+    const auto* Entry1 = Map->FindBlock(Entries[1], ReadLock);
+    REQUIRE(Entry0 != nullptr);
+    REQUIRE(Entry1 != nullptr);
+    CHECK(Entry0->HostCode == BlockBegin);
+    CHECK(Entry1->HostCode == BlockBegin + 0x40);
+  }
+
+  CHECK(Map->InvalidateRange(Pages[0], FEXCore::Utils::FEX_PAGE_SIZE));
+  CHECK_FALSE(Map->InvalidateRange(0x20000, FEXCore::Utils::FEX_PAGE_SIZE));
+  {
+    auto ReadLock = Map->AcquireReadLock();
+    CHECK_FALSE(Map->HasCodePage(Pages[0], ReadLock));
+    CHECK(Map->FindBlock(Entries[0], ReadLock) == nullptr);
+    CHECK(Map->FindBlock(Entries[1], ReadLock) == nullptr);
+  }
+}

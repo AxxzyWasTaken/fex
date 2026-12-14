@@ -1115,22 +1115,34 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
     if (Hit && !DiskCache.IsValidating()) {
       auto LoadedCode = Thread->CPUBackend->LoadCachedCode(Hit->HostCode);
       if (LoadedCode.BlockBegin) {
-        for (auto& CodePage : Hit->GuestPages) {
-          // Protect before the page is recorded: a decoder that finds code on a page takes it as protected
-          if (!Thread->LookupCache->HasCodePage(CodePage)) {
-            SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+        fextl::vector<uint64_t> UnprotectedPages;
+        {
+          auto ReadLock = Thread->LookupCache->Shared->AcquireReadLock();
+          for (auto& CodePage : Hit->GuestPages) {
+            if (!Thread->LookupCache->Shared->HasCodePage(CodePage, ReadLock)) {
+              UnprotectedPages.push_back(CodePage);
+            }
           }
-          Thread->LookupCache->AddBlockExecutableRange(Thread, Hit->EntryPointRIPs, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+        }
+        for (auto CodePage : UnprotectedPages) {
+          // Protect before the page is recorded: a decoder that finds code on a page takes it as protected
+          SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
         }
 
         LOGMAN_THROW_A_FMT(Hit->EntryPointRIPs.size() == Hit->EntryPointHostOffsets.size(), "Mismatched Disk Cache entrypoint pairs!");
 
         uintptr_t CachedHostCode = 0;
-        for (size_t i = 0; i < Hit->EntryPointRIPs.size(); i++) {
-          void* HostAddr = LoadedCode.BlockBegin + Hit->EntryPointHostOffsets[i];
-          Thread->LookupCache->AddBlockMapping(Thread, Hit->EntryPointRIPs[i], Hit->GuestPages, HostAddr);
-          if (Hit->EntryPointRIPs[i] == GuestRIP) {
-            CachedHostCode = reinterpret_cast<uintptr_t>(HostAddr);
+        {
+          auto WriteLock = Thread->LookupCache->AcquireWriteLock(Thread);
+          for (auto& CodePage : Hit->GuestPages) {
+            Thread->LookupCache->AddBlockExecutableRange(Hit->EntryPointRIPs, CodePage, FEXCore::Utils::FEX_PAGE_SIZE, WriteLock);
+          }
+          for (size_t i = 0; i < Hit->EntryPointRIPs.size(); i++) {
+            void* HostAddr = LoadedCode.BlockBegin + Hit->EntryPointHostOffsets[i];
+            Thread->LookupCache->AddBlockMapping(Hit->EntryPointRIPs[i], Hit->GuestPages, HostAddr, WriteLock);
+            if (Hit->EntryPointRIPs[i] == GuestRIP) {
+              CachedHostCode = reinterpret_cast<uintptr_t>(HostAddr);
+            }
           }
         }
 
@@ -1207,16 +1219,12 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
   }
 
   fextl::vector<uint64_t> CodePages;
+  const Frontend::Decoder::DecodedBlockInformation* BlockInfo =
+    NeedsAddGuestCodeRanges ? Thread->FrontendDecoder->GetDecodedBlockInfo() : nullptr;
 
-  if (NeedsAddGuestCodeRanges) {
-    // Track in the guest to host map all entrypoints for all pages the compiled block touches. The decoder already set up SMC
-    // detection for the pages that had no code.
-    auto BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
+  if (BlockInfo) {
     CodePages.reserve(BlockInfo->CodePages.size());
     CodePages.insert(CodePages.end(), BlockInfo->CodePages.begin(), BlockInfo->CodePages.end());
-    for (auto CodePage : BlockInfo->CodePages) {
-      Thread->LookupCache->AddBlockExecutableRange(Thread, BlockInfo->EntryPoints, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
-    }
   }
 
   // Disk Cache
@@ -1227,8 +1235,6 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
         Relocations = *DebugData->Relocations;
       }
       std::span<const uint8_t> GuestCode = {reinterpret_cast<const uint8_t*>(StartAddr), Length};
-      const Frontend::Decoder::DecodedBlockInformation* BlockInfo =
-        NeedsAddGuestCodeRanges ? Thread->FrontendDecoder->GetDecodedBlockInfo() : nullptr;
       DiskCache.Store(Thread, Region, GuestRIP, *DiskCacheGuestCodeKey, GuestCode, CompiledCode, Relocations, BlockInfo);
     }
 
@@ -1237,14 +1243,27 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
     }
   }
 
-  // Insert to lookup cache
+  // Insert to lookup cache under a single exclusive GuestToHostMap::Lock acquisition to minimize
+  // writer transitions and concurrent reader stalls.
   fextl::vector<uint64_t> EntryRIPs;
   EntryRIPs.reserve(CompiledCode.EntryPoints.size());
   for (auto [GuestAddr, HostAddr] : CompiledCode.EntryPoints) {
-    Thread->LookupCache->AddBlockMapping(Thread, GuestAddr, CodePages, HostAddr, reinterpret_cast<uint64_t>(CompiledCode.BlockBegin));
     EntryRIPs.push_back(GuestAddr);
   }
-  Thread->LookupCache->AddBlockRecord(reinterpret_cast<uint64_t>(CompiledCode.BlockBegin), CompiledCode.Size, EntryRIPs);
+  {
+    auto WriteLock = Thread->LookupCache->AcquireWriteLock(Thread);
+    if (BlockInfo) {
+      // Track in the guest to host map all entrypoints for all pages the compiled block touches. The decoder already set up SMC
+      // detection for the pages that had no code.
+      for (auto CodePage : BlockInfo->CodePages) {
+        Thread->LookupCache->AddBlockExecutableRange(BlockInfo->EntryPoints, CodePage, FEXCore::Utils::FEX_PAGE_SIZE, WriteLock);
+      }
+    }
+    for (auto [GuestAddr, HostAddr] : CompiledCode.EntryPoints) {
+      Thread->LookupCache->AddBlockMapping(GuestAddr, CodePages, HostAddr, WriteLock, reinterpret_cast<uint64_t>(CompiledCode.BlockBegin));
+    }
+    Thread->LookupCache->AddBlockRecord(reinterpret_cast<uint64_t>(CompiledCode.BlockBegin), CompiledCode.Size, EntryRIPs, WriteLock);
+  }
 
   // Clear any relocations that might have been generated
   if (!CodeCache.IsGeneratingCache) {
@@ -1282,23 +1301,35 @@ uintptr_t ContextImpl::ReuseRetiredBlock(FEXCore::Core::InternalThreadState* Thr
   for (auto [Entry, OldHost] : Block->Entries) {
     EntryRIPs.push_back(Entry);
   }
-  for (auto CodePage : Block->CodePages) {
-    // Protect before the page is recorded: a decoder that finds code on a page takes it as protected
-    if (!Thread->LookupCache->HasCodePage(CodePage)) {
-      SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+  fextl::vector<uint64_t> UnprotectedPages;
+  {
+    auto ReadLock = Thread->LookupCache->Shared->AcquireReadLock();
+    for (auto CodePage : Block->CodePages) {
+      if (!Thread->LookupCache->Shared->HasCodePage(CodePage, ReadLock)) {
+        UnprotectedPages.push_back(CodePage);
+      }
     }
-    Thread->LookupCache->AddBlockExecutableRange(Thread, EntryRIPs, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+  }
+  for (auto CodePage : UnprotectedPages) {
+    // Protect before the page is recorded: a decoder that finds code on a page takes it as protected
+    SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
   }
 
   uintptr_t HostCode = 0;
-  for (auto [Entry, OldHost] : Block->Entries) {
-    auto NewHost = reinterpret_cast<void*>(Begin + (OldHost - Block->Begin));
-    Thread->LookupCache->AddBlockMapping(Thread, Entry, Block->CodePages, NewHost, Begin);
-    if (Entry == GuestRIP) {
-      HostCode = reinterpret_cast<uintptr_t>(NewHost);
+  {
+    auto WriteLock = Thread->LookupCache->AcquireWriteLock(Thread);
+    for (auto CodePage : Block->CodePages) {
+      Thread->LookupCache->AddBlockExecutableRange(EntryRIPs, CodePage, FEXCore::Utils::FEX_PAGE_SIZE, WriteLock);
     }
+    for (auto [Entry, OldHost] : Block->Entries) {
+      auto NewHost = reinterpret_cast<void*>(Begin + (OldHost - Block->Begin));
+      Thread->LookupCache->AddBlockMapping(Entry, Block->CodePages, NewHost, WriteLock, Begin);
+      if (Entry == GuestRIP) {
+        HostCode = reinterpret_cast<uintptr_t>(NewHost);
+      }
+    }
+    Thread->LookupCache->AddBlockRecord(Begin, Block->Size, EntryRIPs, WriteLock);
   }
-  Thread->LookupCache->AddBlockRecord(Begin, Block->Size, EntryRIPs);
   FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedJITReuseCount, 1);
   return HostCode;
 }
