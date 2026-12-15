@@ -205,6 +205,12 @@ FEXCore::ExecutableFileSectionInfo ImageTracker::HandleImageMap(std::string_view
 }
 
 void ImageTracker::HandleImageUnmap(uint64_t Address, uint64_t Size) {
+  {
+    std::shared_lock Lk {ImagesLock};
+    if (!MappedImages.contains(Address) && CTX.IsHardwareTSOSupported()) {
+      return;
+    }
+  }
   std::scoped_lock Lock(CTX.GetCodeInvalidationMutex());
   CTX.RemoveForceTSOInformation(Address, Size);
 

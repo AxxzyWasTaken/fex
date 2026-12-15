@@ -29,10 +29,18 @@ uintptr_t ContextImpl::LookupBlockNoFP(FEXCore::Core::CpuStateFrame* Frame, uint
   }
 
   auto* Thread = Frame->Thread;
+#ifdef ARCHITECTURE_arm64ec
+  bool WakeShared = false;
+  const uintptr_t HostCode = Thread->LookupCache->TryFindBlockNoFP(Thread, GuestRIP, &WakeShared);
+  const bool WakeCode = CodeInvalidationMutex.UnlockSharedNoFPNeedsWake();
+  // Compiled ARM64 host block entrypoints are 4-byte aligned, so bits [1:0] carry deferred writer wake flags.
+  return HostCode | (WakeCode ? NOFP_WAKE_CODE_MUTEX : 0) | (WakeShared ? NOFP_WAKE_SHARED_LOCK : 0);
+#else
   const uintptr_t HostCode = Thread->LookupCache->TryFindBlockNoFP(Thread, GuestRIP);
 
   CodeInvalidationMutex.UnlockSharedNoFP();
   return HostCode;
+#endif
 }
 
 } // namespace FEXCore::Context

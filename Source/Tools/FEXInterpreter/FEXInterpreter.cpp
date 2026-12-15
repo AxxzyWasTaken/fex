@@ -33,6 +33,7 @@ $end_info$
 #include <FEXCore/Utils/Allocator.h>
 #include <FEXCore/Utils/FileLoading.h>
 #include <FEXCore/Utils/LogManager.h>
+#include <FEXCore/Utils/MathUtils.h>
 #include <FEXCore/Utils/Telemetry.h>
 #include <FEXCore/Utils/Threads.h>
 #include <FEXCore/Utils/PrctlUtils.h>
@@ -549,7 +550,10 @@ int main(int argc, char** argv, char** const envp) {
   // Setup Thread handlers, so FEXCore can create threads.
   auto StackTracker = FEX::LinuxEmulation::Threads::SetupThreadHandlers();
 
-  FEXCore::DiskCache::SetFileMapper(DiskCacheFilemapper);
+  FEXCore::DiskCache::SetFileMapper(DiskCacheFilemapper, [](void* Address, uint64_t Size) {
+    // Match the allocator's mmap rounding for a read-only generation's partial last page.
+    FEXCore::Allocator::munmap(Address, FEXCore::AlignUp(Size, FEXCore::Utils::FEX_PAGE_SIZE));
+  });
 
   auto MemoryRegions = FEX::Allocator::InitMemoryRegions(Loader.Is64BitMode());
   auto Allocator = FEX::Allocator::InitAllocator(Loader.Is64BitMode());

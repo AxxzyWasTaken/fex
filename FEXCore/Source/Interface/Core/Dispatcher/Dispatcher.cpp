@@ -76,8 +76,11 @@ void Dispatcher::EmitDispatcher() {
   ARMEmitter::ForwardLabel l_CTX;
   ARMEmitter::ForwardLabel l_Sleep;
   ARMEmitter::ForwardLabel l_CompileBlock;
-#if !defined(_WIN32) && !defined(ARCHITECTURE_arm64ec) && !defined(VIXL_SIMULATOR) && defined(ARCHITECTURE_arm64)
+#if (!defined(_WIN32) || defined(ARCHITECTURE_arm64ec)) && !defined(VIXL_SIMULATOR) && defined(ARCHITECTURE_arm64)
   ARMEmitter::ForwardLabel l_LookupBlockNoFP;
+#ifdef ARCHITECTURE_arm64ec
+  ARMEmitter::ForwardLabel l_CompleteNoFPDeferredWakes;
+#endif
 #endif
   ARMEmitter::ForwardLabel l_CompileSingleStep;
   ARMEmitter::ForwardLabel l_DirectTable;
@@ -434,6 +437,94 @@ void Dispatcher::EmitDispatcher() {
 
       EmitPendingInterruptFaultCheck();
 
+      br(TMP1);
+    } else
+#elif defined(ARCHITECTURE_arm64ec) && !defined(VIXL_SIMULATOR) && defined(ARCHITECTURE_arm64)
+    // Fast NoFP/NoSIMD L3 lookup path for ARM64EC: avoids spilling/filling all 16 static FPRs
+    // (v0..v15, 512 B round-trip) and serializing FPCR.AFP updates on L1 conflict misses that hit L3.
+    if (!CTX->HostFeatures.SupportsSVE()) {
+      // Enter Wine syscall callback guard (same as EmitSignalGuardedRegion on ARM64EC).
+      ldr(TMP2, ARMEmitter::XReg::x18, TEB_CPU_AREA_OFFSET);
+      LoadConstant(ARMEmitter::Size::i32Bit, TMP1, 1);
+      strb(TMP1.W(), TMP2, CPU_AREA_IN_SYSCALL_CALLBACK_OFFSET);
+
+      // Spill static GPRs, NZCV, PF/AF, and callret_sp only (keep v0..v15 and FPCR intact).
+      // SpillStaticRegs only clobbers TMP1 (x10); RipReg (x12) and STATE (x28) remain valid.
+      SpillStaticRegs(TMP1, {
+                              .FPRs = false,
+                              .FPCR = false,
+                            });
+
+      mov(ARMEmitter::XReg::x2, RipReg);
+      ldr(ARMEmitter::XReg::x0, &l_CTX);
+      mov(ARMEmitter::XReg::x1, STATE);
+      ldr(ARMEmitter::XReg::x4, &l_LookupBlockNoFP);
+      blr(ARMEmitter::Reg::r4); // { CTX, Frame, RIP }
+
+      // Save tagged result in TMP1 (x10, outside StaticRegisters).
+      // Note: x28 (STATE) is caller-saved in the ARM64EC ABI and may be clobbered by the call.
+      mov(TMP1, ARMEmitter::XReg::x0);
+
+      ARMEmitter::ForwardLabel SlowPath;
+      (void)tst(ARMEmitter::Size::i64Bit, TMP1, FEXCore::Context::ContextImpl::NOFP_WAKE_MASK);
+      (void)b(ARMEmitter::Condition::CC_NE, &SlowPath);
+      (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &SlowPath);
+
+      // Fast hit: TMP1 holds compiled block EntryPoint and no writer wakes are pending.
+      // FillStaticRegs reloads STATE from TEB, callret_sp, NZCV, and static GPRs using TMP2/TMP3
+      // so TMP1 (x10) is preserved while v0..v15 and FPCR stay live in hardware registers.
+      FillStaticRegs({
+        .OptionalReg = TMP2.R(),
+        .OptionalReg2 = TMP3.R(),
+        .FPRs = false,
+        .FPCR = false,
+      });
+
+      ldr(TMP2, ARMEmitter::XReg::x18, TEB_CPU_AREA_OFFSET);
+      strb(ARMEmitter::WReg::zr, TMP2, CPU_AREA_IN_SYSCALL_CALLBACK_OFFSET);
+      br(TMP1);
+
+      // Slow path: reload STATE from TEB, finish spilling static FPRs and disabling FPCR.AFP.
+      (void)Bind(&SlowPath);
+      ldr(TMP2, ARMEmitter::XReg::x18, TEB_CPU_AREA_OFFSET);
+      ldr(STATE, TMP2, CPU_AREA_EMULATOR_DATA_OFFSET);
+      SpillStaticRegs(TMP2, {
+                              .GPRSpillMask = 0,
+                              .FPRs = true,
+                              .NZCV = false,
+                              .FPCR = true,
+                            });
+
+      ARMEmitter::ForwardLabel NoDeferredWake;
+      ARMEmitter::ForwardLabel FillAndJump;
+      (void)tst(ARMEmitter::Size::i64Bit, TMP1, FEXCore::Context::ContextImpl::NOFP_WAKE_MASK);
+      (void)b(ARMEmitter::Condition::CC_EQ, &NoDeferredWake);
+
+      ldr(ARMEmitter::XReg::x0, &l_CTX);
+      mov(ARMEmitter::XReg::x1, STATE);
+      mov(ARMEmitter::XReg::x2, TMP1);
+      ldr(ARMEmitter::XReg::x4, &l_CompleteNoFPDeferredWakes);
+      blr(ARMEmitter::Reg::r4);
+      mov(TMP1, ARMEmitter::XReg::x0);
+      (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &FillAndJump);
+
+      // Reload STATE from TEB after CompleteNoFPDeferredWakes before calling CompileBlock.
+      ldr(TMP2, ARMEmitter::XReg::x18, TEB_CPU_AREA_OFFSET);
+      ldr(STATE, TMP2, CPU_AREA_EMULATOR_DATA_OFFSET);
+
+      (void)Bind(&NoDeferredWake);
+      ldr(ARMEmitter::XReg::x2, STATE_PTR(CpuStateFrame, State.rip));
+      ldr(ARMEmitter::XReg::x0, &l_CTX);
+      mov(ARMEmitter::XReg::x1, STATE);
+      mov(ARMEmitter::XReg::x3, 0);
+      ldr(ARMEmitter::XReg::x4, &l_CompileBlock);
+      blr(ARMEmitter::Reg::r4); // { CTX, Frame, RIP, MaxInst }
+      mov(TMP1, ARMEmitter::XReg::x0);
+
+      (void)Bind(&FillAndJump);
+      FillStaticRegs();
+      ldr(TMP2, ARMEmitter::XReg::x18, TEB_CPU_AREA_OFFSET);
+      strb(ARMEmitter::WReg::zr, TMP2, CPU_AREA_IN_SYSCALL_CALLBACK_OFFSET);
       br(TMP1);
     } else
 #endif
@@ -1052,6 +1143,17 @@ void Dispatcher::EmitDispatcher() {
   }
 
 #ifdef ARCHITECTURE_arm64ec
+  static_assert(STATE == ARMEmitter::XReg::x28, "Module.S / Arm64ECFastLeaves STATE register mismatch");
+  static_assert(REG_CALLRET_SP == ARMEmitter::XReg::x17, "Module.S / Arm64ECFastLeaves REG_CALLRET_SP register mismatch");
+  static_assert(TMP1 == ARMEmitter::XReg::x10, "Arm64ECTrampolineIsland TMP1 register mismatch");
+  static_assert(TMP2 == ARMEmitter::XReg::x11, "Arm64ECTrampolineIsland TMP2 register mismatch");
+  static_assert(EC_CALL_CHECKER_PC_REG == ARMEmitter::XReg::x9, "Module.S / Arm64ECFastLeaves EC_CALL_CHECKER_PC_REG mismatch");
+  static_assert(TEB_CPU_AREA_OFFSET == 0x1788, "Module.S TEB_CPU_AREA_OFFSET mismatch");
+  static_assert(CPU_AREA_EMULATOR_STACK_BASE_OFFSET == 0x8, "Module.S EmulatorStackBase offset mismatch");
+  static_assert(CPU_AREA_EMULATOR_DATA_OFFSET == 0x30, "Module.S EmulatorData offset mismatch");
+  static_assert(offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp) == 0xb0, "Module.S callret_sp offset mismatch");
+  LOGMAN_THROW_A_FMT(StaticRegisters[X86State::REG_RSP] == ARMEmitter::Reg::r23,
+                     "Module.S / Arm64ECFastLeaves StaticRegisters[REG_RSP] register mismatch");
   {
     const Arm64ECFastLeafOffsets Offsets {
       .SuspendDoorbell = offsetof(FEXCore::Core::CpuStateFrame, SuspendDoorbell),
@@ -1064,6 +1166,17 @@ void Dispatcher::EmitDispatcher() {
     Arm64ECFastLeaves = EmitArm64ECFastLeaves(*this, Offsets, CTX->HostFeatures.SupportsAtomics);
   }
 #endif
+#ifdef _WIN32
+  {
+    // Dedicated 1-instruction `brk #0xCAFE` stub inside [DispatcherBegin, DispatcherEnd)
+    // for out-of-line RET CallRetStack-miss suspend traps. Because IsDispatcherAddress(Pc)
+    // is true here, RestoreRIPFromHostPC returns Frame->State.rip (set to RipReg before
+    // branching here) without re-executing RET or corrupting guest RSP.
+    static constexpr uint16_t SuspendMagic {0xCAFE};
+    SuspendTrapHandlerAddress = GetCursorAddress<uint64_t>();
+    brk(SuspendMagic);
+  }
+#endif
   (void)Bind(&l_CTX);
   dc64(reinterpret_cast<uintptr_t>(CTX));
   (void)Bind(&l_Sleep);
@@ -1071,10 +1184,15 @@ void Dispatcher::EmitDispatcher() {
   (void)Bind(&l_CompileBlock);
   FEXCore::Utils::MemberFunctionToPointerCast PMFCompileBlock(&FEXCore::Context::ContextImpl::CompileBlock);
   dc64(PMFCompileBlock.GetConvertedPointer());
-#if !defined(_WIN32) && !defined(ARCHITECTURE_arm64ec) && !defined(VIXL_SIMULATOR) && defined(ARCHITECTURE_arm64)
+#if (!defined(_WIN32) || defined(ARCHITECTURE_arm64ec)) && !defined(VIXL_SIMULATOR) && defined(ARCHITECTURE_arm64)
   (void)Bind(&l_LookupBlockNoFP);
   FEXCore::Utils::MemberFunctionToPointerCast PMFLookupBlockNoFP(&FEXCore::Context::ContextImpl::LookupBlockNoFP);
   dc64(PMFLookupBlockNoFP.GetConvertedPointer());
+#ifdef ARCHITECTURE_arm64ec
+  (void)Bind(&l_CompleteNoFPDeferredWakes);
+  FEXCore::Utils::MemberFunctionToPointerCast PMFCompleteNoFPDeferredWakes(&FEXCore::Context::ContextImpl::CompleteNoFPDeferredWakes);
+  dc64(PMFCompleteNoFPDeferredWakes.GetConvertedPointer());
+#endif
 #endif
   (void)Bind(&l_CompileSingleStep);
 
@@ -3146,6 +3264,12 @@ void Dispatcher::InitThreadPointers(FEXCore::Core::InternalThreadState* Thread) 
     Ptrs.FastLeafQPC = Arm64ECFastLeaves.FastLeafQPC;
     Ptrs.FastLeafEnterCS = Arm64ECFastLeaves.FastLeafEnterCS;
     Ptrs.FastLeafLeaveCS = Arm64ECFastLeaves.FastLeafLeaveCS;
+    Ptrs.FastLeafAcquireSRWEx = Arm64ECFastLeaves.FastLeafAcquireSRWEx;
+    Ptrs.FastLeafAcquireSRWSh = Arm64ECFastLeaves.FastLeafAcquireSRWSh;
+    Ptrs.FastLeafReleaseSRWSh = Arm64ECFastLeaves.FastLeafReleaseSRWSh;
+#endif
+#ifdef _WIN32
+    Ptrs.SuspendTrapHandler = SuspendTrapHandlerAddress;
 #endif
 
     // Fill in the fallback handlers

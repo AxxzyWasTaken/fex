@@ -38,14 +38,32 @@ FEX_DEFAULT_VISIBILITY void SetupHooks(size_t PageSize);
 #else
 using VirtualNamePtr = void (*)(const char*, const void*, size_t);
 using VirtualTHPPtr = void (*)(const void*, size_t, THPControl);
+using VirtualAdviseColdPtr = void (*)(const void*, size_t);
+using VirtualMadviseDontNeedPtr = bool (*)(const void*, size_t);
 struct HookPtrs {
   VirtualNamePtr VirtualName;
   VirtualTHPPtr VirtualTHPControl;
+  VirtualAdviseColdPtr VirtualAdviseCold;
+  VirtualMadviseDontNeedPtr VirtualMadviseDontNeed;
 };
 FEX_DEFAULT_VISIBILITY void SetupHooks(size_t PageSize, HookPtrs Ptrs);
 #endif
 FEX_DEFAULT_VISIBILITY void ClearHooks();
 FEX_DEFAULT_VISIBILITY size_t GetHostPageSize();
+
+// Largest arm64 host page size (64 KiB). Linux rounds MADV_DONTNEED length up to the host page
+// size, so under Wine's 4 KiB view a sub-host-page region would zero trailing bytes of the last
+// host page. Require both ends to sit on a 64 KiB boundary before taking the MADV_DONTNEED fast
+// path; unaligned ranges fall back to exact decommit/recommit.
+inline constexpr size_t MadviseDontNeedAlignment = 0x10000;
+
+inline bool IsMadviseDontNeedRangeAligned(const void* Ptr, size_t Size) {
+  if (!Ptr || Size == 0) {
+    return false;
+  }
+  constexpr uintptr_t Mask = MadviseDontNeedAlignment - 1;
+  return (reinterpret_cast<uintptr_t>(Ptr) & Mask) == 0 && (Size & Mask) == 0;
+}
 
 #ifdef _WIN32
 inline void* VirtualAlloc(void* Base, size_t Size, bool Execute = false, bool Commit = true) {
@@ -101,8 +119,19 @@ inline void VirtualFree(void* Ptr, size_t Size) {
   ::VirtualFree(Ptr, 0, MEM_RELEASE);
 }
 
+FEX_DEFAULT_VISIBILITY extern VirtualNamePtr VirtualName;
+FEX_DEFAULT_VISIBILITY extern VirtualTHPPtr VirtualTHPControl;
+FEX_DEFAULT_VISIBILITY extern VirtualAdviseColdPtr VirtualAdviseCold;
+FEX_DEFAULT_VISIBILITY extern VirtualMadviseDontNeedPtr VirtualMadviseDontNeed;
+
 inline void VirtualDontNeed(void* Ptr, size_t Size, bool Recommit = true) {
-  // Zero the page-aligned region, preserving permissions.
+  // When keeping the mapping committed (e.g. CallRetStack SMC reset), prefer atomic MADV_DONTNEED
+  // via FEXUnixLib to avoid Wine virtual_mutex contention, VMA churn, and transient PROT_NONE faults.
+  if (Recommit && VirtualMadviseDontNeed && IsMadviseDontNeedRangeAligned(Ptr, Size) && VirtualMadviseDontNeed(Ptr, Size)) {
+    return;
+  }
+
+  // Fallback: zero the page-aligned region via decommit/recommit, preserving permissions.
   MEMORY_BASIC_INFORMATION Info;
   ::VirtualQuery(Ptr, &Info, sizeof(Info));
   ::VirtualFree(Ptr, Size, MEM_DECOMMIT);
@@ -131,9 +160,6 @@ inline bool VirtualProtect(void* Ptr, size_t Size, ProtectOptions options) {
   DWORD OldProt {};
   return ::VirtualProtect(Ptr, Size, prot, &OldProt) != 0;
 }
-
-FEX_DEFAULT_VISIBILITY extern VirtualNamePtr VirtualName;
-FEX_DEFAULT_VISIBILITY extern VirtualTHPPtr VirtualTHPControl;
 #else
 using MMAP_Hook = void* (*)(void*, size_t, int, int, int, off_t);
 using MUNMAP_Hook = int (*)(void*, size_t);
@@ -200,6 +226,12 @@ inline bool VirtualProtect(void* Ptr, size_t Size, ProtectOptions options) {
 
 inline void VirtualTHPControl(const void* Ptr, size_t Size, THPControl Control) {
   ::madvise(const_cast<void*>(Ptr), Size, Control == THPControl::Enable ? MADV_HUGEPAGE : MADV_NOHUGEPAGE);
+}
+
+inline void VirtualAdviseCold(const void* Ptr, size_t Size) {
+#ifdef MADV_COLD
+  ::madvise(const_cast<void*>(Ptr), Size, MADV_COLD);
+#endif
 }
 
 #endif

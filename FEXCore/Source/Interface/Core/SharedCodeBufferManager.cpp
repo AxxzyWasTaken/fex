@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: MIT
 #include "Interface/Core/LookupCache.h"
 #include "Interface/Core/SharedCodeBufferManager.h"
+#ifdef ARCHITECTURE_arm64ec
+#include "Interface/Core/Dispatcher/Arm64ECFastLeaves.h"
+#include <CodeEmitter/Emitter.h>
+#include <FEXCore/Core/CoreState.h>
+#endif
 
 #include <FEXCore/fextl/memory.h>
 #include <FEXCore/Utils/AllocatorHooks.h>
@@ -49,6 +54,47 @@ static size_t GetCodeBufferGuardSize() {
 #endif
 }
 
+CodeBuffer::BlockStartBitmap::~BlockStartBitmap() {
+  Destroy();
+}
+
+void CodeBuffer::BlockStartBitmap::Init(uintptr_t BaseAddr, size_t UsableSizeBytes) {
+  Destroy();
+  Base = BaseAddr;
+  UsableSize = UsableSizeBytes;
+  const size_t NumSlots = (UsableSize + Granularity - 1) >> GranularityShift;
+  WordCount = (NumSlots + 63) >> 6;
+  if (WordCount == 0) {
+    return;
+  }
+  AllocSize = FEXCore::AlignUp(WordCount * sizeof(uint64_t), FEXCore::Utils::FEX_PAGE_SIZE);
+  Words = static_cast<uint64_t*>(FEXCore::Allocator::VirtualAlloc(AllocSize, false));
+  LOGMAN_THROW_A_FMT(!!Words, "Couldn't allocate BlockStartBitmap");
+}
+
+void CodeBuffer::BlockStartBitmap::Destroy() {
+  if (Words) {
+    FEXCore::Allocator::VirtualFree(Words, AllocSize);
+    Words = nullptr;
+    AllocSize = 0;
+    WordCount = 0;
+    Base = 0;
+    UsableSize = 0;
+  }
+}
+
+void CodeBuffer::BlockStartBitmap::Reset(size_t UsedBytes) {
+  if (!Words || UsedBytes == 0) {
+    return;
+  }
+  const size_t ClampedUsed = std::min(UsedBytes, UsableSize);
+  const size_t MaxSlots = (ClampedUsed + Granularity - 1) >> GranularityShift;
+  const size_t MaxWords = std::min(WordCount, (MaxSlots + 63) >> 6);
+  for (size_t i = 0; i < MaxWords; ++i) {
+    std::atomic_ref<uint64_t>(Words[i]).store(0, std::memory_order_relaxed);
+  }
+}
+
 CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed) {
   const size_t GuardSize = GetCodeBufferGuardSize();
   const size_t PMDSize = GetCodeBufferPMDSize();
@@ -77,7 +123,30 @@ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed) {
   LookupCache = fextl::make_unique<GuestToHostMap>();
 
   CodeBufferEnd = Ptr + UsableSize();
-  CodeBufferOffset = Ptr;
+  BlockStarts.Init(reinterpret_cast<uintptr_t>(Ptr), UsableSize());
+
+#ifdef ARCHITECTURE_arm64ec
+  {
+    const Arm64ECTrampolineIslandOffsets Offsets {
+      .CallRetSP = offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp),
+      .ExitFunctionEC = offsetof(FEXCore::Core::CpuStateFrame, Pointers.ExitFunctionEC),
+      .DirectCallECLeaf0Arg = offsetof(FEXCore::Core::CpuStateFrame, Pointers.DirectCallECLeaf0Arg),
+      .DirectCallECLeaf1Arg = offsetof(FEXCore::Core::CpuStateFrame, Pointers.DirectCallECLeaf1Arg),
+      .FastLeafQPC = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafQPC),
+      .FastLeafEnterCS = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafEnterCS),
+      .FastLeafLeaveCS = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafLeaveCS),
+      .FastLeafAcquireSRWEx = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafAcquireSRWEx),
+      .FastLeafAcquireSRWSh = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafAcquireSRWSh),
+      .FastLeafReleaseSRWSh = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafReleaseSRWSh),
+    };
+    ARMEmitter::Emitter Emit(Ptr, Arm64ECTrampolineLayout::TotalAlignedSize);
+    ReservedHeaderBytes = EmitArm64ECTrampolineIsland(Emit, Offsets);
+    LOGMAN_THROW_A_FMT(ReservedHeaderBytes == Arm64ECTrampolineLayout::TotalAlignedSize,
+                       "ARM64EC trampoline island size mismatch");
+    ARMEmitter::Emitter::ClearICache(Ptr, ReservedHeaderBytes);
+  }
+#endif
+  CodeBufferOffset = Ptr + ReservedHeaderBytes;
 }
 
 CodeBuffer::~CodeBuffer() {

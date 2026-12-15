@@ -185,7 +185,10 @@ void LookupCache::ClearCache(const LookupCacheWriteLockToken& lk) {
 
 void GuestToHostMap::ClearCache(const LookupCacheWriteLockToken& lk) {
   // Allocate a new pointer from the BlockLinks pma again.
-  BlockLinks = BlockLinks_pma->new_object<BlockLinksMapType>();
+  {
+    std::lock_guard LinksLk(BlockLinksLock);
+    BlockLinks = BlockLinks_pma->new_object<BlockLinksMapType>();
+  }
   // All code is gone, clear the block list
   BlockList.clear();
   Blocks.clear();
@@ -195,14 +198,17 @@ void GuestToHostMap::ClearCache(const LookupCacheWriteLockToken& lk) {
 void GuestToHostMap::Retire(const LookupCacheWriteLockToken& lk, bool KeepForReuse) {
   // Sever every recorded link so that each block exit of this generation returns to the dispatcher.
   // This is the same patching that ::Erase performs on SMC invalidation, applied to all links at once.
-  for (auto& [Tag, Delinker] : *BlockLinks) {
-    Delinker(Tag.HostLink);
-  }
+  {
+    std::lock_guard LinksLk(BlockLinksLock);
+    for (auto& [Tag, Delinker] : *BlockLinks) {
+      Delinker(Tag.HostLink);
+    }
 
-  // The map and all of its nodes live in the monotonic arena. Nothing references them anymore,
-  // so the arena can be handed back to the OS right away instead of waiting for the final owner.
-  BlockLinks_mbr.release();
-  BlockLinks = BlockLinks_pma->new_object<BlockLinksMapType>();
+    // The map and all of its nodes live in the monotonic arena. Nothing references them anymore,
+    // so the arena can be handed back to the OS right away instead of waiting for the final owner.
+    BlockLinks_mbr.release();
+    BlockLinks = BlockLinks_pma->new_object<BlockLinksMapType>();
+  }
 
   // No block of this generation may be found through L3 anymore. Delinked, its blocks can still be copied elsewhere.
   if (KeepForReuse) {
