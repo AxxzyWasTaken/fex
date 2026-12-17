@@ -1087,22 +1087,22 @@ void SignalDelegator::QueueSignal(pid_t tgid, pid_t tid, int Signal, siginfo_t* 
   }
 
   // Get the current host signal mask
-  uint64_t ThreadSignalMask {};
+  uint64_t OldSignalMask {};
   const uint64_t SignalMask = 1ULL << (Signal - 1);
-  ::syscall(SYS_rt_sigprocmask, 0, nullptr, &ThreadSignalMask, 8);
-  if (ThreadSignalMask & SignalMask) {
+  ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, nullptr, &OldSignalMask, 8);
+  if (OldSignalMask & SignalMask) {
     WasMasked = true;
 
-    // Signal currently masked, unmask
-    ThreadSignalMask &= ~SignalMask;
-    ::syscall(SYS_rt_sigprocmask, 0, &ThreadSignalMask, &ThreadSignalMask, 8);
+    // Signal currently masked, unmask using SIG_SETMASK (not SIG_BLOCK)
+    uint64_t Unmasked = OldSignalMask & ~SignalMask;
+    ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &Unmasked, nullptr, 8);
   }
 
   ::syscall(SYSCALL_DEF(rt_tgsigqueueinfo), tgid, tid, Signal, info);
 
   if (WasMasked) {
-    // Mask again
-    ::syscall(SYS_rt_sigprocmask, 0, &ThreadSignalMask, nullptr, 8);
+    // Restore previous mask
+    ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &OldSignalMask, nullptr, 8);
   }
 
   if (WasIgnored) {
