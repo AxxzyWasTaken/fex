@@ -674,6 +674,14 @@ bool FileManager::ReplaceEmuFd(int fd, int flags, uint32_t mode) {
   }
   Tmp[PathLength] = '\0';
 
+  // Try refreshable /proc/*/maps or /proc/*/smaps emulation first.
+  if (EmuFD.ReplaceProcMapsFD(fd, Tmp, flags)) {
+    return true;
+  }
+
+  // If this FD slot was somehow tracked previously, clear it now.
+  EmuFD.OnCloseFD(fd);
+
   // And try to open via EmuFD
   auto EmuFd = EmuFD.Open(Tmp, flags, mode);
   if (EmuFd == -1) {
@@ -723,6 +731,7 @@ uint64_t FileManager::Open(const char* pathname, int flags, uint32_t mode) {
 }
 
 uint64_t FileManager::Close(int fd) {
+  EmuFD.OnCloseFD(fd);
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
   if (CheckIfFDInTrackedSet(fd)) {
     LogMan::Msg::EFmt("{} closing FEX FD {}", __func__, fd);
@@ -737,6 +746,9 @@ uint64_t FileManager::CloseRange(unsigned int first, unsigned int last, unsigned
 #ifndef CLOSE_RANGE_CLOEXEC
 #define CLOSE_RANGE_CLOEXEC (1U << 2)
 #endif
+  if (!(flags & CLOSE_RANGE_CLOEXEC)) {
+    EmuFD.OnCloseFDRange(first, last);
+  }
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
   if (!(flags & CLOSE_RANGE_CLOEXEC) && CheckIfFDRangeInTrackedSet(first, last)) {
     LogMan::Msg::EFmt("{} closing FEX FDs in range ({}, {})", __func__, first, last);

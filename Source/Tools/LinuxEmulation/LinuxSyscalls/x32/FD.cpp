@@ -137,7 +137,10 @@ auto fcntlHandler = [](FEXCore::Core::CpuStateFrame* Frame, int fd, int cmd, uin
       break;
     } break;
     case F_DUPFD:
-    case F_DUPFD_CLOEXEC: FEX::HLE::x32::CheckAndAddFDDuplication(Frame, fd, Result); break;
+    case F_DUPFD_CLOEXEC:
+      FEX::HLE::_SyscallHandler->FM.OnDupFD(fd, static_cast<int>(Result));
+      FEX::HLE::x32::CheckAndAddFDDuplication(Frame, fd, Result);
+      break;
     case F_GETFL: {
       Result = FEX::HLE::RemapToX86Flags(Result);
       break;
@@ -270,7 +273,15 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
 
   REGISTER_SYSCALL_IMPL_X32(
     _llseek, [](FEXCore::Core::CpuStateFrame* Frame, uint32_t fd, uint32_t offset_high, uint32_t offset_low, loff_t* result, uint32_t whence) -> uint64_t {
-      uint64_t Offset = (uint64_t(offset_high) << 32) | offset_low;
+      off_t Offset = static_cast<off_t>((uint64_t(offset_high) << 32) | offset_low);
+      if (auto Res = FEX::HLE::_SyscallHandler->FM.GetEmulatedFDManager().ProcMapsLseek(fd, Offset, whence)) {
+        if (*Res < 0) {
+          return static_cast<uint64_t>(*Res);
+        }
+        FaultSafeUserMemAccess::VerifyIsWritable(result, sizeof(*result));
+        *result = *Res;
+        return 0;
+      }
       uint64_t Result = lseek(fd, Offset, whence);
       if (Result != -1) {
         FaultSafeUserMemAccess::VerifyIsWritable(result, sizeof(*result));
@@ -284,6 +295,9 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
   REGISTER_SYSCALL_IMPL_X32(readv, [](FEXCore::Core::CpuStateFrame* Frame, int fd, const struct iovec32* iov, int iovcnt) -> uint64_t {
     FaultSafeUserMemAccess::VerifyIsReadable(iov, sizeof(struct iovec32) * SanitizeIOCount(iovcnt));
     fextl::vector<iovec> Host_iovec(iov, iov + SanitizeIOCount(iovcnt));
+    if (auto Res = FEX::HLE::_SyscallHandler->FM.GetEmulatedFDManager().ProcMapsReadv(fd, Host_iovec.data(), iovcnt)) {
+      return static_cast<uint64_t>(*Res);
+    }
     uint64_t Result = ::readv(fd, Host_iovec.data(), iovcnt);
     SYSCALL_ERRNO();
   });
@@ -494,6 +508,7 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
   REGISTER_SYSCALL_IMPL_X32(dup, [](FEXCore::Core::CpuStateFrame* Frame, int oldfd) -> uint64_t {
     uint64_t Result = ::dup(oldfd);
     if (Result != -1) {
+      FEX::HLE::_SyscallHandler->FM.OnDupFD(oldfd, static_cast<int>(Result));
       CheckAndAddFDDuplication(Frame, oldfd, Result);
     }
     SYSCALL_ERRNO();
@@ -502,6 +517,7 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
   REGISTER_SYSCALL_IMPL_X32(dup2, [](FEXCore::Core::CpuStateFrame* Frame, int oldfd, int newfd) -> uint64_t {
     uint64_t Result = ::dup2(oldfd, newfd);
     if (Result != -1) {
+      FEX::HLE::_SyscallHandler->FM.OnDupFD(oldfd, newfd);
       CheckAndAddFDDuplication(Frame, oldfd, newfd);
     }
     SYSCALL_ERRNO();
@@ -511,6 +527,11 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
     preadv, [](FEXCore::Core::CpuStateFrame* Frame, int fd, const struct iovec32* iov, uint32_t iovcnt, uint32_t pos_low, uint32_t pos_high) -> uint64_t {
       FaultSafeUserMemAccess::VerifyIsReadable(iov, sizeof(struct iovec32) * SanitizeIOCount(iovcnt));
       fextl::vector<iovec> Host_iovec(iov, iov + SanitizeIOCount(iovcnt));
+      const off_t Offset = static_cast<off_t>((uint64_t(pos_high) << 32) | pos_low);
+      if (auto Res = FEX::HLE::_SyscallHandler->FM.GetEmulatedFDManager().ProcMapsPreadv(fd, Host_iovec.data(), iovcnt, Offset, pos_low,
+                                                                                         pos_high)) {
+        return static_cast<uint64_t>(*Res);
+      }
 
       uint64_t Result = ::syscall(SYSCALL_DEF(preadv), fd, Host_iovec.data(), iovcnt, pos_low, pos_high);
       SYSCALL_ERRNO();
@@ -558,6 +579,11 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
                                uint32_t pos_high, int flags) -> uint64_t {
                               FaultSafeUserMemAccess::VerifyIsReadable(iov, sizeof(struct iovec32) * SanitizeIOCount(iovcnt));
                               fextl::vector<iovec> Host_iovec(iov, iov + SanitizeIOCount(iovcnt));
+                              const off_t Offset = static_cast<off_t>((uint64_t(pos_high) << 32) | pos_low);
+                              if (auto Res = FEX::HLE::_SyscallHandler->FM.GetEmulatedFDManager().ProcMapsPreadv2(
+                                    fd, Host_iovec.data(), iovcnt, Offset, pos_low, pos_high, flags)) {
+                                return static_cast<uint64_t>(*Res);
+                              }
 
                               uint64_t Result = ::syscall(SYSCALL_DEF(preadv2), fd, Host_iovec.data(), iovcnt, pos_low, pos_high, flags);
                               SYSCALL_ERRNO();
@@ -801,7 +827,10 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
 
   REGISTER_SYSCALL_IMPL_X32(
     pread_64, [](FEXCore::Core::CpuStateFrame* Frame, int fd, void* buf, uint32_t count, uint32_t offset_low, uint32_t offset_high) -> uint64_t {
-      uint64_t Offset = (uint64_t(offset_high) << 32) | offset_low;
+      off_t Offset = static_cast<off_t>((uint64_t(offset_high) << 32) | offset_low);
+      if (auto Res = FEX::HLE::_SyscallHandler->FM.GetEmulatedFDManager().ProcMapsPread64(fd, buf, count, Offset)) {
+        return static_cast<uint64_t>(*Res);
+      }
       uint64_t Result = ::pread64(fd, buf, count, Offset);
       SYSCALL_ERRNO();
     });

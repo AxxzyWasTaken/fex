@@ -337,6 +337,8 @@ public:
 
   const uint64_t CodeCacheConfigId = 0; // TODO: Make unique to active configuration
 
+  virtual void SetProcMapsInterception(bool Enabled) {}
+
   uint64_t read_ldt(FEXCore::Core::CpuStateFrame* Frame, void* ptr, unsigned long bytecount);
   uint64_t write_ldt(FEXCore::Core::CpuStateFrame* Frame, void* ptr, unsigned long bytecount, bool legacy);
 

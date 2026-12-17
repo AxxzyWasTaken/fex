@@ -104,6 +104,19 @@ public:
 
   bool ReplaceEmuFd(int fd, int flags, uint32_t mode);
 
+  void OnDupFD(int oldfd, int newfd) {
+    EmuFD.OnDupFD(oldfd, newfd);
+  }
+  bool TryLockBeforeFork() {
+    return EmuFD.TryLockBeforeFork();
+  }
+  void UnlockAfterFork(bool Child) {
+    EmuFD.UnlockAfterFork(Child);
+  }
+  FEX::EmulatedFile::EmulatedFDManager& GetEmulatedFDManager() {
+    return EmuFD;
+  }
+
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
   void TrackFEXFD(int FD) noexcept {
     std::lock_guard lk(FEXTrackingFDMutex);
