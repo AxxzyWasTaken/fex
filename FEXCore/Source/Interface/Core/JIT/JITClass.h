@@ -703,6 +703,7 @@ private:
                            bool MaskAllOnes);
 
   void EmitTFCheck();
+  bool CompilingCheckTF {};
 
   void EmitDivllu(ARMEmitter::Register Quotient, ARMEmitter::Register Remainder, ARMEmitter::Register Upper, ARMEmitter::Register Lower,
                   ARMEmitter::Register Divisor);

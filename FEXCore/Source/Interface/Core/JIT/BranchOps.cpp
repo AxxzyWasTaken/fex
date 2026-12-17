@@ -286,6 +286,18 @@ DEF_OP(ExitFunction) {
 
       ARMEmitter::ForwardLabel l_BranchHost;
       ARMEmitter::ForwardLabel l_CallReturn;
+      if (CompilingCheckTF || Op->Hint == IR::BranchHint::CheckTF) {
+        ARMEmitter::ForwardLabel TFUnset;
+        ldrb(TMP1, STATE_PTR(CpuStateFrame, State.flags[X86State::RFLAG_TF_RAW_LOC]));
+        (void)cbz(ARMEmitter::Size::i32Bit, TMP1, &TFUnset);
+        // todo do we need to account for cache patching here?
+        InsertGuestRIPMove(TMP1, NewRIP);
+        str(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
+        ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
+        br(TMP2);
+        (void)Bind(&TFUnset);
+      }
+
       const bool KnownCallReturn = Op->Hint == IR::BranchHint::Call && !Op->CallReturnBlock.IsInvalid();
       if (Op->Hint == IR::BranchHint::Call) {
         if (KnownCallReturn) {
@@ -296,16 +308,6 @@ DEF_OP(ExitFunction) {
         } else {
           stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -0x10);
         }
-      } else if (Op->Hint == IR::BranchHint::CheckTF) {
-        ARMEmitter::ForwardLabel TFUnset;
-        ldrb(TMP1, STATE_PTR(CpuStateFrame, State.flags[X86State::RFLAG_TF_RAW_LOC]));
-        (void)cbz(ARMEmitter::Size::i32Bit, TMP1, &TFUnset);
-        // todo do we need to account for cache patching here?
-        InsertGuestRIPMove(TMP1, NewRIP);
-        str(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
-        ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
-        blr(TMP2);
-        (void)Bind(&TFUnset);
       }
 
       // Only emit `bl` when a valid `l_CallReturn` follows; truncated/Mono calls without a
@@ -320,6 +322,16 @@ DEF_OP(ExitFunction) {
 #endif
   } else {
     auto RipReg = GetReg(Op->NewRIP);
+
+    if (CompilingCheckTF || Op->Hint == IR::BranchHint::CheckTF) {
+      ARMEmitter::ForwardLabel TFUnset;
+      ldrb(TMP1, STATE_PTR(CpuStateFrame, State.flags[X86State::RFLAG_TF_RAW_LOC]));
+      (void)cbz(ARMEmitter::Size::i32Bit, TMP1, &TFUnset);
+      str(RipReg.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
+      ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
+      br(TMP2);
+      (void)Bind(&TFUnset);
+    }
 
     if (Op->Hint == IR::BranchHint::Return) {
       // Fast CallRetStack return path: 4 adjacent instructions with a NOT-TAKEN cbnz on hit,
