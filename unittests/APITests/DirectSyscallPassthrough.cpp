@@ -3,17 +3,20 @@
 #include "LinuxSyscalls/Arm64/SyscallsEnum.h"
 #include "LinuxSyscalls/SignalDelegator.h"
 #include "LinuxSyscalls/Syscalls.h"
+#include "LinuxSyscalls/ThreadManager.h"
 #include "LinuxSyscalls/x32/Syscalls.h"
 #include "LinuxSyscalls/x64/Syscalls.h"
 #include "LinuxSyscalls/x64/SyscallsEnum.h"
 
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/Context.h>
+#include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/Utils/Allocator.h>
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <cerrno>
 #include <cstdint>
 #include <unistd.h>
 
@@ -210,4 +213,105 @@ TEST_CASE("DirectSyscallPassthroughTable_32BitDisabled") {
   auto BaseHandler = FEX::HLE::x32::CreateHandler(Env.CTX.get(), Env.SignalDelegation.get(), nullptr, std::move(Allocator));
   REQUIRE(BaseHandler != nullptr);
   CHECK(BaseHandler->GetDirectPassthroughTable().empty());
+}
+
+TEST_CASE("SyscallUserDispatch_PrctlValidation") {
+  constexpr uint64_t PrSetSyscallUserDispatch = 59;
+  constexpr uint64_t DispatchOff = 0;
+  constexpr uint64_t DispatchExclusiveOn = 1;
+  constexpr uint64_t DispatchInclusiveOn = 2;
+
+  TestEnv Env(true, false);
+  auto BaseHandler = FEX::HLE::x64::CreateHandler(Env.CTX.get(), Env.SignalDelegation.get(), nullptr);
+  REQUIRE(BaseHandler != nullptr);
+
+  auto* X64Handler = static_cast<FEX::HLE::x64::x64SyscallHandler*>(BaseHandler.get());
+  const auto* PrctlDef = X64Handler->GetDefinition(FEX::HLE::x64::SYSCALL_x64_prctl);
+  REQUIRE(PrctlDef != nullptr);
+  REQUIRE(PrctlDef->NumArgs == 5);
+
+  Env.CTX->SetSignalDelegator(Env.SignalDelegation.get());
+  Env.CTX->SetSyscallHandler(BaseHandler.get());
+  REQUIRE(Env.CTX->InitCore());
+
+  auto* InternalThread = Env.CTX->CreateThread();
+  REQUIRE(InternalThread != nullptr);
+  FEX::HLE::ThreadStateObject ThreadObj {};
+  InternalThread->FrontendPtr = &ThreadObj;
+  auto* Frame = InternalThread->CurrentFrame;
+
+  auto CallSUD = [&](uint64_t Mode, uint64_t Offset, uint64_t Length, uint64_t Selector) -> int64_t {
+    return static_cast<int64_t>(PrctlDef->Ptr5(Frame, PrSetSyscallUserDispatch, Mode, Offset, Length, Selector));
+  };
+
+  auto CheckState = [&](uint8_t Mode, uint64_t Offset, uint64_t Length, const uint8_t* Selector) {
+    CHECK(ThreadObj.SyscallUserDispatch.Mode == Mode);
+    CHECK(ThreadObj.SyscallUserDispatch.Offset == Offset);
+    CHECK(ThreadObj.SyscallUserDispatch.Length == Length);
+    CHECK(ThreadObj.SyscallUserDispatch.Selector == Selector);
+    CHECK(Frame->SUDMode == Mode);
+    CHECK(Frame->SUDOffset == Offset);
+    CHECK(Frame->SUDLength == Length);
+  };
+
+  uint8_t SelectorByte = 0;
+  const uint64_t SelectorAddr = reinterpret_cast<uint64_t>(&SelectorByte);
+
+  // Inclusive mode unconditionally rejects zero length, including (0, 0, nullptr).
+  CHECK(CallSUD(DispatchInclusiveOn, 0, 0, 0) == -EINVAL);
+  CHECK(CallSUD(DispatchInclusiveOn, 0, 0, SelectorAddr) == -EINVAL);
+  CHECK(CallSUD(DispatchInclusiveOn, 0x1000, 0, SelectorAddr) == -EINVAL);
+  CHECK(CallSUD(DispatchInclusiveOn, ~0ULL - 0xFFF, 0x1000, SelectorAddr) == -EINVAL);
+  CHECK(CallSUD(DispatchInclusiveOn, ~0ULL - 0xFF, 0x200, SelectorAddr) == -EINVAL);
+  CheckState(0, 0, 0, nullptr);
+
+  // Exclusive mode accepts (0, 0) with or without selector, and rejects non-zero offset with 0 length or overflow.
+  CHECK(CallSUD(DispatchExclusiveOn, 0, 0, 0) == 0);
+  CheckState(DispatchExclusiveOn, 0, 0, nullptr);
+
+  CHECK(CallSUD(DispatchExclusiveOn, 0, 0, SelectorAddr) == 0);
+  CheckState(DispatchExclusiveOn, 0, 0, &SelectorByte);
+
+  CHECK(CallSUD(DispatchExclusiveOn, 0x400000, 0x2000, SelectorAddr) == 0);
+  CheckState(DispatchExclusiveOn, 0x400000, 0x2000, &SelectorByte);
+
+  // Failed prctl calls (EINVAL / EFAULT) must leave the prior active dispatch state unchanged.
+  CHECK(CallSUD(DispatchInclusiveOn, 0, 0, 0) == -EINVAL);
+  CheckState(DispatchExclusiveOn, 0x400000, 0x2000, &SelectorByte);
+
+  CHECK(CallSUD(DispatchInclusiveOn, 0x1000, 0, SelectorAddr) == -EINVAL);
+  CheckState(DispatchExclusiveOn, 0x400000, 0x2000, &SelectorByte);
+
+  CHECK(CallSUD(DispatchExclusiveOn, 0x1000, 0, SelectorAddr) == -EINVAL);
+  CheckState(DispatchExclusiveOn, 0x400000, 0x2000, &SelectorByte);
+
+  CHECK(CallSUD(DispatchExclusiveOn, ~0ULL - 0xFF, 0x200, SelectorAddr) == -EINVAL);
+  CheckState(DispatchExclusiveOn, 0x400000, 0x2000, &SelectorByte);
+
+  CHECK(CallSUD(DispatchOff, 1, 0, 0) == -EINVAL);
+  CheckState(DispatchExclusiveOn, 0x400000, 0x2000, &SelectorByte);
+
+  CHECK(CallSUD(3, 0, 0, 0) == -EINVAL);
+  CheckState(DispatchExclusiveOn, 0x400000, 0x2000, &SelectorByte);
+
+  CHECK(CallSUD(DispatchExclusiveOn, 0, 0, FEX::HLE::SyscallHandler::TASK_MAX_64BIT) == -EFAULT);
+  CheckState(DispatchExclusiveOn, 0x400000, 0x2000, &SelectorByte);
+
+  // Valid inclusive mode ranges succeed and update state.
+  CHECK(CallSUD(DispatchInclusiveOn, 0, 0x1000, SelectorAddr) == 0);
+  CheckState(DispatchInclusiveOn, 0, 0x1000, &SelectorByte);
+
+  CHECK(CallSUD(DispatchInclusiveOn, 0x500000, 0x3000, SelectorAddr) == 0);
+  CheckState(DispatchInclusiveOn, 0x500000, 0x3000, &SelectorByte);
+
+  // Failed inclusive/exclusive call while inclusive is active also leaves prior inclusive state unchanged.
+  CHECK(CallSUD(DispatchInclusiveOn, 0, 0, 0) == -EINVAL);
+  CheckState(DispatchInclusiveOn, 0x500000, 0x3000, &SelectorByte);
+
+  // Disabling clears both ThreadStateObject and CpuStateFrame SUD fields.
+  CHECK(CallSUD(DispatchOff, 0, 0, 0) == 0);
+  CheckState(0, 0, 0, nullptr);
+
+  InternalThread->FrontendPtr = nullptr;
+  Env.CTX->DestroyThread(InternalThread);
 }
