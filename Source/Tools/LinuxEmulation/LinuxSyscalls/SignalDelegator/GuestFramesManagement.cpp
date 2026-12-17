@@ -105,11 +105,12 @@ static uint32_t ConvertSignalToError(void* ucontext, int Signal, siginfo_t* Host
 template<typename T>
 static void SetXStateInfo(T* xstate, bool is_avx_enabled) {
   auto* fpstate = &xstate->fpstate;
+  memset(xstate, 0, is_avx_enabled ? sizeof(T) : sizeof(*fpstate));
 
   fpstate->sw_reserved.magic1 = is_avx_enabled ? FEXCore::x86_64::fpx_sw_bytes::FP_XSTATE_MAGIC_1 : 0;
   fpstate->sw_reserved.extended_size = is_avx_enabled ? sizeof(T) : 0;
 
-  fpstate->sw_reserved.xfeatures |= FEXCore::x86_64::fpx_sw_bytes::FEATURE_FP | FEXCore::x86_64::fpx_sw_bytes::FEATURE_SSE;
+  fpstate->sw_reserved.xfeatures = FEXCore::x86_64::fpx_sw_bytes::FEATURE_FP | FEXCore::x86_64::fpx_sw_bytes::FEATURE_SSE;
   if (is_avx_enabled) {
     fpstate->sw_reserved.xfeatures |= FEXCore::x86_64::fpx_sw_bytes::FEATURE_YMM;
   }
@@ -416,7 +417,10 @@ uint64_t SignalDelegator::SetupFrame_x64(FEXCore::Core::InternalThreadState* Thr
     guest_uctx->uc_mcontext.gregs[FEXCore::x86_64::FEX_REG_ERR] = ConvertSignalToError(ucontext, Signal, HostSigInfo);
   }
   guest_uctx->uc_mcontext.gregs[FEXCore::x86_64::FEX_REG_OLDMASK] = ContextBackup->GuestSigMask;
-  guest_uctx->uc_mcontext.gregs[FEXCore::x86_64::FEX_REG_CR2] = 0;
+  guest_uctx->uc_mcontext.gregs[FEXCore::x86_64::FEX_REG_CR2] =
+    (Signal == SIGSEGV && guest_uctx->uc_mcontext.gregs[FEXCore::x86_64::FEX_REG_TRAPNO] == FEXCore::X86State::X86_TRAPNO_PF) ?
+      reinterpret_cast<uint64_t>(guest_siginfo->si_addr) :
+      0;
 
 #define COPY_REG(x) guest_uctx->uc_mcontext.gregs[FEXCore::x86_64::FEX_REG_##x] = Frame->State.gregs[FEXCore::X86State::REG_##x];
   COPY_REG(R8);
