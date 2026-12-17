@@ -101,7 +101,6 @@ struct ThreadStateObject : public FEXCore::Allocator::FEXAllocOperators {
     uint8_t Mode {};
     int TrapSignal {};
     bool ReadingSelector {};
-    int SelectorFaultCode {};
   } SyscallUserDispatch {};
 
   // personality emulation.

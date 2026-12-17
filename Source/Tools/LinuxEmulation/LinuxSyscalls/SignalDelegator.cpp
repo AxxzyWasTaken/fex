@@ -755,7 +755,6 @@ bool SignalDelegator::HandleFrontendSIGSEGV(FEXCore::Core::InternalThreadState* 
   if (FaultSafeUserMemAccess::TryHandleSafeFault(Signal, SigInfo, UContext)) {
     auto ThreadObject = FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread);
     if (ThreadObject->SyscallUserDispatch.ReadingSelector) {
-      ThreadObject->SyscallUserDispatch.SelectorFaultCode = SigInfo.si_code;
       return true;
     }
     ERROR_AND_DIE_FMT("Received invalid data to syscall. Crashing now!");
@@ -1087,6 +1086,19 @@ void SignalDelegator::UninstallHostHandler(int Signal) {
   SignalHandler& SignalHandler = HostHandlers[Signal];
 
   ::syscall(SYS_rt_sigaction, Signal, &SignalHandler.OldAction, nullptr, 8);
+}
+
+void SignalDelegator::ForceExitSignal(int Signal) {
+  // Match Linux force_exit_sig(): reset disposition to SIG_DFL, unblock Signal,
+  // and deliver it so no installed guest handler or mask can catch or ignore it.
+  kernel_sigaction DefaultAction {};
+  DefaultAction.handler = SIG_DFL;
+  ::syscall(SYS_rt_sigaction, Signal, &DefaultAction, nullptr, 8);
+
+  const uint64_t SignalMask = 1ULL << (Signal - 1);
+  ::syscall(SYS_rt_sigprocmask, SIG_UNBLOCK, &SignalMask, nullptr, 8);
+
+  FHU::Syscalls::tgkill(::getpid(), ::gettid(), Signal);
 }
 
 void SignalDelegator::QueueSignal(pid_t tgid, pid_t tid, int Signal, siginfo_t* info, bool IgnoreMask) {

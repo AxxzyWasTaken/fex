@@ -848,6 +848,12 @@ uint32_t SyscallHandler::CalculateGuestKernelVersion() {
 #ifndef PR_SYS_DISPATCH_EXCLUSIVE_ON
 #define PR_SYS_DISPATCH_EXCLUSIVE_ON 1
 #endif
+#ifndef SYSCALL_DISPATCH_FILTER_ALLOW
+#define SYSCALL_DISPATCH_FILTER_ALLOW 0
+#endif
+#ifndef SYSCALL_DISPATCH_FILTER_BLOCK
+#define SYSCALL_DISPATCH_FILTER_BLOCK 1
+#endif
 #ifndef SYS_USER_DISPATCH
 #define SYS_USER_DISPATCH 2
 #endif
@@ -873,20 +879,18 @@ bool SyscallHandler::HandleSyscallImpl(FEXCore::Core::CpuStateFrame* Frame, uint
       if (SUD.Selector != nullptr) {
         uint8_t SelectorVal = 0;
         Thread->SyscallUserDispatch.ReadingSelector = true;
-        Thread->SyscallUserDispatch.SelectorFaultCode = 0;
         const size_t CopyRes = FaultSafeUserMemAccess::CopyFromUser(&SelectorVal, SUD.Selector, sizeof(SelectorVal));
         Thread->SyscallUserDispatch.ReadingSelector = false;
-        if (CopyRes != EFAULT) {
-          ShouldTrap = (SelectorVal != 0);
-        } else {
+        if (CopyRes == EFAULT) {
           Thread->Thread->CurrentFrame->State.rip = NextRIP;
-          siginfo_t SegvInfo {};
-          SegvInfo.si_signo = SIGSEGV;
-          SegvInfo.si_code = Thread->SyscallUserDispatch.SelectorFaultCode ? Thread->SyscallUserDispatch.SelectorFaultCode : SEGV_MAPERR;
-          SegvInfo.si_addr = const_cast<uint8_t*>(SUD.Selector);
-          Thread->SyscallUserDispatch.TrapSignal = SIGSEGV;
-          SignalDelegation->QueueSignal(::getpid(), ::gettid(), SIGSEGV, &SegvInfo, true);
-          Thread->SyscallUserDispatch.TrapSignal = 0;
+          SignalDelegation->ForceExitSignal(SIGSEGV);
+          return true;
+        }
+        if (SelectorVal == SYSCALL_DISPATCH_FILTER_ALLOW) {
+          ShouldTrap = false;
+        } else if (SelectorVal != SYSCALL_DISPATCH_FILTER_BLOCK) {
+          Thread->Thread->CurrentFrame->State.rip = NextRIP;
+          SignalDelegation->ForceExitSignal(SIGSYS);
           return true;
         }
       }
