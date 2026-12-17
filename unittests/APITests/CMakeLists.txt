@@ -49,6 +49,11 @@ target_link_libraries(ThunkDBPrefixes PRIVATE ${LIBS} CommonTools LinuxEmulation
 catch_discover_tests(ThunkDBPrefixes
   TEST_SUFFIX ".ThunkDBPrefixes.APITest")
 
+add_executable(VMATracking VMATracking.cpp)
+target_link_libraries(VMATracking PRIVATE ${LIBS} CommonTools LinuxEmulation Catch2::Catch2WithMain)
+catch_discover_tests(VMATracking
+  TEST_SUFFIX ".VMATracking.APITest")
+
 target_include_directories(AddrCacheAnchor PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(RegisterAllocationSpillSlots PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(Arm64ECFastLeaves PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
@@ -83,4 +88,4 @@ add_custom_target(api_tests
 foreach(API_TEST ${TESTS})
   add_dependencies(api_tests ${API_TEST})
 endforeach()
-add_dependencies(api_tests DirectSyscallPassthrough ThunkDBPrefixes)
+add_dependencies(api_tests DirectSyscallPassthrough ThunkDBPrefixes VMATracking)
