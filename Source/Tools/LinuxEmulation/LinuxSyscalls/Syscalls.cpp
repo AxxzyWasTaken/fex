@@ -845,14 +845,70 @@ uint32_t SyscallHandler::CalculateGuestKernelVersion() {
   return std::max(LinuxVersion::KernelVersion(5, 15), std::min(LinuxVersion::KernelVersion(6, 11), GetHostKernelVersion()));
 }
 
+#ifndef PR_SYS_DISPATCH_EXCLUSIVE_ON
+#define PR_SYS_DISPATCH_EXCLUSIVE_ON 1
+#endif
+#ifndef SYS_USER_DISPATCH
+#define SYS_USER_DISPATCH 2
+#endif
+
 template<bool Is64Bit>
-void SyscallHandler::HandleSyscallImpl(FEXCore::Core::CpuStateFrame* Frame, uint64_t JITPC) {
+bool SyscallHandler::HandleSyscallImpl(FEXCore::Core::CpuStateFrame* Frame, uint64_t JITPC) {
   auto SetResult = [](FEXCore::Core::CpuStateFrame* Frame, uint64_t Result) {
     const auto Mask = Is64Bit ? ~0ULL : ~0U;
     auto Thread = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame);
 
     Thread->Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] = Result & Mask;
   };
+
+  auto Thread = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame);
+  if (Thread->SyscallUserDispatch.Mode != 0) [[unlikely]] {
+    const auto& SUD = Thread->SyscallUserDispatch;
+    const uint64_t NextRIP = Thread->Thread->CurrentFrame->State.rip + 2;
+    const bool InRange = (NextRIP - SUD.Offset) < SUD.Length;
+    const bool ShouldCheckSelector = (SUD.Mode == PR_SYS_DISPATCH_EXCLUSIVE_ON) ? !InRange : InRange;
+
+    if (ShouldCheckSelector) {
+      bool ShouldTrap = true;
+      if (SUD.Selector != nullptr) {
+        uint8_t SelectorVal = 0;
+        Thread->SyscallUserDispatch.ReadingSelector = true;
+        Thread->SyscallUserDispatch.SelectorFaultCode = 0;
+        const size_t CopyRes = FaultSafeUserMemAccess::CopyFromUser(&SelectorVal, SUD.Selector, sizeof(SelectorVal));
+        Thread->SyscallUserDispatch.ReadingSelector = false;
+        if (CopyRes != EFAULT) {
+          ShouldTrap = (SelectorVal != 0);
+        } else {
+          Thread->Thread->CurrentFrame->State.rip = NextRIP;
+          siginfo_t SegvInfo {};
+          SegvInfo.si_signo = SIGSEGV;
+          SegvInfo.si_code = Thread->SyscallUserDispatch.SelectorFaultCode ? Thread->SyscallUserDispatch.SelectorFaultCode : SEGV_MAPERR;
+          SegvInfo.si_addr = const_cast<uint8_t*>(SUD.Selector);
+          Thread->SyscallUserDispatch.TrapSignal = SIGSEGV;
+          SignalDelegation->QueueSignal(::getpid(), ::gettid(), SIGSEGV, &SegvInfo, true);
+          Thread->SyscallUserDispatch.TrapSignal = 0;
+          return true;
+        }
+      }
+
+      if (ShouldTrap) {
+        Thread->Thread->CurrentFrame->State.rip = NextRIP;
+
+        siginfo_t Info {};
+        Info.si_signo = SIGSYS;
+        Info.si_errno = 0;
+        Info.si_code = SYS_USER_DISPATCH;
+        Info.si_call_addr = reinterpret_cast<void*>(NextRIP);
+        Info.si_syscall = static_cast<int>(GetArg(Is64Bit, Frame, 0));
+        Info.si_arch = Is64Bit ? AUDIT_ARCH_X86_64 : AUDIT_ARCH_I386;
+
+        Thread->SyscallUserDispatch.TrapSignal = SIGSYS;
+        SignalDelegation->QueueSignal(::getpid(), ::gettid(), SIGSYS, &Info, true);
+        Thread->SyscallUserDispatch.TrapSignal = 0;
+        return true;
+      }
+    }
+  }
 
   if (SeccompEmulator.HasFilter(Frame)) {
     FEX::HLE::SyscallArguments Args {
@@ -871,14 +927,14 @@ void SyscallHandler::HandleSyscallImpl(FEXCore::Core::CpuStateFrame* Frame, uint
 
     if (SeccompResult.EarlyReturn) {
       SetResult(Frame, SeccompResult.Result);
-      return;
+      return false;
     }
   }
 
   const auto SyscallNum = GetArg(Is64Bit, Frame, 0);
   if (SyscallNum >= Definitions.size()) {
     SetResult(Frame, -ENOSYS);
-    return;
+    return false;
   }
 
   auto& Def = Definitions[SyscallNum];
@@ -911,6 +967,7 @@ void SyscallHandler::HandleSyscallImpl(FEXCore::Core::CpuStateFrame* Frame, uint
   Strace(Frame, Result);
 #endif
   SetResult(Frame, Result);
+  return false;
 }
 
 void SyscallHandler::HandleSyscall(FEXCore::Core::CpuStateFrame* Frame) {
@@ -919,15 +976,13 @@ void SyscallHandler::HandleSyscall(FEXCore::Core::CpuStateFrame* Frame) {
   const auto Is64Bit = Is64BitMode();
 
   // TODO: At some point these will be runtime selectable based on `syscall` versus `int 0x80` entrypoint.
-  if (Is64Bit) {
-    HandleSyscallImpl<true>(Frame, JITPC);
-  } else {
-    HandleSyscallImpl<false>(Frame, JITPC);
-  }
+  const bool Trapped = Is64Bit ? HandleSyscallImpl<true>(Frame, JITPC) : HandleSyscallImpl<false>(Frame, JITPC);
 
-  // Skip past the `syscall` or `int 0x80` instruction. Both of which are 2-bytes.
-  auto Thread = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame);
-  Thread->Thread->CurrentFrame->State.rip += 2;
+  if (!Trapped) {
+    // Skip past the `syscall` or `int 0x80` instruction. Both of which are 2-bytes.
+    auto Thread = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame);
+    Thread->Thread->CurrentFrame->State.rip += 2;
+  }
 }
 
 #ifdef DEBUG_STRACE

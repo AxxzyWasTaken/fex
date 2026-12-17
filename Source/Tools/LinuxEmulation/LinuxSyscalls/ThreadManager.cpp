@@ -492,6 +492,10 @@ void ThreadManager::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThre
   Threads.clear();
 
   auto ThreadObject = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(LiveThread->CurrentFrame);
+  ThreadObject->SyscallUserDispatch = {};
+  LiveThread->CurrentFrame->SUDMode = 0;
+  LiveThread->CurrentFrame->SUDOffset = 0;
+  LiveThread->CurrentFrame->SUDLength = 0;
   Threads.push_back(ThreadObject);
 
   // POSIX/Linux: a forked child starts with an empty pending signal set.
