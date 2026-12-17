@@ -6,6 +6,7 @@ set(TESTS
   BlockStartBitmap
   CodeBufferAlignment
   ColdBranchStubs
+  CompactedEFLAGS
   DiskCache
   ExtendedVolatileMetadata
   fextl_function
