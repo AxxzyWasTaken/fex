@@ -862,9 +862,25 @@ namespace DiskCache {
         continue;
       }
 
-      // do we have enough room in our live code to even hash GuestSize worth?
+      // Verify every guest extent lies within the current executable VMA range before hashing.
+      // Entry.GuestSize alone does not guarantee every extent stays within [RangeInfo.Base, RangeEnd).
       if (Available < EntryUnderReview->GuestSize) {
         continue;
+      }
+      {
+        bool ExtentsInRange = (EntryUnderReview->GuestExtents.size() % 2) == 0;
+        const uint64_t RangeEnd = RangeInfo.Base + RangeInfo.Size;
+        for (uint32_t i = 0; ExtentsInRange && i < EntryUnderReview->GuestExtents.size(); i += 2) {
+          const uint64_t ExtStart = GuestRIP + EntryUnderReview->GuestExtents[i];
+          const uint64_t ExtLen = EntryUnderReview->GuestExtents[i + 1];
+          if (ExtStart < GuestRIP || ExtStart < RangeInfo.Base || ExtStart + ExtLen < ExtStart || ExtStart + ExtLen > RangeEnd) {
+            ExtentsInRange = false;
+            break;
+          }
+        }
+        if (!ExtentsInRange) {
+          continue;
+        }
       }
 
       // if (Entry.GuestExtents.size()) {
