@@ -8,6 +8,7 @@ set(TESTS
   ColdBranchStubs
   DiskCache
   ExtendedVolatileMetadata
+  FaultSafeGuestRead
   fextl_function
   FileMappingBaseAddress
   Filesystem

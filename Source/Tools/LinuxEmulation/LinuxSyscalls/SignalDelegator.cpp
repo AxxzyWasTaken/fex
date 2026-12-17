@@ -16,6 +16,7 @@ $end_info$
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/Utils/Allocator.h>
 #include <FEXCore/Utils/CompilerDefs.h>
+#include <FEXCore/Utils/FaultSafeGuestRead.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/MathUtils.h>
 #include <FEXCore/Utils/FPState.h>
@@ -744,6 +745,16 @@ bool SignalDelegator::HasDeliverableDeferredSignal(const FEX::HLE::ThreadStateOb
 bool SignalDelegator::HandleFrontendSIGSEGV(FEXCore::Core::InternalThreadState* Thread, int Signal, void* Info, void* UContext) {
   auto SigInfo = *static_cast<siginfo_t*>(Info);
 
+#ifdef ARCHITECTURE_arm64
+  if (Signal == SIGSEGV && (SigInfo.si_code == SEGV_MAPERR || SigInfo.si_code == SEGV_ACCERR)) {
+    auto* GPRs = ArchHelpers::Context::GetArmGPRs(UContext);
+    auto* PC = ArchHelpers::Context::GetArmPc(UContext);
+    if (FEXCore::FaultSafeGuestRead::TryHandleFault(*PC, GPRs[0], GPRs[30])) {
+      return true;
+    }
+  }
+#endif
+
   if (FaultSafeUserMemAccess::TryHandleSafeFault(Signal, SigInfo, UContext)) {
     ERROR_AND_DIE_FMT("Received invalid data to syscall. Crashing now!");
   }
@@ -1199,12 +1210,19 @@ SignalDelegator::SignalDelegator(FEXCore::Context::Context* _CTX, const std::str
 #ifdef ARCHITECTURE_arm64
   // Register SIGBUS signal handler.
   const auto SigbusHandler = [](FEXCore::Core::InternalThreadState* Thread, int Signal, void* _info, void* ucontext) -> bool {
-    const auto PC = ArchHelpers::Context::GetPc(ucontext);
-    if (!Thread->CTX->IsAddressInCodeBuffer(Thread, PC)) {
+    siginfo_t* info = reinterpret_cast<siginfo_t*>(_info);
+    auto* GPRs = ArchHelpers::Context::GetArmGPRs(ucontext);
+    auto* PC = ArchHelpers::Context::GetArmPc(ucontext);
+    if (info->si_code == BUS_ADRERR || info->si_code == BUS_OBJERR || info->si_code == BUS_ADRALN) {
+      if (FEXCore::FaultSafeGuestRead::TryHandleFault(*PC, GPRs[0], GPRs[30])) {
+        return true;
+      }
+    }
+    const auto PCVal = *PC;
+    if (!Thread->CTX->IsAddressInCodeBuffer(Thread, PCVal)) {
       // Wasn't a sigbus in JIT code
       return false;
     }
-    siginfo_t* info = reinterpret_cast<siginfo_t*>(_info);
 
     if (info->si_code != BUS_ADRALN) {
       // This only handles alignment problems
@@ -1213,9 +1231,8 @@ SignalDelegator::SignalDelegator(FEXCore::Context::Context* _CTX, const std::str
 
     FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSIGBUSCount, 1);
     const auto Delegator = FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread)->SignalInfo.Delegator;
-    const auto Result = FEXCore::ArchHelpers::Arm64::HandleUnalignedAccess(Thread, Delegator->GetUnalignedHandlerType(), PC,
-                                                                           ArchHelpers::Context::GetArmGPRs(ucontext));
-    ArchHelpers::Context::SetPc(ucontext, PC + Result.value_or(0));
+    const auto Result = FEXCore::ArchHelpers::Arm64::HandleUnalignedAccess(Thread, Delegator->GetUnalignedHandlerType(), PCVal, GPRs);
+    ArchHelpers::Context::SetPc(ucontext, PCVal + Result.value_or(0));
     return Result.has_value();
   };
 

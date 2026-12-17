@@ -20,6 +20,7 @@ $end_info$
 #include <FEXCore/Core/X86Enums.h>
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/Utils/Allocator.h>
+#include <FEXCore/Utils/FaultSafeGuestRead.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/Profiler.h>
 #include <FEXCore/Utils/Telemetry.h>
@@ -157,7 +158,13 @@ uint8_t Decoder::ReadByte() {
 std::optional<uint8_t> Decoder::PeekByte(uint8_t Offset) {
   uint64_t ByteAddress = reinterpret_cast<uint64_t>(InstStream.InstStream + InstructionSize + Offset);
   if (CheckRangeExecutable(ByteAddress, 1) == 1) {
-    return InstStream.AdjustedInstStream[InstructionSize + Offset];
+    const int32_t Byte = FEXCore::FaultSafeGuestRead::ReadGuestByte(&InstStream.AdjustedInstStream[InstructionSize + Offset]);
+    if (Byte < 0) [[unlikely]] {
+      ExecutableRangeBase = 0;
+      ExecutableRangeEnd = 0;
+      return std::nullopt;
+    }
+    return static_cast<uint8_t>(Byte);
   } else {
     return std::nullopt;
   }
@@ -171,17 +178,33 @@ std::pair<uint64_t, bool> Decoder::ReadData(uint8_t Size) {
   LastFieldReadOffset = (uint8_t)InstructionSize;
   LastFieldReadSize = Size;
   auto ReadableSize = CheckRangeExecutable(Address, Size);
-  const size_t BytesRead = static_cast<size_t>(std::abs(ReadableSize));
+  size_t BytesRead = static_cast<size_t>(std::abs(ReadableSize));
   if (ReadableSize == Size) {
-    std::memcpy(&Res, &InstStream.AdjustedInstStream[InstructionSize], Size);
-    if (InstructionSize < MAX_INST_SIZE) {
+    const size_t Copied = FEXCore::FaultSafeGuestRead::CopyGuestBytes(&Res, &InstStream.AdjustedInstStream[InstructionSize], Size);
+    if (Copied != Size) [[unlikely]] {
+      ExecutableRangeBase = 0;
+      ExecutableRangeEnd = 0;
+      ReadableSize = -static_cast<int32_t>(Copied);
+      BytesRead = Copied;
+      if (Copied > 0 && InstructionSize < MAX_INST_SIZE) {
+        std::memcpy(&Instruction[InstructionSize], &Res, std::min<size_t>(Copied, MAX_INST_SIZE - InstructionSize));
+      }
+      Res = 0;
+    } else if (InstructionSize < MAX_INST_SIZE) {
       std::memcpy(&Instruction[InstructionSize], &Res, std::min<size_t>(Size, MAX_INST_SIZE - InstructionSize));
     }
   } else if (BytesRead > 0 && Address + Size >= Address && InstructionSize < MAX_INST_SIZE) {
     // Copy the readable prefix into Instruction so InstCRC on PARTIAL_DECODE_INST matches the
     // bytes validated by _ValidateCode, without double-reading live memory.
     const size_t CopySize = std::min<size_t>({BytesRead, static_cast<size_t>(Size), MAX_INST_SIZE - InstructionSize});
-    std::memcpy(&Instruction[InstructionSize], &InstStream.AdjustedInstStream[InstructionSize], CopySize);
+    const size_t Copied =
+      FEXCore::FaultSafeGuestRead::CopyGuestBytes(&Instruction[InstructionSize], &InstStream.AdjustedInstStream[InstructionSize], CopySize);
+    if (Copied != CopySize) [[unlikely]] {
+      ExecutableRangeBase = 0;
+      ExecutableRangeEnd = 0;
+      ReadableSize = -static_cast<int32_t>(Copied);
+      BytesRead = Copied;
+    }
   }
 
   // Skip the number of decoded bytes regardless to get instruction size.
