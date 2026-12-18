@@ -4,6 +4,7 @@ set(TESTS
   ArgumentParser
   Arm64ECFastLeaves
   BlockStartBitmap
+  CallReturnNopPadding
   CodeBufferAlignment
   ColdBranchStubs
   CompactedEFLAGS
@@ -64,6 +65,7 @@ target_include_directories(AddrCacheAnchor PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/
 target_include_directories(RegisterAllocationSpillSlots PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(Arm64ECFastLeaves PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(BlockStartBitmap PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(CallReturnNopPadding PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(CodeBufferAlignment PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(ColdBranchStubs PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(DiskCache PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
@@ -74,6 +76,7 @@ target_include_directories(TinyLeafInline PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/S
 target_include_directories(VectorMemPair PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(WritePriorityMutex PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 if (ENABLE_VIXL_DISASSEMBLER)
+  target_compile_definitions(CallReturnNopPadding PRIVATE VIXL_DISASSEMBLER=1)
   target_compile_definitions(PatchableDataMasks PRIVATE VIXL_DISASSEMBLER=1)
   target_compile_definitions(VectorMemPair PRIVATE VIXL_DISASSEMBLER=1)
 endif()
