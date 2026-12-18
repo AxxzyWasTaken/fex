@@ -1031,7 +1031,12 @@ void SyscallHandler::LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) 
     TM.LockBeforeFork();
     Thread->CTX->LockBeforeFork(Thread);
     if (std::try_lock(CodeCachePatchingMutex, VMATracking.Mutex, InlineSMCMutex) == -1) {
-      break;
+      if (FM.TryLockBeforeFork()) {
+        break;
+      }
+      InlineSMCMutex.unlock();
+      VMATracking.Mutex.unlock();
+      CodeCachePatchingMutex.unlock();
     }
 
     // Lock failed: Another thread has temporarily acquired these mutexes.
@@ -1043,6 +1048,7 @@ void SyscallHandler::LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) 
 }
 
 void SyscallHandler::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThread, bool Child) {
+  FM.UnlockAfterFork(Child);
   if (Child) {
     // Code maps are closed upon fork in the child
     FM.SetProtectedCodeMapFD(-1);

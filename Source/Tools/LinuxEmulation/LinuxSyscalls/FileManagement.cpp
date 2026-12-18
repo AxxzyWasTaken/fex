@@ -674,6 +674,14 @@ bool FileManager::ReplaceEmuFd(int fd, int flags, uint32_t mode) {
   }
   Tmp[PathLength] = '\0';
 
+  // Try refreshable /proc/*/maps or /proc/*/smaps emulation first.
+  if (EmuFD.ReplaceProcMapsFD(fd, Tmp, flags)) {
+    return true;
+  }
+
+  // If this FD slot was somehow tracked previously, clear it now.
+  EmuFD.OnCloseFD(fd);
+
   // And try to open via EmuFD
   auto EmuFd = EmuFD.Open(Tmp, flags, mode);
   if (EmuFd == -1) {
@@ -717,12 +725,20 @@ uint64_t FileManager::Open(const char* pathname, int flags, uint32_t mode) {
     ReplaceEmuFd(fd, flags, mode);
   } else {
     fd = ::open(SelfPath, flags, mode);
+    if (fd >= 0) {
+      if ((flags & (O_ACCMODE | O_PATH)) == O_RDONLY) {
+        ReplaceEmuFd(fd, flags, mode);
+      } else {
+        EmuFD.OnCloseFD(fd);
+      }
+    }
   }
 
   return fd;
 }
 
 uint64_t FileManager::Close(int fd) {
+  EmuFD.OnCloseFD(fd);
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
   if (CheckIfFDInTrackedSet(fd)) {
     LogMan::Msg::EFmt("{} closing FEX FD {}", __func__, fd);
@@ -744,7 +760,11 @@ uint64_t FileManager::CloseRange(unsigned int first, unsigned int last, unsigned
   }
 #endif
 
-  return ::syscall(SYSCALL_DEF(close_range), first, last, flags);
+  uint64_t Result = ::syscall(SYSCALL_DEF(close_range), first, last, flags);
+  if (Result == 0 && !(flags & CLOSE_RANGE_CLOEXEC)) {
+    EmuFD.OnCloseFDRange(first, last);
+  }
+  return Result;
 }
 
 uint64_t FileManager::Stat(const char* pathname, void* buf) {
@@ -970,6 +990,13 @@ uint64_t FileManager::Openat([[maybe_unused]] int dirfs, const char* pathname, i
     ReplaceEmuFd(fd, flags, mode);
   } else {
     fd = ::syscall(SYSCALL_DEF(openat), dirfs, SelfPath, flags, mode);
+    if (fd >= 0) {
+      if ((flags & (O_ACCMODE | O_PATH)) == O_RDONLY) {
+        ReplaceEmuFd(fd, flags, mode);
+      } else {
+        EmuFD.OnCloseFD(fd);
+      }
+    }
   }
 
   return fd;
@@ -1006,6 +1033,13 @@ uint64_t FileManager::Openat2(int dirfs, const char* pathname, FEX::HLE::open_ho
     ReplaceEmuFd(fd, how->flags, how->mode);
   } else {
     fd = ::syscall(SYSCALL_DEF(openat2), dirfs, SelfPath, how, usize);
+    if (fd >= 0) {
+      if ((how->flags & (O_ACCMODE | O_PATH)) == O_RDONLY) {
+        ReplaceEmuFd(fd, how->flags, how->mode);
+      } else {
+        EmuFD.OnCloseFD(fd);
+      }
+    }
   }
 
   return fd;

@@ -52,6 +52,13 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
       }
       break;
     case F_SETFL: Result = ::fcntl(fd, cmd, FEX::HLE::RemapFromX86Flags(arg)); break;
+    case F_DUPFD:
+    case F_DUPFD_CLOEXEC:
+      Result = ::fcntl(fd, cmd, arg);
+      if (Result != -1ULL) {
+        FEX::HLE::_SyscallHandler->FM.OnDupFD(fd, static_cast<int>(Result));
+      }
+      break;
     default: Result = ::fcntl(fd, cmd, arg); break;
     }
     SYSCALL_ERRNO();
@@ -136,6 +143,9 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
 
   REGISTER_SYSCALL_IMPL_X64(dup2, [](FEXCore::Core::CpuStateFrame* Frame, int oldfd, int newfd) -> uint64_t {
     uint64_t Result = ::dup2(oldfd, newfd);
+    if (Result != -1ULL) {
+      FEX::HLE::_SyscallHandler->FM.OnDupFD(oldfd, newfd);
+    }
     SYSCALL_ERRNO();
   });
 
