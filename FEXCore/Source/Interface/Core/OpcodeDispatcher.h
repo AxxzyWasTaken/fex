@@ -2024,11 +2024,10 @@ private:
       StoreDF(_SubShift(OpSize::i64Bit, Constant(1), Value, ShiftType::LSL, 1));
     } else if (BitOffset == FEXCore::X86State::RFLAG_TF_RAW_LOC) {
       auto PackedTF = _LoadContextGPR(OpSize::i8Bit, ARRAY_OFFSETOF(FEXCore::Core::CPUState, flags, BitOffset));
-      // An exception should still be raised after an instruction that unsets TF, leave the unblocked bit set but unset
-      // the TF bit to cause such behaviour. The handling code at the start of the next block will then unset the
-      // unblocked bit before raising the exception.
-      auto NewPackedTF =
-        _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::EQ, Value, Constant(0), _And(OpSize::i32Bit, PackedTF, Constant(~1)), Constant(1));
+      // Preserve bit 1 (the unblocked/active bit) when updating bit 0 (architectural TF):
+      // - Unsetting TF while active leaves bit 1 set so the pending trap still fires after this instruction.
+      // - Setting TF while already active keeps bit 1 set so the trap is not suppressed (e.g. popfq/iretq TF=1 -> TF=1).
+      auto NewPackedTF = _Bfi(OpSize::i32Bit, 1, 0, PackedTF, Value);
       _StoreContextGPR(OpSize::i8Bit, NewPackedTF, ARRAY_OFFSETOF(FEXCore::Core::CPUState, flags, BitOffset));
     } else {
       _StoreContextGPR(OpSize::i8Bit, Value, ARRAY_OFFSETOF(FEXCore::Core::CPUState, flags, BitOffset));
