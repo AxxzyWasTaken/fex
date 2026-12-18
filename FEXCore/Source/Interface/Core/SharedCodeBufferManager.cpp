@@ -19,12 +19,22 @@
 namespace FEXCore::CPU {
 static constexpr size_t PMD_SIZE_4K = 1024ULL * 1024 * 2;
 static constexpr size_t PMD_SIZE_16K = 1024ULL * 1024 * 32;
+static constexpr size_t MIN_CODE_SIZE = 1024ULL * 1024 * 16;
 #ifndef _WIN32
 static constexpr size_t INITIAL_CODE_SIZE_4K = 1024ULL * 1024 * 16;
 #endif
 static constexpr size_t INITIAL_CODE_SIZE_16K = 1024ULL * 1024 * 32;
-// We don't want to move above 128MB atm because that means we will have to encode longer jumps
-static constexpr size_t MAX_CODE_SIZE = 1024ULL * 1024 * 128;
+// ARM64EC reserves an offset-0 trampoline island reached via 26-bit PC-relative B/BL (+-128 MiB),
+// so an ARM64EC CodeBuffer must never exceed 128 MiB.
+static constexpr size_t ARM64EC_MAX_CODE_SIZE = 1024ULL * 1024 * 128;
+// On non-ARM64EC platforms, ExitFunctionLink checks IsInt26(BranchOffset) and falls back to the
+// indirect jump thunk + IndirectBlockDelinker for inter-block links beyond +-128 MiB. Scaling up
+// to 512 MiB avoids repeated full-generation retirements in large workloads while keeping initial
+// allocations lean (16/32 MiB) for small processes.
+static constexpr size_t DEFAULT_MAX_CODE_SIZE = 1024ULL * 1024 * 512;
+// Cap configurable max below UINT32_MAX so CodeCacheHeader::CodeBufferSize and
+// BlockStartBitmap::CollectOffsets (uint32_t) cannot overflow.
+static constexpr size_t HARD_MAX_CODE_SIZE = 1024ULL * 1024 * 2048;
 
 static size_t GetCodeBufferPMDSize() {
 #ifdef _WIN32
@@ -36,7 +46,7 @@ static size_t GetCodeBufferPMDSize() {
 #endif
 }
 
-static size_t GetInitialCodeBufferSize() {
+static size_t GetDefaultInitialCodeBufferSize() {
 #ifdef _WIN32
   return INITIAL_CODE_SIZE_16K;
 #else
@@ -153,15 +163,47 @@ CodeBuffer::~CodeBuffer() {
   FEXCore::Allocator::VirtualFree(Ptr, AllocatedSize);
 }
 
+SharedCodeBufferManager::CodeBufferSizeLimits
+SharedCodeBufferManager::ResolveCodeBufferSizes(uint64_t ConfiguredInitial, uint64_t ConfiguredMax, size_t DefaultInitial,
+                                                size_t GuardSize, bool IsArm64EC) {
+  const size_t DefaultMax = IsArm64EC ? ARM64EC_MAX_CODE_SIZE : DEFAULT_MAX_CODE_SIZE;
+  const size_t HardMax = IsArm64EC ? ARM64EC_MAX_CODE_SIZE : HARD_MAX_CODE_SIZE;
+  const size_t Align = std::max<size_t>(GuardSize, FEXCore::Utils::FEX_PAGE_SIZE);
+
+  const size_t RawMax = ConfiguredMax != 0 ? static_cast<size_t>(std::min<uint64_t>(ConfiguredMax, HardMax)) : DefaultMax;
+  const size_t MaxSize = std::min(FEXCore::AlignUp(std::clamp<size_t>(RawMax, MIN_CODE_SIZE, HardMax), Align), HardMax);
+
+  const size_t RawInitial =
+    ConfiguredInitial != 0 ? static_cast<size_t>(std::min<uint64_t>(ConfiguredInitial, MaxSize)) : DefaultInitial;
+  const size_t InitialSize = std::min(FEXCore::AlignUp(std::clamp<size_t>(RawInitial, MIN_CODE_SIZE, MaxSize), Align), MaxSize);
+
+  return {
+    .InitialSize = InitialSize,
+    .MaxSize = MaxSize,
+  };
+}
+
 SharedCodeBufferManager::SharedCodeBufferManager() {
   FEX_CONFIG_OPT(GlobalJITNaming, GLOBALJITNAMING);
   FEX_CONFIG_OPT(LibraryJITNaming, LIBRARYJITNAMING);
   FEX_CONFIG_OPT(BlockJITNaming, BLOCKJITNAMING);
+  FEX_CONFIG_OPT(ConfiguredInitialCodeBufferSize, INITIALCODEBUFFERSIZE);
+  FEX_CONFIG_OPT(ConfiguredMaxCodeBufferSize, MAXCODEBUFFERSIZE);
 
   // Only name the JIT buffers if perf JIT naming is disabled.
   // `perf top` prefers VMA names over the JIT symbols file for some reason.
   // Breaks memory tracking when naming is enabled, but it's a debug feature so it isn't expected to be enabled by default.
   NameJITBuffers = !(GlobalJITNaming || LibraryJITNaming || BlockJITNaming);
+
+#ifdef ARCHITECTURE_arm64ec
+  constexpr bool IsArm64EC = true;
+#else
+  constexpr bool IsArm64EC = false;
+#endif
+  const auto Limits = ResolveCodeBufferSizes(ConfiguredInitialCodeBufferSize(), ConfiguredMaxCodeBufferSize(),
+                                             GetDefaultInitialCodeBufferSize(), GetCodeBufferGuardSize(), IsArm64EC);
+  InitialCodeSize = Limits.InitialSize;
+  MaxCodeSize = Limits.MaxSize;
 }
 
 fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNewLocked(size_t Size, std::unique_lock<std::mutex>& lk) {
@@ -210,7 +252,7 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNewLocked(size_t 
 fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::GetLatest() {
   std::unique_lock lk {LatestMutex};
   if (!Latest) {
-    return AllocateNewLocked(GetInitialCodeBufferSize(), lk);
+    return AllocateNewLocked(InitialCodeSize, lk);
   }
   return Latest;
 }
@@ -218,20 +260,20 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::GetLatest() {
 fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartLargerCodeBuffer(const fextl::shared_ptr<CodeBuffer>& ExpectedCurrent) {
   std::unique_lock lk {LatestMutex};
   if (!Latest) {
-    return AllocateNewLocked(GetInitialCodeBufferSize(), lk);
+    return AllocateNewLocked(InitialCodeSize, lk);
   }
   if (Latest != ExpectedCurrent) {
     return Latest;
   }
 
   auto NewCodeBufferSize = Latest->UsableSize();
-  NewCodeBufferSize = std::min<size_t>(NewCodeBufferSize * 2, MAX_CODE_SIZE);
+  NewCodeBufferSize = std::min<size_t>(NewCodeBufferSize * 2, MaxCodeSize);
   return AllocateNewLocked(NewCodeBufferSize, lk);
 }
 
 fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartMaximalCodeBuffer() {
   std::unique_lock lk {LatestMutex};
-  return AllocateNewLocked(MAX_CODE_SIZE, lk);
+  return AllocateNewLocked(MaxCodeSize, lk);
 }
 
 fextl::vector<fextl::shared_ptr<CodeBuffer>> SharedCodeBufferManager::TakeReplaced() {
