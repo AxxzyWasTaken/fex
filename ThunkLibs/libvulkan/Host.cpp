@@ -21,6 +21,7 @@ $end_info$
 #include <span>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #ifdef IS_32BIT_THUNK
@@ -177,25 +178,52 @@ DummyVkDebugReportCallback(VkDebugReportFlagsEXT, VkDebugReportObjectTypeEXT, ui
   return VK_FALSE;
 }
 
-static VkResult FEXFN_IMPL(vkCreateInstance)(const VkInstanceCreateInfo* a_0, const VkAllocationCallbacks* a_1, guest_layout<VkInstance*> a_2) {
-  const VkInstanceCreateInfo* vk_struct_base = a_0;
-  for (const VkBaseInStructure* vk_struct = reinterpret_cast<const VkBaseInStructure*>(vk_struct_base); vk_struct->pNext;
-       vk_struct = vk_struct->pNext) {
-    // Override guest callbacks used for VK_EXT_debug_report
-    if (reinterpret_cast<const VkBaseInStructure*>(vk_struct->pNext)->sType == VK_STRUCTURE_TYPE_DEBUG_REPORT_CREATE_INFO_EXT) {
-      // Overwrite the pNext pointer, ignoring its const-qualifier
-      const_cast<VkBaseInStructure*>(vk_struct)->pNext = vk_struct->pNext->pNext;
+static bool IsGuestDebugCreateInfoStruct(VkStructureType sType) {
+  return sType == VK_STRUCTURE_TYPE_DEBUG_REPORT_CALLBACK_CREATE_INFO_EXT ||
+         sType == VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT;
+}
 
-      // If we copied over a nullptr for pNext then early exit
-      if (!vk_struct->pNext) {
-        break;
+static VkResult FEXFN_IMPL(vkCreateInstance)(const VkInstanceCreateInfo* a_0, const VkAllocationCallbacks* a_1, guest_layout<VkInstance*> a_2) {
+  VkInstance out {};
+  VkInstance* out_ptr = a_2.get_pointer() ? &out : nullptr;
+  if (!a_0) {
+    auto ret = LDR_PTR(vkCreateInstance)(nullptr, nullptr, out_ptr);
+    if (out_ptr) {
+      *a_2.get_pointer() = to_guest(to_host_layout(out));
+    }
+    return ret;
+  }
+
+  // Copy the top-level VkInstanceCreateInfo onto the stack so stripping head pNext entries
+  // never writes to guest const memory (which may live in .rodata or be shared across threads).
+  VkInstanceCreateInfo local_create_info = *a_0;
+  const auto* local_head = reinterpret_cast<const VkBaseInStructure*>(&local_create_info);
+
+  // Arbitrary Vulkan extension structs beyond the head have unknown runtime sizes and cannot
+  // be shallow-copied; unlink matching nodes in-place and restore the original pNext pointers
+  // after vkCreateInstance returns (on both success and error, and for 32-bit exit repacking).
+  std::vector<std::pair<VkBaseInStructure*, const VkBaseInStructure*>> unlinked_pnext;
+  for (const VkBaseInStructure* vk_struct = local_head; vk_struct->pNext;) {
+    // Strip guest callback structs from pNext (VK_EXT_debug_report and VK_EXT_debug_utils) so the
+    // host Vulkan loader never attempts to execute a guest x86 callback pointer natively on the host CPU.
+    if (IsGuestDebugCreateInfoStruct(vk_struct->pNext->sType)) {
+      auto* mutable_struct = const_cast<VkBaseInStructure*>(vk_struct);
+      if (vk_struct != local_head && (unlinked_pnext.empty() || unlinked_pnext.back().first != mutable_struct)) {
+        unlinked_pnext.emplace_back(mutable_struct, mutable_struct->pNext);
       }
+      mutable_struct->pNext = mutable_struct->pNext->pNext;
+    } else {
+      vk_struct = vk_struct->pNext;
     }
   }
 
-  VkInstance out;
-  auto ret = LDR_PTR(vkCreateInstance)(vk_struct_base, nullptr, &out);
-  *a_2.get_pointer() = to_guest(to_host_layout(out));
+  auto ret = LDR_PTR(vkCreateInstance)(&local_create_info, nullptr, out_ptr);
+  for (auto it = unlinked_pnext.rbegin(); it != unlinked_pnext.rend(); ++it) {
+    it->first->pNext = it->second;
+  }
+  if (out_ptr) {
+    *a_2.get_pointer() = to_guest(to_host_layout(out));
+  }
   return ret;
 }
 
@@ -248,15 +276,23 @@ static void FEXFN_IMPL(vkFreeMemory)(VkDevice a_0, VkDeviceMemory a_1, const VkA
 
 static VkResult FEXFN_IMPL(vkCreateDebugReportCallbackEXT)(VkInstance a_0, guest_layout<const VkDebugReportCallbackCreateInfoEXT*> a_1,
                                                            const VkAllocationCallbacks* a_2, VkDebugReportCallbackEXT* a_3) {
+  auto fn = reinterpret_cast<PFN_vkCreateDebugReportCallbackEXT>(LDR_PTR(vkGetInstanceProcAddr)(a_0, "vkCreateDebugReportCallbackEXT"));
+  if (!fn) {
+    return VK_ERROR_EXTENSION_NOT_PRESENT;
+  }
+  if (!a_1.get_pointer()) {
+    return fn(a_0, nullptr, nullptr, a_3);
+  }
   auto overridden_callback = host_layout<VkDebugReportCallbackCreateInfoEXT> {*a_1.get_pointer()}.data;
   overridden_callback.pfnCallback = DummyVkDebugReportCallback;
-  (void*&)LDR_PTR(vkCreateDebugReportCallbackEXT) = (void*)LDR_PTR(vkGetInstanceProcAddr)(a_0, "vkCreateDebugReportCallbackEXT");
-  return LDR_PTR(vkCreateDebugReportCallbackEXT)(a_0, &overridden_callback, nullptr, a_3);
+  return fn(a_0, &overridden_callback, nullptr, a_3);
 }
 
 static void FEXFN_IMPL(vkDestroyDebugReportCallbackEXT)(VkInstance a_0, VkDebugReportCallbackEXT a_1, const VkAllocationCallbacks* a_2) {
-  (void*&)LDR_PTR(vkDestroyDebugReportCallbackEXT) = (void*)LDR_PTR(vkGetInstanceProcAddr)(a_0, "vkDestroyDebugReportCallbackEXT");
-  LDR_PTR(vkDestroyDebugReportCallbackEXT)(a_0, a_1, nullptr);
+  auto fn = reinterpret_cast<PFN_vkDestroyDebugReportCallbackEXT>(LDR_PTR(vkGetInstanceProcAddr)(a_0, "vkDestroyDebugReportCallbackEXT"));
+  if (fn) {
+    fn(a_0, a_1, nullptr);
+  }
 }
 
 extern "C" VkBool32 DummyVkDebugUtilsMessengerCallback(VkDebugUtilsMessageSeverityFlagBitsEXT, VkDebugUtilsMessageTypeFlagsEXT,
@@ -266,10 +302,16 @@ extern "C" VkBool32 DummyVkDebugUtilsMessengerCallback(VkDebugUtilsMessageSeveri
 
 static VkResult FEXFN_IMPL(vkCreateDebugUtilsMessengerEXT)(VkInstance_T* a_0, guest_layout<const VkDebugUtilsMessengerCreateInfoEXT*> a_1,
                                                            const VkAllocationCallbacks* a_2, VkDebugUtilsMessengerEXT* a_3) {
+  auto fn = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(LDR_PTR(vkGetInstanceProcAddr)(a_0, "vkCreateDebugUtilsMessengerEXT"));
+  if (!fn) {
+    return VK_ERROR_EXTENSION_NOT_PRESENT;
+  }
+  if (!a_1.get_pointer()) {
+    return fn(a_0, nullptr, nullptr, a_3);
+  }
   auto overridden_callback = host_layout<VkDebugUtilsMessengerCreateInfoEXT> {*a_1.get_pointer()}.data;
   overridden_callback.pfnUserCallback = DummyVkDebugUtilsMessengerCallback;
-  (void*&)LDR_PTR(vkCreateDebugUtilsMessengerEXT) = (void*)LDR_PTR(vkGetInstanceProcAddr)(a_0, "vkCreateDebugUtilsMessengerEXT");
-  return LDR_PTR(vkCreateDebugUtilsMessengerEXT)(a_0, &overridden_callback, nullptr, a_3);
+  return fn(a_0, &overridden_callback, nullptr, a_3);
 }
 
 #ifdef IS_32BIT_THUNK
@@ -435,6 +477,10 @@ VkResult fexfn_impl_libvulkan_vkGetPipelineCacheData(VkDevice device, VkPipeline
 #endif
 
 static PFN_vkVoidFunction LookupCustomVulkanFunction(const char* a_1) {
+  if (!a_1) {
+    return nullptr;
+  }
+
   using namespace std::string_view_literals;
 
   if (a_1 == "vkCreateShaderModule"sv) {
@@ -525,7 +571,23 @@ static PFN_vkVoidFunction FEXFN_IMPL(vkGetInstanceProcAddr)(VkInstance a_0, cons
     return ptr;
   }
 
-  return LDR_PTR(vkGetInstanceProcAddr)(a_0, a_1);
+  auto host_ptr = LDR_PTR(vkGetInstanceProcAddr)(a_0, a_1);
+  if (!host_ptr || !a_1) {
+    return host_ptr;
+  }
+
+  // Route debug callback/messenger extension entry points through our custom host wrappers
+  // only when the host loader exposes them for this instance (preserving NULL when disabled).
+  using namespace std::string_view_literals;
+  if (a_1 == "vkCreateDebugUtilsMessengerEXT"sv) {
+    return (PFN_vkVoidFunction)fexfn_impl_libvulkan_vkCreateDebugUtilsMessengerEXT;
+  } else if (a_1 == "vkCreateDebugReportCallbackEXT"sv) {
+    return (PFN_vkVoidFunction)fexfn_impl_libvulkan_vkCreateDebugReportCallbackEXT;
+  } else if (a_1 == "vkDestroyDebugReportCallbackEXT"sv) {
+    return (PFN_vkVoidFunction)fexfn_impl_libvulkan_vkDestroyDebugReportCallbackEXT;
+  }
+
+  return host_ptr;
 }
 
 #ifdef IS_32BIT_THUNK
