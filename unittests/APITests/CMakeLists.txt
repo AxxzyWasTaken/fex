@@ -9,6 +9,7 @@ set(TESTS
   CompactedEFLAGS
   DiskCache
   ExtendedVolatileMetadata
+  FaultSafeGuestRead
   fextl_function
   FileMappingBaseAddress
   Filesystem
