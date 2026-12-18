@@ -93,6 +93,16 @@ struct ThreadStateObject : public FEXCore::Allocator::FEXAllocOperators {
   uint32_t SeccompMode {SECCOMP_MODE_DISABLED};
   fextl::vector<FEX::HLE::SeccompFilterInfo*> Filters {};
 
+  // Syscall User Dispatch (PR_SET_SYSCALL_USER_DISPATCH) per-thread state.
+  struct {
+    uint64_t Offset {};
+    uint64_t Length {};
+    const uint8_t* Selector {};
+    uint8_t Mode {};
+    int TrapSignal {};
+    bool ReadingSelector {};
+  } SyscallUserDispatch {};
+
   // personality emulation.
   uint32_t persona {};
 

@@ -841,6 +841,27 @@ void Dispatcher::EmitDispatcher() {
       ldr(TMP1.W(), STATE, offsetof(FEXCore::Core::CpuStateFrame, HasSeccompFilter));
       (void)cbnz(ARMEmitter::Size::i32Bit, TMP1, &SlowPath);
 
+#ifndef _WIN32
+      // Fall back to the full C++ syscall handler when Syscall User Dispatch may trap this syscall.
+      // For PR_SYS_DISPATCH_EXCLUSIVE_ON (1), syscalls with (RIP + 2) inside [SUDOffset, SUDOffset + SUDLength)
+      // never trap and keep the NoFP direct-passthrough fast path.
+      {
+        ARMEmitter::ForwardLabel SUDDone;
+        ldrb(TMP1.W(), STATE, offsetof(FEXCore::Core::CpuStateFrame, SUDMode));
+        (void)cbz(ARMEmitter::Size::i32Bit, TMP1, &SUDDone);
+        cmp(ARMEmitter::Size::i32Bit, TMP1, 1);
+        (void)b(ARMEmitter::Condition::CC_NE, &SlowPath);
+        ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
+        add(ARMEmitter::Size::i64Bit, TMP1, TMP1, 2);
+        ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, SUDOffset));
+        sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP2);
+        ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, SUDLength));
+        cmp(ARMEmitter::Size::i64Bit, TMP1, TMP2);
+        (void)b(ARMEmitter::Condition::CC_HS, &SlowPath);
+        (void)Bind(&SUDDone);
+      }
+#endif
+
       // O(1) lookup in the x86-64 -> ARM64 direct-passthrough syscall table.
       // Read guest RAX from Frame->State (authoritative after any deferred signal delivery).
       ldr(TMP1, STATE, ARRAY_OFFSETOF(FEXCore::Core::CpuStateFrame, State.gregs, FEXCore::X86State::REG_RAX));

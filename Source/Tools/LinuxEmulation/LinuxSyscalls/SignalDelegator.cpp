@@ -333,7 +333,8 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
       }
     }
 
-    if (Context->OriginalRIP != Frame->State.rip || Context->FaultToTopAndGeneratedException) {
+    const bool IsSyscallTrap = (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_SYSCALL_TRAP) != 0;
+    if (!IsSyscallTrap && (Context->OriginalRIP != Frame->State.rip || Context->FaultToTopAndGeneratedException)) {
       // The guest moved RIP, go back to the top of the dispatcher to run from there
       // The dispatcher will run a different guest instruction, so the interrupted syscall won't clear its spill mask.
       Frame->InSyscallInfo = 0;
@@ -438,6 +439,12 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
   // The guest handler isn't in a syscall, even when the signal arrived in the syscall handler. StoreThreadState saved the
   // interrupted code's value, and the handler's rt_sigreturn restores it.
   Thread->CurrentFrame->InSyscallInfo = 0;
+
+  auto ThreadObject = FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread);
+  if (ThreadObject->SyscallUserDispatch.TrapSignal != 0 && ThreadObject->SyscallUserDispatch.TrapSignal == Signal) {
+    ThreadObject->SyscallUserDispatch.TrapSignal = 0;
+    ContextBackup->Flags |= ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_SYSCALL_TRAP;
+  }
 
   uint64_t OldGuestSP = Frame->State.gregs[FEXCore::X86State::REG_RSP];
   uint64_t NewGuestSP = OldGuestSP;
@@ -684,6 +691,7 @@ static bool IsAsyncSignal(const siginfo_t* Info, int Signal) {
     case SIGFPE:
     case SIGILL:
     case SIGSEGV:
+    case SIGSYS:
     case SIGTRAP: return false;
     default: break;
     }
@@ -745,6 +753,10 @@ bool SignalDelegator::HandleFrontendSIGSEGV(FEXCore::Core::InternalThreadState* 
   auto SigInfo = *static_cast<siginfo_t*>(Info);
 
   if (FaultSafeUserMemAccess::TryHandleSafeFault(Signal, SigInfo, UContext)) {
+    auto ThreadObject = FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread);
+    if (ThreadObject->SyscallUserDispatch.ReadingSelector) {
+      return true;
+    }
     ERROR_AND_DIE_FMT("Received invalid data to syscall. Crashing now!");
   }
 
@@ -1074,6 +1086,19 @@ void SignalDelegator::UninstallHostHandler(int Signal) {
   SignalHandler& SignalHandler = HostHandlers[Signal];
 
   ::syscall(SYS_rt_sigaction, Signal, &SignalHandler.OldAction, nullptr, 8);
+}
+
+void SignalDelegator::ForceExitSignal(int Signal) {
+  // Match Linux force_exit_sig(): reset disposition to SIG_DFL, unblock Signal,
+  // and deliver it so no installed guest handler or mask can catch or ignore it.
+  kernel_sigaction DefaultAction {};
+  DefaultAction.handler = SIG_DFL;
+  ::syscall(SYS_rt_sigaction, Signal, &DefaultAction, nullptr, 8);
+
+  const uint64_t SignalMask = 1ULL << (Signal - 1);
+  ::syscall(SYS_rt_sigprocmask, SIG_UNBLOCK, &SignalMask, nullptr, 8);
+
+  FHU::Syscalls::tgkill(::getpid(), ::gettid(), Signal);
 }
 
 void SignalDelegator::QueueSignal(pid_t tgid, pid_t tid, int Signal, siginfo_t* info, bool IgnoreMask) {
