@@ -200,7 +200,8 @@ uint32_t ContextImpl::ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadSt
   uint32_t EFLAGS {};
 
   // Currently these flags just map 1:1 inside of the resulting value.
-  for (size_t i = 0; i < FEXCore::Core::CPUState::NUM_EFLAG_BITS; ++i) {
+  // Only bits 0..RFLAG_ID_LOC (21) are valid x86 EFLAGS bits; indices 24..27 store packed ARM64 NZCV.
+  for (size_t i = 0; i <= X86State::RFLAG_ID_LOC; ++i) {
     switch (i) {
     case X86State::RFLAG_CF_RAW_LOC:
     case X86State::RFLAG_PF_RAW_LOC:
@@ -213,7 +214,7 @@ uint32_t ContextImpl::ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadSt
       // Intentionally do nothing.
       // These contain multiple bits which can corrupt other members when compacted.
       break;
-    default: EFLAGS |= uint32_t {Frame->State.flags[i]} << i; break;
+    default: EFLAGS |= uint32_t {Frame->State.flags[i] & 1U} << i; break;
     }
   }
 
@@ -331,7 +332,7 @@ void ContextImpl::SetXMMRegistersFromState(FEXCore::Core::InternalThreadState* T
 
 void ContextImpl::SetFlagsFromCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, uint32_t EFLAGS) {
   const auto Frame = Thread->CurrentFrame;
-  for (size_t i = 0; i < FEXCore::Core::CPUState::NUM_EFLAG_BITS; ++i) {
+  for (size_t i = 0; i <= X86State::RFLAG_ID_LOC; ++i) {
     switch (i) {
     case X86State::RFLAG_OF_RAW_LOC:
     case X86State::RFLAG_CF_RAW_LOC:

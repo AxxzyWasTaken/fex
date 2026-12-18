@@ -495,8 +495,8 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
   // This way signal handlers always go back to their original operating mode.
   // Doesn't matter for 32-bit processes as they can only be 32-bit, but does
   // matter for 64-bit processes as they could have potentially installed a 32-bit code segment.
-  Frame->State.cs_idx = FEXCore::Core::CPUState::DEFAULT_USER_CS << 3;
-  Frame->State.ss_idx = 0;
+  Frame->State.cs_idx = (FEXCore::Core::CPUState::DEFAULT_USER_CS << 3) | 3;
+  Frame->State.ss_idx = (5 << 3) | 3;
   Frame->State.cs_cached = Frame->State.CalculateGDTBase(*Frame->State.GetSegmentFromIndex(Frame->State, Frame->State.cs_idx));
   Frame->State.ss_cached = Frame->State.CalculateGDTBase(*Frame->State.GetSegmentFromIndex(Frame->State, Frame->State.ss_idx));
 
@@ -504,6 +504,7 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
   // Set that up now. Little bit costly but it's a requirement
   // This state will be restored on rt_sigreturn
   memset(Frame->State.xmm.avx.data, 0, sizeof(Frame->State.xmm));
+  memset(Frame->State.avx_high, 0, sizeof(Frame->State.avx_high));
   memset(Frame->State.mm, 0, sizeof(Frame->State.mm));
   Frame->State.FCW = 0x37F;
   Frame->State.AbridgedFTW = 0;
@@ -1111,22 +1112,22 @@ void SignalDelegator::QueueSignal(pid_t tgid, pid_t tid, int Signal, siginfo_t* 
   }
 
   // Get the current host signal mask
-  uint64_t ThreadSignalMask {};
+  uint64_t OldSignalMask {};
   const uint64_t SignalMask = 1ULL << (Signal - 1);
-  ::syscall(SYS_rt_sigprocmask, 0, nullptr, &ThreadSignalMask, 8);
-  if (ThreadSignalMask & SignalMask) {
+  ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, nullptr, &OldSignalMask, 8);
+  if (OldSignalMask & SignalMask) {
     WasMasked = true;
 
-    // Signal currently masked, unmask
-    ThreadSignalMask &= ~SignalMask;
-    ::syscall(SYS_rt_sigprocmask, 0, &ThreadSignalMask, &ThreadSignalMask, 8);
+    // Signal currently masked, unmask using SIG_SETMASK (not SIG_BLOCK)
+    uint64_t Unmasked = OldSignalMask & ~SignalMask;
+    ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &Unmasked, nullptr, 8);
   }
 
   ::syscall(SYSCALL_DEF(rt_tgsigqueueinfo), tgid, tid, Signal, info);
 
   if (WasMasked) {
-    // Mask again
-    ::syscall(SYS_rt_sigprocmask, 0, &ThreadSignalMask, nullptr, 8);
+    // Restore previous mask
+    ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &OldSignalMask, nullptr, 8);
   }
 
   if (WasIgnored) {

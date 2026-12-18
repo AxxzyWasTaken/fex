@@ -367,8 +367,8 @@ void VMATracking::ChangeProtectionFlags(uintptr_t Base, uintptr_t Length, VMAPro
       // We now need to insert another VMA entry afterwards to ensure consistency.
       // This will have the original VMA's protection flags.
 
-      // Make new VMA with new flags, insert for length of range
-      auto NewOffset = OffsetDiff + CurrentBase;
+      // Make new VMA with original protections, insert for remaining tail range
+      auto NewOffset = OffsetDiff + Top;
       auto NewLength = CurrentTop - Top;
 
       auto [Iter, Inserted] = VMAs.emplace(Top, VMAEntry {.Resource = Current->Resource,

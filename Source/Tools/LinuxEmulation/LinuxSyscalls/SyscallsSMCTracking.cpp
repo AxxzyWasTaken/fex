@@ -791,7 +791,7 @@ uint64_t SyscallHandler::GuestMprotect(FEXCore::Core::InternalThreadState* Threa
   }
 
   if (Invalidate) {
-    InvalidateCodeRangeIfNecessary(Thread, reinterpret_cast<uint64_t>(addr), len, false);
+    InvalidateCodeRangeIfNecessary(Thread, reinterpret_cast<uint64_t>(addr), FEXCore::AlignUp(len, FEXCore::Utils::FEX_PAGE_SIZE), false);
   }
 
   // Prepare for delayed code cache load after ld/Wine is done applying relocations.
