@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <tuple>
 
 #include "FEXCore/Core/CodeCache.h"
 #include <FEXCore/fextl/map.h>
 #include <FEXCore/fextl/memory.h>
+#include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/SignalScopeGuards.h>
 
 #include <elf.h>
@@ -57,13 +60,22 @@ struct MappedResource {
   using ContainerType = fextl::multimap<MRID, MappedResource>;
 
   fextl::unique_ptr<ExecutableFileState> MappedFile;
-  // Pointer to lowest memory range this file is mapped to
-  VMAEntry* FirstVMA;
+  // Root of intrusive augmented AVL interval tree keyed by (Offset, Base).
+  VMAEntry* VMARoot;
   uint64_t Length; // 0 if not fixed size
   ContainerType::iterator Iterator;
 
   bool RequiresDelayedCacheLoad = false;
   fextl::vector<Elf64_Phdr> ProgramHeaders;
+
+  // Pointer to the VMA with the lowest guest Base address in this resource, or nullptr if empty.
+  inline VMAEntry* FirstVMA() const;
+
+  template<typename Fn>
+  inline void ForEachVMA(Fn&& Callback) const;
+
+  template<typename Fn>
+  inline void ForEachOverlappingOffset(uint64_t OffsetBase, uint64_t OffsetTop, Fn&& Callback) const;
 };
 
 union VMAProt {
@@ -87,9 +99,12 @@ struct VMAFlags {
 struct VMAEntry {
   MappedResource* Resource;
 
-  // these are for intrusive linked list tracking, starting from Resource->FirstVMA and ordered by address
-  VMAEntry* ResourcePrevVMA;
-  VMAEntry* ResourceNextVMA;
+  // Intrusive augmented AVL interval tree links owned by Resource, keyed by (Offset, Base).
+  VMAEntry* ResourceParent;
+  VMAEntry* ResourceLeft;
+  VMAEntry* ResourceRight;
+  VMAEntry* SubtreeMinBase;
+  uint64_t SubtreeMaxEnd;
 
   uint64_t Base;
   uint64_t Offset;
@@ -97,7 +112,69 @@ struct VMAEntry {
 
   VMAFlags Flags;
   VMAProt Prot;
+  uint8_t ResourceHeight;
 };
+
+inline uint64_t VMAOffsetEnd(uint64_t Offset, uint64_t Length) {
+  return Length > (UINT64_MAX - Offset) ? UINT64_MAX : (Offset + Length);
+}
+
+inline VMAEntry* MappedResource::FirstVMA() const {
+  return VMARoot ? VMARoot->SubtreeMinBase : nullptr;
+}
+
+template<typename Fn>
+inline void MappedResource::ForEachVMA(Fn&& Callback) const {
+  if (!VMARoot) {
+    return;
+  }
+
+  // Max AVL height for 2^64 nodes is 92 (Fibonacci bound), so DFS stack size <= 93 < 96.
+  VMAEntry* Stack[96];
+  size_t Top = 0;
+  Stack[Top++] = VMARoot;
+
+  while (Top > 0) {
+    VMAEntry* Node = Stack[--Top];
+    Callback(Node);
+    if (Node->ResourceRight) {
+      LOGMAN_THROW_A_FMT(Top < std::size(Stack), "VMA tree stack overflow");
+      Stack[Top++] = Node->ResourceRight;
+    }
+    if (Node->ResourceLeft) {
+      LOGMAN_THROW_A_FMT(Top < std::size(Stack), "VMA tree stack overflow");
+      Stack[Top++] = Node->ResourceLeft;
+    }
+  }
+}
+
+template<typename Fn>
+inline void MappedResource::ForEachOverlappingOffset(uint64_t OffsetBase, uint64_t OffsetTop, Fn&& Callback) const {
+  if (!VMARoot || OffsetBase >= OffsetTop || VMARoot->SubtreeMaxEnd <= OffsetBase) {
+    return;
+  }
+
+  VMAEntry* Stack[96];
+  size_t Top = 0;
+  Stack[Top++] = VMARoot;
+
+  while (Top > 0) {
+    VMAEntry* Node = Stack[--Top];
+    if (Node->Offset < OffsetTop) {
+      if (Node->Length > 0 && VMAOffsetEnd(Node->Offset, Node->Length) > OffsetBase) {
+        Callback(Node);
+      }
+      if (Node->ResourceRight && Node->ResourceRight->SubtreeMaxEnd > OffsetBase) {
+        LOGMAN_THROW_A_FMT(Top < std::size(Stack), "VMA tree stack overflow");
+        Stack[Top++] = Node->ResourceRight;
+      }
+    }
+    if (Node->ResourceLeft && Node->ResourceLeft->SubtreeMaxEnd > OffsetBase) {
+      LOGMAN_THROW_A_FMT(Top < std::size(Stack), "VMA tree stack overflow");
+      Stack[Top++] = Node->ResourceLeft;
+    }
+  }
+}
 
 struct VMATracking {
   // Held while reading/writing this struct

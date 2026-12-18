@@ -44,117 +44,255 @@ auto VMAFlags::fromFlags(int Flags) -> VMAFlags {
   };
 }
 
-/// List Operations ///
-static inline void ListCheckVMALinks(const VMAEntry* VMA) {
-  if (VMA) {
-    LOGMAN_THROW_A_FMT(VMA->ResourceNextVMA != VMA, "VMA tracking error");
-    LOGMAN_THROW_A_FMT(VMA->ResourcePrevVMA != VMA, "VMA tracking error");
-  }
+/// Intrusive Augmented AVL Interval Tree Operations ///
+// Keyed by (Offset, Base). Augments every node with:
+//   - SubtreeMaxEnd: maximum (Offset + Length) across the subtree (for O(log N + k) offset overlap queries)
+//   - SubtreeMinBase: pointer to the VMA with minimum Base across the subtree (for O(1) FirstVMA())
+
+static inline uint64_t VMAOffsetEnd(const VMAEntry* VMA) {
+  return VMAOffsetEnd(VMA->Offset, VMA->Length);
 }
 
-// Removes a VMA from corresponding MappedResource list
-// Returns true if list is empty
-static bool ListRemove(VMAEntry* VMA) {
-  LOGMAN_THROW_A_FMT(VMA->Resource != nullptr, "VMA tracking error");
+static inline bool VMAOffsetLess(const VMAEntry* A, const VMAEntry* B) {
+  return A->Offset < B->Offset || (A->Offset == B->Offset && A->Base < B->Base);
+}
 
-  // if it has prev, make prev to next
-  if (VMA->ResourcePrevVMA) {
-    LOGMAN_THROW_A_FMT(VMA->ResourcePrevVMA->ResourceNextVMA == VMA, "VMA tracking error");
-    VMA->ResourcePrevVMA->ResourceNextVMA = VMA->ResourceNextVMA;
+static inline uint8_t NodeHeight(const VMAEntry* N) {
+  return N ? N->ResourceHeight : 0;
+}
+
+static inline int NodeBalance(const VMAEntry* N) {
+  return static_cast<int>(NodeHeight(N->ResourceLeft)) - static_cast<int>(NodeHeight(N->ResourceRight));
+}
+
+static inline void TreeUpdateNode(VMAEntry* N) {
+  const uint8_t LH = NodeHeight(N->ResourceLeft);
+  const uint8_t RH = NodeHeight(N->ResourceRight);
+  N->ResourceHeight = static_cast<uint8_t>((LH > RH ? LH : RH) + 1);
+
+  uint64_t MaxEnd = VMAOffsetEnd(N);
+  VMAEntry* MinBase = N;
+
+  if (const auto* L = N->ResourceLeft) {
+    if (L->SubtreeMaxEnd > MaxEnd) {
+      MaxEnd = L->SubtreeMaxEnd;
+    }
+    if (L->SubtreeMinBase->Base < MinBase->Base) {
+      MinBase = L->SubtreeMinBase;
+    }
+  }
+
+  if (const auto* R = N->ResourceRight) {
+    if (R->SubtreeMaxEnd > MaxEnd) {
+      MaxEnd = R->SubtreeMaxEnd;
+    }
+    if (R->SubtreeMinBase->Base < MinBase->Base) {
+      MinBase = R->SubtreeMinBase;
+    }
+  }
+
+  N->SubtreeMaxEnd = MaxEnd;
+  N->SubtreeMinBase = MinBase;
+}
+
+static VMAEntry* TreeRotateLeft(MappedResource* Resource, VMAEntry* X) {
+  VMAEntry* Y = X->ResourceRight;
+  VMAEntry* B = Y->ResourceLeft;
+  VMAEntry* P = X->ResourceParent;
+
+  Y->ResourceLeft = X;
+  X->ResourceParent = Y;
+
+  X->ResourceRight = B;
+  if (B) {
+    B->ResourceParent = X;
+  }
+
+  Y->ResourceParent = P;
+  if (!P) {
+    Resource->VMARoot = Y;
+  } else if (P->ResourceLeft == X) {
+    P->ResourceLeft = Y;
   } else {
-    LOGMAN_THROW_A_FMT(VMA->Resource->FirstVMA == VMA, "VMA tracking error");
+    P->ResourceRight = Y;
   }
 
-  // if it has next, make next to prev
-  if (VMA->ResourceNextVMA) {
-    LOGMAN_THROW_A_FMT(VMA->ResourceNextVMA->ResourcePrevVMA == VMA, "VMA tracking error");
-    VMA->ResourceNextVMA->ResourcePrevVMA = VMA->ResourcePrevVMA;
-  }
-
-  // If it is the first in the list, make Next the first in the list
-  if (VMA->Resource && VMA->Resource->FirstVMA == VMA) {
-    LOGMAN_THROW_A_FMT(!VMA->ResourceNextVMA || VMA->ResourceNextVMA->ResourcePrevVMA == nullptr, "VMA tracking error");
-
-    VMA->Resource->FirstVMA = VMA->ResourceNextVMA;
-  }
-
-  ListCheckVMALinks(VMA);
-  ListCheckVMALinks(VMA->ResourceNextVMA);
-  ListCheckVMALinks(VMA->ResourcePrevVMA);
-
-  // Return true if list is empty
-  return VMA->Resource->FirstVMA == nullptr;
+  TreeUpdateNode(X);
+  TreeUpdateNode(Y);
+  return Y;
 }
 
-// Replaces a VMA in corresponding MappedResource list
-// Requires NewVMA->Resource, NewVMA->ResourcePrevVMA and NewVMA->ResourceNextVMA to be already setup
-static void ListReplace(VMAEntry* VMA, VMAEntry* NewVMA) {
-  LOGMAN_THROW_A_FMT(VMA->Resource != nullptr, "VMA tracking error");
+static VMAEntry* TreeRotateRight(MappedResource* Resource, VMAEntry* Y) {
+  VMAEntry* X = Y->ResourceLeft;
+  VMAEntry* B = X->ResourceRight;
+  VMAEntry* P = Y->ResourceParent;
 
-  LOGMAN_THROW_A_FMT(VMA->Resource == NewVMA->Resource, "VMA tracking error");
-  LOGMAN_THROW_A_FMT(NewVMA->ResourcePrevVMA == VMA->ResourcePrevVMA, "VMA tracking error");
-  LOGMAN_THROW_A_FMT(NewVMA->ResourceNextVMA == VMA->ResourceNextVMA, "VMA tracking error");
+  X->ResourceRight = Y;
+  Y->ResourceParent = X;
 
-  if (VMA->ResourcePrevVMA) {
-    LOGMAN_THROW_A_FMT(VMA->Resource->FirstVMA != VMA, "VMA tracking error");
-    LOGMAN_THROW_A_FMT(VMA->ResourcePrevVMA->ResourceNextVMA == VMA, "VMA tracking error");
-    VMA->ResourcePrevVMA->ResourceNextVMA = NewVMA;
+  Y->ResourceLeft = B;
+  if (B) {
+    B->ResourceParent = Y;
+  }
+
+  X->ResourceParent = P;
+  if (!P) {
+    Resource->VMARoot = X;
+  } else if (P->ResourceLeft == Y) {
+    P->ResourceLeft = X;
   } else {
-    LOGMAN_THROW_A_FMT(VMA->Resource->FirstVMA == VMA, "VMA tracking error");
-    VMA->Resource->FirstVMA = NewVMA;
+    P->ResourceRight = X;
   }
 
-  if (VMA->ResourceNextVMA) {
-    LOGMAN_THROW_A_FMT(VMA->ResourceNextVMA->ResourcePrevVMA == VMA, "VMA tracking error");
-    VMA->ResourceNextVMA->ResourcePrevVMA = NewVMA;
-  }
-
-  ListCheckVMALinks(VMA);
-  ListCheckVMALinks(NewVMA);
-  ListCheckVMALinks(VMA->ResourceNextVMA);
-  ListCheckVMALinks(VMA->ResourcePrevVMA);
+  TreeUpdateNode(Y);
+  TreeUpdateNode(X);
+  return X;
 }
 
-// Inserts a VMA in corresponding MappedResource list
-// Requires NewVMA->Resource, NewVMA->ResourcePrevVMA and NewVMA->ResourceNextVMA to be already setup
-static void ListInsertAfter(VMAEntry* AfterVMA, VMAEntry* NewVMA) {
-  LOGMAN_THROW_A_FMT(NewVMA->Resource != nullptr, "VMA tracking error");
-
-  LOGMAN_THROW_A_FMT(AfterVMA->Resource == NewVMA->Resource, "VMA tracking error");
-  LOGMAN_THROW_A_FMT(NewVMA->ResourcePrevVMA == AfterVMA, "VMA tracking error");
-  LOGMAN_THROW_A_FMT(NewVMA->ResourceNextVMA == AfterVMA->ResourceNextVMA, "VMA tracking error");
-
-  if (AfterVMA->ResourceNextVMA) {
-    LOGMAN_THROW_A_FMT(AfterVMA->ResourceNextVMA->ResourcePrevVMA == AfterVMA, "VMA tracking error");
-    AfterVMA->ResourceNextVMA->ResourcePrevVMA = NewVMA;
+static void TreeRebalanceUp(MappedResource* Resource, VMAEntry* Node) {
+  while (Node) {
+    TreeUpdateNode(Node);
+    const int Balance = NodeBalance(Node);
+    if (Balance > 1) {
+      if (NodeBalance(Node->ResourceLeft) < 0) {
+        TreeRotateLeft(Resource, Node->ResourceLeft);
+      }
+      Node = TreeRotateRight(Resource, Node);
+    } else if (Balance < -1) {
+      if (NodeBalance(Node->ResourceRight) > 0) {
+        TreeRotateRight(Resource, Node->ResourceRight);
+      }
+      Node = TreeRotateLeft(Resource, Node);
+    }
+    Node = Node->ResourceParent;
   }
-  AfterVMA->ResourceNextVMA = NewVMA;
-
-  ListCheckVMALinks(AfterVMA);
-  ListCheckVMALinks(NewVMA);
-  ListCheckVMALinks(AfterVMA->ResourceNextVMA);
-  ListCheckVMALinks(AfterVMA->ResourcePrevVMA);
 }
 
-// Prepends a VMA
-// Requires NewVMA->Resource, NewVMA->ResourcePrevVMA and NewVMA->ResourceNextVMA to be already setup
-static void ListPrepend(MappedResource* Resource, VMAEntry* NewVMA) {
+static void TreeInsert(MappedResource* Resource, VMAEntry* NewVMA) {
+  LOGMAN_THROW_A_FMT(Resource != nullptr, "VMA tracking error");
+  LOGMAN_THROW_A_FMT(NewVMA->Resource == Resource, "VMA tracking error");
+
+  NewVMA->ResourceParent = nullptr;
+  NewVMA->ResourceLeft = nullptr;
+  NewVMA->ResourceRight = nullptr;
+  TreeUpdateNode(NewVMA);
+
+  VMAEntry* Parent = nullptr;
+  VMAEntry** Link = &Resource->VMARoot;
+  while (*Link) {
+    Parent = *Link;
+    if (VMAOffsetLess(NewVMA, Parent)) {
+      Link = &Parent->ResourceLeft;
+    } else {
+      LOGMAN_THROW_A_FMT(VMAOffsetLess(Parent, NewVMA), "VMA tracking duplicate entry");
+      Link = &Parent->ResourceRight;
+    }
+  }
+
+  *Link = NewVMA;
+  NewVMA->ResourceParent = Parent;
+  TreeRebalanceUp(Resource, Parent);
+}
+
+// Removes a VMA from its MappedResource tree.
+// Returns true if the resource has no remaining VMAs.
+static bool TreeRemove(VMAEntry* VMA) {
+  auto* Resource = VMA->Resource;
   LOGMAN_THROW_A_FMT(Resource != nullptr, "VMA tracking error");
 
-  LOGMAN_THROW_A_FMT(NewVMA->Resource == Resource, "VMA tracking error");
-  LOGMAN_THROW_A_FMT(NewVMA->ResourcePrevVMA == nullptr, "VMA tracking error");
-  LOGMAN_THROW_A_FMT(NewVMA->ResourceNextVMA == Resource->FirstVMA, "VMA tracking error");
+  VMAEntry* RebalanceStart = nullptr;
 
-  if (Resource->FirstVMA) {
-    LOGMAN_THROW_A_FMT(Resource->FirstVMA->ResourcePrevVMA == nullptr, "VMA tracking error");
-    Resource->FirstVMA->ResourcePrevVMA = NewVMA;
+  auto ReplaceChild = [&](VMAEntry* OldNode, VMAEntry* NewNode) {
+    VMAEntry* P = OldNode->ResourceParent;
+    if (!P) {
+      LOGMAN_THROW_A_FMT(Resource->VMARoot == OldNode, "VMA tracking error");
+      Resource->VMARoot = NewNode;
+    } else if (P->ResourceLeft == OldNode) {
+      P->ResourceLeft = NewNode;
+    } else {
+      LOGMAN_THROW_A_FMT(P->ResourceRight == OldNode, "VMA tracking error");
+      P->ResourceRight = NewNode;
+    }
+    if (NewNode) {
+      NewNode->ResourceParent = P;
+    }
+  };
+
+  if (!VMA->ResourceLeft || !VMA->ResourceRight) {
+    VMAEntry* Child = VMA->ResourceLeft ? VMA->ResourceLeft : VMA->ResourceRight;
+    RebalanceStart = VMA->ResourceParent;
+    ReplaceChild(VMA, Child);
+  } else {
+    VMAEntry* Succ = VMA->ResourceRight;
+    while (Succ->ResourceLeft) {
+      Succ = Succ->ResourceLeft;
+    }
+
+    if (Succ->ResourceParent != VMA) {
+      RebalanceStart = Succ->ResourceParent;
+      ReplaceChild(Succ, Succ->ResourceRight);
+
+      Succ->ResourceRight = VMA->ResourceRight;
+      Succ->ResourceRight->ResourceParent = Succ;
+    } else {
+      RebalanceStart = Succ;
+    }
+
+    ReplaceChild(VMA, Succ);
+    Succ->ResourceLeft = VMA->ResourceLeft;
+    Succ->ResourceLeft->ResourceParent = Succ;
   }
 
-  Resource->FirstVMA = NewVMA;
+  VMA->ResourceParent = nullptr;
+  VMA->ResourceLeft = nullptr;
+  VMA->ResourceRight = nullptr;
+  VMA->SubtreeMinBase = nullptr;
+  VMA->SubtreeMaxEnd = 0;
+  VMA->ResourceHeight = 0;
 
-  ListCheckVMALinks(NewVMA);
-  ListCheckVMALinks(NewVMA->ResourceNextVMA);
-  ListCheckVMALinks(NewVMA->ResourcePrevVMA);
+  if (RebalanceStart) {
+    TreeRebalanceUp(Resource, RebalanceStart);
+  }
+
+  return Resource->VMARoot == nullptr;
+}
+
+// Updates SubtreeMaxEnd ancestors after VMA->Length changed in-place (Offset and Base unchanged).
+static void TreeUpdateLength(VMAEntry* VMA) {
+  if (!VMA->Resource) {
+    return;
+  }
+
+  for (VMAEntry* Node = VMA; Node; Node = Node->ResourceParent) {
+    uint64_t MaxEnd = VMAOffsetEnd(Node);
+    if (Node->ResourceLeft && Node->ResourceLeft->SubtreeMaxEnd > MaxEnd) {
+      MaxEnd = Node->ResourceLeft->SubtreeMaxEnd;
+    }
+    if (Node->ResourceRight && Node->ResourceRight->SubtreeMaxEnd > MaxEnd) {
+      MaxEnd = Node->ResourceRight->SubtreeMaxEnd;
+    }
+    if (Node->SubtreeMaxEnd == MaxEnd) {
+      break;
+    }
+    Node->SubtreeMaxEnd = MaxEnd;
+  }
+}
+
+static inline VMAEntry MakeVMAEntry(MappedResource* Resource, uint64_t Base, uint64_t Offset, uint64_t Length, VMAFlags Flags, VMAProt Prot) {
+  return VMAEntry {
+    .Resource = Resource,
+    .ResourceParent = nullptr,
+    .ResourceLeft = nullptr,
+    .ResourceRight = nullptr,
+    .SubtreeMinBase = nullptr,
+    .SubtreeMaxEnd = 0,
+    .Base = Base,
+    .Offset = Offset,
+    .Length = Length,
+    .Flags = Flags,
+    .Prot = Prot,
+    .ResourceHeight = 0,
+  };
 }
 
 /// VMA tracking ///
@@ -181,25 +319,12 @@ void VMATracking::TrackVMARange(FEXCore::Context::Context* CTX, MappedResource* 
 
   DeleteVMARange(CTX, Base, Length, MappedResource);
 
-  auto PrevResVMA = MappedResource ? MappedResource->FirstVMA : nullptr;
-  auto NextResVMA = PrevResVMA ? PrevResVMA->ResourceNextVMA : nullptr;
-  if (PrevResVMA && PrevResVMA->Base > Base) {
-    NextResVMA = std::exchange(PrevResVMA, nullptr);
-  }
-  while (NextResVMA && NextResVMA->Base < Base) {
-    PrevResVMA = NextResVMA;
-    NextResVMA = PrevResVMA->ResourceNextVMA;
-  }
-
-  auto [Iter, Inserted] = VMAs.emplace(Base, VMAEntry {MappedResource, PrevResVMA, NextResVMA, Base, Offset, Length, Flags, Prot});
+  auto [Iter, Inserted] = VMAs.emplace(Base, MakeVMAEntry(MappedResource, Base, Offset, Length, Flags, Prot));
 
   LOGMAN_THROW_A_FMT(Inserted == true, "VMA Tracking corruption");
 
-  if (MappedResource && !PrevResVMA) {
-    // Insert to the front of the linked list
-    ListPrepend(MappedResource, &Iter->second);
-  } else if (MappedResource) {
-    ListInsertAfter(PrevResVMA, &Iter->second);
+  if (MappedResource) {
+    TreeInsert(MappedResource, &Iter->second);
   }
 }
 
@@ -238,13 +363,14 @@ void VMATracking::DeleteVMARange(FEXCore::Context::Context* CTX, uintptr_t Base,
       if (HasFirstPart) {
         // Handle trim for (1) & (2)
         Current->Length = Base - MapBase;
+        TreeUpdateLength(Current);
       } else if (!HasTrailingPart) {
         // Handle all of (3)
         // Mapping is included or equal to Range, delete
 
-        // If linked to a Mapped Resource, remove from linked list and possibly delete the Mapped Resource
+        // If linked to a Mapped Resource, remove from resource tree and possibly delete the Mapped Resource
         if (Current->Resource) {
-          if (ListRemove(Current) && Current->Resource != PreservedMappedResource) {
+          if (TreeRemove(Current) && Current->Resource != PreservedMappedResource) {
             auto Iter = Current->Resource->Iterator;
             // Defer deletion if the resource has mapped code cache data, so its code buffer
             // outlives code cache invalidation (which runs after the VMA lock is released).
@@ -264,22 +390,16 @@ void VMATracking::DeleteVMARange(FEXCore::Context::Context* CTX, uintptr_t Base,
 
       if (HasTrailingPart) {
         // Handle insert of (2), (4)
-
-        // insert trailing part, link it after Mapping
         auto NewOffset = OffsetDiff + Top;
         auto NewLength = MapTop - Top;
 
-        auto [Iter, Inserted] = VMAs.emplace(Top, VMAEntry {Current->Resource, ReplaceAndErase ? Current->ResourcePrevVMA : Current,
-                                                            Current->ResourceNextVMA, Top, NewOffset, NewLength, Current->Flags, Current->Prot});
+        auto [Iter, Inserted] = VMAs.emplace(Top, MakeVMAEntry(Current->Resource, Top, NewOffset, NewLength, Current->Flags, Current->Prot));
         LOGMAN_THROW_A_FMT(Inserted == true, "VMA tracking error");
         auto TrailingPart = &Iter->second;
         if (Current->Resource) {
+          TreeInsert(Current->Resource, TrailingPart);
           if (ReplaceAndErase) {
-            // Handle list replace of (4)
-            ListReplace(Current, TrailingPart);
-          } else {
-            // Handle list insert (2)
-            ListInsertAfter(Current, TrailingPart);
+            TreeRemove(Current);
           }
         }
       }
@@ -371,14 +491,7 @@ void VMATracking::ChangeProtectionFlags(uintptr_t Base, uintptr_t Length, VMAPro
       auto NewOffset = OffsetDiff + Top;
       auto NewLength = CurrentTop - Top;
 
-      auto [Iter, Inserted] = VMAs.emplace(Top, VMAEntry {.Resource = Current->Resource,
-                                                          .ResourcePrevVMA = Current,
-                                                          .ResourceNextVMA = Current->ResourceNextVMA,
-                                                          .Base = Top,
-                                                          .Offset = NewOffset,
-                                                          .Length = NewLength,
-                                                          .Flags = CurrentFlags,
-                                                          .Prot = CurrentProt});
+      auto [Iter, Inserted] = VMAs.emplace(Top, MakeVMAEntry(Current->Resource, Top, NewOffset, NewLength, CurrentFlags, CurrentProt));
 
       if (!Inserted) {
         // We can't recover from this.
@@ -387,7 +500,7 @@ void VMATracking::ChangeProtectionFlags(uintptr_t Base, uintptr_t Length, VMAPro
       }
 
       if (Current->Resource) {
-        ListInsertAfter(Current, &Iter->second);
+        TreeInsert(Current->Resource, &Iter->second);
       }
     }
 
@@ -396,6 +509,7 @@ void VMATracking::ChangeProtectionFlags(uintptr_t Base, uintptr_t Length, VMAPro
 
     // Change CurrentVMA's length
     Current->Length = Top - CurrentBase;
+    TreeUpdateLength(Current);
 
     // Adjust the protection length we're searching for.
     // Next loop will pick up the next check.
@@ -439,19 +553,13 @@ void VMATracking::ChangeProtectionFlags(uintptr_t Base, uintptr_t Length, VMAPro
     // Trim end of original mapping
     // New length for Current VMA is Top - CurrentBase
     Current->Length = Top - CurrentBase;
+    TreeUpdateLength(Current);
 
     // Make new VMA with original protections, insert for remaining length
     auto NewOffset = OffsetDiff + Top;
     auto NewLength = CurrentTop - Top;
 
-    auto [Iter, Inserted] = VMAs.emplace(Top, VMAEntry {.Resource = Current->Resource,
-                                                        .ResourcePrevVMA = Current,
-                                                        .ResourceNextVMA = Current->ResourceNextVMA,
-                                                        .Base = Top,
-                                                        .Offset = NewOffset,
-                                                        .Length = NewLength,
-                                                        .Flags = CurrentFlags,
-                                                        .Prot = CurrentProt});
+    auto [Iter, Inserted] = VMAs.emplace(Top, MakeVMAEntry(Current->Resource, Top, NewOffset, NewLength, CurrentFlags, CurrentProt));
 
     if (!Inserted) [[unlikely]] {
       // We can't recover from this.
@@ -460,7 +568,7 @@ void VMATracking::ChangeProtectionFlags(uintptr_t Base, uintptr_t Length, VMAPro
     }
 
     if (Current->Resource) {
-      ListInsertAfter(Current, &Iter->second);
+      TreeInsert(Current->Resource, &Iter->second);
     }
   } else if (CurrentBase < Base && CurrentTop >= Top) {
     // Merge strategy 3)
@@ -478,19 +586,13 @@ void VMATracking::ChangeProtectionFlags(uintptr_t Base, uintptr_t Length, VMAPro
 
     // Trim end of original mapping
     Current->Length = Base - CurrentBase;
+    TreeUpdateLength(Current);
     {
       // Make new VMA with new flags, insert for length of range
       auto NewOffset = OffsetDiff + Base;
       auto NewLength = Top - Base;
 
-      auto [Iter, Inserted] = VMAs.emplace(Base, VMAEntry {.Resource = Current->Resource,
-                                                           .ResourcePrevVMA = Current,
-                                                           .ResourceNextVMA = Current->ResourceNextVMA,
-                                                           .Base = Base,
-                                                           .Offset = NewOffset,
-                                                           .Length = NewLength,
-                                                           .Flags = CurrentFlags,
-                                                           .Prot = NewProt});
+      auto [Iter, Inserted] = VMAs.emplace(Base, MakeVMAEntry(Current->Resource, Base, NewOffset, NewLength, CurrentFlags, NewProt));
 
       if (!Inserted) [[unlikely]] {
         // We can't recover from this.
@@ -499,7 +601,7 @@ void VMATracking::ChangeProtectionFlags(uintptr_t Base, uintptr_t Length, VMAPro
       }
 
       if (Current->Resource) {
-        ListInsertAfter(Current, &Iter->second);
+        TreeInsert(Current->Resource, &Iter->second);
       }
     }
 
@@ -511,14 +613,7 @@ void VMATracking::ChangeProtectionFlags(uintptr_t Base, uintptr_t Length, VMAPro
       auto NewOffset = OffsetDiff + Top;
       auto NewLength = CurrentTop - Top;
 
-      auto [Iter, Inserted] = VMAs.emplace(Top, VMAEntry {.Resource = Current->Resource,
-                                                          .ResourcePrevVMA = Current,
-                                                          .ResourceNextVMA = Current->ResourceNextVMA,
-                                                          .Base = Top,
-                                                          .Offset = NewOffset,
-                                                          .Length = NewLength,
-                                                          .Flags = CurrentFlags,
-                                                          .Prot = CurrentProt});
+      auto [Iter, Inserted] = VMAs.emplace(Top, MakeVMAEntry(Current->Resource, Top, NewOffset, NewLength, CurrentFlags, CurrentProt));
 
       if (!Inserted) {
         // We can't recover from this.
@@ -527,7 +622,7 @@ void VMATracking::ChangeProtectionFlags(uintptr_t Base, uintptr_t Length, VMAPro
       }
 
       if (Current->Resource) {
-        ListInsertAfter(Current, &Iter->second);
+        TreeInsert(Current->Resource, &Iter->second);
       }
     }
   } else {
@@ -562,7 +657,7 @@ uintptr_t VMATracking::DeleteSHMRegion(FEXCore::Context::Context* CTX, uintptr_t
 
   do {
     if (Entry->second.Resource == Resource) {
-      if (ListRemove(&Entry->second)) {
+      if (TreeRemove(&Entry->second)) {
         auto Iter = Entry->second.Resource->Iterator;
         if (Entry->second.Resource->MappedFile && Entry->second.Resource->MappedFile->MappedCache) {
           PendingResourceDeletions.push_back(std::move(*Entry->second.Resource));
