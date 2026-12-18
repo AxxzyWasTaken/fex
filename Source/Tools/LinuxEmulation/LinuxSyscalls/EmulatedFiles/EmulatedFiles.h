@@ -8,6 +8,7 @@ $end_info$
 #pragma once
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Utils/SignalScopeGuards.h>
+#include <FEXCore/fextl/memory.h>
 #include <FEXCore/fextl/string.h>
 #include <FEXCore/fextl/unordered_map.h>
 #include <FEXCore/fextl/vector.h>
@@ -16,7 +17,6 @@ $end_info$
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <memory>
 #include <optional>
 #include <sys/types.h>
 #include <sys/uio.h>
@@ -45,10 +45,8 @@ public:
   std::optional<int64_t> ProcMapsRead(int fd, void* buf, size_t count);
   std::optional<int64_t> ProcMapsReadv(int fd, const struct iovec* iov, int iovcnt);
   std::optional<int64_t> ProcMapsPread64(int fd, void* buf, size_t count, off_t offset);
-  std::optional<int64_t> ProcMapsPreadv(int fd, const struct iovec* iov, unsigned long iovcnt, off_t offset, unsigned long raw_pos_l,
-                                        unsigned long raw_pos_h);
-  std::optional<int64_t> ProcMapsPreadv2(int fd, const struct iovec* iov, unsigned long iovcnt, off_t offset, unsigned long raw_pos_l,
-                                         unsigned long raw_pos_h, int flags);
+  std::optional<int64_t> ProcMapsPreadv(int fd, const struct iovec* iov, unsigned long iovcnt, off_t offset);
+  std::optional<int64_t> ProcMapsPreadv2(int fd, const struct iovec* iov, unsigned long iovcnt, off_t offset, int flags);
   std::optional<int64_t> ProcMapsLseek(int fd, off_t offset, int whence);
 
   bool TryLockBeforeFork();
@@ -58,9 +56,17 @@ private:
   struct ProcMapsState {
     FEXCore::ForkableUniqueMutex Mutex;
     fextl::string Path;
+    dev_t Dev {};
+    ino_t Ino {};
     pid_t TargetPid {};
     bool IsSmaps {};
     bool NeedsRefresh {true};
+  };
+
+  enum class RefreshResult {
+    Ok,
+    StaleFD,
+    Error,
   };
 
   FEXCore::Context::Context* CTX;
@@ -71,12 +77,14 @@ private:
   fextl::unordered_map<fextl::string, FDReadStringFunc> FDReadCreators;
 
   FEXCore::ForkableSharedMutex ProcMapsMutex;
-  fextl::unordered_map<int, std::shared_ptr<ProcMapsState>> ProcMapsFDs;
+  fextl::unordered_map<int, fextl::shared_ptr<ProcMapsState>> ProcMapsFDs;
   fextl::vector<ProcMapsState*> LockedForkStates;
   std::atomic<uint32_t> ActiveProcMapsCount {0};
 
-  std::shared_ptr<ProcMapsState> LookupProcMapsFD(int fd);
-  static int64_t RefreshProcMapsLocked(int fd, ProcMapsState& State);
+  fextl::shared_ptr<ProcMapsState> LookupProcMapsFD(int fd);
+  void EvictStaleProcMapsFD(int fd, const fextl::shared_ptr<ProcMapsState>& ExpectedState);
+  static bool IsMatchingProcMapsFD(int fd, const ProcMapsState& State);
+  static std::pair<RefreshResult, int64_t> RefreshProcMapsLocked(int fd, ProcMapsState& State);
   static int32_t ProcAuxv(FEXCore::Context::Context* ctx, int32_t fd, const char* pathname, int32_t flags, mode_t mode);
   const uint32_t ThreadsConfig;
 };

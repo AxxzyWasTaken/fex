@@ -395,15 +395,22 @@ static void RegisterCommon(FEX::HLE::SyscallHandler* Handler) {
                                  DirectPassthroughNumber(FEX::HLE::x64::SYSCALL_x64_read, FEX::HLE::Arm64::SYSCALL_Arm64_read));
   FEX::HLE::x32::RegisterSyscall(Handler, FEX::HLE::x32::SYSCALL_x86_read, "read", ReadHandler);
   REGISTER_PASSTHROUGH_COMMON(write, 3);
-  auto LseekHandler = [](FEXCore::Core::CpuStateFrame* Frame, int fd, off_t offset, int whence) -> uint64_t {
+  auto Lseek64Handler = [](FEXCore::Core::CpuStateFrame* Frame, int fd, off_t offset, int whence) -> uint64_t {
     if (auto Res = FEX::HLE::_SyscallHandler->FM.GetEmulatedFDManager().ProcMapsLseek(fd, offset, whence)) {
       return static_cast<uint64_t>(*Res);
     }
     return SyscallPassthrough3<SYSCALL_DEF(lseek)>(Frame, fd, static_cast<uint64_t>(offset), whence);
   };
-  FEX::HLE::x64::RegisterSyscall(Handler, FEX::HLE::x64::SYSCALL_x64_lseek, "lseek", LseekHandler,
+  auto Lseek32Handler = [](FEXCore::Core::CpuStateFrame* Frame, int fd, int32_t offset, int whence) -> uint64_t {
+    const off_t SignedOffset = static_cast<off_t>(offset);
+    if (auto Res = FEX::HLE::_SyscallHandler->FM.GetEmulatedFDManager().ProcMapsLseek(fd, SignedOffset, whence)) {
+      return static_cast<uint64_t>(*Res);
+    }
+    return SyscallPassthrough3<SYSCALL_DEF(lseek)>(Frame, fd, static_cast<uint64_t>(SignedOffset), whence);
+  };
+  FEX::HLE::x64::RegisterSyscall(Handler, FEX::HLE::x64::SYSCALL_x64_lseek, "lseek", Lseek64Handler,
                                  DirectPassthroughNumber(FEX::HLE::x64::SYSCALL_x64_lseek, FEX::HLE::Arm64::SYSCALL_Arm64_lseek));
-  FEX::HLE::x32::RegisterSyscall(Handler, FEX::HLE::x32::SYSCALL_x86_lseek, "lseek", LseekHandler);
+  FEX::HLE::x32::RegisterSyscall(Handler, FEX::HLE::x32::SYSCALL_x86_lseek, "lseek", Lseek32Handler);
   REGISTER_PASSTHROUGH_COMMON(sched_yield, 0);
   REGISTER_PASSTHROUGH_COMMON(msync, 3);
   REGISTER_PASSTHROUGH_COMMON(mincore, 3);
@@ -726,8 +733,7 @@ namespace x64 {
       Handler, x64::SYSCALL_x64_preadv, "preadv",
       [](FEXCore::Core::CpuStateFrame* Frame, int fd, const struct iovec* iov, unsigned long iovcnt, unsigned long pos_l,
          unsigned long pos_h) -> uint64_t {
-        if (auto Res = FEX::HLE::_SyscallHandler->FM.GetEmulatedFDManager().ProcMapsPreadv(fd, iov, iovcnt, static_cast<off_t>(pos_l),
-                                                                                           pos_l, pos_h)) {
+        if (auto Res = FEX::HLE::_SyscallHandler->FM.GetEmulatedFDManager().ProcMapsPreadv(fd, iov, iovcnt, static_cast<off_t>(pos_l))) {
           return static_cast<uint64_t>(*Res);
         }
         return SyscallPassthrough5<SYSCALL_DEF(preadv)>(Frame, fd, reinterpret_cast<uint64_t>(iov), iovcnt, pos_l, pos_h);
@@ -745,8 +751,8 @@ namespace x64 {
       Handler, x64::SYSCALL_x64_preadv2, "preadv2",
       [](FEXCore::Core::CpuStateFrame* Frame, int fd, const struct iovec* iov, unsigned long iovcnt, unsigned long pos_l,
          unsigned long pos_h, int flags) -> uint64_t {
-        if (auto Res = FEX::HLE::_SyscallHandler->FM.GetEmulatedFDManager().ProcMapsPreadv2(fd, iov, iovcnt, static_cast<off_t>(pos_l),
-                                                                                            pos_l, pos_h, flags)) {
+        if (auto Res =
+              FEX::HLE::_SyscallHandler->FM.GetEmulatedFDManager().ProcMapsPreadv2(fd, iov, iovcnt, static_cast<off_t>(pos_l), flags)) {
           return static_cast<uint64_t>(*Res);
         }
         return SyscallPassthrough6<SYSCALL_DEF(preadv2)>(Frame, fd, reinterpret_cast<uint64_t>(iov), iovcnt, pos_l, pos_h, flags);

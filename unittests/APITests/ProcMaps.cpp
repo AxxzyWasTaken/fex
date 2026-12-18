@@ -244,8 +244,79 @@ TEST_CASE("ProcMaps: dup sharing, pread64 cursor preservation, and close_range u
   const std::string AfterClose = ReadAllViaEmulated(EmuFD, FD2);
   CHECK(!ScanMapsOutput(AfterClose, false, MappedAddr).FoundNeedle);
 
-  // close_range untracks FD2 and restores direct passthrough table.
+  // close_range with invalid flags fails (-EINVAL) and must NOT evict tracked FD2.
+  REQUIRE(FM.CloseRange(static_cast<unsigned int>(FD2), static_cast<unsigned int>(FD2), ~0U) == static_cast<uint64_t>(-1));
+  CHECK(errno == EINVAL);
+  CHECK(EmuFD.HasActiveProcMaps());
+  CHECK(X64Handler->GetX64DirectPassthroughTable()[FEX::HLE::x64::SYSCALL_x64_read] == -1);
+
+  // close_range with valid flags untracks FD2 and restores direct passthrough table.
   REQUIRE(FM.CloseRange(static_cast<unsigned int>(FD2), static_cast<unsigned int>(FD2), 0) == 0);
   CHECK(!EmuFD.HasActiveProcMaps());
   CHECK(X64Handler->GetX64DirectPassthroughTable()[FEX::HLE::x64::SYSCALL_x64_read] == FEX::HLE::Arm64::SYSCALL_Arm64_read);
+}
+
+TEST_CASE("ProcMaps: stale FD identity eviction, O_PATH/O_CREAT, dup2 overwrite, and fork lock") {
+  ProcMapsTestEnv Env;
+  auto* X64Handler = static_cast<FEX::HLE::x64::x64SyscallHandler*>(Env.Handler.get());
+  auto& FM = Env.Handler->FM;
+  auto& EmuFD = FM.GetEmulatedFDManager();
+
+  // 1. O_PATH must not be replaced by a memfd.
+  const int PathFD = static_cast<int>(FM.Open("/proc/self/maps", O_PATH | O_CLOEXEC, 0));
+  REQUIRE(PathFD >= 0);
+  CHECK(!EmuFD.HasActiveProcMaps());
+  REQUIRE(FM.Close(PathFD) == 0);
+
+  // 2. O_RDONLY | O_CREAT on /proc/self/maps must still be emulated and filtered.
+  const int CreatFD = static_cast<int>(FM.Open("/proc/self/maps", O_RDONLY | O_CREAT | O_CLOEXEC, 0644));
+  REQUIRE(CreatFD >= 0);
+  CHECK(EmuFD.HasActiveProcMaps());
+  const std::string CreatData = ReadAllViaEmulated(EmuFD, CreatFD);
+  CHECK(!ScanMapsOutput(CreatData, false, 0).FoundHostAddr);
+
+  // 3. TryLockBeforeFork / UnlockAfterFork with active FD (and dup'd alias) succeeds cleanly.
+  const int DupFD = ::dup(CreatFD);
+  REQUIRE(DupFD >= 0);
+  FM.OnDupFD(CreatFD, DupFD);
+  REQUIRE(FM.TryLockBeforeFork());
+  FM.UnlockAfterFork(false);
+
+  // 4. dup2 overwrite with non-maps FD untracks DupFD while CreatFD stays tracked.
+  const int NullFD = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+  REQUIRE(NullFD >= 0);
+  REQUIRE(::dup2(NullFD, DupFD) == DupFD);
+  FM.OnDupFD(NullFD, DupFD);
+  ::close(NullFD);
+  CHECK(!EmuFD.ProcMapsRead(DupFD, nullptr, 0).has_value());
+  CHECK(EmuFD.HasActiveProcMaps());
+  ::close(DupFD);
+  REQUIRE(FM.Close(CreatFD) == 0);
+  CHECK(!EmuFD.HasActiveProcMaps());
+
+  // 5. FD-reuse (st_dev, st_ino) mismatch must evict stale entry without truncating an unrelated writable file.
+  const int StaleFD = static_cast<int>(FM.Open("/proc/self/maps", O_RDONLY | O_CLOEXEC, 0));
+  REQUIRE(StaleFD >= 0);
+  REQUIRE(EmuFD.HasActiveProcMaps());
+
+  const int BackingFD = ::memfd_create("unrelated-writable", MFD_CLOEXEC);
+  REQUIRE(BackingFD >= 0);
+  constexpr std::string_view Sentinel = "sentinel-file-must-not-be-truncated";
+  REQUIRE(::write(BackingFD, Sentinel.data(), Sentinel.size()) == static_cast<ssize_t>(Sentinel.size()));
+  REQUIRE(::lseek(BackingFD, 0, SEEK_SET) == 0);
+
+  // Replace StaleFD at the kernel level without notifying FM (simulating FD-reuse race).
+  REQUIRE(::dup2(BackingFD, StaleFD) == StaleFD);
+  ::close(BackingFD);
+
+  char Tmp[64] {};
+  CHECK(!EmuFD.ProcMapsRead(StaleFD, Tmp, sizeof(Tmp)).has_value());
+  CHECK(!EmuFD.HasActiveProcMaps());
+  CHECK(X64Handler->GetX64DirectPassthroughTable()[FEX::HLE::x64::SYSCALL_x64_read] == FEX::HLE::Arm64::SYSCALL_Arm64_read);
+
+  // Verify the unrelated writable file still has its exact untouched contents.
+  const ssize_t ReadLen = ::pread64(StaleFD, Tmp, sizeof(Tmp), 0);
+  REQUIRE(ReadLen == static_cast<ssize_t>(Sentinel.size()));
+  CHECK(std::string_view(Tmp, static_cast<size_t>(ReadLen)) == Sentinel);
+  ::close(StaleFD);
 }

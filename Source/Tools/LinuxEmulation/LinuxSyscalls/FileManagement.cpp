@@ -725,6 +725,13 @@ uint64_t FileManager::Open(const char* pathname, int flags, uint32_t mode) {
     ReplaceEmuFd(fd, flags, mode);
   } else {
     fd = ::open(SelfPath, flags, mode);
+    if (fd >= 0) {
+      if ((flags & (O_ACCMODE | O_PATH)) == O_RDONLY) {
+        ReplaceEmuFd(fd, flags, mode);
+      } else {
+        EmuFD.OnCloseFD(fd);
+      }
+    }
   }
 
   return fd;
@@ -746,9 +753,6 @@ uint64_t FileManager::CloseRange(unsigned int first, unsigned int last, unsigned
 #ifndef CLOSE_RANGE_CLOEXEC
 #define CLOSE_RANGE_CLOEXEC (1U << 2)
 #endif
-  if (!(flags & CLOSE_RANGE_CLOEXEC)) {
-    EmuFD.OnCloseFDRange(first, last);
-  }
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
   if (!(flags & CLOSE_RANGE_CLOEXEC) && CheckIfFDRangeInTrackedSet(first, last)) {
     LogMan::Msg::EFmt("{} closing FEX FDs in range ({}, {})", __func__, first, last);
@@ -756,7 +760,11 @@ uint64_t FileManager::CloseRange(unsigned int first, unsigned int last, unsigned
   }
 #endif
 
-  return ::syscall(SYSCALL_DEF(close_range), first, last, flags);
+  uint64_t Result = ::syscall(SYSCALL_DEF(close_range), first, last, flags);
+  if (Result == 0 && !(flags & CLOSE_RANGE_CLOEXEC)) {
+    EmuFD.OnCloseFDRange(first, last);
+  }
+  return Result;
 }
 
 uint64_t FileManager::Stat(const char* pathname, void* buf) {
@@ -982,6 +990,13 @@ uint64_t FileManager::Openat([[maybe_unused]] int dirfs, const char* pathname, i
     ReplaceEmuFd(fd, flags, mode);
   } else {
     fd = ::syscall(SYSCALL_DEF(openat), dirfs, SelfPath, flags, mode);
+    if (fd >= 0) {
+      if ((flags & (O_ACCMODE | O_PATH)) == O_RDONLY) {
+        ReplaceEmuFd(fd, flags, mode);
+      } else {
+        EmuFD.OnCloseFD(fd);
+      }
+    }
   }
 
   return fd;
@@ -1018,6 +1033,13 @@ uint64_t FileManager::Openat2(int dirfs, const char* pathname, FEX::HLE::open_ho
     ReplaceEmuFd(fd, how->flags, how->mode);
   } else {
     fd = ::syscall(SYSCALL_DEF(openat2), dirfs, SelfPath, how, usize);
+    if (fd >= 0) {
+      if ((how->flags & (O_ACCMODE | O_PATH)) == O_RDONLY) {
+        ReplaceEmuFd(fd, how->flags, how->mode);
+      } else {
+        EmuFD.OnCloseFD(fd);
+      }
+    }
   }
 
   return fd;
