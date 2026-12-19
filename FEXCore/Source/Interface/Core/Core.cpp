@@ -1469,8 +1469,12 @@ void ContextImpl::RetireOldCodeBuffers() {
     //    step 4. The newest one keeps its blocks for ReuseRetiredBlock, in place of the one kept before.
     for (auto& Buffer : Retired) {
       auto Links = Buffer->LookupCache->Retire(Buffer->LookupCache->AcquireWriteLock(), Buffer == Retired.back());
-      std::scoped_lock UnseveredLk {UnseveredLinksLock};
-      UnseveredLinks.insert(UnseveredLinks.end(), Links.begin(), Links.end());
+      if (!Links.empty()) {
+        const auto Base = reinterpret_cast<uintptr_t>(Buffer->GetBufferBase());
+        const auto End = Base + Buffer->AllocatedSpaceUsed();
+        std::scoped_lock UnseveredLk {UnseveredLinksLock};
+        UnseveredLinks.push_back({Base, End, std::move(Links)});
+      }
     }
     if (ReuseSource) {
       auto WriteLock = ReuseSource->LookupCache->AcquireWriteLock();
@@ -1522,8 +1526,24 @@ void ContextImpl::SeverRetiredLinks() {
   if (UnseveredLinks.empty()) {
     return;
   }
-  for (auto [Record, Delinker] : UnseveredLinks) {
-    Delinker(Record);
+  for (auto& Batch : UnseveredLinks) {
+    uintptr_t MinAddr = UINTPTR_MAX;
+    uintptr_t MaxAddr = 0;
+    for (auto [Record, Delinker] : Batch.Links) {
+      if (void* Patched = Delinker(Record, false)) {
+        const auto Addr = reinterpret_cast<uintptr_t>(Patched);
+        if (Addr >= Batch.BufferBase && Addr + 4 <= Batch.BufferEnd) {
+          MinAddr = std::min(MinAddr, Addr);
+          MaxAddr = std::max(MaxAddr, Addr);
+        } else {
+          // Callsite lives outside this CodeBuffer's VMA (e.g. a mapped AOT CodeCache).
+          ARMEmitter::Emitter::ClearICache(Patched, 4);
+        }
+      }
+    }
+    if (MinAddr <= MaxAddr) {
+      ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(MinAddr), (MaxAddr - MinAddr) + 4);
+    }
   }
   UnseveredLinks = {};
   // Every retired generation is delinked now, including the one with the blocks to reuse.
@@ -1600,7 +1620,8 @@ void ContextImpl::CarrySurvivingBlocks(CPU::CodeBuffer& Source, CPU::CodeBuffer&
       if (Target) {
         NewLinks.emplace_back(Record, CPU::Arm64JITCore::LinkBlockExit(Record, Target));
       } else {
-        Delinker(Record);
+        // Flushed once for the whole carried allocation below.
+        Delinker(Record, false);
       }
     }
   }
@@ -1624,7 +1645,7 @@ void ContextImpl::CarrySurvivingBlocks(CPU::CodeBuffer& Source, CPU::CodeBuffer&
   if (Frozen) {
     // The newest generation is being carried into a newer one already. Leave the copies unused.
     for (auto [Record, Delinker] : NewLinks) {
-      Delinker(Record);
+      Delinker(Record, false);
     }
     return;
   }

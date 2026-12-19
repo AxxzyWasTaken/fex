@@ -11,7 +11,9 @@ using FEXCore::GuestToHostMap;
 using FEXCore::Context::ExitFunctionLinkData;
 
 namespace {
-void Delinker(ExitFunctionLinkData*) {}
+void* Delinker(ExitFunctionLinkData*, bool) {
+  return nullptr;
+}
 
 // Blocks of 64 bytes of fake host code, one guest entry point each, on one guest page. FindSurvivingBlocks only reads tables.
 struct CarryEnv {
