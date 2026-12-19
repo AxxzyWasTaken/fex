@@ -176,3 +176,58 @@ TEST_CASE("CodeBufferMove - entries waiting for carried blocks come back once th
   }
   CHECK(Env.Cached(MoveEnv::B) == 0x6000);
 }
+
+TEST_CASE("CodeBufferMove - CarriedSnapshot repopulates lock-free while write lock is held and respects invalidation") {
+  MoveEnv Env;
+  GuestToHostMap Old, New;
+  constexpr uint64_t Page2 = MoveEnv::Page + 0x1000;
+  constexpr uint64_t B2 = Page2 + 0x10;
+  MoveEnv::Add(Old, MoveEnv::A, 0x1000);
+  {
+    auto lk = Old.AcquireWriteLock();
+    const std::array Pages {Page2};
+    const std::array Entries {B2};
+    Old.AddBlockMapping(B2, Pages, reinterpret_cast<void*>(0x2000), lk);
+    Old.AddBlockExecutableRange(Entries, Page2, 0x1000, lk);
+  }
+  Env.Run(Old, MoveEnv::A);
+  Env.Run(Old, B2);
+
+  // Publish carried blocks into New with a CarriedSnapshot, as CarrySurvivingBlocks does.
+  {
+    auto Snap = fextl::make_unique<GuestToHostMap::CarriedSnapshot>();
+    GuestToHostMap::ReusableBlock BlockA {0x1000, 64, {{MoveEnv::A, 0x1000}}, {MoveEnv::Page}};
+    GuestToHostMap::ReusableBlock BlockB {0x2000, 64, {{B2, 0x2000}}, {Page2}};
+    auto lk = New.AcquireWriteLock();
+    New.AddCarriedBlock(BlockA, 0x5000, lk, Snap.get());
+    New.AddCarriedBlock(BlockB, 0x6000, lk, Snap.get());
+    New.PublishCarriedSnapshot(std::move(Snap), lk);
+  }
+
+  // Holding New's exclusive write lock proves MoveToGuestToHostMap never touches New.Lock.
+  {
+    auto WriterHold = New.AcquireWriteLock();
+    Env.Move(New);
+  }
+  CHECK(Env.Cached(MoveEnv::A) == 0x5000);
+  CHECK(Env.Cached(B2) == 0x6000);
+
+  // CarriedEntry::Used was marked lock-free, so FindSurvivingBlocks carries both forward.
+  {
+    auto RLk = New.AcquireReadLock();
+    std::lock_guard LinksLk(New.BlockLinksLock);
+    const auto Survivors = New.FindSurvivingBlocks(1024, RLk, LinksLk);
+    REQUIRE(Survivors.Blocks.size() == 2);
+  }
+
+  // InvalidateRange drops invalidated pages/entries from CarriedSnapshot too.
+  CHECK(New.InvalidateRange(MoveEnv::Page, 0x1000));
+  Env.Run(Old, MoveEnv::A);
+  Env.Run(Old, B2);
+  {
+    auto WriterHold = New.AcquireWriteLock();
+    Env.Move(New);
+  }
+  CHECK(Env.Cached(MoveEnv::A) == 0);
+  CHECK(Env.Cached(B2) == 0x6000);
+}

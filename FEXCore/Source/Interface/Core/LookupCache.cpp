@@ -85,12 +85,16 @@ LookupCache::~LookupCache() {
   // These will get freed when their memory allocators are deallocated.
 }
 
-void LookupCache::ClearL2Cache(const FEXCore::LookupCacheBaseLockToken& lk) {
+void LookupCache::ClearL2CacheNoLock() {
   // Clear out the page memory
   // PagePointer and PageMemory are sequential with each other. Clear both at once.
   FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(PagePointer),
                                       ctx->Config.VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8 + CODE_SIZE, false);
   AllocateOffset = 0;
+}
+
+void LookupCache::ClearL2Cache(const FEXCore::LookupCacheBaseLockToken&) {
+  ClearL2CacheNoLock();
 }
 
 void LookupCache::GrowL1Table(LookupCacheEntry* Entries, size_t Size) {
@@ -207,6 +211,8 @@ void GuestToHostMap::ClearCache(const LookupCacheWriteLockToken& lk) {
     BlockLinks = BlockLinks_pma->new_object<BlockLinksMapType>();
   }
   // All code is gone, clear the block list
+  Carried.store(nullptr, std::memory_order_relaxed);
+  CarriedStorage.reset();
   BlockList.clear();
   Blocks.clear();
   DropReusableBlocks(lk);
@@ -226,6 +232,9 @@ fextl::vector<GuestToHostMap::RecordedLink> GuestToHostMap::Retire(const LookupC
     BlockLinks_mbr.release();
     BlockLinks = BlockLinks_pma->new_object<BlockLinksMapType>();
   }
+
+  Carried.store(nullptr, std::memory_order_relaxed);
+  CarriedStorage.reset();
 
   // No block of this generation may be found through L3 anymore. Once delinked, its blocks can still be copied elsewhere.
   if (KeepForReuse) {
