@@ -272,7 +272,7 @@ CPUFeatures::CPUFeatures(FEXCore::Context::Context& CTX, bool SupportsAPFLG)
   CpuInfo.ProcessorRevision |= (FamilyIdentifier & 0xf0) << 4;                                  // Model
   CpuInfo.ProcessorRevision |= FamilyIdentifier & 0xf;                                          // Stepping
   // 8-bits in CPUID 01.ebx for up to 256 cores.
-  CpuInfo.MaximumProcessors = ((CPUIDResult01.ebx >> 16) & 0xFF) + 1;
+  CpuInfo.MaximumProcessors = (CPUIDResult01.ebx >> 16) & 0xFF;
 }
 
 void CPUFeatures::EnableAPFLGForCurrentThread() const {

@@ -425,7 +425,8 @@ DLLEXPORT_FUNC(DWORD, GetCurrentProcessorNumber, ()) {
 }
 
 DLLEXPORT_FUNC(WINBOOL, SwitchToThread, ()) {
-  UNIMPLEMENTED();
+  // Same as kernelbase: yield without parking the thread (no NtWaitForAlertByThreadId).
+  return NtYieldExecution() != STATUS_NO_YIELD_PERFORMED;
 }
 
 DLLEXPORT_FUNC(void, Sleep, (DWORD dwMilliseconds)) {
