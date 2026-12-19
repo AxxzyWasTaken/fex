@@ -14,6 +14,7 @@
 #include <FEXCore/IR/IR.h>
 #include <FEXCore/Utils/CompilerDefs.h>
 #include <FEXCore/Utils/SignalScopeGuards.h>
+#include <FEXCore/Utils/WorkQueueThread.h>
 #include <FEXCore/fextl/memory.h>
 #include <FEXCore/fextl/set.h>
 #include <FEXCore/fextl/string.h>
@@ -455,9 +456,11 @@ public:
   // Copies the blocks likely to run again into the latest CodeBuffer generation (see CarrySurvivingBlocks), then drops lookup data
   // of every generation older than the latest one and clears the thread-local caches of all threads still executing from those
   // generations, so that they return to the dispatcher at their next block exit and migrate to the latest generation. Then severs
-  // the block links of those generations. Must be called without the CodeInvalidationMutex held; takes it exclusively, and shared
-  // around the parts that don't need it exclusively.
-  void RetireOldCodeBuffers(FEXCore::Core::InternalThreadState* Thread);
+  // the block links of those generations. Runs on CodeBufferRetirer, without the CodeInvalidationMutex held; takes it exclusively,
+  // and shared around the parts that don't need it exclusively.
+  void RetireOldCodeBuffers();
+  // Has CodeBufferRetirer run RetireOldCodeBuffers, so that the thread whose compile started a new generation doesn't wait for it.
+  void QueueRetireOldCodeBuffers();
 
   // The newest retired generation, kept with its blocks so that ReuseRetiredBlock can copy the ones that still run into the
   // current generation. Only RetireOldCodeBuffers changes it, holding CodeInvalidationMutex exclusively.
@@ -581,5 +584,10 @@ private:
   fextl::vector<FEXCore::Core::InternalThreadState*> ThreadList;
 
   uintptr_t CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst);
+
+  // See QueueRetireOldCodeBuffers. Started at the first code buffer turnover. Last, so that it finishes its work before anything it
+  // uses is destroyed.
+  FEXCore::ForkableUniqueMutex CodeBufferRetirerLock;
+  fextl::unique_ptr<WorkQueueThread> CodeBufferRetirer;
 };
 } // namespace FEXCore::Context

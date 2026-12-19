@@ -524,7 +524,9 @@ void ContextImpl::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThread
     if (Config.StrictInProcessSplitLocks) {
       StrictSplitLockMutex = 0;
     }
-    // Only the forking thread survives in the child.
+    // Only the forking thread survives in the child: not the thread of CodeBufferRetirer either, so it can't be joined.
+    CodeBufferRetirerLock.StealAndDropActiveLocks();
+    (void)CodeBufferRetirer.release();
     ThreadListLock.StealAndDropActiveLocks();
     ThreadList.clear();
     ThreadList.emplace_back(LiveThread);
@@ -1066,11 +1068,10 @@ uintptr_t ContextImpl::CompleteNoFPDeferredWakes(FEXCore::Core::CpuStateFrame* F
 uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst) {
   const auto HostCode = CompileBlockLocked(Frame, GuestRIP, MaxInst);
 
-  // Safe point: no locks are held here. If a compile (in this or any other thread) started a new CodeBuffer
-  // generation, retire the older ones now so that their memory can be released as soon as every thread has
-  // left them. Only one thread needs to do this per generation switch.
+  // If a compile (in this or any other thread) started a new CodeBuffer generation, have the older ones retired, so that their
+  // memory can be released as soon as every thread has left them. Only one thread needs to ask per generation switch.
   if (RetirePending.load(std::memory_order_acquire) && RetirePending.exchange(false, std::memory_order_acq_rel)) {
-    RetireOldCodeBuffers(Frame->Thread);
+    QueueRetireOldCodeBuffers();
   }
 
   return HostCode;
@@ -1382,7 +1383,24 @@ uintptr_t ContextImpl::CompileSingleStep(FEXCore::Core::CpuStateFrame* Frame, ui
   return (uintptr_t)CodePtr;
 }
 
-void ContextImpl::RetireOldCodeBuffers(FEXCore::Core::InternalThreadState* Thread) {
+void ContextImpl::QueueRetireOldCodeBuffers() {
+  struct RetireWork final : WorkQueueThread::WorkItem {
+    explicit RetireWork(ContextImpl* CTX)
+      : CTX {CTX} {}
+    void Run() override {
+      CTX->RetireOldCodeBuffers();
+    }
+    ContextImpl* CTX;
+  };
+
+  std::scoped_lock lk {CodeBufferRetirerLock};
+  if (!CodeBufferRetirer) {
+    CodeBufferRetirer = fextl::make_unique<WorkQueueThread>(FEXCore::Threads::Flags {.Internal = true}, "FEX:CodeBuffers");
+  }
+  CodeBufferRetirer->QueueWork(fextl::make_unique<RetireWork>(this));
+}
+
+void ContextImpl::RetireOldCodeBuffers() {
   FEXCORE_PROFILE_SCOPED("RetireOldCodeBuffers");
 
   // Collect every live generation other than the latest one. Strong references keep them alive for the
@@ -1400,7 +1418,7 @@ void ContextImpl::RetireOldCodeBuffers(FEXCore::Core::InternalThreadState* Threa
   //    meanwhile. Not while JIT symbols are registered: copies would have none.
   auto Latest = GetLatest();
   if (!Config.BlockJITNaming() && !Config.LibraryJITNaming() && !Config.GDBSymbols()) {
-    auto lk = GuardSignalDeferringSection<std::shared_lock>(CodeInvalidationMutex, Thread);
+    auto lk = GuardSignalDeferringSectionWithFallback<std::shared_lock>(CodeInvalidationMutex, nullptr);
     fextl::shared_ptr<CPU::CodeBuffer> Source;
     {
       std::scoped_lock lk2 {CodeBufferListLock};
@@ -1422,7 +1440,7 @@ void ContextImpl::RetireOldCodeBuffers(FEXCore::Core::InternalThreadState* Threa
     // Exclusive section: no thread is compiling, linking blocks or invalidating code while this runs.
     // Threads executing JIT code are not stopped; everything below only ever makes them fall back to the
     // dispatcher (the same guarantees cross-thread SMC invalidation relies on).
-    auto lk = GuardSignalDeferringSection(CodeInvalidationMutex, Thread);
+    auto lk = GuardSignalDeferringSectionWithFallback(CodeInvalidationMutex, nullptr);
 
     KeepAlive = TakeReplaced();
     {
@@ -1484,7 +1502,7 @@ void ContextImpl::RetireOldCodeBuffers(FEXCore::Core::InternalThreadState* Threa
   //    retired generation is recorded anymore, and nothing copies their blocks before this is done. Shared, it keeps invalidation
   //    from running meanwhile, but not the threads that leave, as they wait for nothing else.
   {
-    auto lk = GuardSignalDeferringSection<std::shared_lock>(CodeInvalidationMutex, Thread);
+    auto lk = GuardSignalDeferringSectionWithFallback<std::shared_lock>(CodeInvalidationMutex, nullptr);
     SeverRetiredLinks();
   }
 
