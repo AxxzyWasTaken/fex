@@ -1622,13 +1622,33 @@ void Decoder::BranchTargetInMultiblockRange() {
     // Compilers pad after a call that doesn't return, because the next function starts there. A third of the functions in optimised
     // C++ end this way (_Unwind_Resume, __assert_fail, __stack_chk_fail). Going on would translate the next function, and from there
     // the one after it, up to MaxInst. Getting this wrong for a call that does return only costs a compile when it returns.
+    auto PeekAfterNopPrefixes = [this](uint8_t StartOffset, uint8_t& PrefixCount) {
+      PrefixCount = 0;
+      auto Byte = PeekByte(StartOffset);
+      while ((Byte == 0x66 || Byte == 0x2E) && PrefixCount < MAX_INST_SIZE) {
+        Byte = PeekByte(static_cast<uint8_t>(StartOffset + (++PrefixCount)));
+      }
+      return Byte;
+    };
+
     uint8_t PrefixBytes = 0;
-    auto NextByte = PeekByte(PrefixBytes);
-    while ((NextByte == 0x66 || NextByte == 0x2E) && PrefixBytes < MAX_INST_SIZE) {
-      NextByte = PeekByte(++PrefixBytes);
-    }
-    if (NextByte == 0xCC || NextByte == 0x90 || (NextByte == 0x0F && PeekByte(PrefixBytes + 1) == 0x1F)) {
+    const auto NextByte = PeekAfterNopPrefixes(0, PrefixBytes);
+    if (!NextByte || NextByte == 0xCC || (NextByte == 0x0F && PeekByte(static_cast<uint8_t>(PrefixBytes + 1)) == 0x1F)) {
       return;
+    }
+    if (NextByte == 0x90) {
+      // Only treat a plain 0x90 as inter-function alignment padding when it has NOP prefixes (e.g. 66 90),
+      // pads to a 16-byte boundary, or is followed by more padding/unreadable memory. .NET CoreCLR emits a
+      // lone unaligned 0x90 after returning calls; stopping there drops CallReturnBlock and breaks CallRetStack.
+      if (PrefixBytes > 0 || ((InstEnd + 1) & 15) == 0) {
+        return;
+      }
+      uint8_t AfterPrefixes = 0;
+      const auto AfterNop = PeekAfterNopPrefixes(1, AfterPrefixes);
+      if (!AfterNop || AfterNop == 0x90 || AfterNop == 0xCC ||
+          (AfterNop == 0x0F && PeekByte(static_cast<uint8_t>(1 + AfterPrefixes + 1)) == 0x1F)) {
+        return;
+      }
     }
 
     AddBranchTarget(InstEnd);
