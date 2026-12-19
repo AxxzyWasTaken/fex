@@ -452,9 +452,9 @@ public:
 #endif
   uintptr_t CompileSingleStep(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP);
 
-  // Drops lookup data and block links of every CodeBuffer generation older than the latest one and
-  // clears the thread-local caches of all threads still executing from those generations, so that they
-  // return to the dispatcher at their next block exit and migrate to the latest generation.
+  // Copies the blocks likely to run again into the latest CodeBuffer generation (see CarrySurvivingBlocks), then drops lookup data
+  // and block links of every generation older than the latest one and clears the thread-local caches of all threads still executing
+  // from those generations, so that they return to the dispatcher at their next block exit and migrate to the latest generation.
   // Must be called without the CodeInvalidationMutex held; takes it exclusively.
   void RetireOldCodeBuffers(FEXCore::Core::InternalThreadState* Thread);
 
@@ -462,6 +462,12 @@ public:
   // current generation. Only RetireOldCodeBuffers changes it, holding CodeInvalidationMutex exclusively.
   fextl::shared_ptr<CPU::CodeBuffer> ReuseSource;
   uintptr_t ReuseRetiredBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP);
+  // Copies the blocks of Source, the generation about to be retired, that are likely to run again into Latest, linked to each other
+  // as they were (see GuestToHostMap::FindSurvivingBlocks), so that a code buffer turnover doesn't send every thread back for its
+  // working set. Freezes the links of Source. Requires CodeInvalidationMutex to be held, which keeps every block and link in place.
+  void CarrySurvivingBlocks(CPU::CodeBuffer& Source, CPU::CodeBuffer& Latest);
+  // Carried blocks not in any thread's AccumulatedJITReuseCount yet
+  std::atomic<uint64_t> CarriedBlocksToCount {};
 
   FEXCore::JITSymbols Symbols;
 
