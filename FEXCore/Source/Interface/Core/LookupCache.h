@@ -281,6 +281,13 @@ public:
     return Address ^ (Address >> L1_HASH_SHIFT);
   }
 
+  // Keep the entries of an L1 table across a resize of the dynamic L1 cache.
+  // GrowL1Table moves the entries of a table of Size entries that belong in the upper half of one twice as large there, where lookups
+  // and InvalidateCache look for them under the new mask. The Size entries after the table must be empty.
+  static void GrowL1Table(LookupCacheEntry* Entries, size_t Size);
+  // ShrinkL1Table moves the entries of the upper half of a table of 2 * Size entries into the free slots of the lower half.
+  static void ShrinkL1Table(LookupCacheEntry* Entries, size_t Size);
+
   LookupCache(FEXCore::Context::ContextImpl* CTX);
   ~LookupCache();
 
@@ -338,7 +345,7 @@ public:
     }
 
     if (HostPtr && DynamicL1Cache()) {
-      UpdateDynamicL1Stats(Thread, Address, HostPtr);
+      UpdateDynamicL1Stats(Thread);
     }
 
     FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedCacheMissCount, 1);
@@ -453,7 +460,7 @@ public:
     return HostPtr;
   }
 
-  void UpdateDynamicL1Stats(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestAddress, uint64_t HostCode);
+  void UpdateDynamicL1Stats(FEXCore::Core::InternalThreadState* Thread);
 
   GuestToHostMap* Shared = nullptr;
 
