@@ -494,7 +494,60 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
 #ifndef PR_GET_AUXV
 #define PR_GET_AUXV 0x41555856
 #endif
+#ifndef PR_SET_SYSCALL_USER_DISPATCH
+#define PR_SET_SYSCALL_USER_DISPATCH 59
+#endif
+#ifndef PR_SYS_DISPATCH_OFF
+#define PR_SYS_DISPATCH_OFF 0
+#endif
+#ifndef PR_SYS_DISPATCH_EXCLUSIVE_ON
+#define PR_SYS_DISPATCH_EXCLUSIVE_ON 1
+#endif
+#ifndef PR_SYS_DISPATCH_INCLUSIVE_ON
+#define PR_SYS_DISPATCH_INCLUSIVE_ON 2
+#endif
                           switch (option) {
+                          case PR_SET_SYSCALL_USER_DISPATCH: {
+                            auto Thread = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame);
+                            const uint64_t Offset = arg3;
+                            const uint64_t Length = arg4;
+                            const uint64_t SelectorAddr = arg5;
+                            switch (arg2) {
+                            case PR_SYS_DISPATCH_OFF:
+                              if (Offset || Length || SelectorAddr) {
+                                return -EINVAL;
+                              }
+                              Thread->SyscallUserDispatch = {};
+                              Frame->SUDMode = 0;
+                              Frame->SUDOffset = 0;
+                              Frame->SUDLength = 0;
+                              return 0;
+                            case PR_SYS_DISPATCH_EXCLUSIVE_ON:
+                              if (Offset && Offset + Length <= Offset) {
+                                return -EINVAL;
+                              }
+                              break;
+                            case PR_SYS_DISPATCH_INCLUSIVE_ON:
+                              if (Length == 0 || Offset + Length <= Offset) {
+                                return -EINVAL;
+                              }
+                              break;
+                            default: return -EINVAL;
+                            }
+
+                            if (SelectorAddr && SelectorAddr >= SyscallHandler::TASK_MAX_64BIT) {
+                              return -EFAULT;
+                            }
+                            Thread->SyscallUserDispatch.Offset = Offset;
+                            Thread->SyscallUserDispatch.Length = Length;
+                            Thread->SyscallUserDispatch.Selector = reinterpret_cast<const uint8_t*>(SelectorAddr);
+                            Thread->SyscallUserDispatch.Mode = static_cast<uint8_t>(arg2);
+                            Thread->SyscallUserDispatch.TrapSignal = 0;
+                            Frame->SUDOffset = Offset;
+                            Frame->SUDLength = Length;
+                            Frame->SUDMode = static_cast<uint8_t>(arg2);
+                            return 0;
+                          }
                           case PR_SET_SECCOMP: {
                             uint32_t Operation {};
                             if (arg2 == SECCOMP_MODE_STRICT) Operation = SECCOMP_SET_MODE_STRICT;

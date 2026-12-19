@@ -20,6 +20,7 @@ $end_info$
 #include <FEXCore/Core/X86Enums.h>
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/Utils/Allocator.h>
+#include <FEXCore/Utils/FaultSafeGuestRead.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/Profiler.h>
 #include <FEXCore/Utils/Telemetry.h>
@@ -157,7 +158,13 @@ uint8_t Decoder::ReadByte() {
 std::optional<uint8_t> Decoder::PeekByte(uint8_t Offset) {
   uint64_t ByteAddress = reinterpret_cast<uint64_t>(InstStream.InstStream + InstructionSize + Offset);
   if (CheckRangeExecutable(ByteAddress, 1) == 1) {
-    return InstStream.AdjustedInstStream[InstructionSize + Offset];
+    const int32_t Byte = FEXCore::FaultSafeGuestRead::ReadGuestByte(&InstStream.AdjustedInstStream[InstructionSize + Offset]);
+    if (Byte < 0) [[unlikely]] {
+      ExecutableRangeBase = 0;
+      ExecutableRangeEnd = 0;
+      return std::nullopt;
+    }
+    return static_cast<uint8_t>(Byte);
   } else {
     return std::nullopt;
   }
@@ -171,17 +178,33 @@ std::pair<uint64_t, bool> Decoder::ReadData(uint8_t Size) {
   LastFieldReadOffset = (uint8_t)InstructionSize;
   LastFieldReadSize = Size;
   auto ReadableSize = CheckRangeExecutable(Address, Size);
-  const size_t BytesRead = static_cast<size_t>(std::abs(ReadableSize));
+  size_t BytesRead = static_cast<size_t>(std::abs(ReadableSize));
   if (ReadableSize == Size) {
-    std::memcpy(&Res, &InstStream.AdjustedInstStream[InstructionSize], Size);
-    if (InstructionSize < MAX_INST_SIZE) {
+    const size_t Copied = FEXCore::FaultSafeGuestRead::CopyGuestBytes(&Res, &InstStream.AdjustedInstStream[InstructionSize], Size);
+    if (Copied != Size) [[unlikely]] {
+      ExecutableRangeBase = 0;
+      ExecutableRangeEnd = 0;
+      ReadableSize = -static_cast<int32_t>(Copied);
+      BytesRead = Copied;
+      if (Copied > 0 && InstructionSize < MAX_INST_SIZE) {
+        std::memcpy(&Instruction[InstructionSize], &Res, std::min<size_t>(Copied, MAX_INST_SIZE - InstructionSize));
+      }
+      Res = 0;
+    } else if (InstructionSize < MAX_INST_SIZE) {
       std::memcpy(&Instruction[InstructionSize], &Res, std::min<size_t>(Size, MAX_INST_SIZE - InstructionSize));
     }
   } else if (BytesRead > 0 && Address + Size >= Address && InstructionSize < MAX_INST_SIZE) {
     // Copy the readable prefix into Instruction so InstCRC on PARTIAL_DECODE_INST matches the
     // bytes validated by _ValidateCode, without double-reading live memory.
     const size_t CopySize = std::min<size_t>({BytesRead, static_cast<size_t>(Size), MAX_INST_SIZE - InstructionSize});
-    std::memcpy(&Instruction[InstructionSize], &InstStream.AdjustedInstStream[InstructionSize], CopySize);
+    const size_t Copied =
+      FEXCore::FaultSafeGuestRead::CopyGuestBytes(&Instruction[InstructionSize], &InstStream.AdjustedInstStream[InstructionSize], CopySize);
+    if (Copied != CopySize) [[unlikely]] {
+      ExecutableRangeBase = 0;
+      ExecutableRangeEnd = 0;
+      ReadableSize = -static_cast<int32_t>(Copied);
+      BytesRead = Copied;
+    }
   }
 
   // Skip the number of decoded bytes regardless to get instruction size.
@@ -1599,13 +1622,33 @@ void Decoder::BranchTargetInMultiblockRange() {
     // Compilers pad after a call that doesn't return, because the next function starts there. A third of the functions in optimised
     // C++ end this way (_Unwind_Resume, __assert_fail, __stack_chk_fail). Going on would translate the next function, and from there
     // the one after it, up to MaxInst. Getting this wrong for a call that does return only costs a compile when it returns.
+    auto PeekAfterNopPrefixes = [this](uint8_t StartOffset, uint8_t& PrefixCount) {
+      PrefixCount = 0;
+      auto Byte = PeekByte(StartOffset);
+      while ((Byte == 0x66 || Byte == 0x2E) && PrefixCount < MAX_INST_SIZE) {
+        Byte = PeekByte(static_cast<uint8_t>(StartOffset + (++PrefixCount)));
+      }
+      return Byte;
+    };
+
     uint8_t PrefixBytes = 0;
-    auto NextByte = PeekByte(PrefixBytes);
-    while ((NextByte == 0x66 || NextByte == 0x2E) && PrefixBytes < MAX_INST_SIZE) {
-      NextByte = PeekByte(++PrefixBytes);
-    }
-    if (NextByte == 0xCC || NextByte == 0x90 || (NextByte == 0x0F && PeekByte(PrefixBytes + 1) == 0x1F)) {
+    const auto NextByte = PeekAfterNopPrefixes(0, PrefixBytes);
+    if (!NextByte || NextByte == 0xCC || (NextByte == 0x0F && PeekByte(static_cast<uint8_t>(PrefixBytes + 1)) == 0x1F)) {
       return;
+    }
+    if (NextByte == 0x90) {
+      // Only treat a plain 0x90 as inter-function alignment padding when it has NOP prefixes (e.g. 66 90),
+      // pads to a 16-byte boundary, or is followed by more padding/unreadable memory. .NET CoreCLR emits a
+      // lone unaligned 0x90 after returning calls; stopping there drops CallReturnBlock and breaks CallRetStack.
+      if (PrefixBytes > 0 || ((InstEnd + 1) & 15) == 0) {
+        return;
+      }
+      uint8_t AfterPrefixes = 0;
+      const auto AfterNop = PeekAfterNopPrefixes(1, AfterPrefixes);
+      if (!AfterNop || AfterNop == 0x90 || AfterNop == 0xCC ||
+          (AfterNop == 0x0F && PeekByte(static_cast<uint8_t>(1 + AfterPrefixes + 1)) == 0x1F)) {
+        return;
+      }
     }
 
     AddBranchTarget(InstEnd);

@@ -1,0 +1,457 @@
+// SPDX-License-Identifier: MIT
+#include "Common/HostFeatures.h"
+#include "Interface/Context/Context.h"
+#include "Interface/Core/Frontend.h"
+#include "Interface/Core/JIT/SuspendAnalysis.h"
+#include "Interface/Core/LookupCache.h"
+#include "Interface/Core/OpcodeDispatcher.h"
+
+#include <FEXCore/Config/Config.h>
+#include <FEXCore/Core/Context.h>
+#include <FEXCore/Core/CoreState.h>
+#include <FEXCore/Core/HostFeatures.h>
+#include <FEXCore/Core/SignalDelegator.h>
+#include <FEXCore/Debug/InternalThreadState.h>
+#include <FEXCore/HLE/SyscallHandler.h>
+#include <FEXCore/Utils/LogManager.h>
+#include <FEXCore/Utils/SignalScopeGuards.h>
+#include <FEXCore/fextl/fmt.h>
+#include <FEXCore/fextl/string.h>
+#include <FEXCore/fextl/vector.h>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <initializer_list>
+#include <optional>
+#include <string_view>
+#include <sys/mman.h>
+#include <unistd.h>
+
+namespace {
+class EmptyLayer final : public FEXCore::Config::Layer {
+public:
+  EmptyLayer()
+    : FEXCore::Config::Layer(FEXCore::Config::LayerType::LAYER_MAIN) {}
+  void Load() override {}
+};
+
+class DummySignalDelegator final : public FEXCore::SignalDelegator {};
+
+class BoundedSyscallHandler final : public FEXCore::HLE::SyscallHandler {
+public:
+  uint64_t ExecBase {};
+  uint64_t ExecSize {};
+
+  void HandleSyscall(FEXCore::Core::CpuStateFrame*) override {}
+
+  std::optional<FEXCore::ExecutableFileSectionInfo> LookupExecutableFileSection(FEXCore::Core::InternalThreadState*, uint64_t) override {
+    return std::nullopt;
+  }
+
+  FEXCore::HLE::ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState*, uint64_t Address) override {
+    if (Address >= ExecBase && Address < ExecBase + ExecSize) {
+      return {ExecBase, ExecSize, false, false};
+    }
+    return {0, 0, false, false};
+  }
+};
+
+struct DisasmCapture {
+  bool Capturing {};
+  fextl::vector<fextl::string> Lines;
+
+  void Reset() {
+    Capturing = false;
+    Lines.clear();
+  }
+};
+
+DisasmCapture* ActiveCapture {};
+
+void CaptureMsgHandler(LogMan::DebugLevels, const char* Message) {
+  if (!ActiveCapture) {
+    return;
+  }
+  std::string_view View {Message};
+  if (View.find("Disassemble Begin") != std::string_view::npos) {
+    ActiveCapture->Lines.clear();
+    ActiveCapture->Capturing = true;
+    return;
+  }
+  if (View.find("Disassemble End") != std::string_view::npos) {
+    ActiveCapture->Capturing = false;
+    return;
+  }
+  if (ActiveCapture->Capturing) {
+    ActiveCapture->Lines.emplace_back(View);
+  }
+}
+
+struct CallReturnNopTestEnv {
+  fextl::unique_ptr<FEXCore::Context::Context> CTX;
+  DummySignalDelegator SignalDelegation;
+  BoundedSyscallHandler SyscallHandler;
+  FEXCore::Core::InternalThreadState* Thread {};
+  FEXCore::Core::CPUState::gdt_segment GDT[32] {};
+  uint8_t* CodeBuf {};
+  size_t PageSize {};
+  size_t TotalMapSize {};
+  DisasmCapture Capture;
+
+  CallReturnNopTestEnv() {
+    FEXCore::Config::Shutdown();
+    FEXCore::Config::Initialize();
+    FEXCore::Config::AddLayer(fextl::make_unique<EmptyLayer>());
+    FEXCore::Config::ReloadMetaLayer();
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_MULTIBLOCK, "1");
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_DISASSEMBLE,
+                         fextl::fmt::format("{}", static_cast<uint64_t>(FEXCore::Config::Disassemble::BLOCKS)));
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLETELEMETRY, "1");
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLE_VIXL_INDIRECT_RUNTIME_CALLS, "1");
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_TSOENABLED, "0");
+
+    auto HostFeatures = FEX::FetchHostFeatures(true);
+    HostFeatures.IsInstCountCI = false;
+
+    ActiveCapture = &Capture;
+    LogMan::Msg::InstallHandler(CaptureMsgHandler);
+
+    PageSize = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    REQUIRE(PageSize >= 4096);
+    TotalMapSize = PageSize * 2;
+
+    // Map two adjacent pages: Page 0 is RW (guest code), Page 1 is PROT_NONE guard page.
+    CodeBuf = static_cast<uint8_t*>(mmap(nullptr, TotalMapSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    REQUIRE(CodeBuf != MAP_FAILED);
+    std::memset(CodeBuf, 0xCC, PageSize);
+    REQUIRE(mprotect(CodeBuf + PageSize, PageSize, PROT_NONE) == 0);
+
+    SyscallHandler.ExecBase = reinterpret_cast<uint64_t>(CodeBuf);
+    SyscallHandler.ExecSize = PageSize;
+
+    CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
+    CTX->SetSignalDelegator(&SignalDelegation);
+    CTX->SetSyscallHandler(&SyscallHandler);
+    REQUIRE(CTX->InitCore());
+
+    Thread = CTX->CreateThread();
+    REQUIRE(Thread != nullptr);
+
+    GDT[FEXCore::Core::CPUState::DEFAULT_USER_CS].L = 1;
+    Thread->CurrentFrame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_GDT] = GDT;
+    Thread->CurrentFrame->State.cs_idx = FEXCore::Core::CPUState::DEFAULT_USER_CS << 3;
+  }
+
+  ~CallReturnNopTestEnv() {
+    ActiveCapture = nullptr;
+    LogMan::Msg::InstallHandler(nullptr);
+    if (Thread) {
+      CTX->DestroyThread(Thread);
+    }
+    CTX.reset();
+    if (CodeBuf && CodeBuf != MAP_FAILED) {
+      munmap(CodeBuf, TotalMapSize);
+    }
+    FEXCore::Config::Shutdown();
+  }
+
+  void ResetCodeBuffer(size_t ExecSizeOverride = 0) {
+    {
+      auto CodeInvalidationlk = FEXCore::GuardSignalDeferringSection(CTX->GetCodeInvalidationMutex(), Thread);
+      CTX->InvalidateCodeBuffersCodeRange(reinterpret_cast<uint64_t>(CodeBuf), PageSize);
+      CTX->InvalidateThreadCachedCodeRange(Thread, reinterpret_cast<uint64_t>(CodeBuf), PageSize);
+    }
+    std::memset(CodeBuf, 0xCC, PageSize);
+    SyscallHandler.ExecBase = reinterpret_cast<uint64_t>(CodeBuf);
+    SyscallHandler.ExecSize = ExecSizeOverride ? ExecSizeOverride : PageSize;
+  }
+
+  void WriteBytes(size_t Offset, std::initializer_list<uint8_t> Bytes) {
+    REQUIRE(Offset + Bytes.size() <= PageSize);
+    std::memcpy(CodeBuf + Offset, Bytes.begin(), Bytes.size());
+  }
+
+  uintptr_t CompileAt(size_t Offset) {
+    Capture.Reset();
+    const uint64_t GuestRIP = reinterpret_cast<uint64_t>(CodeBuf + Offset);
+    CTX->CompileRIP(Thread, GuestRIP);
+    return Thread->LookupCache->FindBlock(Thread, GuestRIP);
+  }
+
+  bool HasBlockAt(uint64_t GuestRIP) const {
+    const auto* Decoded = Thread->FrontendDecoder->GetDecodedBlockInfo();
+    return std::any_of(Decoded->Blocks.begin(), Decoded->Blocks.end(),
+                       [GuestRIP](const auto& Block) { return Block.Entry == GuestRIP; });
+  }
+
+  bool HasEntryPointAt(uint64_t GuestRIP) const {
+    return Thread->FrontendDecoder->GetDecodedBlockInfo()->EntryPoints.contains(GuestRIP);
+  }
+
+  bool HasDisasm(std::string_view Needle) const {
+    return std::any_of(Capture.Lines.begin(), Capture.Lines.end(),
+                       [Needle](const auto& Line) { return Line.find(Needle) != fextl::string::npos; });
+  }
+
+  std::optional<size_t> FindDisasm(std::string_view Needle, size_t Start = 0) const {
+    for (size_t i = Start; i < Capture.Lines.size(); ++i) {
+      if (Capture.Lines[i].find(Needle) != fextl::string::npos) {
+        return i;
+      }
+    }
+    return std::nullopt;
+  }
+
+  size_t CountCallReturnBlocks(size_t Offset) {
+    {
+      auto CodeInvalidationlk = FEXCore::GuardSignalDeferringSection(CTX->GetCodeInvalidationMutex(), Thread);
+      CTX->InvalidateCodeBuffersCodeRange(reinterpret_cast<uint64_t>(CodeBuf), PageSize);
+      CTX->InvalidateThreadCachedCodeRange(Thread, reinterpret_cast<uint64_t>(CodeBuf), PageSize);
+    }
+    const uint64_t GuestRIP = reinterpret_cast<uint64_t>(CodeBuf + Offset);
+    auto* Impl = static_cast<FEXCore::Context::ContextImpl*>(CTX.get());
+    Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, 0);
+    auto IRRes = Impl->GenerateIR(Thread, GuestRIP, /*ExtendedDebugInfo=*/false, 0);
+    REQUIRE(IRRes.IRView.has_value());
+    fextl::vector<uint32_t> BlockOrder;
+    FEXCore::CPU::MultiblockSuspendAnalysis Out;
+    FEXCore::CPU::AnalyzeMultiblockSuspend(
+      &*IRRes.IRView, GuestRIP, /*SingleInst=*/false, /*CheckTF=*/false, /*BlockDebugging=*/false, [](uint64_t) { return false; },
+      BlockOrder, Out);
+    Thread->OpDispatcher->DelayedDisownBuffer();
+    return static_cast<size_t>(std::count_if(Out.IsCallReturnBlock.begin(), Out.IsCallReturnBlock.end(), [](uint8_t V) { return V != 0; }));
+  }
+};
+} // namespace
+
+TEST_CASE("CallReturnNopPadding - lone unaligned 0x90 after CALL keeps CallReturnBlock and HW RAS push") {
+  CallReturnNopTestEnv Env;
+
+  SECTION("Indirect CALL followed by lone unaligned 0x90 + mov emits blr and CallRetStack push") {
+    // Offset +0x000: call rax (2B -> InstEnd = +0x002, (InstEnd + 1) & 15 == 3 != 0)
+    // Followed by: nop; mov eax, 1; ret
+    Env.ResetCodeBuffer();
+    Env.WriteBytes(0x000, {
+                            0xFF, 0xD0,                   // call rax
+                            0x90,                         // nop (lone unaligned)
+                            0xB8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
+                            0xC3,                         // ret
+                          });
+
+    REQUIRE(Env.CompileAt(0x000) != 0);
+    const uint64_t InstEnd = reinterpret_cast<uint64_t>(Env.CodeBuf + 0x002);
+    CHECK(Env.HasEntryPointAt(InstEnd));
+    CHECK(Env.HasBlockAt(InstEnd));
+
+#ifdef VIXL_DISASSEMBLER
+    // Must emit CallRetStack push + blr x1 (NOT zeroed stp xzr, xzr + br x1).
+    const auto L1Idx = Env.FindDisasm("ldp x1, x0, [x0]");
+    REQUIRE(L1Idx.has_value());
+    REQUIRE(*L1Idx + 5 < Env.Capture.Lines.size());
+    CHECK(Env.Capture.Lines[*L1Idx + 3].find("adr x0, #+0xc") != fextl::string::npos);
+    CHECK(Env.Capture.Lines[*L1Idx + 4].find("stp ") != fextl::string::npos);
+    CHECK(Env.Capture.Lines[*L1Idx + 5] == "blr x1");
+    CHECK_FALSE(Env.HasDisasm("stp xzr, xzr, [x25, #-16]!"));
+#endif
+    CHECK(Env.CountCallReturnBlocks(0x000) == 1);
+  }
+
+  SECTION("Direct CALL followed by lone unaligned 0x90 + mov keeps CallReturnBlock and emits bl") {
+    // Offset +0x000: call +0x1000 (5B -> InstEnd = +0x005, (InstEnd + 1) & 15 == 6 != 0)
+    // Target is outside the 1-page executable range so TinyLeafInline cannot inline it.
+    Env.ResetCodeBuffer();
+    Env.WriteBytes(0x000, {
+                            0xE8, 0xFB, 0x0F, 0x00, 0x00, // call +0x1000
+                            0x90,                         // nop (lone unaligned)
+                            0xB8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
+                            0xC3,                         // ret
+                          });
+
+    REQUIRE(Env.CompileAt(0x000) != 0);
+    const uint64_t InstEnd = reinterpret_cast<uint64_t>(Env.CodeBuf + 0x005);
+    CHECK(Env.HasEntryPointAt(InstEnd));
+    CHECK(Env.HasBlockAt(InstEnd));
+#ifdef VIXL_DISASSEMBLER
+    CHECK_FALSE(Env.HasDisasm("stp xzr, xzr, [x25, #-16]!"));
+    CHECK(Env.HasDisasm("bl "));
+#endif
+    CHECK(Env.CountCallReturnBlocks(0x000) == 1);
+  }
+
+  SECTION("Lone unaligned 0x90 followed by 0x0F or 0x66 0x0F real instructions keeps CallReturnBlock") {
+    // 1) call rax; nop; movzx eax, byte ptr [rcx]; ret (0x0F 0xB6 is NOT 0x0F 0x1F)
+    Env.ResetCodeBuffer();
+    Env.WriteBytes(0x000, {
+                            0xFF, 0xD0,       // call rax
+                            0x90,             // nop
+                            0x0F, 0xB6, 0x01, // movzx eax, byte ptr [rcx]
+                            0xC3,             // ret
+                          });
+    REQUIRE(Env.CompileAt(0x000) != 0);
+    const uint64_t InstEnd1 = reinterpret_cast<uint64_t>(Env.CodeBuf + 0x002);
+    CHECK(Env.HasEntryPointAt(InstEnd1));
+    CHECK(Env.HasBlockAt(InstEnd1));
+#ifdef VIXL_DISASSEMBLER
+    CHECK_FALSE(Env.HasDisasm("stp xzr, xzr, [x25, #-16]!"));
+#endif
+    CHECK(Env.CountCallReturnBlocks(0x000) == 1);
+
+    // 2) call rax; nop; movapd xmm0, xmm1; ret (0x66 0x0F 0x28 is NOT 0x66 0x90 / 0x66 0x0F 0x1F)
+    Env.ResetCodeBuffer();
+    Env.WriteBytes(0x000, {
+                            0xFF, 0xD0,             // call rax
+                            0x90,                   // nop
+                            0x66, 0x0F, 0x28, 0xC1, // movapd xmm0, xmm1
+                            0xC3,                   // ret
+                          });
+    REQUIRE(Env.CompileAt(0x000) != 0);
+    const uint64_t InstEnd2 = reinterpret_cast<uint64_t>(Env.CodeBuf + 0x002);
+    CHECK(Env.HasEntryPointAt(InstEnd2));
+    CHECK(Env.HasBlockAt(InstEnd2));
+#ifdef VIXL_DISASSEMBLER
+    CHECK_FALSE(Env.HasDisasm("stp xzr, xzr, [x25, #-16]!"));
+#endif
+    CHECK(Env.CountCallReturnBlocks(0x000) == 1);
+  }
+}
+
+TEST_CASE("CallReturnNopPadding - padding runs, prefixed NOPs, 16-byte alignment, and INT3 stop decoding") {
+  CallReturnNopTestEnv Env;
+
+  auto ExpectStopsAfterIndirectCall = [&](size_t CallOffset, std::initializer_list<uint8_t> TailBytes) {
+    Env.ResetCodeBuffer();
+    Env.WriteBytes(CallOffset, {0xFF, 0xD0});
+    Env.WriteBytes(CallOffset + 2, TailBytes);
+    REQUIRE(Env.CompileAt(CallOffset) != 0);
+
+    const uint64_t InstEnd = reinterpret_cast<uint64_t>(Env.CodeBuf + CallOffset + 2);
+    CHECK_FALSE(Env.HasEntryPointAt(InstEnd));
+    CHECK_FALSE(Env.HasBlockAt(InstEnd));
+
+#ifdef VIXL_DISASSEMBLER
+    const auto PushZeroIdx = Env.FindDisasm("stp xzr, xzr, [x25, #-16]!");
+    REQUIRE(PushZeroIdx.has_value());
+    REQUIRE(*PushZeroIdx + 1 < Env.Capture.Lines.size());
+    CHECK(Env.Capture.Lines[*PushZeroIdx + 1] == "br x1");
+    CHECK_FALSE(Env.HasDisasm("blr "));
+#endif
+    CHECK(Env.CountCallReturnBlocks(CallOffset) == 0);
+  };
+
+  SECTION("call rax; 0xCC stops") {
+    ExpectStopsAfterIndirectCall(0x000, {0xCC, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3});
+  }
+
+  SECTION("call rax; 0x90; 0x90 stops") {
+    ExpectStopsAfterIndirectCall(0x000, {0x90, 0x90, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3});
+  }
+
+  SECTION("call rax; 0x90; 0xCC stops") {
+    ExpectStopsAfterIndirectCall(0x000, {0x90, 0xCC, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3});
+  }
+
+  SECTION("call rax; 0x66 0x90; mov stops") {
+    ExpectStopsAfterIndirectCall(0x000, {0x66, 0x90, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3});
+  }
+
+  SECTION("call rax; 0x2E 0x90; mov stops") {
+    ExpectStopsAfterIndirectCall(0x000, {0x2E, 0x90, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3});
+  }
+
+  SECTION("call rax; 0x0F 0x1F multi-byte NOP stops") {
+    ExpectStopsAfterIndirectCall(0x000, {0x0F, 0x1F, 0x40, 0x00, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3});
+  }
+
+  SECTION("call rax; 0x66 0x0F 0x1F prefixed multi-byte NOP stops") {
+    ExpectStopsAfterIndirectCall(0x000, {0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3});
+  }
+
+  SECTION("call rax; 0x90; 0x66 0x90 and call rax; 0x90; 0x0F 0x1F padding runs stop") {
+    ExpectStopsAfterIndirectCall(0x000, {0x90, 0x66, 0x90, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3});
+    ExpectStopsAfterIndirectCall(0x000, {0x90, 0x0F, 0x1F, 0x00, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3});
+  }
+
+  SECTION("call rax; 0x90 padding to 16-byte boundary stops") {
+    // Call at +0x00D (2 bytes) -> InstEnd = +0x00F, InstEnd + 1 = +0x010 (16-byte aligned).
+    // Even with real code immediately at +0x010, the single 0x90 is 16-byte function alignment padding.
+    ExpectStopsAfterIndirectCall(0x00D, {0x90, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3});
+  }
+
+  SECTION("Direct call; 0x90 padding to 16-byte boundary stops and emits b (not bl)") {
+    // Call at +0x00A (5 bytes) -> InstEnd = +0x00F, InstEnd + 1 = +0x010 (16-byte aligned).
+    Env.ResetCodeBuffer();
+    Env.WriteBytes(0x00A, {
+                            0xE8, 0xF1, 0x0F, 0x00, 0x00, // call +0x1000
+                            0x90,                         // nop padding to +0x010
+                            0xB8, 0x01, 0x00, 0x00, 0x00, // next function at +0x010
+                            0xC3,
+                          });
+    REQUIRE(Env.CompileAt(0x00A) != 0);
+    const uint64_t InstEnd = reinterpret_cast<uint64_t>(Env.CodeBuf + 0x00F);
+    CHECK_FALSE(Env.HasEntryPointAt(InstEnd));
+    CHECK_FALSE(Env.HasBlockAt(InstEnd));
+
+#ifdef VIXL_DISASSEMBLER
+    const auto PushZeroIdx = Env.FindDisasm("stp xzr, xzr, [x25, #-16]!");
+    REQUIRE(PushZeroIdx.has_value());
+    REQUIRE(*PushZeroIdx + 1 < Env.Capture.Lines.size());
+    CHECK(Env.Capture.Lines[*PushZeroIdx + 1].find("b #+") == 0);
+    CHECK_FALSE(Env.HasDisasm("bl "));
+#endif
+    CHECK(Env.CountCallReturnBlocks(0x00A) == 0);
+  }
+}
+
+TEST_CASE("CallReturnNopPadding - page boundary and unreadable memory after CALL + 0x90 stop safely") {
+  CallReturnNopTestEnv Env;
+
+  SECTION("call rax; 0x90 at last byte of executable page before PROT_NONE page stops safely") {
+    const size_t CallOffset = Env.PageSize - 3; // InstEnd = PageSize - 1, InstEnd + 1 = PageSize (PROT_NONE)
+    Env.ResetCodeBuffer();
+    Env.WriteBytes(CallOffset, {0xFF, 0xD0, 0x90});
+
+    REQUIRE(Env.CompileAt(CallOffset) != 0);
+    const uint64_t InstEnd = reinterpret_cast<uint64_t>(Env.CodeBuf + Env.PageSize - 1);
+    CHECK_FALSE(Env.HasEntryPointAt(InstEnd));
+    CHECK_FALSE(Env.HasBlockAt(InstEnd));
+#ifdef VIXL_DISASSEMBLER
+    CHECK(Env.HasDisasm("stp xzr, xzr, [x25, #-16]!"));
+#endif
+    CHECK(Env.CountCallReturnBlocks(CallOffset) == 0);
+  }
+
+  SECTION("call rax ending directly at PROT_NONE page boundary stops safely") {
+    const size_t CallOffset = Env.PageSize - 2; // InstEnd = PageSize (PROT_NONE -> !NextByte)
+    Env.ResetCodeBuffer();
+    Env.WriteBytes(CallOffset, {0xFF, 0xD0});
+
+    REQUIRE(Env.CompileAt(CallOffset) != 0);
+    const uint64_t InstEnd = reinterpret_cast<uint64_t>(Env.CodeBuf + Env.PageSize);
+    CHECK_FALSE(Env.HasEntryPointAt(InstEnd));
+    CHECK_FALSE(Env.HasBlockAt(InstEnd));
+#ifdef VIXL_DISASSEMBLER
+    CHECK(Env.HasDisasm("stp xzr, xzr, [x25, #-16]!"));
+#endif
+    CHECK(Env.CountCallReturnBlocks(CallOffset) == 0);
+  }
+
+  SECTION("call rax; 0x90 at unaligned end of executable range (PeekByte(1) == nullopt) stops safely") {
+    // ExecSize = 0x107: call rax at +0x104, 0x90 at +0x106 -> InstEnd = +0x106,
+    // (InstEnd + 1) & 15 == 7 != 0, and PeekByte(1) queries +0x107 (outside executable range -> std::nullopt).
+    Env.ResetCodeBuffer(/*ExecSizeOverride=*/0x107);
+    Env.WriteBytes(0x104, {0xFF, 0xD0, 0x90});
+
+    REQUIRE(Env.CompileAt(0x104) != 0);
+    const uint64_t InstEnd = reinterpret_cast<uint64_t>(Env.CodeBuf + 0x106);
+    CHECK_FALSE(Env.HasEntryPointAt(InstEnd));
+    CHECK_FALSE(Env.HasBlockAt(InstEnd));
+#ifdef VIXL_DISASSEMBLER
+    CHECK(Env.HasDisasm("stp xzr, xzr, [x25, #-16]!"));
+#endif
+    CHECK(Env.CountCallReturnBlocks(0x104) == 0);
+  }
+}

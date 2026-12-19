@@ -17,18 +17,27 @@ $end_info$
 #include <FEXCore/Core/Context.h>
 #include <FEXCore/Core/CPUID.h>
 #include <FEXCore/Utils/LogManager.h>
+#include <FEXCore/Utils/SignalScopeGuards.h>
 #include <FEXCore/fextl/fmt.h>
 #include <FEXCore/fextl/string.h>
 #include <FEXCore/fextl/sstream.h>
 #include <FEXHeaderUtils/Filesystem.h>
+#include <FEXHeaderUtils/Syscalls.h>
 
 #include <git_version.h>
 
+#include <algorithm>
+#include <charconv>
 #include <cstring>
+#include <errno.h>
 #include <fcntl.h>
 #include <filesystem>
 #include <ostream>
+#include <shared_mutex>
 #include <stdio.h>
+#include <string_view>
+#include <sys/stat.h>
+#include <sys/syscall.h>
 #include <system_error>
 #include <unistd.h>
 #include <utility>
@@ -602,6 +611,103 @@ EmulatedFDManager::EmulatedFDManager(FEXCore::Context::Context* ctx)
 
 EmulatedFDManager::~EmulatedFDManager() {}
 
+struct ProcMapsPathInfo {
+  bool IsMaps {};
+  bool IsSmaps {};
+  pid_t TargetPid {};
+};
+
+static ProcMapsPathInfo ParseProcMapsPath(std::string_view Path) {
+  constexpr std::string_view Prefix = "/proc/";
+  if (!Path.starts_with(Prefix)) {
+    return {};
+  }
+
+  std::string_view Rest = Path.substr(Prefix.size());
+  const size_t FirstSlash = Rest.find('/');
+  if (FirstSlash == std::string_view::npos || FirstSlash == 0) {
+    return {};
+  }
+
+  const std::string_view PidPart = Rest.substr(0, FirstSlash);
+  pid_t TargetPid = 0;
+  if (PidPart == "self" || PidPart == "thread-self") {
+    TargetPid = ::getpid();
+  } else {
+    auto [Ptr, EC] = std::from_chars(PidPart.data(), PidPart.data() + PidPart.size(), TargetPid);
+    if (EC != std::errc {} || Ptr != PidPart.data() + PidPart.size() || TargetPid <= 0) {
+      return {};
+    }
+  }
+
+  std::string_view Suffix = Rest.substr(FirstSlash + 1);
+  if (Suffix.starts_with("task/")) {
+    Suffix.remove_prefix(5);
+    const size_t TaskSlash = Suffix.find('/');
+    if (TaskSlash == std::string_view::npos || TaskSlash == 0) {
+      return {};
+    }
+    const std::string_view TidPart = Suffix.substr(0, TaskSlash);
+    pid_t ParsedTid = 0;
+    auto [Ptr, EC] = std::from_chars(TidPart.data(), TidPart.data() + TidPart.size(), ParsedTid);
+    if (EC != std::errc {} || Ptr != TidPart.data() + TidPart.size() || ParsedTid <= 0) {
+      return {};
+    }
+    Suffix = Suffix.substr(TaskSlash + 1);
+  }
+
+  if (Suffix == "maps") {
+    return {.IsMaps = true, .IsSmaps = false, .TargetPid = TargetPid};
+  }
+  if (Suffix == "smaps") {
+    return {.IsMaps = true, .IsSmaps = true, .TargetPid = TargetPid};
+  }
+  return {};
+}
+
+static fextl::string FilterProcMaps(std::string_view Raw, uint64_t MaxGuestAddr, bool IsSmaps,
+                                    const FEX::HLE::VMATracking::VMATracking* VMATracking) {
+  fextl::string Filtered;
+  Filtered.reserve(Raw.size());
+
+  bool SkippingSmapsEntry = false;
+  size_t Pos = 0;
+  while (Pos < Raw.size()) {
+    const size_t NL = Raw.find('\n', Pos);
+    const size_t LineEnd = (NL == std::string_view::npos) ? Raw.size() : (NL + 1);
+    const char* LineStart = Raw.data() + Pos;
+    const char* LineEndPtr = Raw.data() + LineEnd;
+
+    uint64_t Addr = 0;
+    auto [Ptr, EC] = std::from_chars(LineStart, LineEndPtr, Addr, 16);
+    const bool IsHeaderLine = (EC == std::errc {} && Ptr > LineStart && Ptr < LineEndPtr && *Ptr == '-');
+    if (IsHeaderLine) {
+      SkippingSmapsEntry = (Addr >= MaxGuestAddr);
+      if (!SkippingSmapsEntry) {
+        const size_t LineStartOffset = Filtered.size();
+        Filtered.append(LineStart, LineEnd - Pos);
+        if (VMATracking) {
+          // Restore guest VMA permissions if SMC tracking downgraded host page protections.
+          auto Entry = VMATracking->FindVMAEntry(Addr);
+          if (Entry != VMATracking->VMAs.end()) {
+            const size_t SpacePos = Filtered.find(' ', LineStartOffset);
+            if (SpacePos != fextl::string::npos && SpacePos + 4 < Filtered.size()) {
+              Filtered[SpacePos + 1] = Entry->second.Prot.Readable ? 'r' : '-';
+              Filtered[SpacePos + 2] = Entry->second.Prot.Writable ? 'w' : '-';
+              Filtered[SpacePos + 3] = Entry->second.Prot.Executable ? 'x' : '-';
+            }
+          }
+        }
+      }
+    } else if (!IsSmaps || !SkippingSmapsEntry) {
+      Filtered.append(LineStart, LineEnd - Pos);
+    }
+    Pos = LineEnd;
+  }
+
+  return Filtered;
+}
+
 int32_t EmulatedFDManager::Open(const char* pathname, int flags, uint32_t mode) {
   auto Creator = FDReadCreators.end();
   if (pathname) {
@@ -613,6 +719,431 @@ int32_t EmulatedFDManager::Open(const char* pathname, int flags, uint32_t mode) 
   }
 
   return Creator->second(CTX, AT_FDCWD, pathname, flags, mode);
+}
+
+bool EmulatedFDManager::ReplaceProcMapsFD(int fd, const char* pathname, int flags) {
+  if (!pathname || (flags & O_PATH) != 0) {
+    return false;
+  }
+
+  const auto MapsInfo = ParseProcMapsPath(pathname);
+  if (!MapsInfo.IsMaps) {
+    return false;
+  }
+
+  // Create an unsealed memfd so rewind/pread at offset 0 can refresh contents in-place
+  // while preserving shared open-file-description semantics across dup/dup2/dup3/fcntl.
+  uint32_t MemfdFlags = (flags & O_CLOEXEC) ? MFD_CLOEXEC : 0;
+  int OutFD = ::memfd_create(pathname, MemfdFlags);
+  if (OutFD < 0) {
+    return false;
+  }
+
+  struct stat St {};
+  if (::fstat(OutFD, &St) != 0) {
+    ::close(OutFD);
+    return false;
+  }
+
+  int DupRes = ::dup3(OutFD, fd, (flags & O_CLOEXEC) ? O_CLOEXEC : 0);
+  ::close(OutFD);
+  if (DupRes < 0) {
+    return false;
+  }
+
+  auto State = fextl::make_shared<ProcMapsState>();
+  State->Path = pathname;
+  State->Dev = St.st_dev;
+  State->Ino = St.st_ino;
+  State->TargetPid = MapsInfo.TargetPid;
+  State->IsSmaps = MapsInfo.IsSmaps;
+  State->NeedsRefresh = true;
+
+  auto lk = FEXCore::MaskSignalsAndLockMutex<std::unique_lock>(ProcMapsMutex);
+  auto [It, Inserted] = ProcMapsFDs.insert_or_assign(fd, std::move(State));
+  if (LockedForkStates.capacity() < ProcMapsFDs.size()) {
+    // Pre-reserve outside LockBeforeFork so TryLockBeforeFork never allocates while
+    // OSAllocator_64Bit::AllocationMutex is held.
+    LockedForkStates.reserve(ProcMapsFDs.size());
+  }
+  if (Inserted) {
+    if (ActiveProcMapsCount.fetch_add(1, std::memory_order_acq_rel) == 0 && FEX::HLE::_SyscallHandler) {
+      FEX::HLE::_SyscallHandler->SetProcMapsInterception(true);
+    }
+  }
+  return true;
+}
+
+void EmulatedFDManager::OnDupFD(int oldfd, int newfd) {
+  if (oldfd == newfd || !HasActiveProcMaps()) {
+    return;
+  }
+
+  auto lk = FEXCore::MaskSignalsAndLockMutex<std::unique_lock>(ProcMapsMutex);
+  auto OldIt = ProcMapsFDs.find(oldfd);
+  if (OldIt != ProcMapsFDs.end()) {
+    auto State = OldIt->second;
+    auto [It, Inserted] = ProcMapsFDs.insert_or_assign(newfd, std::move(State));
+    if (LockedForkStates.capacity() < ProcMapsFDs.size()) {
+      LockedForkStates.reserve(ProcMapsFDs.size());
+    }
+    if (Inserted) {
+      ActiveProcMapsCount.fetch_add(1, std::memory_order_relaxed);
+    }
+  } else if (ProcMapsFDs.erase(newfd) > 0) {
+    if (ActiveProcMapsCount.fetch_sub(1, std::memory_order_acq_rel) == 1 && FEX::HLE::_SyscallHandler) {
+      FEX::HLE::_SyscallHandler->SetProcMapsInterception(false);
+    }
+  }
+}
+
+void EmulatedFDManager::OnCloseFD(int fd) {
+  if (!HasActiveProcMaps()) {
+    return;
+  }
+
+  auto lk = FEXCore::MaskSignalsAndLockMutex<std::unique_lock>(ProcMapsMutex);
+  if (ProcMapsFDs.erase(fd) > 0) {
+    if (ActiveProcMapsCount.fetch_sub(1, std::memory_order_acq_rel) == 1 && FEX::HLE::_SyscallHandler) {
+      FEX::HLE::_SyscallHandler->SetProcMapsInterception(false);
+    }
+  }
+}
+
+void EmulatedFDManager::OnCloseFDRange(unsigned int first, unsigned int last) {
+  if (first > last || !HasActiveProcMaps()) {
+    return;
+  }
+
+  auto lk = FEXCore::MaskSignalsAndLockMutex<std::unique_lock>(ProcMapsMutex);
+  uint32_t Removed = 0;
+  for (auto It = ProcMapsFDs.begin(); It != ProcMapsFDs.end();) {
+    const unsigned int FD = static_cast<unsigned int>(It->first);
+    if (It->first >= 0 && FD >= first && FD <= last && !IsMatchingProcMapsFD(It->first, *It->second)) {
+      It = ProcMapsFDs.erase(It);
+      ++Removed;
+    } else {
+      ++It;
+    }
+  }
+  if (Removed > 0) {
+    if (ActiveProcMapsCount.fetch_sub(Removed, std::memory_order_acq_rel) == Removed && FEX::HLE::_SyscallHandler) {
+      FEX::HLE::_SyscallHandler->SetProcMapsInterception(false);
+    }
+  }
+}
+
+fextl::shared_ptr<EmulatedFDManager::ProcMapsState> EmulatedFDManager::LookupProcMapsFD(int fd) {
+  if (!HasActiveProcMaps()) {
+    return nullptr;
+  }
+  auto lk = FEXCore::MaskSignalsAndLockMutex<std::shared_lock>(ProcMapsMutex);
+  auto It = ProcMapsFDs.find(fd);
+  return (It != ProcMapsFDs.end()) ? It->second : nullptr;
+}
+
+void EmulatedFDManager::EvictStaleProcMapsFD(int fd, const fextl::shared_ptr<ProcMapsState>& ExpectedState) {
+  auto lk = FEXCore::MaskSignalsAndLockMutex<std::unique_lock>(ProcMapsMutex);
+  auto It = ProcMapsFDs.find(fd);
+  if (It != ProcMapsFDs.end() && It->second.get() == ExpectedState.get()) {
+    ProcMapsFDs.erase(It);
+    if (ActiveProcMapsCount.fetch_sub(1, std::memory_order_acq_rel) == 1 && FEX::HLE::_SyscallHandler) {
+      FEX::HLE::_SyscallHandler->SetProcMapsInterception(false);
+    }
+  }
+}
+
+bool EmulatedFDManager::IsMatchingProcMapsFD(int fd, const ProcMapsState& State) {
+  struct stat St {};
+  return ::fstat(fd, &St) == 0 && St.st_dev == State.Dev && St.st_ino == State.Ino;
+}
+
+std::pair<EmulatedFDManager::RefreshResult, int64_t> EmulatedFDManager::RefreshProcMapsLocked(int fd, ProcMapsState& State) {
+  if (!IsMatchingProcMapsFD(fd, State)) {
+    return {RefreshResult::StaleFD, 0};
+  }
+
+  fextl::string Raw;
+  int RealFD = ::open(State.Path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (RealFD < 0) {
+    if (errno != ENOENT && errno != ESRCH) {
+      return {RefreshResult::Error, -errno};
+    }
+    // Target process exited: native Linux yields EOF on an open /proc/<pid>/maps FD.
+  } else {
+    char Buf[16384];
+    for (;;) {
+      ssize_t N = ::read(RealFD, Buf, sizeof(Buf));
+      if (N > 0) {
+        Raw.append(Buf, static_cast<size_t>(N));
+      } else if (N == 0) {
+        break;
+      } else if (errno != EINTR) {
+        const int Err = errno;
+        ::close(RealFD);
+        return {RefreshResult::Error, -Err};
+      }
+    }
+    ::close(RealFD);
+  }
+
+  // Filter out FEX host allocations above the x86 guest virtual address ceiling.
+  // On 48-bit VA ARM64 hosts, FEX reserves [1 << 47, 1 << 48) for host allocations in 64-bit mode
+  // and >= (1 << 32) in 32-bit mode.
+  constexpr uint64_t TASK_SIZE_64 = 1ULL << 47;
+  constexpr uint64_t TASK_SIZE_32 = 1ULL << 32;
+  const bool Is64Bit = FEX::HLE::_SyscallHandler->Is64BitMode();
+  const uint64_t MaxGuestAddr = Is64Bit ? TASK_SIZE_64 : TASK_SIZE_32;
+  const bool IsSelf = (State.TargetPid == ::getpid());
+
+  fextl::string Filtered;
+  if (IsSelf) {
+    auto& VMATracking = FEX::HLE::_SyscallHandler->VMATracking;
+    auto lk = FEXCore::MaskSignalsAndLockMutex<std::shared_lock>(VMATracking.Mutex);
+    Filtered = FilterProcMaps(Raw, MaxGuestAddr, State.IsSmaps, &VMATracking);
+  } else {
+    Filtered = FilterProcMaps(Raw, MaxGuestAddr, State.IsSmaps, nullptr);
+  }
+
+  // Re-verify FD identity right before mutating so an asynchronous close/reuse can never
+  // truncate or overwrite an unrelated guest file.
+  if (!IsMatchingProcMapsFD(fd, State)) {
+    return {RefreshResult::StaleFD, 0};
+  }
+
+  // Update the backing memfd in-place without modifying its file offset.
+  while (::ftruncate(fd, 0) < 0) {
+    if (errno != EINTR) {
+      return {RefreshResult::Error, -errno};
+    }
+  }
+
+  size_t Written = 0;
+  while (Written < Filtered.size()) {
+    ssize_t W = ::pwrite(fd, Filtered.data() + Written, Filtered.size() - Written, static_cast<off_t>(Written));
+    if (W > 0) {
+      Written += static_cast<size_t>(W);
+    } else if (W < 0 && errno == EINTR) {
+      continue;
+    } else {
+      return {RefreshResult::Error, (W < 0) ? -errno : -EIO};
+    }
+  }
+
+  State.NeedsRefresh = false;
+  return {RefreshResult::Ok, 0};
+}
+
+std::optional<int64_t> EmulatedFDManager::ProcMapsRead(int fd, void* buf, size_t count) {
+  auto State = LookupProcMapsFD(fd);
+  if (!State) {
+    return std::nullopt;
+  }
+  {
+    auto lk = FEXCore::MaskSignalsAndLockMutex<std::unique_lock>(State->Mutex);
+    if (!IsMatchingProcMapsFD(fd, *State)) {
+      goto stale;
+    }
+    if (State->NeedsRefresh) {
+      auto [Status, Err] = RefreshProcMapsLocked(fd, *State);
+      if (Status == RefreshResult::StaleFD) {
+        goto stale;
+      }
+      if (Status == RefreshResult::Error) {
+        return Err;
+      }
+    }
+    ssize_t Res = ::read(fd, buf, count);
+    return (Res < 0) ? -errno : static_cast<int64_t>(Res);
+  }
+stale:
+  EvictStaleProcMapsFD(fd, State);
+  return std::nullopt;
+}
+
+std::optional<int64_t> EmulatedFDManager::ProcMapsReadv(int fd, const struct iovec* iov, int iovcnt) {
+  auto State = LookupProcMapsFD(fd);
+  if (!State) {
+    return std::nullopt;
+  }
+  {
+    auto lk = FEXCore::MaskSignalsAndLockMutex<std::unique_lock>(State->Mutex);
+    if (!IsMatchingProcMapsFD(fd, *State)) {
+      goto stale;
+    }
+    if (State->NeedsRefresh) {
+      auto [Status, Err] = RefreshProcMapsLocked(fd, *State);
+      if (Status == RefreshResult::StaleFD) {
+        goto stale;
+      }
+      if (Status == RefreshResult::Error) {
+        return Err;
+      }
+    }
+    ssize_t Res = ::readv(fd, iov, iovcnt);
+    return (Res < 0) ? -errno : static_cast<int64_t>(Res);
+  }
+stale:
+  EvictStaleProcMapsFD(fd, State);
+  return std::nullopt;
+}
+
+std::optional<int64_t> EmulatedFDManager::ProcMapsPread64(int fd, void* buf, size_t count, off_t offset) {
+  auto State = LookupProcMapsFD(fd);
+  if (!State) {
+    return std::nullopt;
+  }
+  {
+    auto lk = FEXCore::MaskSignalsAndLockMutex<std::unique_lock>(State->Mutex);
+    if (!IsMatchingProcMapsFD(fd, *State)) {
+      goto stale;
+    }
+    if (offset < 0) {
+      return -EINVAL;
+    }
+    if (offset == 0 || State->NeedsRefresh) {
+      auto [Status, Err] = RefreshProcMapsLocked(fd, *State);
+      if (Status == RefreshResult::StaleFD) {
+        goto stale;
+      }
+      if (Status == RefreshResult::Error) {
+        return Err;
+      }
+    }
+    ssize_t Res = ::pread64(fd, buf, count, offset);
+    return (Res < 0) ? -errno : static_cast<int64_t>(Res);
+  }
+stale:
+  EvictStaleProcMapsFD(fd, State);
+  return std::nullopt;
+}
+
+std::optional<int64_t> EmulatedFDManager::ProcMapsPreadv(int fd, const struct iovec* iov, unsigned long iovcnt, off_t offset) {
+  auto State = LookupProcMapsFD(fd);
+  if (!State) {
+    return std::nullopt;
+  }
+  {
+    auto lk = FEXCore::MaskSignalsAndLockMutex<std::unique_lock>(State->Mutex);
+    if (!IsMatchingProcMapsFD(fd, *State)) {
+      goto stale;
+    }
+    if (offset < 0) {
+      return -EINVAL;
+    }
+    if (offset == 0 || State->NeedsRefresh) {
+      auto [Status, Err] = RefreshProcMapsLocked(fd, *State);
+      if (Status == RefreshResult::StaleFD) {
+        goto stale;
+      }
+      if (Status == RefreshResult::Error) {
+        return Err;
+      }
+    }
+    long Res = ::syscall(SYSCALL_DEF(preadv), fd, iov, iovcnt, static_cast<unsigned long>(offset), 0UL);
+    return (Res < 0) ? -errno : static_cast<int64_t>(Res);
+  }
+stale:
+  EvictStaleProcMapsFD(fd, State);
+  return std::nullopt;
+}
+
+std::optional<int64_t> EmulatedFDManager::ProcMapsPreadv2(int fd, const struct iovec* iov, unsigned long iovcnt, off_t offset, int flags) {
+  auto State = LookupProcMapsFD(fd);
+  if (!State) {
+    return std::nullopt;
+  }
+  {
+    auto lk = FEXCore::MaskSignalsAndLockMutex<std::unique_lock>(State->Mutex);
+    if (!IsMatchingProcMapsFD(fd, *State)) {
+      goto stale;
+    }
+    if (offset < -1) {
+      return -EINVAL;
+    }
+    if (offset == 0 || State->NeedsRefresh) {
+      auto [Status, Err] = RefreshProcMapsLocked(fd, *State);
+      if (Status == RefreshResult::StaleFD) {
+        goto stale;
+      }
+      if (Status == RefreshResult::Error) {
+        return Err;
+      }
+    }
+    long Res = ::syscall(SYSCALL_DEF(preadv2), fd, iov, iovcnt, static_cast<unsigned long>(offset), 0UL, flags);
+    return (Res < 0) ? -errno : static_cast<int64_t>(Res);
+  }
+stale:
+  EvictStaleProcMapsFD(fd, State);
+  return std::nullopt;
+}
+
+std::optional<int64_t> EmulatedFDManager::ProcMapsLseek(int fd, off_t offset, int whence) {
+  auto State = LookupProcMapsFD(fd);
+  if (!State) {
+    return std::nullopt;
+  }
+  {
+    auto lk = FEXCore::MaskSignalsAndLockMutex<std::unique_lock>(State->Mutex);
+    if (!IsMatchingProcMapsFD(fd, *State)) {
+      goto stale;
+    }
+    if (whence != SEEK_SET && whence != SEEK_CUR) {
+      return -EINVAL;
+    }
+    off_t Res = ::lseek(fd, offset, whence);
+    if (Res == static_cast<off_t>(-1)) {
+      return -errno;
+    }
+    if (Res == 0) {
+      State->NeedsRefresh = true;
+    }
+    return static_cast<int64_t>(Res);
+  }
+stale:
+  EvictStaleProcMapsFD(fd, State);
+  return std::nullopt;
+}
+
+bool EmulatedFDManager::TryLockBeforeFork() {
+  if (!ProcMapsMutex.try_lock()) {
+    return false;
+  }
+
+  LOGMAN_THROW_A_FMT(LockedForkStates.capacity() >= ProcMapsFDs.size(), "LockedForkStates must be pre-reserved before fork");
+  LockedForkStates.clear();
+  for (const auto& [FD, State] : ProcMapsFDs) {
+    ProcMapsState* RawState = State.get();
+    if (std::find(LockedForkStates.begin(), LockedForkStates.end(), RawState) != LockedForkStates.end()) {
+      continue;
+    }
+    if (!RawState->Mutex.try_lock()) {
+      for (auto* Locked : LockedForkStates) {
+        Locked->Mutex.unlock();
+      }
+      LockedForkStates.clear();
+      ProcMapsMutex.unlock();
+      return false;
+    }
+    LockedForkStates.push_back(RawState);
+  }
+  return true;
+}
+
+void EmulatedFDManager::UnlockAfterFork(bool Child) {
+  if (Child) {
+    for (auto* Locked : LockedForkStates) {
+      Locked->Mutex.StealAndDropActiveLocks();
+    }
+    LockedForkStates.clear();
+    ProcMapsMutex.StealAndDropActiveLocks();
+  } else {
+    for (auto* Locked : LockedForkStates) {
+      Locked->Mutex.unlock();
+    }
+    LockedForkStates.clear();
+    ProcMapsMutex.unlock();
+  }
 }
 
 int32_t EmulatedFDManager::ProcAuxv(FEXCore::Context::Context* ctx, int32_t fd, const char* pathname, int32_t flags, mode_t mode) {

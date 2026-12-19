@@ -71,6 +71,9 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
   REGISTER_SYSCALL_IMPL(dup3, [](FEXCore::Core::CpuStateFrame* Frame, int oldfd, int newfd, int flags) -> uint64_t {
     flags = FEX::HLE::RemapFromX86Flags(flags);
     uint64_t Result = ::dup3(oldfd, newfd, flags);
+    if (Result != -1ULL) {
+      FEX::HLE::_SyscallHandler->FM.OnDupFD(oldfd, newfd);
+    }
     SYSCALL_ERRNO();
   });
 

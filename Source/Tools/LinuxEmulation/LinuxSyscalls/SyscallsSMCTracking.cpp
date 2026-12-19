@@ -128,7 +128,7 @@ bool SyscallHandler::HandleSegfault(FEXCore::Core::InternalThreadState* Thread, 
 
       auto Offset = FaultBase - Entry->first + Entry->second.Offset;
 
-      LOGMAN_THROW_A_FMT(Entry->second.Resource->FirstVMA, "VMA tracking error");
+      LOGMAN_THROW_A_FMT(Entry->second.Resource->VMARoot, "VMA tracking error");
 
       // Flush all mirrors, promote hot pages to inline SMC checks if needed, then remap the page writable in the writable ones,
       // all without code being compiled in between.
@@ -137,14 +137,30 @@ bool SyscallHandler::HandleSegfault(FEXCore::Core::InternalThreadState* Thread, 
       // Pass nullptr for CallingThread: we are inside the SIGSEGV handler with signals masked by lk above, so we must not
       // use DeferredSignalRefCountGuard (whose store to a PROT_NONE InterruptFaultPage would kill the process with SIGSEGV masked).
       _SyscallHandler->TM.InvalidateGuestCodeRanges(nullptr, [&](auto&& Invalidate) {
+        VMATracking::VMAEntry* Mirrors[8];
+        size_t NumMirrors = 0;
+        bool OverflowedMirrors = false;
+
         bool Invalidated = false;
-        for (auto VMA = Entry->second.Resource->FirstVMA; VMA; VMA = VMA->ResourceNextVMA) {
-          if (VMA->Offset > Offset || VMA->Offset + VMA->Length <= Offset) {
-            continue;
+        Entry->second.Resource->ForEachOverlappingOffset(Offset, Offset + 1, [&](VMATracking::VMAEntry* VMA) {
+          if (NumMirrors < std::size(Mirrors)) {
+            Mirrors[NumMirrors++] = VMA;
+          } else {
+            OverflowedMirrors = true;
           }
           const auto FaultBaseMirrored = Offset - VMA->Offset + VMA->Base;
           Invalidated |= Invalidate(FaultBaseMirrored, FEXCore::Utils::FEX_PAGE_SIZE);
-        }
+        });
+
+        auto ForEachMirror = [&](auto&& Fn) {
+          if (!OverflowedMirrors) {
+            for (size_t i = 0; i < NumMirrors; ++i) {
+              Fn(Mirrors[i]);
+            }
+          } else {
+            Entry->second.Resource->ForEachOverlappingOffset(Offset, Offset + 1, Fn);
+          }
+        };
 
         if (_SyscallHandler->SMCChecks == FEXCore::Config::CONFIG_SMC_MTRACK) {
           const uint64_t NowTicks = GetSMCFaultClockTicks();
@@ -155,24 +171,21 @@ bool SyscallHandler::HandleSegfault(FEXCore::Core::InternalThreadState* Thread, 
             Promote = _SyscallHandler->RecordSMCFaultLocked(FaultBase, NowTicks, WindowTicks);
           }
           if (Promote) {
-            for (auto VMA = Entry->second.Resource->FirstVMA; VMA; VMA = VMA->ResourceNextVMA) {
-              if (VMA->Offset > Offset || VMA->Offset + VMA->Length <= Offset) {
-                continue;
-              }
+            ForEachMirror([&](VMATracking::VMAEntry* VMA) {
               const auto FaultBaseMirrored = Offset - VMA->Offset + VMA->Base;
               _SyscallHandler->InlineSMCIntervals.Insert({FaultBaseMirrored, FaultBaseMirrored + FEXCore::Utils::FEX_PAGE_SIZE});
               _SyscallHandler->EraseSMCFaultPageLocked(FaultBaseMirrored);
-            }
+            });
           }
         }
 
-        for (auto VMA = Entry->second.Resource->FirstVMA; VMA; VMA = VMA->ResourceNextVMA) {
-          if (VMA->Offset > Offset || VMA->Offset + VMA->Length <= Offset || !VMA->Prot.Writable) {
-            continue;
+        ForEachMirror([&](VMATracking::VMAEntry* VMA) {
+          if (!VMA->Prot.Writable) {
+            return;
           }
           const auto FaultBaseMirrored = Offset - VMA->Offset + VMA->Base;
           UnprotectRegionCallback(FaultBaseMirrored, FEXCore::Utils::FEX_PAGE_SIZE);
-        }
+        });
       });
     } else {
       // Pass nullptr for CallingThread for the same reason as above (inside SIGSEGV handler with signals masked).
@@ -399,24 +412,21 @@ void SyscallHandler::MarkGuestExecutableRange(FEXCore::Core::InternalThreadState
           const auto OffsetBase = ProtectBase - Mapping->first + Mapping->second.Offset;
           const auto OffsetTop = OffsetBase + ProtectSize;
 
-          auto VMA = Mapping->second.Resource->FirstVMA;
-          LOGMAN_THROW_A_FMT(VMA, "VMA tracking error");
+          LOGMAN_THROW_A_FMT(Mapping->second.Resource->VMARoot, "VMA tracking error");
 
-          do {
-            auto VMAOffsetBase = VMA->Offset;
-            auto VMAOffsetTop = VMA->Offset + VMA->Length;
-            auto VMABase = VMA->Base;
-
-            if (VMA->Prot.Writable && VMAOffsetBase < OffsetTop && VMAOffsetTop > OffsetBase) {
-
-              const auto MirroredBase = std::max(VMAOffsetBase, OffsetBase);
-              const auto MirroredSize = std::min(OffsetTop, VMAOffsetTop) - MirroredBase;
-              const auto ExecBase = MirroredBase - Mapping->second.Offset + Mapping->first;
-              const auto ProtBase = MirroredBase - VMAOffsetBase + VMABase;
-
-              ProtectNonInlineRangeLocked(ExecBase, ProtBase, MirroredSize);
+          Mapping->second.Resource->ForEachOverlappingOffset(OffsetBase, OffsetTop, [&](VMATracking::VMAEntry* VMA) {
+            if (!VMA->Prot.Writable) {
+              return;
             }
-          } while ((VMA = VMA->ResourceNextVMA));
+            const auto VMAOffsetBase = VMA->Offset;
+            const auto VMAOffsetTop = VMATracking::VMAOffsetEnd(VMA->Offset, VMA->Length);
+            const auto MirroredBase = std::max(VMAOffsetBase, OffsetBase);
+            const auto MirroredSize = std::min(OffsetTop, VMAOffsetTop) - MirroredBase;
+            const auto ExecBase = MirroredBase - Mapping->second.Offset + Mapping->first;
+            const auto ProtBase = MirroredBase - VMAOffsetBase + VMA->Base;
+
+            ProtectNonInlineRangeLocked(ExecBase, ProtBase, MirroredSize);
+          });
 
         } else if (Mapping->second.Prot.Writable) {
           ProtectNonInlineRangeLocked(ProtectBase, ProtectBase, ProtectSize);
@@ -451,18 +461,18 @@ void SyscallHandler::ProtectNewWritableAliases(FEXCore::Core::InternalThreadStat
     const auto OffsetTop = OffsetBase + (std::min(View.Base + View.Length, Top) - ViewBase);
 
     // The view's own code (if it is also executable) was invalidated by the mmap or mprotect that made it writable
-    for (auto VMA = View.Resource->FirstVMA; VMA; VMA = VMA->ResourceNextVMA) {
+    View.Resource->ForEachOverlappingOffset(OffsetBase, OffsetTop, [&](VMATracking::VMAEntry* VMA) {
       const bool Decodable = VMA->Prot.Executable || (ReadImpliesExec && VMA->Prot.Readable);
-      if (VMA == &View || !Decodable || VMA->Offset >= OffsetTop || VMA->Offset + VMA->Length <= OffsetBase) {
-        continue;
+      if (VMA == &View || !Decodable) {
+        return;
       }
 
       const auto ProtectOffset = std::max(VMA->Offset, OffsetBase);
-      const auto ProtectSize = std::min(VMA->Offset + VMA->Length, OffsetTop) - ProtectOffset;
+      const auto ProtectSize = std::min(VMATracking::VMAOffsetEnd(VMA->Offset, VMA->Length), OffsetTop) - ProtectOffset;
       const auto ExecBase = ProtectOffset - VMA->Offset + VMA->Base;
       const auto ProtectBase = ProtectOffset - View.Offset + View.Base;
       ProtectNonInlineRangeLocked(ExecBase, ProtectBase, ProtectSize);
-    }
+    });
   }
 }
 
@@ -471,7 +481,7 @@ void SyscallHandler::InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState
 }
 
 static FEXCore::ExecutableFileSectionInfo BuildSectionInfo(const VMATracking::MappedResource& Resource, uint64_t Base, uint64_t Size) {
-  return FEXCore::ExecutableFileSectionInfo {*Resource.MappedFile, Resource.FirstVMA->Base, Base, Base + Size};
+  return FEXCore::ExecutableFileSectionInfo {*Resource.MappedFile, Resource.FirstVMA()->Base, Base, Base + Size};
 }
 
 std::optional<FEXCore::ExecutableFileSectionInfo>
@@ -710,14 +720,14 @@ void SyscallHandler::TriggerGuestLibWrapperCodeCacheLoad(FEXCore::Core::Internal
   auto lk = FEXCore::GuardSignalDeferringSection<std::shared_lock>(VMATracking.Mutex, &Thread);
   auto VMAEntry = VMATracking.FindVMAEntry(reinterpret_cast<uint64_t>(AnyAddr));
 
-  for (auto* VMA = VMAEntry->second.Resource->FirstVMA; VMA; VMA = VMA->ResourceNextVMA) {
+  VMAEntry->second.Resource->ForEachVMA([&](VMATracking::VMAEntry* VMA) {
     if (!VMA->Prot.Executable) {
-      continue;
+      return;
     }
 
     auto SectionInfo = BuildSectionInfo(*VMAEntry->second.Resource, VMA->Base, VMA->Length);
     LoadCodeCache(Thread, VMATracking, SectionInfo.FileInfo, CodeCacheConfigId, SectionInfo.FileStartVA);
-  }
+  });
 }
 
 int SyscallHandler::OpenCodeMapFile() {
@@ -791,7 +801,7 @@ uint64_t SyscallHandler::GuestMprotect(FEXCore::Core::InternalThreadState* Threa
   }
 
   if (Invalidate) {
-    InvalidateCodeRangeIfNecessary(Thread, reinterpret_cast<uint64_t>(addr), len, false);
+    InvalidateCodeRangeIfNecessary(Thread, reinterpret_cast<uint64_t>(addr), FEXCore::AlignUp(len, FEXCore::Utils::FEX_PAGE_SIZE), false);
   }
 
   // Prepare for delayed code cache load after ld/Wine is done applying relocations.
@@ -809,9 +819,9 @@ uint64_t SyscallHandler::GuestMprotect(FEXCore::Core::InternalThreadState* Threa
       LogMan::Msg::IFmt("Triggering delayed cache load for {} after mprotect of {:#x}-{:#x}", Resource->MappedFile->Filename,
                         VMAEntry->first, VMAEntry->first + VMAEntry->second.Length);
 
-      for (auto VMA = Resource->FirstVMA; VMA; VMA = VMA->ResourceNextVMA) {
+      Resource->ForEachVMA([&](VMATracking::VMAEntry* VMA) {
         CachedSections.push_back(BuildSectionInfo(*Resource, VMA->Base, VMA->Length));
-      }
+      });
     }
   }
 
@@ -1017,7 +1027,7 @@ SyscallHandler::TrackMmap(FEXCore::Core::InternalThreadState* Thread, uint64_t a
           auto ExpectedBases = FEXCore::InferMappingBaseAddress(
             Resource.ProgramHeaders, addr, Size, offset,
             (ProtMapping.Executable ? PF_X : 0) | (ProtMapping.Writable ? PF_W : 0) | (ProtMapping.Readable ? PF_R : 0));
-          return std::ranges::find(ExpectedBases, Resource.FirstVMA->Base) != ExpectedBases.end();
+          return std::ranges::find(ExpectedBases, Resource.FirstVMA()->Base) != ExpectedBases.end();
         });
         if (ResourceIt == ResourceEnd) {
           // This isn't necessarily a fatal exception. It just means the ELF section isn't a part of the ELF Program headers.
@@ -1064,7 +1074,7 @@ SyscallHandler::TrackMmap(FEXCore::Core::InternalThreadState* Thread, uint64_t a
   // FEXServer was requested to generate library caches on program launch.
   if (EnableCodeCaching && Resource && Resource->MappedFile && VMATracking::VMAProt::fromProt(prot).Executable) {
     if (!Resource->MappedFile->AttemptedCacheLoad) {
-      Resource->MappedFile->MappedCache = LoadCodeCache(*Thread, VMATracking, *Resource->MappedFile, CodeCacheConfigId, Resource->FirstVMA->Base);
+      Resource->MappedFile->MappedCache = LoadCodeCache(*Thread, VMATracking, *Resource->MappedFile, CodeCacheConfigId, Resource->FirstVMA()->Base);
       Resource->MappedFile->AttemptedCacheLoad = true;
     }
 

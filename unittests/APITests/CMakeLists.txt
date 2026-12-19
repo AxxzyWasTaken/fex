@@ -4,10 +4,13 @@ set(TESTS
   ArgumentParser
   Arm64ECFastLeaves
   BlockStartBitmap
+  CallReturnNopPadding
   CodeBufferAlignment
   ColdBranchStubs
+  CompactedEFLAGS
   DiskCache
   ExtendedVolatileMetadata
+  FaultSafeGuestRead
   fextl_function
   FileMappingBaseAddress
   Filesystem
@@ -48,10 +51,21 @@ target_link_libraries(ThunkDBPrefixes PRIVATE ${LIBS} CommonTools LinuxEmulation
 catch_discover_tests(ThunkDBPrefixes
   TEST_SUFFIX ".ThunkDBPrefixes.APITest")
 
+add_executable(VMATracking VMATracking.cpp)
+target_link_libraries(VMATracking PRIVATE ${LIBS} CommonTools LinuxEmulation Catch2::Catch2WithMain)
+catch_discover_tests(VMATracking
+  TEST_SUFFIX ".VMATracking.APITest")
+
+add_executable(ProcMaps ProcMaps.cpp)
+target_link_libraries(ProcMaps PRIVATE ${LIBS} CommonTools LinuxEmulation Catch2::Catch2WithMain)
+catch_discover_tests(ProcMaps
+  TEST_SUFFIX ".ProcMaps.APITest")
+
 target_include_directories(AddrCacheAnchor PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(RegisterAllocationSpillSlots PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(Arm64ECFastLeaves PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(BlockStartBitmap PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(CallReturnNopPadding PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(CodeBufferAlignment PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(ColdBranchStubs PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(DiskCache PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
@@ -62,6 +76,7 @@ target_include_directories(TinyLeafInline PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/S
 target_include_directories(VectorMemPair PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(WritePriorityMutex PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 if (ENABLE_VIXL_DISASSEMBLER)
+  target_compile_definitions(CallReturnNopPadding PRIVATE VIXL_DISASSEMBLER=1)
   target_compile_definitions(PatchableDataMasks PRIVATE VIXL_DISASSEMBLER=1)
   target_compile_definitions(VectorMemPair PRIVATE VIXL_DISASSEMBLER=1)
 endif()
@@ -82,4 +97,4 @@ add_custom_target(api_tests
 foreach(API_TEST ${TESTS})
   add_dependencies(api_tests ${API_TEST})
 endforeach()
-add_dependencies(api_tests DirectSyscallPassthrough ThunkDBPrefixes)
+add_dependencies(api_tests DirectSyscallPassthrough ThunkDBPrefixes VMATracking ProcMaps)

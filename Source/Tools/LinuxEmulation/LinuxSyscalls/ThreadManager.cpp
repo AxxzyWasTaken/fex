@@ -221,13 +221,19 @@ ThreadManager::CreateThread(const FEXCore::Core::CPUState* NewThreadState, uint6
     }
   } else {
     // Without any thread data to inherit, setup the default gdt.
-    // Default code segment indexes match the numbers that the Linux kernel uses.
-    Frame->State.cs_idx = FEXCore::Core::CPUState::DEFAULT_USER_CS << 3;
+    // Default code/stack segment selectors match the Linux kernel (with RPL=3: CS=0x33, SS=0x2b).
+    Frame->State.cs_idx = (FEXCore::Core::CPUState::DEFAULT_USER_CS << 3) | 3;
+    Frame->State.ss_idx = (5 << 3) | 3;
     auto GDT = FEXCore::Core::CPUState::GetSegmentFromIndex(Frame->State, Frame->State.cs_idx);
     FEXCore::Core::CPUState::SetGDTBase(GDT, 0);
     FEXCore::Core::CPUState::SetGDTLimit(GDT, 0xF'FFFFU);
+    auto SSGDT = FEXCore::Core::CPUState::GetSegmentFromIndex(Frame->State, Frame->State.ss_idx);
+    FEXCore::Core::CPUState::SetGDTBase(SSGDT, 0);
+    FEXCore::Core::CPUState::SetGDTLimit(SSGDT, 0xF'FFFFU);
     Frame->State.cs_cached =
       FEXCore::Core::CPUState::CalculateGDTBase(*FEXCore::Core::CPUState::GetSegmentFromIndex(Frame->State, Frame->State.cs_idx));
+    Frame->State.ss_cached =
+      FEXCore::Core::CPUState::CalculateGDTBase(*FEXCore::Core::CPUState::GetSegmentFromIndex(Frame->State, Frame->State.ss_idx));
 
     if (Is64BitMode()) {
       GDT->L = 1; // L = Long Mode = 64-bit
@@ -492,6 +498,10 @@ void ThreadManager::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThre
   Threads.clear();
 
   auto ThreadObject = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(LiveThread->CurrentFrame);
+  ThreadObject->SyscallUserDispatch = {};
+  LiveThread->CurrentFrame->SUDMode = 0;
+  LiveThread->CurrentFrame->SUDOffset = 0;
+  LiveThread->CurrentFrame->SUDLength = 0;
   Threads.push_back(ThreadObject);
 
   // POSIX/Linux: a forked child starts with an empty pending signal set.

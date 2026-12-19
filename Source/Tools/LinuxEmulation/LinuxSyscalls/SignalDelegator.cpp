@@ -16,6 +16,7 @@ $end_info$
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/Utils/Allocator.h>
 #include <FEXCore/Utils/CompilerDefs.h>
+#include <FEXCore/Utils/FaultSafeGuestRead.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/MathUtils.h>
 #include <FEXCore/Utils/FPState.h>
@@ -333,7 +334,8 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
       }
     }
 
-    if (Context->OriginalRIP != Frame->State.rip || Context->FaultToTopAndGeneratedException) {
+    const bool IsSyscallTrap = (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_SYSCALL_TRAP) != 0;
+    if (!IsSyscallTrap && (Context->OriginalRIP != Frame->State.rip || Context->FaultToTopAndGeneratedException)) {
       // The guest moved RIP, go back to the top of the dispatcher to run from there
       // The dispatcher will run a different guest instruction, so the interrupted syscall won't clear its spill mask.
       Frame->InSyscallInfo = 0;
@@ -439,6 +441,12 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
   // interrupted code's value, and the handler's rt_sigreturn restores it.
   Thread->CurrentFrame->InSyscallInfo = 0;
 
+  auto ThreadObject = FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread);
+  if (ThreadObject->SyscallUserDispatch.TrapSignal != 0 && ThreadObject->SyscallUserDispatch.TrapSignal == Signal) {
+    ThreadObject->SyscallUserDispatch.TrapSignal = 0;
+    ContextBackup->Flags |= ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_SYSCALL_TRAP;
+  }
+
   uint64_t OldGuestSP = Frame->State.gregs[FEXCore::X86State::REG_RSP];
   uint64_t NewGuestSP = OldGuestSP;
 
@@ -488,8 +496,8 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
   // This way signal handlers always go back to their original operating mode.
   // Doesn't matter for 32-bit processes as they can only be 32-bit, but does
   // matter for 64-bit processes as they could have potentially installed a 32-bit code segment.
-  Frame->State.cs_idx = FEXCore::Core::CPUState::DEFAULT_USER_CS << 3;
-  Frame->State.ss_idx = 0;
+  Frame->State.cs_idx = (FEXCore::Core::CPUState::DEFAULT_USER_CS << 3) | 3;
+  Frame->State.ss_idx = (5 << 3) | 3;
   Frame->State.cs_cached = Frame->State.CalculateGDTBase(*Frame->State.GetSegmentFromIndex(Frame->State, Frame->State.cs_idx));
   Frame->State.ss_cached = Frame->State.CalculateGDTBase(*Frame->State.GetSegmentFromIndex(Frame->State, Frame->State.ss_idx));
 
@@ -497,6 +505,7 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
   // Set that up now. Little bit costly but it's a requirement
   // This state will be restored on rt_sigreturn
   memset(Frame->State.xmm.avx.data, 0, sizeof(Frame->State.xmm));
+  memset(Frame->State.avx_high, 0, sizeof(Frame->State.avx_high));
   memset(Frame->State.mm, 0, sizeof(Frame->State.mm));
   Frame->State.FCW = 0x37F;
   Frame->State.AbridgedFTW = 0;
@@ -684,6 +693,7 @@ static bool IsAsyncSignal(const siginfo_t* Info, int Signal) {
     case SIGFPE:
     case SIGILL:
     case SIGSEGV:
+    case SIGSYS:
     case SIGTRAP: return false;
     default: break;
     }
@@ -744,7 +754,21 @@ bool SignalDelegator::HasDeliverableDeferredSignal(const FEX::HLE::ThreadStateOb
 bool SignalDelegator::HandleFrontendSIGSEGV(FEXCore::Core::InternalThreadState* Thread, int Signal, void* Info, void* UContext) {
   auto SigInfo = *static_cast<siginfo_t*>(Info);
 
+#ifdef ARCHITECTURE_arm64
+  if (Signal == SIGSEGV && (SigInfo.si_code == SEGV_MAPERR || SigInfo.si_code == SEGV_ACCERR)) {
+    auto* GPRs = ArchHelpers::Context::GetArmGPRs(UContext);
+    auto* PC = ArchHelpers::Context::GetArmPc(UContext);
+    if (FEXCore::FaultSafeGuestRead::TryHandleFault(*PC, GPRs[0], GPRs[30])) {
+      return true;
+    }
+  }
+#endif
+
   if (FaultSafeUserMemAccess::TryHandleSafeFault(Signal, SigInfo, UContext)) {
+    auto ThreadObject = FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread);
+    if (ThreadObject->SyscallUserDispatch.ReadingSelector) {
+      return true;
+    }
     ERROR_AND_DIE_FMT("Received invalid data to syscall. Crashing now!");
   }
 
@@ -1076,6 +1100,19 @@ void SignalDelegator::UninstallHostHandler(int Signal) {
   ::syscall(SYS_rt_sigaction, Signal, &SignalHandler.OldAction, nullptr, 8);
 }
 
+void SignalDelegator::ForceExitSignal(int Signal) {
+  // Match Linux force_exit_sig(): reset disposition to SIG_DFL, unblock Signal,
+  // and deliver it so no installed guest handler or mask can catch or ignore it.
+  kernel_sigaction DefaultAction {};
+  DefaultAction.handler = SIG_DFL;
+  ::syscall(SYS_rt_sigaction, Signal, &DefaultAction, nullptr, 8);
+
+  const uint64_t SignalMask = 1ULL << (Signal - 1);
+  ::syscall(SYS_rt_sigprocmask, SIG_UNBLOCK, &SignalMask, nullptr, 8);
+
+  FHU::Syscalls::tgkill(::getpid(), ::gettid(), Signal);
+}
+
 void SignalDelegator::QueueSignal(pid_t tgid, pid_t tid, int Signal, siginfo_t* info, bool IgnoreMask) {
   bool WasIgnored {};
   bool WasMasked {};
@@ -1086,22 +1123,22 @@ void SignalDelegator::QueueSignal(pid_t tgid, pid_t tid, int Signal, siginfo_t* 
   }
 
   // Get the current host signal mask
-  uint64_t ThreadSignalMask {};
+  uint64_t OldSignalMask {};
   const uint64_t SignalMask = 1ULL << (Signal - 1);
-  ::syscall(SYS_rt_sigprocmask, 0, nullptr, &ThreadSignalMask, 8);
-  if (ThreadSignalMask & SignalMask) {
+  ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, nullptr, &OldSignalMask, 8);
+  if (OldSignalMask & SignalMask) {
     WasMasked = true;
 
-    // Signal currently masked, unmask
-    ThreadSignalMask &= ~SignalMask;
-    ::syscall(SYS_rt_sigprocmask, 0, &ThreadSignalMask, &ThreadSignalMask, 8);
+    // Signal currently masked, unmask using SIG_SETMASK (not SIG_BLOCK)
+    uint64_t Unmasked = OldSignalMask & ~SignalMask;
+    ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &Unmasked, nullptr, 8);
   }
 
   ::syscall(SYSCALL_DEF(rt_tgsigqueueinfo), tgid, tid, Signal, info);
 
   if (WasMasked) {
-    // Mask again
-    ::syscall(SYS_rt_sigprocmask, 0, &ThreadSignalMask, nullptr, 8);
+    // Restore previous mask
+    ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &OldSignalMask, nullptr, 8);
   }
 
   if (WasIgnored) {
@@ -1199,12 +1236,19 @@ SignalDelegator::SignalDelegator(FEXCore::Context::Context* _CTX, const std::str
 #ifdef ARCHITECTURE_arm64
   // Register SIGBUS signal handler.
   const auto SigbusHandler = [](FEXCore::Core::InternalThreadState* Thread, int Signal, void* _info, void* ucontext) -> bool {
-    const auto PC = ArchHelpers::Context::GetPc(ucontext);
-    if (!Thread->CTX->IsAddressInCodeBuffer(Thread, PC)) {
+    siginfo_t* info = reinterpret_cast<siginfo_t*>(_info);
+    auto* GPRs = ArchHelpers::Context::GetArmGPRs(ucontext);
+    auto* PC = ArchHelpers::Context::GetArmPc(ucontext);
+    if (info->si_code == BUS_ADRERR || info->si_code == BUS_OBJERR || info->si_code == BUS_ADRALN) {
+      if (FEXCore::FaultSafeGuestRead::TryHandleFault(*PC, GPRs[0], GPRs[30])) {
+        return true;
+      }
+    }
+    const auto PCVal = *PC;
+    if (!Thread->CTX->IsAddressInCodeBuffer(Thread, PCVal)) {
       // Wasn't a sigbus in JIT code
       return false;
     }
-    siginfo_t* info = reinterpret_cast<siginfo_t*>(_info);
 
     if (info->si_code != BUS_ADRALN) {
       // This only handles alignment problems
@@ -1213,9 +1257,8 @@ SignalDelegator::SignalDelegator(FEXCore::Context::Context* _CTX, const std::str
 
     FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSIGBUSCount, 1);
     const auto Delegator = FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread)->SignalInfo.Delegator;
-    const auto Result = FEXCore::ArchHelpers::Arm64::HandleUnalignedAccess(Thread, Delegator->GetUnalignedHandlerType(), PC,
-                                                                           ArchHelpers::Context::GetArmGPRs(ucontext));
-    ArchHelpers::Context::SetPc(ucontext, PC + Result.value_or(0));
+    const auto Result = FEXCore::ArchHelpers::Arm64::HandleUnalignedAccess(Thread, Delegator->GetUnalignedHandlerType(), PCVal, GPRs);
+    ArchHelpers::Context::SetPc(ucontext, PCVal + Result.value_or(0));
     return Result.has_value();
   };
 

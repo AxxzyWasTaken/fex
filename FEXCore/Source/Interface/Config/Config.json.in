@@ -381,6 +381,26 @@
           "Don't have this number larger than the increase count!"
         ]
       },
+      "InitialCodeBufferSize": {
+        "Type": "uint64",
+        "Default": "0",
+        "AffectsCodeGen": "false",
+        "Desc": [
+          "Initial size in bytes of the JIT shared code buffer.",
+          "0 uses the platform default (16 MiB on 4 KiB pages, 32 MiB on 16 KiB pages or Windows).",
+          "Clamped to [16 MiB, MaxCodeBufferSize] and aligned up to the code buffer guard size."
+        ]
+      },
+      "MaxCodeBufferSize": {
+        "Type": "uint64",
+        "Default": "0",
+        "AffectsCodeGen": "false",
+        "Desc": [
+          "Maximum size in bytes of a JIT shared code buffer generation.",
+          "0 uses the platform default (512 MiB on non-ARM64EC, 128 MiB on ARM64EC).",
+          "Clamped to [16 MiB, 2 GiB] (hard-capped at 128 MiB on ARM64EC due to the +-128 MiB trampoline island)."
+        ]
+      },
       "UndefinedFlagAcidTest": {
         "Type": "bool",
         "Default": "false",

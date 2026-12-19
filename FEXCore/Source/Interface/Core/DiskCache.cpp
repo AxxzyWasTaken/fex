@@ -11,6 +11,7 @@
 #include <FEXCore/fextl/memory.h>
 #include <FEXCore/fextl/string.h>
 #include <FEXCore/HLE/SyscallHandler.h>
+#include <FEXCore/Utils/FaultSafeGuestRead.h>
 #include <FEXCore/Utils/File.h>
 #include <FEXCore/Utils/FileUtils.h>
 #include <FEXCore/Utils/LogManager.h>
@@ -724,6 +725,34 @@ namespace DiskCache {
     }
   };
 
+  static bool FaultSafeXXH3_64bits_update(XXH3_state_t* HashState, const uint8_t* Src, size_t Len) {
+    uint8_t Buf[4096];
+    while (Len > 0) {
+      const size_t Chunk = std::min(Len, sizeof(Buf));
+      if (FEXCore::FaultSafeGuestRead::CopyGuestBytes(Buf, Src, Chunk) != Chunk) [[unlikely]] {
+        return false;
+      }
+      XXH3_64bits_update(HashState, Buf, Chunk);
+      Src += Chunk;
+      Len -= Chunk;
+    }
+    return true;
+  }
+
+  static bool FaultSafeXXH3_128bits_update(XXH3_state_t* HashState, const uint8_t* Src, size_t Len) {
+    uint8_t Buf[4096];
+    while (Len > 0) {
+      const size_t Chunk = std::min(Len, sizeof(Buf));
+      if (FEXCore::FaultSafeGuestRead::CopyGuestBytes(Buf, Src, Chunk) != Chunk) [[unlikely]] {
+        return false;
+      }
+      XXH3_128bits_update(HashState, Buf, Chunk);
+      Src += Chunk;
+      Len -= Chunk;
+    }
+    return true;
+  }
+
   std::optional<CodeHitData> DiskCache::Lookup(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region,
                                                uint64_t GuestRIP, std::optional<uint64_t>& GuestCodeKey) {
     if (!IsReadingDiskCache()) {
@@ -758,11 +787,16 @@ namespace DiskCache {
         uint64_t HashStart = SubBlock.Entry;
         // skip over masked in-block data and data/etc gaps between blocks
         for (auto& DataMask : SubBlock.DataMasks) {
-          XXH3_64bits_update(&HashState, reinterpret_cast<const uint8_t*>(HashStart), DataMask.FieldAddress - HashStart);
+          if (!FaultSafeXXH3_64bits_update(&HashState, reinterpret_cast<const uint8_t*>(HashStart), DataMask.FieldAddress - HashStart)) {
+            return std::nullopt;
+          }
           HashStart = DataMask.FieldAddress + DataMask.ValueSize;
         }
         if (HashStart != SubBlock.Entry + SubBlock.Size) {
-          XXH3_64bits_update(&HashState, reinterpret_cast<const uint8_t*>(HashStart), SubBlock.Size - (HashStart - SubBlock.Entry));
+          if (!FaultSafeXXH3_64bits_update(&HashState, reinterpret_cast<const uint8_t*>(HashStart),
+                                           SubBlock.Size - (HashStart - SubBlock.Entry))) {
+            return std::nullopt;
+          }
         }
       }
       GuestCodeKey = XXH3_64bits_digest(&HashState);
@@ -862,9 +896,25 @@ namespace DiskCache {
         continue;
       }
 
-      // do we have enough room in our live code to even hash GuestSize worth?
+      // Verify every guest extent lies within the current executable VMA range before hashing.
+      // Entry.GuestSize alone does not guarantee every extent stays within [RangeInfo.Base, RangeEnd).
       if (Available < EntryUnderReview->GuestSize) {
         continue;
+      }
+      {
+        bool ExtentsInRange = (EntryUnderReview->GuestExtents.size() % 2) == 0;
+        const uint64_t RangeEnd = RangeInfo.Base + RangeInfo.Size;
+        for (uint32_t i = 0; ExtentsInRange && i < EntryUnderReview->GuestExtents.size(); i += 2) {
+          const uint64_t ExtStart = GuestRIP + EntryUnderReview->GuestExtents[i];
+          const uint64_t ExtLen = EntryUnderReview->GuestExtents[i + 1];
+          if (ExtStart < GuestRIP || ExtStart < RangeInfo.Base || ExtStart + ExtLen < ExtStart || ExtStart + ExtLen > RangeEnd) {
+            ExtentsInRange = false;
+            break;
+          }
+        }
+        if (!ExtentsInRange) {
+          continue;
+        }
       }
 
       // if (Entry.GuestExtents.size()) {
@@ -880,7 +930,10 @@ namespace DiskCache {
           XXH3_state_t HashState;
           XXH3_128bits_reset(&HashState);
           for (uint32_t i = 0; i < Entry.GuestExtents.size(); i += 2) {
-            XXH3_128bits_update(&HashState, reinterpret_cast<uint8_t*>(GuestRIP) + Entry.GuestExtents[i], Entry.GuestExtents[i + 1]);
+            if (!FaultSafeXXH3_128bits_update(&HashState, reinterpret_cast<const uint8_t*>(GuestRIP) + Entry.GuestExtents[i],
+                                              Entry.GuestExtents[i + 1])) {
+              return std::nullopt;
+            }
           }
           LiveGuestHash = XXH3_128bits_digest(&HashState);
           LastFootprintHashed = CurrentFootprint;
@@ -893,8 +946,18 @@ namespace DiskCache {
         } else if (Validation) {
           fextl::vector<uint8_t> GuestCode(Entry.GuestSize);
           if (Entry.Size >= Entry.GuestSize && Entry.DB && Entry.DB->ReadCacheBlob(Entry.Offset + Entry.Size - Entry.GuestSize, GuestCode)) {
+            fextl::vector<uint8_t> LiveCopy(Entry.GuestSize);
+            for (uint32_t i = 0; i < Entry.GuestExtents.size(); i += 2) {
+              const uint32_t Begin = Entry.GuestExtents[i];
+              const uint32_t Len = Entry.GuestExtents[i + 1];
+              const auto* LivePtr = reinterpret_cast<const uint8_t*>(GuestRIP) + Begin;
+              if (Begin > Entry.GuestSize || Len > Entry.GuestSize - Begin ||
+                  FEXCore::FaultSafeGuestRead::CopyGuestBytes(LiveCopy.data() + Begin, LivePtr, Len) != Len) {
+                return std::nullopt;
+              }
+            }
             const uint8_t* CachedGuest = GuestCode.data();
-            const uint8_t* LiveGuest = reinterpret_cast<const uint8_t*>(GuestRIP);
+            const uint8_t* LiveGuest = LiveCopy.data();
             uint64_t DiffCount = 0;
             uint64_t DiffOffset = 0;
             for (uint32_t i = 0; i < Entry.GuestExtents.size(); i += 2) {
@@ -1381,11 +1444,21 @@ namespace DiskCache {
     //     LogMan::Msg::IFmt("extent {} {}", ExactGuestCodeExtents[i], ExactGuestCodeExtents[i]+ExactGuestCodeExtents[i+1]);
     //   }
     // }
+    // Copy only the decoded extents fault-safely into BlobData BEFORE hashing or publishing:
+    // a multiblock can branch over bytes it never decoded, and a concurrent mprotect/munmap
+    // may revoke read permission while CodeInvalidationMutex is held shared.
+    for (uint32_t i = 0; i < ExactGuestCodeExtents.size(); i += 2) {
+      const size_t ExtentLen = ExactGuestCodeExtents[i + 1];
+      if (FEXCore::FaultSafeGuestRead::CopyGuestBytes(BlobData + GuestCodeOffset + ExactGuestCodeExtents[i],
+                                                      GuestCode.data() + ExactGuestCodeExtents[i], ExtentLen) != ExtentLen) [[unlikely]] {
+        return false;
+      }
+    }
     {
       XXH3_state_t HashState;
       XXH3_128bits_reset(&HashState);
       for (uint32_t i = 0; i < ExactGuestCodeExtents.size(); i += 2) {
-        XXH3_128bits_update(&HashState, GuestCode.data() + ExactGuestCodeExtents[i], ExactGuestCodeExtents[i + 1]);
+        XXH3_128bits_update(&HashState, BlobData + GuestCodeOffset + ExactGuestCodeExtents[i], ExactGuestCodeExtents[i + 1]);
       }
       Header.GuestHash = XXH3_128bits_digest(&HashState);
     }
@@ -1432,11 +1505,7 @@ namespace DiskCache {
       }
     }
 
-    // Copy only the decoded extents: a multiblock can branch over bytes it never decoded, and those need not be readable
-    // (a no-access page between two code pages). Validation compares only the extents; the rest stays zero.
-    for (uint32_t i = 0; i < ExactGuestCodeExtents.size(); i += 2) {
-      memcpy(BlobData + GuestCodeOffset + ExactGuestCodeExtents[i], GuestCode.data() + ExactGuestCodeExtents[i], ExactGuestCodeExtents[i + 1]);
-    }
+    // Decoded extents were already copied fault-safely into BlobData + GuestCodeOffset above.
 
     MesaFOZ::foz_payload_key Key = {};
     {

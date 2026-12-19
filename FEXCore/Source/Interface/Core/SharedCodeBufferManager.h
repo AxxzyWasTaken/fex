@@ -237,8 +237,24 @@ private:
  */
 class SharedCodeBufferManager {
 public:
+  struct CodeBufferSizeLimits {
+    size_t InitialSize;
+    size_t MaxSize;
+  };
+
+  static CodeBufferSizeLimits ResolveCodeBufferSizes(uint64_t ConfiguredInitial, uint64_t ConfiguredMax, size_t DefaultInitial,
+                                                     size_t GuardSize, bool IsArm64EC);
+
   SharedCodeBufferManager();
   virtual ~SharedCodeBufferManager() = default;
+
+  size_t GetInitialCodeBufferSize() const {
+    return InitialCodeSize;
+  }
+
+  size_t GetMaxCodeBufferSize() const {
+    return MaxCodeSize;
+  }
 
   // Get the CodeBuffer that was most recently allocated.
   // This is the only CodeBuffer that data may be written to.
@@ -274,6 +290,8 @@ private:
 
   fextl::shared_ptr<CodeBuffer> AllocateNewLocked(size_t Size, std::unique_lock<std::mutex>& lk);
 
+  size_t InitialCodeSize {};
+  size_t MaxCodeSize {};
   bool NameJITBuffers {true};
 };
 } // namespace FEXCore::CPU

@@ -7,8 +7,10 @@ $end_info$
 
 #pragma once
 
+#include "LinuxSyscalls/Arm64/SyscallsEnum.h"
 #include "LinuxSyscalls/FileManagement.h"
 #include "LinuxSyscalls/Syscalls.h"
+#include "LinuxSyscalls/x64/SyscallsEnum.h"
 
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/IR/IR.h>
@@ -74,6 +76,21 @@ public:
     Def.StraceFmt = TraceFormatString;
 #endif
     DirectPassthroughTable.at(SyscallNumber) = DirectHostSyscall;
+  }
+
+  void SetProcMapsInterception(bool Enabled) override {
+    constexpr std::array<std::pair<int, int16_t>, 7> Slots = {{
+      {SYSCALL_x64_read, FEX::HLE::Arm64::SYSCALL_Arm64_read},
+      {SYSCALL_x64_readv, FEX::HLE::Arm64::SYSCALL_Arm64_readv},
+      {SYSCALL_x64_pread_64, FEX::HLE::Arm64::SYSCALL_Arm64_pread_64},
+      {SYSCALL_x64_preadv, FEX::HLE::Arm64::SYSCALL_Arm64_preadv},
+      {SYSCALL_x64_preadv2, FEX::HLE::Arm64::SYSCALL_Arm64_preadv2},
+      {SYSCALL_x64_lseek, FEX::HLE::Arm64::SYSCALL_Arm64_lseek},
+      {SYSCALL_x64_dup, FEX::HLE::Arm64::SYSCALL_Arm64_dup},
+    }};
+    for (const auto& [X64Nr, Arm64Nr] : Slots) {
+      std::atomic_ref<int16_t>(DirectPassthroughTable[X64Nr]).store(Enabled ? int16_t {-1} : Arm64Nr, std::memory_order_release);
+    }
   }
 
 private:
