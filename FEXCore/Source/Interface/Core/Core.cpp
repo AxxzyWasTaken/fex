@@ -1096,6 +1096,8 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
 
   // Invalidate might take a unique lock on this, to guarantee that during invalidation no code gets compiled
   auto lk = GuardSignalDeferringSection<std::shared_lock>(CodeInvalidationMutex, Thread);
+  Thread->CPUBackend->LeaveRetiredCodeBuffer();
+  Thread->LookupCache->RetargetCarriedCode();
 
   // Is the code in the cache?
   // The backends only check L1 and L2, not L3
@@ -1385,9 +1387,9 @@ void ContextImpl::RetireOldCodeBuffers(FEXCore::Core::InternalThreadState* Threa
   // Copy the blocks that keep running across generations from the one about to be retired into the newest one now, in one go,
   // instead of having every thread come back for them one cache miss at a time. Shared: threads keep running and compiling meanwhile.
   // Not while JIT symbols are registered: copies would have none.
+  auto Latest = GetLatest();
   if (!Config.BlockJITNaming() && !Config.LibraryJITNaming() && !Config.GDBSymbols()) {
     auto lk = GuardSignalDeferringSection<std::shared_lock>(CodeInvalidationMutex, Thread);
-    auto Latest = GetLatest();
     fextl::shared_ptr<CPU::CodeBuffer> Source;
     {
       std::scoped_lock lk2 {CodeBufferListLock};
@@ -1401,6 +1403,9 @@ void ContextImpl::RetireOldCodeBuffers(FEXCore::Core::InternalThreadState* Threa
       CarrySurvivingBlocks(*Source, *Latest);
     }
   }
+  // Also when nothing was carried. A generation that replaced Latest meanwhile waits for its own turn.
+  Latest->LookupCache->CarryPending.store(false, std::memory_order_release);
+  Latest.reset();
 
   // Exclusive section: no thread is compiling, linking blocks or invalidating code while this runs.
   // Threads executing JIT code are not stopped; everything below only ever makes them fall back to the

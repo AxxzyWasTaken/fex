@@ -364,6 +364,10 @@ struct GuestToHostMap {
   // copies can be linked as the originals are (see ContextImpl::CarrySurvivingBlocks). Guarded by BlockLinksLock.
   bool LinksFrozen {};
 
+  // Set from when this generation replaces another one until the blocks carried over from that one are in place: a thread that moves
+  // here meanwhile doesn't find its working set yet (see LookupCache::MoveToGuestToHostMap).
+  std::atomic<bool> CarryPending {};
+
   // Adds a block copied to NewBegin, see FindSurvivingBlocks. Entry points this generation already has keep their code.
   void AddCarriedBlock(const ReusableBlock& Block, uint64_t NewBegin, const LookupCacheWriteLockToken& lk) {
     fextl::vector<uint64_t> Entries;
@@ -674,7 +678,67 @@ public:
   }
 
   // Invalidates L1/L2 for a given guest block
-  void InvalidateCache(uint64_t Address, const LookupCacheWriteLockToken& lk) {
+  void InvalidateCache(uint64_t Address, const LookupCacheWriteLockToken&) {
+    DropCacheEntry(Address);
+  }
+
+  // Moves this thread to NewMap, like ChangeGuestToHostMapping, but keeps the L1/L2 entries that NewMap has code for, pointed at
+  // that code. After a code buffer turnover, most of a thread's working set is in the newest generation already (carried over by
+  // RetireOldCodeBuffers); finding it again one cache miss at a time would cost a lock round trip per entry, with every other thread
+  // doing the same. Requires CodeInvalidationMutex to be held, which keeps other threads away from this thread's caches.
+  //
+  // If NewMap is still waiting for those blocks, the entries it doesn't have yet stay listed, and the thread looks them up again once
+  // the blocks are there (see RetargetCarriedCode).
+  void MoveToGuestToHostMap(GuestToHostMap& NewMap) {
+    Shared = &NewMap;
+    RetargetPending = NewMap.CarryPending.load(std::memory_order_acquire);
+    // Taken again every so often: a thread waiting to add a block holds up every other lookup until this lets go.
+    std::optional<LookupCacheReadLockToken> lk;
+    size_t SinceLock = 0;
+    for (auto PageIt = CachedCodePages.begin(); PageIt != CachedCodePages.end();) {
+      if (!lk || SinceLock >= 256) {
+        lk.reset();
+        lk.emplace(NewMap.AcquireReadLock());
+        SinceLock = 0;
+      }
+      const auto Page = PageIt->first;
+      auto& Entries = PageIt->second;
+      SinceLock += Entries.size();
+      // Most pages have nothing in NewMap, such as those of code that ran once
+      const bool PageInNewMap = NewMap.HasCodePage(Page << 12, *lk);
+      for (auto It = Entries.begin(); It != Entries.end();) {
+        const auto Address = *It;
+        auto Entry = PageInNewMap ? NewMap.FindBlock(Address, *lk) : nullptr;
+        if (!Entry) {
+          DropCacheEntry(Address);
+          It = RetargetPending ? std::next(It) : Entries.erase(It);
+          continue;
+        }
+        // This thread ran it, see FindBlock
+        Entry->MarkUsed();
+        // Listed on this page already. Its other pages, if any, may be listing it under other host code: list it there as well.
+        for (const auto CodePage : Entry->CodePages) {
+          if ((CodePage >> 12) != Page) {
+            CachedCodePages[CodePage >> 12].insert(Address);
+          }
+        }
+        CacheHostCode(Address, Entry->HostCode, false, *lk);
+        ++It;
+      }
+      PageIt = Entries.empty() ? CachedCodePages.erase(PageIt) : std::next(PageIt);
+    }
+  }
+
+  // Looks up the entries MoveToGuestToHostMap couldn't find, once the blocks carried into this thread's generation are in place.
+  // Requires CodeInvalidationMutex to be held.
+  void RetargetCarriedCode() {
+    if (RetargetPending && !Shared->CarryPending.load(std::memory_order_acquire)) {
+      MoveToGuestToHostMap(*Shared);
+    }
+  }
+
+private:
+  void DropCacheEntry(uint64_t Address) {
     // Do L1
     auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[HashL1Index(Address) & L1PointerMask];
     if (L1Entry.GuestCode == Address) {
@@ -704,6 +768,7 @@ public:
     }
   }
 
+public:
   // Invalidates all L1/L2 entries for all guest block that intersect the given range
   bool InvalidateCacheRange(uint64_t Start, uint64_t Length) {
     auto lk = Shared->AcquireWriteLock();
@@ -730,6 +795,7 @@ public:
   // Safe to call from another thread (cross-thread invalidation rules of ::InvalidateCache apply):
   // the owning thread may be executing JIT code concurrently and only ever observes a cleared guest
   // address, never a dangling host pointer. Requires the CodeInvalidationMutex to be held exclusively.
+  // The entries stay listed, for MoveToGuestToHostMap to get them back from the generation the thread moves to.
   void InvalidateAllCachedCode() {
     auto lk = Shared->AcquireWriteLock();
     for (auto& [Page, Entries] : CachedCodePages) {
@@ -737,7 +803,6 @@ public:
         InvalidateCache(Entry, lk);
       }
     }
-    CachedCodePages.clear();
   }
 
   void ClearCache(const LookupCacheWriteLockToken&);
@@ -779,9 +844,13 @@ private:
     for (const auto& CodePage : Entry.CodePages) {
       CachedCodePages[CodePage >> 12].insert(Address);
     }
+    CacheHostCode(Address, Entry.HostCode, L1Only, lk);
+  }
 
+  // The L1/L2 part of CacheBlockMapping
+  void CacheHostCode(uint64_t Address, uint64_t HostCode, bool L1Only, const LookupCacheBaseLockToken& lk) {
     // Do L1
-    AddL1Entry(Address, Entry.HostCode);
+    AddL1Entry(Address, HostCode);
 
     if (!DisableL2Cache() && !L1Only) {
       // Do ful map
@@ -800,7 +869,7 @@ private:
         if (!NewPageBacking) {
           // Couldn't allocate, clear L2 and retry
           ClearL2Cache(lk);
-          CacheBlockMapping(FullAddress, Entry, false, lk);
+          CacheHostCode(FullAddress, HostCode, false, lk);
           return;
         }
         Pointers[Address] = NewPageBacking;
@@ -812,7 +881,7 @@ private:
 
       // This silently replaces existing mappings
       BlockPointers[PageOffset].GuestCode = FullAddress;
-      BlockPointers[PageOffset].HostCode = Entry.HostCode;
+      BlockPointers[PageOffset].HostCode = HostCode;
     }
   }
 
@@ -832,6 +901,8 @@ private:
 
   // Maps from a page index to all blocks in the page that have at some point been fetched into L1/L2
   fextl::map<uint64_t, fextl::robin_set<uint64_t>> CachedCodePages;
+  // Some of CachedCodePages are only listed, to be looked up by RetargetCarriedCode
+  bool RetargetPending {};
 
   uintptr_t PagePointer;
   uintptr_t PageMemory;
