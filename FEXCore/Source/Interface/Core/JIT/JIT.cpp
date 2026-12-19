@@ -663,7 +663,7 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
     auto ReadLk = SharedMap->AcquireReadLock();
 
     // CodeInvalidationMutex was dropped since HostCode was looked up. If RetireOldCodeBuffers ran meanwhile, this generation's
-    // links are already severed and its blocks get copied elsewhere by ReuseRetiredBlock, so a branch patched in now would land
+    // links get severed and its blocks copied elsewhere by ReuseRetiredBlock, so a branch patched in now would land
     // at a stale relative target in the copy. If invalidation ran, HostCode is gone. Either way, look the target up again.
     const auto& BlockList = SharedMap->BlockList;
     auto BlockIt = BlockList.find(GuestRip);

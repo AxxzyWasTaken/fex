@@ -122,3 +122,36 @@ TEST_CASE("CodeBufferCarry - entries a block no longer owns are left out") {
   REQUIRE(Survivors.Blocks.size() == 1);
   CHECK(Survivors.Blocks[0].Begin == Env.Host(0));
 }
+
+TEST_CASE("CodeBufferCarry - retiring hands back the links, and reuse waits until they are severed") {
+  CarryEnv Env;
+  Env.AddBlock(0);
+  Env.AddBlock(1);
+  Env.Link(1, 0);
+
+  const auto Links = [&] {
+    auto lk = Env.Map.AcquireWriteLock();
+    return Env.Map.Retire(lk, true);
+  }();
+  REQUIRE(Links.size() == 1);
+  CHECK(reinterpret_cast<uint64_t>(Links[0].first) == Env.Host(1) + 32);
+  CHECK(Links[0].second == &Delinker);
+  CHECK(Env.Map.FindBlock(CarryEnv::Guest(0), Env.Map.AcquireReadLock()) == nullptr);
+
+  auto lk = Env.Map.AcquireWriteLock();
+  // A copy of block 1 would still branch to block 0 in the retired generation
+  CHECK(!Env.Map.TakeReusableBlock(CarryEnv::Guest(1), lk));
+  Env.Map.LinksSevered(lk);
+  const auto Block = Env.Map.TakeReusableBlock(CarryEnv::Guest(1), lk);
+  REQUIRE(Block);
+  CHECK(Block->Begin == Env.Host(1));
+}
+
+TEST_CASE("CodeBufferCarry - a retired generation without links can be reused right away") {
+  CarryEnv Env;
+  Env.AddBlock(0);
+
+  auto lk = Env.Map.AcquireWriteLock();
+  CHECK(Env.Map.Retire(lk, true).empty());
+  CHECK(Env.Map.TakeReusableBlock(CarryEnv::Guest(0), lk));
+}

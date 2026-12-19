@@ -161,6 +161,8 @@ struct GuestToHostMap {
   fextl::robin_map<uint64_t, BlockEntry> ReuseBlockList;
   fextl::map<uint64_t, fextl::vector<uint64_t>> ReuseCodePages;
   fextl::robin_map<uint64_t, BlockRecord> ReuseBlocks;
+  // Set while the exits of the reuse blocks are still linked (see Retire): a copy would branch to a stale relative target.
+  bool ReuseBlocksLinked {};
 
   struct ReusableBlock {
     uint64_t Begin;
@@ -251,6 +253,9 @@ struct GuestToHostMap {
 
   // Removes the retired block containing the entry point Address from the reuse tables and returns it, if it is still valid.
   std::optional<ReusableBlock> TakeReusableBlock(uint64_t Address, const LookupCacheWriteLockToken&) {
+    if (ReuseBlocksLinked) {
+      return std::nullopt;
+    }
     auto It = ReuseBlockList.find(Address);
     if (It == ReuseBlockList.end() || !It->second.BlockBegin) {
       return std::nullopt;
@@ -277,6 +282,19 @@ struct GuestToHostMap {
     ReuseBlockList.clear();
     ReuseCodePages.clear();
     ReuseBlocks.clear();
+  }
+
+  struct ReuseTables {
+    fextl::robin_map<uint64_t, BlockEntry> BlockList;
+    fextl::map<uint64_t, fextl::vector<uint64_t>> CodePages;
+    fextl::robin_map<uint64_t, BlockRecord> Blocks;
+  };
+
+  // Like DropReusableBlocks, but hands the tables to the caller, which frees them without holding any lock
+  ReuseTables TakeReuseTables(const LookupCacheWriteLockToken& lk) {
+    ReuseTables Tables {std::move(ReuseBlockList), std::move(ReuseCodePages), std::move(ReuseBlocks)};
+    DropReusableBlocks(lk);
+    return Tables;
   }
 
   struct SurvivingBlocks {
@@ -409,11 +427,19 @@ struct GuestToHostMap {
 
   void ClearCache(const LookupCacheWriteLockToken&);
 
-  // Drops every block mapping, code-page record and block link of this (superseded) generation.
-  // Every recorded link is severed first so that no block of this generation can reach another one
-  // without going through the dispatcher. Requires the CodeInvalidationMutex to be held exclusively.
-  // KeepForReuse moves the generation's blocks to the reuse tables instead of dropping them.
-  void Retire(const LookupCacheWriteLockToken&, bool KeepForReuse);
+  // A recorded block link: the exit and how to undo its link
+  using RecordedLink = std::pair<FEXCore::Context::ExitFunctionLinkData*, FEXCore::Context::BlockDelinkerFunc>;
+
+  // Drops every block mapping, code-page record and block link of this (superseded) generation, and returns the links. The caller
+  // severs them, so that no block of this generation can reach another one without going through the dispatcher, and then calls
+  // LinksSevered. Requires the CodeInvalidationMutex to be held exclusively, and the generation to be retired already: no link of
+  // it is recorded anymore. KeepForReuse moves the generation's blocks to the reuse tables instead of dropping them; none of them
+  // can be taken before LinksSevered.
+  fextl::vector<RecordedLink> Retire(const LookupCacheWriteLockToken&, bool KeepForReuse);
+
+  void LinksSevered(const LookupCacheWriteLockToken&) {
+    ReuseBlocksLinked = false;
+  }
 };
 
 class LookupCache {

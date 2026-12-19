@@ -1303,8 +1303,9 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
 
 uintptr_t ContextImpl::ReuseRetiredBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP) {
   // The caller holds CodeInvalidationMutex shared, so ReuseSource and its blocks can't change or go away here, even if the copy
-  // below starts a new generation. A retired generation's blocks are delinked, and invalidation removes the ones whose guest code
-  // changed, so what is left can run from anywhere, as cached code from disk does.
+  // below starts a new generation. Once a retired generation's blocks are delinked (TakeReusableBlock returns
+  // none before), and as invalidation removes the ones whose guest code changed, what is left can run from anywhere, as cached code
+  // from disk does.
   if (!ReuseSource) {
     return 0;
   }
@@ -1384,9 +1385,19 @@ uintptr_t ContextImpl::CompileSingleStep(FEXCore::Core::CpuStateFrame* Frame, ui
 void ContextImpl::RetireOldCodeBuffers(FEXCore::Core::InternalThreadState* Thread) {
   FEXCORE_PROFILE_SCOPED("RetireOldCodeBuffers");
 
-  // Copy the blocks that keep running across generations from the one about to be retired into the newest one now, in one go,
-  // instead of having every thread come back for them one cache miss at a time. Shared: threads keep running and compiling meanwhile.
-  // Not while JIT symbols are registered: copies would have none.
+  // Collect every live generation other than the latest one. Strong references keep them alive for the
+  // duration of this function only; the memory itself is released once the last thread leaves a generation.
+  fextl::vector<fextl::shared_ptr<CPU::CodeBuffer>> Retired;
+  // Replaced generations that no thread runs anymore would otherwise be gone already, with the blocks to reuse.
+  decltype(TakeReplaced()) KeepAlive;
+  // The previous ReuseSource and its blocks. Like the above, freed only after the exclusive section: unmapping code buffers and
+  // freeing lookup tables takes a while, and no thread needs to wait for it.
+  fextl::shared_ptr<CPU::CodeBuffer> PrevReuseSource;
+  GuestToHostMap::ReuseTables PrevReuseTables;
+
+  // 1. Copy the blocks that keep running across generations from the one about to be retired into the newest one now, in one go,
+  //    instead of having every thread come back for them one cache miss at a time. Shared: threads keep running and compiling
+  //    meanwhile. Not while JIT symbols are registered: copies would have none.
   auto Latest = GetLatest();
   if (!Config.BlockJITNaming() && !Config.LibraryJITNaming() && !Config.GDBSymbols()) {
     auto lk = GuardSignalDeferringSection<std::shared_lock>(CodeInvalidationMutex, Thread);
@@ -1407,55 +1418,51 @@ void ContextImpl::RetireOldCodeBuffers(FEXCore::Core::InternalThreadState* Threa
   Latest->LookupCache->CarryPending.store(false, std::memory_order_release);
   Latest.reset();
 
-  // Exclusive section: no thread is compiling, linking blocks or invalidating code while this runs.
-  // Threads executing JIT code are not stopped; everything below only ever makes them fall back to the
-  // dispatcher (the same guarantees cross-thread SMC invalidation relies on).
-  auto lk = GuardSignalDeferringSection(CodeInvalidationMutex, Thread);
-
-  // Collect every live generation other than the latest one. Strong references keep them alive for the
-  // duration of this function only; the memory itself is released once the last thread leaves a generation.
-  fextl::vector<fextl::shared_ptr<CPU::CodeBuffer>> Retired;
-  // Replaced generations that no thread runs anymore would otherwise be gone already, with the blocks to reuse.
-  auto KeepAlive = TakeReplaced();
   {
-    std::scoped_lock lk2 {CodeBufferListLock};
-    const auto* Latest = GetLatestIfAllocated();
-    auto it = CodeBufferList.begin();
-    while (it != CodeBufferList.end()) {
-      auto Strong = it->lock();
-      if (!Strong) {
-        it = CodeBufferList.erase(it);
-        continue;
+    // Exclusive section: no thread is compiling, linking blocks or invalidating code while this runs.
+    // Threads executing JIT code are not stopped; everything below only ever makes them fall back to the
+    // dispatcher (the same guarantees cross-thread SMC invalidation relies on).
+    auto lk = GuardSignalDeferringSection(CodeInvalidationMutex, Thread);
+
+    KeepAlive = TakeReplaced();
+    {
+      std::scoped_lock lk2 {CodeBufferListLock};
+      const auto* Latest = GetLatestIfAllocated();
+      auto it = CodeBufferList.begin();
+      while (it != CodeBufferList.end()) {
+        auto Strong = it->lock();
+        if (!Strong) {
+          it = CodeBufferList.erase(it);
+          continue;
+        }
+        if (Strong.get() != Latest && !Strong->Retired) {
+          Strong->Retired = true;
+          Retired.emplace_back(std::move(Strong));
+        }
+        ++it;
       }
-      if (Strong.get() != Latest && !Strong->Retired) {
-        Strong->Retired = true;
-        Retired.emplace_back(std::move(Strong));
-      }
-      ++it;
     }
-  }
 
-  if (Retired.empty()) {
-    return;
-  }
+    if (Retired.empty()) {
+      return;
+    }
 
-  // 1. Delink every block of the retired generations and drop their L3 lookup data. From now on, no block of
-  //    a retired generation can reach another block without a cache lookup, and no lookup can find one.
-  //    The newest one keeps its blocks for ReuseRetiredBlock, in place of the one kept before.
-  for (auto& Buffer : Retired) {
-    auto WriteLock = Buffer->LookupCache->AcquireWriteLock();
-    Buffer->LookupCache->Retire(WriteLock, Buffer == Retired.back());
-  }
-  if (ReuseSource) {
-    auto WriteLock = ReuseSource->LookupCache->AcquireWriteLock();
-    ReuseSource->LookupCache->DropReusableBlocks(WriteLock);
-  }
-  ReuseSource = Retired.back();
+    // 2. Drop the L3 lookup data of the retired generations: no lookup can find their blocks anymore. Their links are severed in
+    //    step 4. The newest one keeps its blocks for ReuseRetiredBlock, in place of the one kept before.
+    for (auto& Buffer : Retired) {
+      auto Links = Buffer->LookupCache->Retire(Buffer->LookupCache->AcquireWriteLock(), Buffer == Retired.back());
+      std::scoped_lock UnseveredLk {UnseveredLinksLock};
+      UnseveredLinks.insert(UnseveredLinks.end(), Links.begin(), Links.end());
+    }
+    if (ReuseSource) {
+      auto WriteLock = ReuseSource->LookupCache->AcquireWriteLock();
+      PrevReuseTables = ReuseSource->LookupCache->TakeReuseTables(WriteLock);
+    }
+    PrevReuseSource = std::exchange(ReuseSource, Retired.back());
 
-  // 2. Clear the L1/L2 caches and call-ret stacks of every thread still executing from a retired generation.
-  //    Their next block exit misses everything, enters CompileBlock, and CheckCodeBufferUpdate migrates them.
-  //    A thread's Shared map only changes inside the compile path (excluded by the exclusive lock above).
-  {
+    // 3. Clear the L1/L2 caches and call-ret stacks of every thread still executing from a retired generation.
+    //    Their next block exit misses everything, enters CompileBlock, and CheckCodeBufferUpdate migrates them.
+    //    A thread's Shared map only changes inside the compile path (excluded by the exclusive lock above).
     std::lock_guard lk3(ThreadListLock);
     for (auto* T : ThreadList) {
       const auto* Shared = T->LookupCache->Shared;
@@ -1472,7 +1479,16 @@ void ContextImpl::RetireOldCodeBuffers(FEXCore::Core::InternalThreadState* Threa
     }
   }
 
-  // 3. Nothing can look these generations up anymore. Any thread still inside one leaves at its next block exit
+  // 4. Sever every link of the retired generations, so that no block of theirs can reach another one without a cache lookup.
+  //    Threads still running their linked code then leave at their next block exit. This needs no exclusive section: no link of a
+  //    retired generation is recorded anymore, and nothing copies their blocks before this is done. Shared, it keeps invalidation
+  //    from running meanwhile, but not the threads that leave, as they wait for nothing else.
+  {
+    auto lk = GuardSignalDeferringSection<std::shared_lock>(CodeInvalidationMutex, Thread);
+    SeverRetiredLinks();
+  }
+
+  // 5. Nothing can look these generations up anymore. Any thread still inside one leaves at its next block exit
   //    (or when it returns from a blocking syscall / signal handler). Tell the kernel to reclaim these pages first
   //    under memory pressure (MADV_COLD on Linux and via FEXUnixLib::Madvise on Win32/ARM64EC).
   for (auto& Buffer : Retired) {
@@ -1480,6 +1496,22 @@ void ContextImpl::RetireOldCodeBuffers(FEXCore::Core::InternalThreadState* Threa
     if (Buffer != ReuseSource) {
       Allocator::VirtualAdviseCold(Buffer->GetBufferBase(), Buffer->TotalAllocationSize());
     }
+  }
+}
+
+void ContextImpl::SeverRetiredLinks() {
+  std::scoped_lock lk {UnseveredLinksLock};
+  if (UnseveredLinks.empty()) {
+    return;
+  }
+  for (auto [Record, Delinker] : UnseveredLinks) {
+    Delinker(Record);
+  }
+  UnseveredLinks = {};
+  // Every retired generation is delinked now, including the one with the blocks to reuse.
+  if (ReuseSource) {
+    auto WriteLock = ReuseSource->LookupCache->AcquireWriteLock();
+    ReuseSource->LookupCache->LinksSevered(WriteLock);
   }
 }
 
@@ -1598,6 +1630,9 @@ bool ContextImpl::InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
   LOGMAN_THROW_A_FMT(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
 #endif
+  // A retired generation's links to the blocks being invalidated must go as well, and retired lookup data no longer knows them.
+  SeverRetiredLinks();
+
   bool Invalidated = false;
   std::scoped_lock lk {CodeBufferListLock};
   auto it = CodeBufferList.begin();

@@ -453,15 +453,23 @@ public:
   uintptr_t CompileSingleStep(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP);
 
   // Copies the blocks likely to run again into the latest CodeBuffer generation (see CarrySurvivingBlocks), then drops lookup data
-  // and block links of every generation older than the latest one and clears the thread-local caches of all threads still executing
-  // from those generations, so that they return to the dispatcher at their next block exit and migrate to the latest generation.
-  // Must be called without the CodeInvalidationMutex held; takes it exclusively.
+  // of every generation older than the latest one and clears the thread-local caches of all threads still executing from those
+  // generations, so that they return to the dispatcher at their next block exit and migrate to the latest generation. Then severs
+  // the block links of those generations. Must be called without the CodeInvalidationMutex held; takes it exclusively, and shared
+  // around the parts that don't need it exclusively.
   void RetireOldCodeBuffers(FEXCore::Core::InternalThreadState* Thread);
 
   // The newest retired generation, kept with its blocks so that ReuseRetiredBlock can copy the ones that still run into the
   // current generation. Only RetireOldCodeBuffers changes it, holding CodeInvalidationMutex exclusively.
   fextl::shared_ptr<CPU::CodeBuffer> ReuseSource;
   uintptr_t ReuseRetiredBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP);
+
+  // The links of retired generations that RetireOldCodeBuffers didn't sever yet. Invalidation severs them too, as it can run before
+  // RetireOldCodeBuffers gets to it. Taken with CodeInvalidationMutex held.
+  std::mutex UnseveredLinksLock;
+  fextl::vector<std::pair<ExitFunctionLinkData*, BlockDelinkerFunc>> UnseveredLinks;
+  // Severs the above, after which ReuseSource's blocks may be copied. Requires CodeInvalidationMutex to be held.
+  void SeverRetiredLinks();
   // Copies the blocks of Source, the generation about to be retired, that are likely to run again into Latest, linked to each other
   // as they were (see GuestToHostMap::FindSurvivingBlocks), so that a code buffer turnover doesn't send every thread back for its
   // working set. Freezes the links of Source. Requires CodeInvalidationMutex to be held, which keeps every block and link in place.
