@@ -889,21 +889,36 @@ FEXCore::HLE::Arm64ECFastLeafKind ClassifyArm64ECFastLeaf(uint64_t NativeECAddre
   // A revoked entry for this target (its page was made writable and later restored): this compile is the
   // recompile of its FFS block, so bring the entry back here if the code is unchanged. No invalidation in
   // this context (CodeInvalidationMutex is held shared); the block being compiled picks the leaf up.
+  //
+  // Whenever the target is a registered leaf but the block gets the slow ExitFunctionEC path (entry or kind
+  // revoked, page still writable, mutex busy), keep the block out of the DiskCache: a cached slow FFS block
+  // is found by guest code hash before any classification, so it would replace the fast leaf for every
+  // later compile of that FFS, in this process and in every later one, even after the leaf is revived.
   const size_t Count = FastLeafCount.load(std::memory_order_acquire);
+  bool Registered = false;
   for (size_t i = 0; i < Count; ++i) {
     auto& Entry = FastLeafEntries[i];
-    if (Entry.NativeECAddr != NativeECAddress || Entry.Active.load(std::memory_order_acquire)) {
+    if (Entry.NativeECAddr != NativeECAddress) {
+      continue;
+    }
+    Registered = true;
+    if (Entry.Active.load(std::memory_order_acquire)) {
       continue;
     }
     if (Entry.NativeRevoked.load(std::memory_order_acquire)) {
-      return FEXCore::HLE::Arm64ECFastLeafKind::None;
+      return FEXCore::HLE::Arm64ECFastLeafKind::NoneUncacheable;
     }
     std::unique_lock Lock(ThreadCreationMutex, std::defer_lock);
     if (!TryLockThreadCreationMutexFromJIT(Lock)) {
       return FEXCore::HLE::Arm64ECFastLeafKind::NoneUncacheable;
     }
     ReviveFastLeafEntryLocked(Entry, false);
-    return LookupArm64ECFastLeaf(NativeECAddress);
+    const auto Revived = LookupArm64ECFastLeaf(NativeECAddress);
+    return Revived == FEXCore::HLE::Arm64ECFastLeafKind::None ? FEXCore::HLE::Arm64ECFastLeafKind::NoneUncacheable : Revived;
+  }
+  if (Registered) {
+    // Active entry whose kind is masked by a revoke of another entry of the same kind.
+    return FEXCore::HLE::Arm64ECFastLeafKind::NoneUncacheable;
   }
   switch (TryRegisterKernelDirectLeaves(NativeECAddress)) {
   case KernelLeafRegistration::Registered: return LookupArm64ECFastLeaf(NativeECAddress);
