@@ -245,25 +245,29 @@ TEST_CASE("ColdBranchStubs - RET falls straight through into ret and cold miss s
 TEST_CASE("ColdBranchStubs - Indirect JMP and CALL invert L1 hit to fall-through cbnz") {
   JITTestEnv Env;
 
-  SECTION("Indirect JMP falls through into br x1 with out-of-line Dispatcher miss stub") {
+  SECTION("Indirect JMP falls through into br x1 with out-of-line Way-1 + Dispatcher stub") {
     // jmp rax
     const auto Lines = Env.CompileBytes({0xFF, 0xE0});
     REQUIRE(!Lines.empty());
 
     const auto L1Idx = FindFirstContaining(Lines, "ldp x1, x2, [x0]");
     REQUIRE(L1Idx.has_value());
-    REQUIRE(*L1Idx + 6 < Lines.size());
+    REQUIRE(*L1Idx + 3 < Lines.size());
     CHECK(Lines[*L1Idx + 1].find("sub x2, x2,") != fextl::string::npos);
-    CHECK(Lines[*L1Idx + 2].find("cbz x2, #+") != fextl::string::npos);
-    CHECK(Lines[*L1Idx + 3] == "ldp x1, x2, [x0, #16]");
-    CHECK(Lines[*L1Idx + 4].find("sub x2, x2,") != fextl::string::npos);
-    CHECK(Lines[*L1Idx + 5].find("cbnz x2, #+") != fextl::string::npos);
-    CHECK(Lines[*L1Idx + 6] == "br x1");
+    CHECK(Lines[*L1Idx + 2].find("cbnz x2, #+") != fextl::string::npos);
+    CHECK(Lines[*L1Idx + 3] == "br x1");
 
-    // Out-of-line miss stub after hot `br x1` loads DispatcherLoopTop and ends in `br x1`.
-    const auto ColdBrIdx = FindFirstContaining(Lines, "br x1", *L1Idx + 7);
-    REQUIRE(ColdBrIdx.has_value());
-    CHECK(*ColdBrIdx > *L1Idx + 7);
+    // Out-of-line cold stub after hot `br x1` probes Way 1 at [x0, #16], dispatches on hit,
+    // and otherwise loads DispatcherLoopTop and ends in `br x1`.
+    const auto Way1Idx = FindFirstContaining(Lines, "ldp x1, x2, [x0, #16]", *L1Idx + 4);
+    REQUIRE(Way1Idx.has_value());
+    REQUIRE(*Way1Idx + 6 < Lines.size());
+    CHECK(Lines[*Way1Idx + 1].find("sub x2, x2,") != fextl::string::npos);
+    CHECK(Lines[*Way1Idx + 2].find("cbnz x2, #+") != fextl::string::npos);
+    CHECK(Lines[*Way1Idx + 3] == "br x1");
+    CHECK(Lines[*Way1Idx + 4].find("ldr x1, [x28") != fextl::string::npos);
+    CHECK(Lines[*Way1Idx + 5].find("str ") != fextl::string::npos);
+    CHECK(Lines[*Way1Idx + 6] == "br x1");
   }
 
   SECTION("Indirect CALL with known return block falls through into adr+stp+blr x1") {
@@ -273,19 +277,23 @@ TEST_CASE("ColdBranchStubs - Indirect JMP and CALL invert L1 hit to fall-through
 
     const auto L1Idx = FindFirstContaining(Lines, "ldp x1, x2, [x0]");
     REQUIRE(L1Idx.has_value());
-    REQUIRE(*L1Idx + 8 < Lines.size());
+    REQUIRE(*L1Idx + 5 < Lines.size());
     CHECK(Lines[*L1Idx + 1].find("sub x2, x2,") != fextl::string::npos);
-    CHECK(Lines[*L1Idx + 2].find("cbz x2, #+") != fextl::string::npos);
-    CHECK(Lines[*L1Idx + 3] == "ldp x1, x2, [x0, #16]");
-    CHECK(Lines[*L1Idx + 4].find("sub x2, x2,") != fextl::string::npos);
-    CHECK(Lines[*L1Idx + 5].find("cbnz x2, #+") != fextl::string::npos);
-    CHECK(Lines[*L1Idx + 6].find("adr x0, #+0xc") != fextl::string::npos);
-    CHECK(Lines[*L1Idx + 7].find("stp ") != fextl::string::npos);
-    CHECK(Lines[*L1Idx + 8] == "blr x1");
+    CHECK(Lines[*L1Idx + 2].find("cbnz x2, #+") != fextl::string::npos);
+    CHECK(Lines[*L1Idx + 3].find("adr x0, #+0xc") != fextl::string::npos);
+    CHECK(Lines[*L1Idx + 4].find("stp ") != fextl::string::npos);
+    CHECK(Lines[*L1Idx + 5] == "blr x1");
 
-    // Out-of-line miss stub after hot `blr x1` branches back to `adr x0, #+0xc`.
-    const auto BackBranchIdx = FindFirstContaining(Lines, "b #-", *L1Idx + 9);
-    REQUIRE(BackBranchIdx.has_value());
+    // Out-of-line cold stub after hot `blr x1` probes Way 1 at [x0, #16] and branches back
+    // to `adr x0, #+0xc` on either Way-1 hit (cbz) or DispatcherLoopTop fallback (b).
+    const auto Way1Idx = FindFirstContaining(Lines, "ldp x1, x2, [x0, #16]", *L1Idx + 6);
+    REQUIRE(Way1Idx.has_value());
+    REQUIRE(*Way1Idx + 5 < Lines.size());
+    CHECK(Lines[*Way1Idx + 1].find("sub x2, x2,") != fextl::string::npos);
+    CHECK(Lines[*Way1Idx + 2].find("cbz x2, #-") != fextl::string::npos);
+    CHECK(Lines[*Way1Idx + 3].find("ldr x1, [x28") != fextl::string::npos);
+    CHECK(Lines[*Way1Idx + 4].find("str ") != fextl::string::npos);
+    CHECK(Lines[*Way1Idx + 5].find("b #-") != fextl::string::npos);
   }
 }
 

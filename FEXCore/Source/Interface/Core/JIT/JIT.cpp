@@ -1361,11 +1361,23 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     BindOrRestart(&Stub.ColdLabel);
     const auto RipReg = Stub.RipReg;
 
-    ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
-    str(RipReg.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
+    // Entry: TMP1 = L1Set pointer, RipReg = target guest RIP.
+    // Probe Way 1 in the same 64-byte cache line before falling back to DispatcherLoopTop.
+    // Note: sub+cbz/cbnz used over cmp+b.cc to preserve flags.
+    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP3, TMP1, sizeof(LookupCache::LookupCacheEntry));
+    sub(TMP3, TMP3, RipReg.X());
     if (Stub.IsCall) {
+      cbz_OrRestart(ARMEmitter::Size::i64Bit, TMP3, &Stub.ResumeLabel);
+      ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
+      str(RipReg.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
       b_OrRestart(&Stub.ResumeLabel);
     } else {
+      ARMEmitter::ForwardLabel l_Miss;
+      (void)cbnz(ARMEmitter::Size::i64Bit, TMP3, &l_Miss);
+      br(TMP2);
+      (void)Bind(&l_Miss);
+      ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
+      str(RipReg.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
       br(TMP2);
     }
   }

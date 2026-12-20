@@ -346,8 +346,8 @@ DEF_OP(ExitFunction) {
       return;
     }
 
-    // 2-way set-associative L1 Cache: probe inline and fall straight through on hit.
-    // DispatcherLoopTop miss fallback lives out-of-line in PendingL1ColdStubs.
+    // 2-way set-associative L1 Cache: probe Way 0 inline and fall straight through on hit.
+    // Way 1 probe and DispatcherLoopTop miss fallback live out-of-line in PendingL1ColdStubs.
     ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
 
     // Calculate (tmp1 + ((HashL1Index(ripreg) & L1_SETS_MASK) << 5)) for the 32-byte set.
@@ -356,15 +356,9 @@ DEF_OP(ExitFunction) {
     and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP3, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::L1Set)));
     add(TMP1, TMP1, TMP2);
 
-    ARMEmitter::ForwardLabel SkipFullLookup;
-    // Probe Way 0 (MRU). Note: sub+cbz used over cmp+br to preserve flags.
-    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP3, TMP1, 0);
-    sub(TMP3, TMP3, RipReg.X());
-    (void)cbz(ARMEmitter::Size::i64Bit, TMP3, &SkipFullLookup);
-
-    // Probe Way 1 in the same 64-byte cache line on Way 0 miss.
+    // Probe Way 0 (MRU). Keep TMP1 (L1Set pointer) live into the cold stub for Way 1 probing.
     // Note: sub+cbnz used over cmp+br to preserve flags.
-    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP3, TMP1, sizeof(LookupCache::LookupCacheEntry));
+    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP3, TMP1, 0);
     sub(TMP3, TMP3, RipReg.X());
 
     const bool IsCall = Op->Hint == IR::BranchHint::Call;
@@ -372,7 +366,6 @@ DEF_OP(ExitFunction) {
     auto& Stub = PendingL1ColdStubs.back();
     cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP3, &Stub.ColdLabel);
 
-    (void)Bind(&SkipFullLookup);
     if (IsCall) {
       BindOrRestart(&Stub.ResumeLabel);
       if (!Op->CallReturnBlock.IsInvalid()) {
