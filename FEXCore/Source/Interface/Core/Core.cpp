@@ -1164,12 +1164,17 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
           const auto BlockBegin = reinterpret_cast<uint64_t>(LoadedCode.BlockBegin);
           for (size_t i = 0; i < Hit->EntryPointRIPs.size(); i++) {
             void* HostAddr = LoadedCode.BlockBegin + Hit->EntryPointHostOffsets[i];
-            Thread->LookupCache->AddBlockMapping(Hit->EntryPointRIPs[i], Hit->GuestPages, HostAddr, WriteLock, BlockBegin);
+            Thread->LookupCache->Shared->AddBlockMapping(Hit->EntryPointRIPs[i], Hit->GuestPages, HostAddr, WriteLock, BlockBegin);
             if (Hit->EntryPointRIPs[i] == GuestRIP) {
               CachedHostCode = reinterpret_cast<uintptr_t>(HostAddr);
             }
           }
           Thread->LookupCache->AddBlockRecord(BlockBegin, LoadedCode.Size, Hit->EntryPointRIPs, WriteLock);
+        }
+        // Populate thread-local CachedCodePages and L1 outside the global GuestToHostMap write lock.
+        for (size_t i = 0; i < Hit->EntryPointRIPs.size(); i++) {
+          const auto HostAddr = reinterpret_cast<uintptr_t>(LoadedCode.BlockBegin + Hit->EntryPointHostOffsets[i]);
+          Thread->LookupCache->CacheBlockMappingNoLock(Hit->EntryPointRIPs[i], Hit->GuestPages, HostAddr, true);
         }
 
         LOGMAN_THROW_A_FMT(CachedHostCode != 0, "Couldn't find GuestRIP in Disk Cache entrypoints!");
@@ -1286,9 +1291,12 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
       }
     }
     for (auto [GuestAddr, HostAddr] : CompiledCode.EntryPoints) {
-      Thread->LookupCache->AddBlockMapping(GuestAddr, CodePages, HostAddr, WriteLock, reinterpret_cast<uint64_t>(CompiledCode.BlockBegin));
+      Thread->LookupCache->Shared->AddBlockMapping(GuestAddr, CodePages, HostAddr, WriteLock, reinterpret_cast<uint64_t>(CompiledCode.BlockBegin));
     }
     Thread->LookupCache->AddBlockRecord(reinterpret_cast<uint64_t>(CompiledCode.BlockBegin), CompiledCode.Size, std::move(EntryRIPs), WriteLock);
+  }
+  for (auto [GuestAddr, HostAddr] : CompiledCode.EntryPoints) {
+    Thread->LookupCache->CacheBlockMappingNoLock(GuestAddr, CodePages, reinterpret_cast<uintptr_t>(HostAddr), true);
   }
 
   // Clear any relocations that might have been generated
@@ -1328,20 +1336,8 @@ uintptr_t ContextImpl::ReuseRetiredBlock(FEXCore::Core::InternalThreadState* Thr
   for (auto [Entry, OldHost] : Block->Entries) {
     EntryRIPs.push_back(Entry);
   }
-  fextl::vector<uint64_t> UnprotectedPages;
-  {
-    auto ReadLock = Thread->LookupCache->Shared->AcquireReadLock();
-    for (auto CodePage : Block->CodePages) {
-      if (!Thread->LookupCache->Shared->HasCodePage(CodePage, ReadLock)) {
-        UnprotectedPages.push_back(CodePage);
-      }
-    }
-  }
-  for (auto CodePage : UnprotectedPages) {
-    // Protect before the page is recorded: a decoder that finds code on a page takes it as protected
-    SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
-  }
-
+  // The guest pages of reused blocks need no re-protecting: they were protected when compiled, and any write/mprotect/munmap
+  // invalidated the range and dropped them from ReuseSource.
   uintptr_t HostCode = 0;
   {
     auto WriteLock = Thread->LookupCache->AcquireWriteLock(Thread);
@@ -1350,12 +1346,16 @@ uintptr_t ContextImpl::ReuseRetiredBlock(FEXCore::Core::InternalThreadState* Thr
     }
     for (auto [Entry, OldHost] : Block->Entries) {
       auto NewHost = reinterpret_cast<void*>(Begin + (OldHost - Block->Begin));
-      Thread->LookupCache->AddBlockMapping(Entry, Block->CodePages, NewHost, WriteLock, Begin);
+      Thread->LookupCache->Shared->AddBlockMapping(Entry, Block->CodePages, NewHost, WriteLock, Begin);
       if (Entry == GuestRIP) {
         HostCode = reinterpret_cast<uintptr_t>(NewHost);
       }
     }
     Thread->LookupCache->AddBlockRecord(Begin, Block->Size, std::move(EntryRIPs), WriteLock, GuestToHostMap::BlockOrigin::Reused);
+  }
+  for (auto [Entry, OldHost] : Block->Entries) {
+    const auto NewHost = Begin + (OldHost - Block->Begin);
+    Thread->LookupCache->CacheBlockMappingNoLock(Entry, Block->CodePages, NewHost, true);
   }
   FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedJITReuseCount, 1);
   return HostCode;
@@ -1469,8 +1469,12 @@ void ContextImpl::RetireOldCodeBuffers() {
     //    step 4. The newest one keeps its blocks for ReuseRetiredBlock, in place of the one kept before.
     for (auto& Buffer : Retired) {
       auto Links = Buffer->LookupCache->Retire(Buffer->LookupCache->AcquireWriteLock(), Buffer == Retired.back());
-      std::scoped_lock UnseveredLk {UnseveredLinksLock};
-      UnseveredLinks.insert(UnseveredLinks.end(), Links.begin(), Links.end());
+      if (!Links.empty()) {
+        const auto Base = reinterpret_cast<uintptr_t>(Buffer->GetBufferBase());
+        const auto End = Base + Buffer->AllocatedSpaceUsed();
+        std::scoped_lock UnseveredLk {UnseveredLinksLock};
+        UnseveredLinks.push_back({Base, End, std::move(Links)});
+      }
     }
     if (ReuseSource) {
       auto WriteLock = ReuseSource->LookupCache->AcquireWriteLock();
@@ -1522,8 +1526,24 @@ void ContextImpl::SeverRetiredLinks() {
   if (UnseveredLinks.empty()) {
     return;
   }
-  for (auto [Record, Delinker] : UnseveredLinks) {
-    Delinker(Record);
+  for (auto& Batch : UnseveredLinks) {
+    uintptr_t MinAddr = UINTPTR_MAX;
+    uintptr_t MaxAddr = 0;
+    for (auto [Record, Delinker] : Batch.Links) {
+      if (void* Patched = Delinker(Record, false)) {
+        const auto Addr = reinterpret_cast<uintptr_t>(Patched);
+        if (Addr >= Batch.BufferBase && Addr + 4 <= Batch.BufferEnd) {
+          MinAddr = std::min(MinAddr, Addr);
+          MaxAddr = std::max(MaxAddr, Addr);
+        } else {
+          // Callsite lives outside this CodeBuffer's VMA (e.g. a mapped AOT CodeCache).
+          ARMEmitter::Emitter::ClearICache(Patched, 4);
+        }
+      }
+    }
+    if (MinAddr <= MaxAddr) {
+      ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(MinAddr), (MaxAddr - MinAddr) + 4);
+    }
   }
   UnseveredLinks = {};
   // Every retired generation is delinked now, including the one with the blocks to reuse.
@@ -1600,7 +1620,8 @@ void ContextImpl::CarrySurvivingBlocks(CPU::CodeBuffer& Source, CPU::CodeBuffer&
       if (Target) {
         NewLinks.emplace_back(Record, CPU::Arm64JITCore::LinkBlockExit(Record, Target));
       } else {
-        Delinker(Record);
+        // Flushed once for the whole carried allocation below.
+        Delinker(Record, false);
       }
     }
   }
@@ -1624,7 +1645,7 @@ void ContextImpl::CarrySurvivingBlocks(CPU::CodeBuffer& Source, CPU::CodeBuffer&
   if (Frozen) {
     // The newest generation is being carried into a newer one already. Leave the copies unused.
     for (auto [Record, Delinker] : NewLinks) {
-      Delinker(Record);
+      Delinker(Record, false);
     }
     return;
   }
@@ -1632,11 +1653,19 @@ void ContextImpl::CarrySurvivingBlocks(CPU::CodeBuffer& Source, CPU::CodeBuffer&
   // The guest pages of these blocks need no protecting: they were protected when the blocks were compiled, and anything that
   // could have changed that since (a guest write, mprotect, munmap) invalidated the range, which drops its blocks.
   // A few at a time, which doesn't keep threads from looking blocks up or adding their own for long.
+  // Also build an immutable CarriedSnapshot so threads moving into Latest repopulate L1/L2 without touching Map.Lock.
+  auto Snapshot = fextl::make_unique<GuestToHostMap::CarriedSnapshot>();
+  Snapshot->Entries.reserve(NewHostCode.size());
+  Snapshot->CodePagesPool.reserve(Survivors.Blocks.size());
   constexpr size_t PublishBatch = 256;
   for (size_t Batch = 0; Batch < Survivors.Blocks.size(); Batch += PublishBatch) {
+    const size_t BatchEnd = std::min(Batch + PublishBatch, Survivors.Blocks.size());
     auto lk = Map.AcquireWriteLock();
-    for (size_t i = Batch; i < std::min(Batch + PublishBatch, Survivors.Blocks.size()); ++i) {
-      Map.AddCarriedBlock(Survivors.Blocks[i], NewBegins[i], lk);
+    for (size_t i = Batch; i < BatchEnd; ++i) {
+      Map.AddCarriedBlock(Survivors.Blocks[i], NewBegins[i], lk, Snapshot.get());
+    }
+    if (BatchEnd == Survivors.Blocks.size()) {
+      Map.PublishCarriedSnapshot(std::move(Snapshot), lk);
     }
   }
   CarriedBlocksToCount.fetch_add(Survivors.Blocks.size(), std::memory_order_relaxed);

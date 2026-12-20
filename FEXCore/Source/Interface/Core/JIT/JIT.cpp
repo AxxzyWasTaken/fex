@@ -508,7 +508,7 @@ void Arm64JITCore::Op_Unhandled(const IR::IROp_Header* IROp, IR::Ref Node) {
   }
 }
 
-static void DirectBlockDelinker(FEXCore::Context::ExitFunctionLinkData* Record, bool Call) {
+static void* DirectBlockDelinker(FEXCore::Context::ExitFunctionLinkData* Record, bool Call, bool Flush) {
   uintptr_t JumpThunkStartAddress = reinterpret_cast<uintptr_t>(Record) - 0x10;
   uintptr_t CallerAddress = JumpThunkStartAddress + Record->CallerOffset;
   auto BranchOffset = JumpThunkStartAddress / 4 - CallerAddress / 4;
@@ -523,10 +523,13 @@ static void DirectBlockDelinker(FEXCore::Context::ExitFunctionLinkData* Record, 
   }
 
   std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(CallerAddress)).store(BranchInst, std::memory_order::relaxed);
-  ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(CallerAddress), 4);
+  if (Flush) {
+    ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(CallerAddress), 4);
+  }
+  return reinterpret_cast<void*>(CallerAddress);
 }
 
-static void ResetJumpThunk(FEXCore::Context::ExitFunctionLinkData* Record, bool Flush) {
+static void* ResetJumpThunk(FEXCore::Context::ExitFunctionLinkData* Record, bool Flush) {
   uintptr_t JumpThunkStartAddress = reinterpret_cast<uintptr_t>(Record) - 0x10;
   uint32_t BranchInst = 0;
   ARMEmitter::Emitter BranchEmit(reinterpret_cast<uint8_t*>(&BranchInst), 4);
@@ -539,10 +542,11 @@ static void ResetJumpThunk(FEXCore::Context::ExitFunctionLinkData* Record, bool 
   }
 
   // No need to reset HostCode here as the exit linker pointer is stored separately, and if the block is relinked it will be updated.
+  return reinterpret_cast<void*>(JumpThunkStartAddress);
 }
 
-static void IndirectBlockDelinker(FEXCore::Context::ExitFunctionLinkData* Record) {
-  ResetJumpThunk(Record, true);
+static void* IndirectBlockDelinker(FEXCore::Context::ExitFunctionLinkData* Record, bool Flush) {
+  return ResetJumpThunk(Record, Flush);
 }
 
 namespace {
@@ -577,13 +581,13 @@ static PatchedLink PatchBlockLink(FEXCore::Context::ExitFunctionLinkData* Record
     FEXCore::Context::BlockDelinkerFunc Delinker;
     if (KnownCallMarkerInst == ExpectedKnownCallMarkerInst) {
       BranchEmit.bl(BranchOffset);
-      Delinker = [](FEXCore::Context::ExitFunctionLinkData* Record) {
-        DirectBlockDelinker(Record, true);
+      Delinker = [](FEXCore::Context::ExitFunctionLinkData* Record, bool Flush) -> void* {
+        return DirectBlockDelinker(Record, true, Flush);
       };
     } else {
       BranchEmit.b(BranchOffset);
-      Delinker = [](FEXCore::Context::ExitFunctionLinkData* Record) {
-        DirectBlockDelinker(Record, false);
+      Delinker = [](FEXCore::Context::ExitFunctionLinkData* Record, bool Flush) -> void* {
+        return DirectBlockDelinker(Record, false, Flush);
       };
     }
 

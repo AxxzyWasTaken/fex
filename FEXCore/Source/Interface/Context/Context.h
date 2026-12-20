@@ -65,7 +65,7 @@ struct CustomIRResult {
     , Data(Data) {}
 };
 
-using BlockDelinkerFunc = void (*)(FEXCore::Context::ExitFunctionLinkData* Record);
+using BlockDelinkerFunc = void* (*)(FEXCore::Context::ExitFunctionLinkData* Record, bool Flush);
 constexpr uint32_t TSC_SCALE_MAXIMUM = 1'000'000'000; ///< 1Ghz
 
 constexpr static bool BLOCK_DEBUGGING = false;
@@ -467,10 +467,16 @@ public:
   fextl::shared_ptr<CPU::CodeBuffer> ReuseSource;
   uintptr_t ReuseRetiredBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP);
 
-  // The links of retired generations that RetireOldCodeBuffers didn't sever yet. Invalidation severs them too, as it can run before
+  // The links of retired generations that RetireOldCodeBuffers didn't sever yet, grouped by retired CodeBuffer
+  // range so SeverRetiredLinks can coalesce icache flushes. Invalidation severs them too, as it can run before
   // RetireOldCodeBuffers gets to it. Taken with CodeInvalidationMutex held.
+  struct UnseveredLinkBatch {
+    uintptr_t BufferBase;
+    uintptr_t BufferEnd;
+    fextl::vector<std::pair<ExitFunctionLinkData*, BlockDelinkerFunc>> Links;
+  };
   std::mutex UnseveredLinksLock;
-  fextl::vector<std::pair<ExitFunctionLinkData*, BlockDelinkerFunc>> UnseveredLinks;
+  fextl::vector<UnseveredLinkBatch> UnseveredLinks;
   // Severs the above, after which ReuseSource's blocks may be copied. Requires CodeInvalidationMutex to be held.
   void SeverRetiredLinks();
   // Copies the blocks of Source, the generation about to be retired, that are likely to run again into Latest, linked to each other

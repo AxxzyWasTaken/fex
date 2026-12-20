@@ -11,7 +11,9 @@ using FEXCore::GuestToHostMap;
 using FEXCore::Context::ExitFunctionLinkData;
 
 namespace {
-void Delinker(ExitFunctionLinkData*) {}
+void* Delinker(ExitFunctionLinkData*, bool) {
+  return nullptr;
+}
 
 // Blocks of 64 bytes of fake host code, one guest entry point each, on one guest page. FindSurvivingBlocks only reads tables.
 struct CarryEnv {
@@ -154,4 +156,22 @@ TEST_CASE("CodeBufferCarry - a retired generation without links can be reused ri
   auto lk = Env.Map.AcquireWriteLock();
   CHECK(Env.Map.Retire(lk, true).empty());
   CHECK(Env.Map.TakeReusableBlock(CarryEnv::Guest(0), lk));
+}
+
+TEST_CASE("CodeBufferCarry - Retire drops CarriedSnapshot") {
+  GuestToHostMap Map;
+  {
+    auto Snap = fextl::make_unique<GuestToHostMap::CarriedSnapshot>();
+    GuestToHostMap::ReusableBlock Block {0x1000, 64, {{CarryEnv::Guest(0), 0x1000}}, {CarryEnv::Page}};
+    auto lk = Map.AcquireWriteLock();
+    Map.AddCarriedBlock(Block, 0x5000, lk, Snap.get());
+    Map.PublishCarriedSnapshot(std::move(Snap), lk);
+  }
+  REQUIRE(Map.GetCarriedSnapshot() != nullptr);
+
+  {
+    auto lk = Map.AcquireWriteLock();
+    (void)Map.Retire(lk, false);
+  }
+  CHECK(Map.GetCarriedSnapshot() == nullptr);
 }

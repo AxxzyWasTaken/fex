@@ -40,7 +40,7 @@ struct InternalThreadState;
 }
 namespace FEXCore::Context {
 struct ExitFunctionLinkData;
-using BlockDelinkerFunc = void (*)(ExitFunctionLinkData* Record);
+using BlockDelinkerFunc = void* (*)(ExitFunctionLinkData* Record, bool Flush);
 }
 namespace FEXCore::IR {
 class RegisterAllocationPass;
