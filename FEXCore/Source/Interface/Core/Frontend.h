@@ -12,16 +12,176 @@
 #include <FEXCore/fextl/vector.h>
 #include <FEXCore/fextl/robin_map.h>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
+#include <utility>
 
 namespace FEXCore::Context {
 class ContextImpl;
 }
 
 namespace FEXCore::Frontend {
+// Persistent flat sorted-unique set of uint64_t values backed by fextl::vector.
+// Retains capacity across clear() calls so steady-state compiles avoid heap allocations.
+class FlatOrderedSet final {
+public:
+  using value_type = uint64_t;
+  using iterator = fextl::vector<uint64_t>::iterator;
+  using const_iterator = fextl::vector<uint64_t>::const_iterator;
+  using reverse_iterator = fextl::vector<uint64_t>::reverse_iterator;
+  using const_reverse_iterator = fextl::vector<uint64_t>::const_reverse_iterator;
+
+  void clear() {
+    Values.clear();
+  }
+  bool empty() const {
+    return Values.empty();
+  }
+  size_t size() const {
+    return Values.size();
+  }
+  void reserve(size_t Capacity) {
+    Values.reserve(Capacity);
+  }
+
+  iterator begin() {
+    return Values.begin();
+  }
+  iterator end() {
+    return Values.end();
+  }
+  const_iterator begin() const {
+    return Values.begin();
+  }
+  const_iterator end() const {
+    return Values.end();
+  }
+  const_iterator cbegin() const {
+    return Values.cbegin();
+  }
+  const_iterator cend() const {
+    return Values.cend();
+  }
+  const_reverse_iterator rbegin() const {
+    return Values.rbegin();
+  }
+  const_reverse_iterator rend() const {
+    return Values.rend();
+  }
+
+  std::pair<iterator, bool> insert(uint64_t Value) {
+    if (Values.empty() || Value > Values.back()) {
+      Values.push_back(Value);
+      return {Values.end() - 1, true};
+    }
+    if (Value == Values.back()) {
+      return {Values.end() - 1, false};
+    }
+    auto It = std::lower_bound(Values.begin(), Values.end(), Value);
+    if (It != Values.end() && *It == Value) {
+      return {It, false};
+    }
+    return {Values.insert(It, Value), true};
+  }
+
+  std::pair<iterator, bool> emplace(uint64_t Value) {
+    return insert(Value);
+  }
+
+  bool contains(uint64_t Value) const {
+    if (Values.empty() || Value > Values.back() || Value < Values.front()) {
+      return false;
+    }
+    auto It = std::lower_bound(Values.begin(), Values.end(), Value);
+    return It != Values.end() && *It == Value;
+  }
+
+private:
+  fextl::vector<uint64_t> Values;
+};
+
+// Persistent flat descending-sorted unique set of uint64_t values backed by fextl::vector.
+// Stores the minimum element at back() so peek-min and pop-min are O(1) without shifting.
+class FlatDescendingSet final {
+public:
+  using value_type = uint64_t;
+  using iterator = fextl::vector<uint64_t>::iterator;
+  using const_iterator = fextl::vector<uint64_t>::const_iterator;
+
+  void clear() {
+    Values.clear();
+  }
+  bool empty() const {
+    return Values.empty();
+  }
+  size_t size() const {
+    return Values.size();
+  }
+  void reserve(size_t Capacity) {
+    Values.reserve(Capacity);
+  }
+
+  void Reset(uint64_t Value) {
+    Values.clear();
+    Values.push_back(Value);
+  }
+
+  uint64_t Min() const {
+    return Values.back();
+  }
+
+  uint64_t PopMin() {
+    const uint64_t MinVal = Values.back();
+    Values.pop_back();
+    return MinVal;
+  }
+
+  std::pair<iterator, bool> insert(uint64_t Value) {
+    if (Values.empty() || Value < Values.back()) {
+      Values.push_back(Value);
+      return {Values.end() - 1, true};
+    }
+    if (Value == Values.back()) {
+      return {Values.end() - 1, false};
+    }
+    auto It = std::lower_bound(Values.begin(), Values.end(), Value, std::greater<uint64_t> {});
+    if (It != Values.end() && *It == Value) {
+      return {It, false};
+    }
+    return {Values.insert(It, Value), true};
+  }
+
+  void MergeFrom(const FlatOrderedSet& Source) {
+    // Iterate descending so newly discovered targets below the current minimum
+    // append in O(1) via push_back().
+    for (auto It = Source.rbegin(); It != Source.rend(); ++It) {
+      insert(*It);
+    }
+  }
+
+  bool contains(uint64_t Value) const {
+    if (Values.empty() || Value < Values.back() || Value > Values.front()) {
+      return false;
+    }
+    auto It = std::lower_bound(Values.begin(), Values.end(), Value, std::greater<uint64_t> {});
+    return It != Values.end() && *It == Value;
+  }
+
+  const_iterator begin() const {
+    return Values.begin();
+  }
+  const_iterator end() const {
+    return Values.end();
+  }
+
+private:
+  fextl::vector<uint64_t> Values;
+};
+
 class Decoder final {
 public:
   static constexpr size_t MAX_INST_SIZE = 15;
@@ -81,7 +241,7 @@ public:
     bool HasNonDiskCacheableInline {};
     fextl::vector<DecodedBlocks> Blocks;
     fextl::set<uint64_t> EntryPoints;
-    fextl::set<uint64_t> CodePages; // Start addresses of all pages touching the block
+    FlatOrderedSet CodePages; // Start addresses of all pages touching the block
     fextl::robin_map<uint64_t, InlinedLeafCall> InlinedLeaves;
   };
 
@@ -188,7 +348,7 @@ private:
   bool ProtectCodePages {};
   bool IsFileBacked {};
   bool AllowTinyLeafInlining {true};
-  fextl::set<uint64_t> ProtectedCodePages;
+  FlatOrderedSet ProtectedCodePages;
   bool EntryBlock {};
   bool FinalInstruction {};
   uint64_t MaxInst {};
@@ -251,9 +411,9 @@ private:
   uint64_t NextBlockStartAddress {~0ULL};
 
   DecodedBlockInformation BlockInfo;
-  fextl::set<uint64_t> CurrentBlockTargets;
-  fextl::set<uint64_t> BlocksToDecode;
-  fextl::set<uint64_t> VisitedBlocks;
+  FlatOrderedSet CurrentBlockTargets;
+  FlatDescendingSet BlocksToDecode;
+  FlatOrderedSet VisitedBlocks;
   fextl::set<uint64_t>* ExternalBranches {nullptr};
 
   const fextl::robin_map<uint32_t, GuestRelocationType>* Relocations {nullptr};

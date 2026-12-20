@@ -489,11 +489,39 @@ bool IsPcInRegisteredDirectLeaf(uint64_t Pc, uint64_t TargetNativeECAddr) {
   return false;
 }
 
+uintptr_t ResolveNtDllNativeEC(HMODULE NtDll, const char* Name) {
+  if (!NtDll || !NtDllRedirectionLUT || NtDllRedirectionLUTSize == 0) {
+    return 0;
+  }
+
+  const uintptr_t FFS = reinterpret_cast<uintptr_t>(GetProcAddress(NtDll, Name));
+  if (!FFS || FFS < NtDllBase || (FFS - NtDllBase) >= NtDllRedirectionLUTSize) {
+    return 0;
+  }
+
+  const uint32_t DestRVA = NtDllRedirectionLUT[FFS - NtDllBase];
+  return DestRVA ? (NtDllBase + DestRVA) : 0;
+}
+
+size_t VerifyWineReleaseSRWExBody(HMODULE NtDll, uintptr_t NativeEC, size_t NativeAvailBytes) {
+  if ((NativeEC & 3U) != 0) {
+    return 0;
+  }
+  const uintptr_t WakeSingle = ResolveNtDllNativeEC(NtDll, "RtlWakeAddressSingle");
+  const uintptr_t WakeAll = ResolveNtDllNativeEC(NtDll, "RtlWakeAddressAll");
+  if (!WakeSingle || !WakeAll) {
+    return 0;
+  }
+  const size_t MaxInsns = std::min<size_t>(96, NativeAvailBytes / sizeof(uint32_t));
+  return FEXCore::VerifyWineReleaseSRWExBody(reinterpret_cast<const uint32_t*>(NativeEC), MaxInsns, NativeEC, WakeSingle, WakeAll);
+}
+
 // Verifies and records one ARM64EC fast leaf: FFS is the x64-callable fast-forward sequence in
 // the module's .hexpthk section and NativeEC the ARM64EC implementation it jumps to. Callers
 // must make sure nothing can rewrite either page concurrently (ProcessInit, or ThreadCreationMutex
 // held so that RevokeArm64ECFastLeavesInRangeLocked cannot run in between).
-bool RegisterFastLeafAtFFS(uintptr_t FFS, uintptr_t NativeEC, const char* Name, FEXCore::HLE::Arm64ECFastLeafKind Kind) {
+bool RegisterFastLeafAtFFS(uintptr_t FFS, uintptr_t NativeEC, const char* Name, FEXCore::HLE::Arm64ECFastLeafKind Kind,
+                           HMODULE NtDll = nullptr) {
   const bool IsDirectLeaf =
     Kind == FEXCore::HLE::Arm64ECFastLeafKind::Direct0Arg || Kind == FEXCore::HLE::Arm64ECFastLeafKind::Direct1Arg;
   if (NativeEC >= (1ULL << 47) || !RtlIsEcCode(NativeEC)) {
@@ -535,6 +563,13 @@ bool RegisterFastLeafAtFFS(uintptr_t FFS, uintptr_t NativeEC, const char* Name, 
       return false;
     }
     VerifiedBodySize = static_cast<uint32_t>(BodyBytes);
+  } else if (Kind == FEXCore::HLE::Arm64ECFastLeafKind::FastReleaseSRWEx) {
+    const size_t BodyBytes = VerifyWineReleaseSRWExBody(NtDll, NativeEC, NativeAvailBytes);
+    if (BodyBytes == 0) {
+      LogMan::Msg::DFmt("FEX: Rejecting ARM64EC fast leaf {} (native body does not match 64-bit shared_waiters SRWLock)", Name);
+      return false;
+    }
+    VerifiedBodySize = static_cast<uint32_t>(BodyBytes);
   }
 
   const size_t Idx = FastLeafCount.load(std::memory_order_relaxed);
@@ -545,7 +580,7 @@ bool RegisterFastLeafAtFFS(uintptr_t FFS, uintptr_t NativeEC, const char* Name, 
   FastLeafEntries[Idx].FFSAddr = FFS;
   FastLeafEntries[Idx].VerifiedBodySize = VerifiedBodySize;
   FastLeafEntries[Idx].Kind = Kind;
-  FastLeafEntries[Idx].CodeHashLen = static_cast<uint32_t>(std::min<size_t>(IsDirectLeaf ? VerifiedBodySize : 32, NativeAvailBytes));
+  FastLeafEntries[Idx].CodeHashLen = static_cast<uint32_t>(std::min<size_t>(VerifiedBodySize ? VerifiedBodySize : 32, NativeAvailBytes));
   FastLeafEntries[Idx].CodeHash = HashLeafCode(FFS, NativeEC, FastLeafEntries[Idx].CodeHashLen);
   FastLeafEntries[Idx].NativeRevoked.store(false, std::memory_order_relaxed);
   FastLeafEntries[Idx].Active.store(true, std::memory_order_release);
@@ -585,7 +620,7 @@ bool RegisterNtDllFastLeaf(HMODULE NtDll, const char* Name, FEXCore::HLE::Arm64E
     return FailRegistration();
   }
   const uintptr_t NativeEC = NtDllBase + DestRVA;
-  if (!RegisterFastLeafAtFFS(FFS, NativeEC, Name, Kind)) {
+  if (!RegisterFastLeafAtFFS(FFS, NativeEC, Name, Kind, NtDll)) {
     return FailRegistration();
   }
   return true;
@@ -611,14 +646,17 @@ void InitArm64ECFastLeaves(HMODULE NtDll) {
   // encoding (-1 unlocked -> 0 uncontended locked); native Windows uses bit 0
   // (-1 -> -2). Similarly, FastAcquireSRWEx/Sh and FastReleaseSRWSh assume
   // Wine's struct srw_lock layout (low16 = exclusive_waiters, high16 = owners).
-  // RtlReleaseSRWLockExclusive is intentionally excluded (Wine unconditionally
-  // wakes shared waiters). Restrict these synthetic paths to Wine runtimes.
+  // FastReleaseSRWEx is additionally gated by VerifyWineReleaseSRWExBody() so
+  // it only activates when ntdll tracks shared_waiters in the upper 32 bits
+  // and skips RtlWakeAddressAll on uncontended release (stock Wine is rejected).
+  // Restrict these synthetic paths to Wine runtimes.
   if (GetProcAddress(NtDll, "wine_get_version") != nullptr) {
     RegisterNtDllFastLeaf(NtDll, "RtlEnterCriticalSection", FEXCore::HLE::Arm64ECFastLeafKind::FastEnterCS);
     RegisterNtDllFastLeaf(NtDll, "RtlLeaveCriticalSection", FEXCore::HLE::Arm64ECFastLeafKind::FastLeaveCS);
     RegisterNtDllFastLeaf(NtDll, "RtlAcquireSRWLockExclusive", FEXCore::HLE::Arm64ECFastLeafKind::FastAcquireSRWEx);
     RegisterNtDllFastLeaf(NtDll, "RtlAcquireSRWLockShared", FEXCore::HLE::Arm64ECFastLeafKind::FastAcquireSRWSh);
     RegisterNtDllFastLeaf(NtDll, "RtlReleaseSRWLockShared", FEXCore::HLE::Arm64ECFastLeafKind::FastReleaseSRWSh);
+    RegisterNtDllFastLeaf(NtDll, "RtlReleaseSRWLockExclusive", FEXCore::HLE::Arm64ECFastLeafKind::FastReleaseSRWEx);
   }
 
   static constexpr const char* Direct0ArgExports[] = {
@@ -644,6 +682,8 @@ void InitArm64ECFastLeaves(HMODULE NtDll) {
     "RtlInitializeSRWLock",
     "RtlInitializeConditionVariable",
     "RtlGetCurrentProcessorNumberEx",
+    "RtlQueryDepthSList",
+    "RtlFirstEntrySList",
   };
   for (const char* Name : Direct1ArgExports) {
     RegisterNtDllFastLeaf(NtDll, Name, FEXCore::HLE::Arm64ECFastLeafKind::Direct1Arg);
@@ -889,27 +929,85 @@ FEXCore::HLE::Arm64ECFastLeafKind ClassifyArm64ECFastLeaf(uint64_t NativeECAddre
   // A revoked entry for this target (its page was made writable and later restored): this compile is the
   // recompile of its FFS block, so bring the entry back here if the code is unchanged. No invalidation in
   // this context (CodeInvalidationMutex is held shared); the block being compiled picks the leaf up.
+  //
+  // Whenever the target is a registered leaf but the block gets the slow ExitFunctionEC path (entry or kind
+  // revoked, page still writable, mutex busy), keep the block out of the DiskCache: a cached slow FFS block
+  // is found by guest code hash before any classification, so it would replace the fast leaf for every
+  // later compile of that FFS, in this process and in every later one, even after the leaf is revived.
   const size_t Count = FastLeafCount.load(std::memory_order_acquire);
+  FastLeafEntry* Matched = nullptr;
   for (size_t i = 0; i < Count; ++i) {
     auto& Entry = FastLeafEntries[i];
-    if (Entry.NativeECAddr != NativeECAddress || Entry.Active.load(std::memory_order_acquire)) {
+    if (Entry.NativeECAddr != NativeECAddress) {
       continue;
     }
-    if (Entry.NativeRevoked.load(std::memory_order_acquire)) {
-      return FEXCore::HLE::Arm64ECFastLeafKind::None;
+    Matched = &Entry;
+    if (!Entry.Active.load(std::memory_order_acquire)) {
+      break;
     }
+  }
+  if (!Matched) {
+    switch (TryRegisterKernelDirectLeaves(NativeECAddress)) {
+    case KernelLeafRegistration::Registered: return LookupArm64ECFastLeaf(NativeECAddress);
+    case KernelLeafRegistration::Deferred: return FEXCore::HLE::Arm64ECFastLeafKind::NoneUncacheable;
+    default: return FEXCore::HLE::Arm64ECFastLeafKind::None;
+    }
+  }
+
+  if (Matched->NativeRevoked.load(std::memory_order_acquire)) {
+    return FEXCore::HLE::Arm64ECFastLeafKind::NoneUncacheable;
+  }
+
+  if (IsDirectLeafKind(Matched->Kind)) {
+    const uint32_t KindBit = 1U << FEXCore::ToUnderlying(Matched->Kind);
+    if ((RevokedFastLeafMask.load(std::memory_order_acquire) & KindBit) != 0) {
+      return FEXCore::HLE::Arm64ECFastLeafKind::NoneUncacheable;
+    }
+    if (!Matched->Active.load(std::memory_order_acquire)) {
+      std::unique_lock Lock(ThreadCreationMutex, std::defer_lock);
+      if (!TryLockThreadCreationMutexFromJIT(Lock)) {
+        return FEXCore::HLE::Arm64ECFastLeafKind::NoneUncacheable;
+      }
+      ReviveFastLeafEntryLocked(*Matched, false);
+    }
+    const auto Revived = LookupArm64ECFastLeaf(NativeECAddress);
+    return Revived == FEXCore::HLE::Arm64ECFastLeafKind::None ? FEXCore::HLE::Arm64ECFastLeafKind::NoneUncacheable : Revived;
+  }
+
+  // Stub fast-leaf kinds (e.g. FastQPC, which can register entries in ntdll, kernelbase, and kernel32)
+  // stay masked in RevokedFastLeafMask until every entry of that kind is active again. If a sibling
+  // entry was revoked (for example via a protection flip or FlushInstructionCache) and the guest only
+  // calls this entry, try reviving all inactive siblings of the same kind so the kind mask can clear.
+  bool HasInactive = false;
+  for (size_t i = 0; i < Count; ++i) {
+    const auto& Other = FastLeafEntries[i];
+    if (Other.Kind != Matched->Kind) {
+      continue;
+    }
+    if (Other.NativeRevoked.load(std::memory_order_acquire)) {
+      return FEXCore::HLE::Arm64ECFastLeafKind::NoneUncacheable;
+    }
+    if (!Other.Active.load(std::memory_order_acquire)) {
+      HasInactive = true;
+    }
+  }
+  if (HasInactive) {
     std::unique_lock Lock(ThreadCreationMutex, std::defer_lock);
     if (!TryLockThreadCreationMutexFromJIT(Lock)) {
       return FEXCore::HLE::Arm64ECFastLeafKind::NoneUncacheable;
     }
-    ReviveFastLeafEntryLocked(Entry, false);
-    return LookupArm64ECFastLeaf(NativeECAddress);
+    const size_t LockedCount = FastLeafCount.load(std::memory_order_acquire);
+    for (size_t i = 0; i < LockedCount; ++i) {
+      auto& Other = FastLeafEntries[i];
+      if (Other.Kind == Matched->Kind && !Other.Active.load(std::memory_order_acquire)) {
+        if (!ReviveFastLeafEntryLocked(Other, false)) {
+          break;
+        }
+      }
+    }
   }
-  switch (TryRegisterKernelDirectLeaves(NativeECAddress)) {
-  case KernelLeafRegistration::Registered: return LookupArm64ECFastLeaf(NativeECAddress);
-  case KernelLeafRegistration::Deferred: return FEXCore::HLE::Arm64ECFastLeafKind::NoneUncacheable;
-  default: return FEXCore::HLE::Arm64ECFastLeafKind::None;
-  }
+  const auto Revived = LookupArm64ECFastLeaf(NativeECAddress);
+  return Revived == FEXCore::HLE::Arm64ECFastLeafKind::None ? FEXCore::HLE::Arm64ECFastLeafKind::NoneUncacheable : Revived;
 }
 
 void ApplyFastLeafPointersToFrame(FEXCore::Core::CpuStateFrame* Frame) {
@@ -941,6 +1039,8 @@ void ApplyFastLeafPointersToFrame(FEXCore::Core::CpuStateFrame* Frame) {
       IsRevoked(FEXCore::HLE::Arm64ECFastLeafKind::FastAcquireSRWSh) ? Addrs.LeafFallbackEC : Addrs.FastLeafAcquireSRWSh;
     Frame->Pointers.FastLeafReleaseSRWSh =
       IsRevoked(FEXCore::HLE::Arm64ECFastLeafKind::FastReleaseSRWSh) ? Addrs.LeafFallbackEC : Addrs.FastLeafReleaseSRWSh;
+    Frame->Pointers.FastLeafReleaseSRWEx =
+      IsRevoked(FEXCore::HLE::Arm64ECFastLeafKind::FastReleaseSRWEx) ? Addrs.LeafFallbackEC : Addrs.FastLeafReleaseSRWEx;
   }
 }
 
@@ -1069,12 +1169,26 @@ void ReviveArm64ECFastLeavesInRangeLocked(uint64_t Address, uint64_t Size) {
     return;
   }
   const PageInterval Range = PageIntervalFor(Address, Size);
+  uint32_t TouchedStubKindMask = 0;
   for (size_t i = 0; i < Count; ++i) {
     auto& Entry = FastLeafEntries[i];
     const PageInterval NativeRange = PageIntervalFor(Entry.NativeECAddr, Entry.CodeHashLen);
     const PageInterval FFSRange = PageIntervalFor(Entry.FFSAddr, FastLeafFFSLength);
     if (IntervalsOverlap(NativeRange, Range) || IntervalsOverlap(FFSRange, Range)) {
       ReviveFastLeafEntryLocked(Entry, true);
+      if (!IsDirectLeafKind(Entry.Kind)) {
+        TouchedStubKindMask |= 1U << FEXCore::ToUnderlying(Entry.Kind);
+      }
+    }
+  }
+  const uint32_t StillMasked = TouchedStubKindMask & RevokedFastLeafMask.load(std::memory_order_acquire);
+  if (StillMasked != 0) {
+    for (size_t i = 0; i < Count; ++i) {
+      auto& Entry = FastLeafEntries[i];
+      if (!IsDirectLeafKind(Entry.Kind) && (StillMasked & (1U << FEXCore::ToUnderlying(Entry.Kind))) != 0 &&
+          !Entry.Active.load(std::memory_order_acquire)) {
+        ReviveFastLeafEntryLocked(Entry, true);
+      }
     }
   }
 }

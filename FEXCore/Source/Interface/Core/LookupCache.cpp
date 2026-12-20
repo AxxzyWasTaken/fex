@@ -85,7 +85,7 @@ LookupCache::~LookupCache() {
   // These will get freed when their memory allocators are deallocated.
 }
 
-void LookupCache::ClearL2Cache(const FEXCore::LookupCacheBaseLockToken& lk) {
+void LookupCache::ClearL2CacheNoLock() {
   // Clear out the page memory
   // PagePointer and PageMemory are sequential with each other. Clear both at once.
   FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(PagePointer),
@@ -93,7 +93,43 @@ void LookupCache::ClearL2Cache(const FEXCore::LookupCacheBaseLockToken& lk) {
   AllocateOffset = 0;
 }
 
-void LookupCache::UpdateDynamicL1Stats(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestAddress, uint64_t HostCode) {
+void LookupCache::ClearL2Cache(const FEXCore::LookupCacheBaseLockToken&) {
+  ClearL2CacheNoLock();
+}
+
+void LookupCache::GrowL1Table(L1Set* Sets, size_t NumSets) {
+  for (size_t i = 0; i < NumSets; ++i) {
+    size_t UpperIdx = 0;
+    for (auto& Way : Sets[i].Ways) {
+      if (Way.GuestCode && (HashL1Index(Way.GuestCode) & NumSets)) {
+        Sets[i + NumSets].Ways[UpperIdx++] = Way;
+        Way = {};
+      }
+    }
+    if (!Sets[i].Ways[0].GuestCode && Sets[i].Ways[1].GuestCode) {
+      Sets[i].Ways[0] = Sets[i].Ways[1];
+      Sets[i].Ways[1] = {};
+    }
+  }
+}
+
+void LookupCache::ShrinkL1Table(L1Set* Sets, size_t NumSets) {
+  for (size_t i = 0; i < NumSets; ++i) {
+    for (const auto& SrcWay : Sets[i + NumSets].Ways) {
+      if (!SrcWay.GuestCode) {
+        continue;
+      }
+      for (auto& DstWay : Sets[i].Ways) {
+        if (!DstWay.GuestCode) {
+          DstWay = SrcWay;
+          break;
+        }
+      }
+    }
+  }
+}
+
+void LookupCache::UpdateDynamicL1Stats(FEXCore::Core::InternalThreadState* Thread) {
   // If host pointer was found in L2 or L3, then add it to the counter.
   // Keeping track not L1 misses, but specifically L2/L3 hits.
   ++L2L3CacheHits;
@@ -136,8 +172,9 @@ void LookupCache::UpdateDynamicL1Stats(FEXCore::Core::InternalThreadState* Threa
   // If larger than the sample period then check if we need to increase L1 cache size.
   if (AveragePerSecond >= DynamicL1CacheIncreaseCountHeuristic()) {
     if (CurrentL1Entries < MAX_L1_ENTRIES) {
-      // Entries whose address has the new mask bit set would be unreachable by InvalidateCache
-      FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(L1Pointer), CurrentL1Entries * sizeof(LookupCacheEntry), false);
+      // Dropping the entries instead would send this thread back for its whole working set, through the lookup locks that every
+      // other thread takes too. The upper half is empty: shrinking clears it.
+      GrowL1Table(reinterpret_cast<L1Set*>(L1Pointer), CurrentL1Entries / L1_WAYS);
 
       CurrentL1Entries <<= 1;
       L1PointerMask = (CurrentL1Entries / L1_WAYS) - 1;
@@ -145,14 +182,13 @@ void LookupCache::UpdateDynamicL1Stats(FEXCore::Core::InternalThreadState* Threa
       // Update the thread's L1 pointer mask to increase how much cache it uses.
       // Since we're in C-code, this is safe to update here.
       Thread->CurrentFrame->State.L1Mask = GetScaledL1PointerMask();
-
-      // If L1 was just grown and cleared, re-insert our cached entry.
-      AddL1Entry(GuestAddress, HostCode);
     }
   } else if (AveragePerSecond < DynamicL1CacheDecreaseCountHeuristic()) {
     if (CurrentL1Entries > MIN_L1_ENTRIES) {
       CurrentL1Entries >>= 1;
       L1PointerMask = (CurrentL1Entries / L1_WAYS) - 1;
+
+      ShrinkL1Table(reinterpret_cast<L1Set*>(L1Pointer), CurrentL1Entries / L1_WAYS);
 
       // Madvise the entries that we are dropping. Gives the memory back to the OS.
       LookupCacheEntry* FirstZeroL1Entry = &reinterpret_cast<LookupCacheEntry*>(L1Pointer)[CurrentL1Entries];
@@ -190,18 +226,20 @@ void GuestToHostMap::ClearCache(const LookupCacheWriteLockToken& lk) {
     BlockLinks = BlockLinks_pma->new_object<BlockLinksMapType>();
   }
   // All code is gone, clear the block list
+  Carried.store(nullptr, std::memory_order_relaxed);
+  CarriedStorage.reset();
   BlockList.clear();
   Blocks.clear();
   DropReusableBlocks(lk);
 }
 
-void GuestToHostMap::Retire(const LookupCacheWriteLockToken& lk, bool KeepForReuse) {
-  // Sever every recorded link so that each block exit of this generation returns to the dispatcher.
-  // This is the same patching that ::Erase performs on SMC invalidation, applied to all links at once.
+fextl::vector<GuestToHostMap::RecordedLink> GuestToHostMap::Retire(const LookupCacheWriteLockToken& lk, bool KeepForReuse) {
+  fextl::vector<RecordedLink> Links;
   {
     std::lock_guard LinksLk(BlockLinksLock);
+    Links.reserve(BlockLinks->size());
     for (auto& [Tag, Delinker] : *BlockLinks) {
-      Delinker(Tag.HostLink);
+      Links.emplace_back(Tag.HostLink, Delinker);
     }
 
     // The map and all of its nodes live in the monotonic arena. Nothing references them anymore,
@@ -210,17 +248,22 @@ void GuestToHostMap::Retire(const LookupCacheWriteLockToken& lk, bool KeepForReu
     BlockLinks = BlockLinks_pma->new_object<BlockLinksMapType>();
   }
 
-  // No block of this generation may be found through L3 anymore. Delinked, its blocks can still be copied elsewhere.
+  Carried.store(nullptr, std::memory_order_relaxed);
+  CarriedStorage.reset();
+
+  // No block of this generation may be found through L3 anymore. Once delinked, its blocks can still be copied elsewhere.
   if (KeepForReuse) {
     ReuseBlockList = std::move(BlockList);
     ReuseCodePages = std::move(CodePages);
     ReuseBlocks = std::move(Blocks);
+    ReuseBlocksLinked = !Links.empty();
   } else {
     DropReusableBlocks(lk);
   }
   BlockList.clear();
   CodePages.clear();
   Blocks.clear();
+  return Links;
 }
 
 } // namespace FEXCore

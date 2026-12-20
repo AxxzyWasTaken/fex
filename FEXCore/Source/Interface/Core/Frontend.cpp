@@ -1876,6 +1876,10 @@ const Decoder::DecodeStream Decoder::AdjustAddrForSpecialRegion(const uint8_t* _
   constexpr uint64_t VSyscall_Base = 0xFFFF'FFFF'FF60'0000ULL;
   constexpr uint64_t VSyscall_End = VSyscall_Base + 0x1000;
 
+  // Guest addresses may be below the entry point. Rebase in integer space so an
+  // identity mapping never forms an intermediate pointer before the stream.
+  const auto* Stream = reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(_InstStream) - EntryPoint + RIP);
+
   if (BlockInfo.Is64BitMode && CTX->HostFeatures.ProcessFeatures.HostType == FEXCore::HostFeatures::HostTypeEnum::Linux &&
       RIP >= VSyscall_Base && RIP < VSyscall_End) {
     // VSyscall
@@ -1885,14 +1889,14 @@ const Decoder::DecodeStream Decoder::AdjustAddrForSpecialRegion(const uint8_t* _
     // Offset 0x800: vgetcpu
     uint64_t Offset = RIP - VSyscall_Base;
     return DecodeStream {
-      .InstStream = _InstStream - EntryPoint + RIP,
+      .InstStream = Stream,
       .AdjustedInstStream = VSyscallData + Offset,
     };
   }
 
   return DecodeStream {
-    .InstStream = _InstStream - EntryPoint + RIP,
-    .AdjustedInstStream = _InstStream - EntryPoint + RIP,
+    .InstStream = Stream,
+    .AdjustedInstStream = Stream,
   };
 }
 
@@ -2081,9 +2085,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
     bool Pausing = false;
     fextl::vector<DecodedBlocks>::iterator BlockIt;
     if (!Paused || BlockResume == -1) {
-      auto BlockDecodeIt = BlocksToDecode.begin();
-      uint64_t RIPToDecode = *BlockDecodeIt;
-      BlocksToDecode.erase(BlockDecodeIt);
+      uint64_t RIPToDecode = BlocksToDecode.PopMin();
       VisitedBlocks.emplace(RIPToDecode);
 
       // Leave code that is already translated as an exit, which block linking turns into a branch to that translation. Decoding it
@@ -2101,8 +2103,8 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
 
       NextBlockStartAddress = ~0ULL;
       if (!BlocksToDecode.empty()) {
-        // We just erased the lowest, the front is then the second lowest
-        NextBlockStartAddress = *BlocksToDecode.begin();
+        // We just popped the lowest, the back is now the second lowest
+        NextBlockStartAddress = BlocksToDecode.Min();
       }
       if (BlockSuccIt != BlockInfo.Blocks.end() && BlockSuccIt->Entry < NextBlockStartAddress) {
         NextBlockStartAddress = BlockSuccIt->Entry;
@@ -2304,7 +2306,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
     if (EraseBlock) {
       BlockInfo.Blocks.erase(BlockIt);
     } else {
-      BlocksToDecode.merge(CurrentBlockTargets);
+      BlocksToDecode.MergeFrom(CurrentBlockTargets);
     }
 
     CurrentBlockTargets.clear();
@@ -2361,6 +2363,7 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
   BlockInfo.Blocks.clear();
   BlockInfo.InlinedLeaves.clear();
   VisitedBlocks.clear();
+  CurrentBlockTargets.clear();
   // Reset internal state management
   Paused = false;
   BlockResume = -1;
@@ -2403,7 +2406,7 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
   DecodedMaxAddress = EntryPoint;
 
   // Entry is a jump target
-  BlocksToDecode = {PC};
+  BlocksToDecode.Reset(PC);
 
   ProtectCodePages = Protect;
   BlockInfo.CodePages.clear();

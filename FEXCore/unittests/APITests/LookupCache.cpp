@@ -94,7 +94,11 @@ TEST_CASE("GuestToHostMap - AddBlockLink under shared read lock coexists with co
         auto* LinkPtr = reinterpret_cast<FEXCore::Context::ExitFunctionLinkData*>(0x40000 + (static_cast<uint64_t>(l) << 12) + i * 16);
         Map.AddBlockLink(
           0x1000 + i * 16, LinkPtr,
-          [](FEXCore::Context::ExitFunctionLinkData*) { DelinkCount.fetch_add(1, std::memory_order_relaxed); }, RLk);
+          [](FEXCore::Context::ExitFunctionLinkData*, bool) -> void* {
+            DelinkCount.fetch_add(1, std::memory_order_relaxed);
+            return nullptr;
+          },
+          RLk);
       }
     });
   }
@@ -115,7 +119,10 @@ TEST_CASE("GuestToHostMap - AddBlockLink under shared read lock coexists with co
       CHECK(Map.Erase(0x1000 + i * 16, WLk));
     }
     CHECK(DelinkCount.load() == 64);
-    Map.Retire(WLk, false);
+    // Retire hands the links back for the caller to sever
+    for (auto [Record, Delinker] : Map.Retire(WLk, false)) {
+      Delinker(Record, false);
+    }
   }
   CHECK(DelinkCount.load() == 128);
 }

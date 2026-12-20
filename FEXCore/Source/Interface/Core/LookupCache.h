@@ -2,6 +2,7 @@
 #pragma once
 #include "Interface/Context/Context.h"
 #include <FEXCore/Utils/LogManager.h>
+#include <FEXCore/Utils/MathUtils.h>
 #include <FEXCore/Utils/SHMStats.h>
 #include <FEXCore/Utils/SpinWaitLock.h>
 #include <FEXCore/Utils/WritePriorityMutex.h>
@@ -13,6 +14,8 @@
 #include <FEXCore/fextl/vector.h>
 #include <FEXCore/fextl/memory_resource.h>
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <span>
@@ -92,17 +95,58 @@ struct GuestToHostMap {
   fextl::unique_ptr<std::pmr::polymorphic_allocator<std::byte>> BlockLinks_pma;
   BlockLinksMapType* BlockLinks;
 
+  // Linked exits in address order: the exits of a block are the ones within its host code. Requires BlockLinksLock.
+  struct LinkedExit {
+    uint64_t Address;
+    uint64_t Target;
+    FEXCore::Context::BlockDelinkerFunc Delinker;
+  };
+  fextl::vector<LinkedExit> SortedExits() const {
+    fextl::vector<LinkedExit> Exits;
+    Exits.reserve(BlockLinks->size());
+    for (const auto& [Tag, Delinker] : *BlockLinks) {
+      Exits.push_back({reinterpret_cast<uint64_t>(Tag.HostLink), Tag.GuestDestination, Delinker});
+    }
+    std::ranges::sort(Exits, {}, &LinkedExit::Address);
+    return Exits;
+  }
+  static auto ExitsWithin(const fextl::vector<LinkedExit>& Exits, uint64_t Begin, uint64_t Size) {
+    return std::ranges::subrange(std::ranges::lower_bound(Exits, Begin, {}, &LinkedExit::Address),
+                                 std::ranges::lower_bound(Exits, Begin + Size, {}, &LinkedExit::Address));
+  }
+
   struct BlockEntry {
     uint64_t HostCode;
     fextl::vector<uint64_t> CodePages;
     // Start of the compiled block this entry is in, 0 if that block can't be reused.
     uint64_t BlockBegin {};
+    // Set by the first L3 lookup that finds this entry, see MarkUsed.
+    mutable uint8_t Used {};
+
+    // A thread found this entry in L3: it runs code that a cache miss brought back, so it is likely to run again. Readers set it
+    // concurrently.
+    void MarkUsed() const {
+      if (std::atomic_ref Flag(Used); !Flag.load(std::memory_order_relaxed)) {
+        Flag.store(1, std::memory_order_relaxed);
+      }
+    }
+  };
+
+  // How a block got into this generation
+  enum class BlockOrigin : uint8_t {
+    // Compiled or loaded from the disk cache: it ran once, which says little about whether it will run again.
+    New,
+    // Copied from the previous generation on demand: it ran again after a code buffer turnover.
+    Reused,
+    // Copied from the previous generation by ContextImpl::CarrySurvivingBlocks, before anything asked for it.
+    Carried,
   };
 
   // A compiled block: its host code [Begin, Begin + Size) and every guest entry point into it.
   struct BlockRecord {
     uint64_t Size;
     fextl::vector<uint64_t> Entries;
+    BlockOrigin Origin {};
   };
 
   fextl::robin_map<uint64_t, BlockEntry> BlockList;
@@ -117,6 +161,8 @@ struct GuestToHostMap {
   fextl::robin_map<uint64_t, BlockEntry> ReuseBlockList;
   fextl::map<uint64_t, fextl::vector<uint64_t>> ReuseCodePages;
   fextl::robin_map<uint64_t, BlockRecord> ReuseBlocks;
+  // Set while the exits of the reuse blocks are still linked (see Retire): a copy would branch to a stale relative target.
+  bool ReuseBlocksLinked {};
 
   struct ReusableBlock {
     uint64_t Begin;
@@ -161,8 +207,13 @@ struct GuestToHostMap {
       auto lower = BlockLinks->lower_bound({Address, nullptr});
       auto upper = BlockLinks->upper_bound({Address, reinterpret_cast<FEXCore::Context::ExitFunctionLinkData*>(UINTPTR_MAX)});
       for (auto it = lower; it != upper; it = BlockLinks->erase(it)) {
-        it->second(it->first.HostLink);
+        it->second(it->first.HostLink, true);
       }
+    }
+
+    // Remove from CarriedSnapshot if present (under exclusive CodeInvalidationMutex / write lock).
+    if (CarriedStorage) {
+      CarriedStorage->Entries.erase(Address);
     }
 
     // Remove from BlockList
@@ -176,7 +227,11 @@ struct GuestToHostMap {
     auto upper = CodePages.upper_bound((Start + Length - 1) >> 12);
     const bool HadEntries = lower != upper;
 
+    auto* Snap = CarriedStorage.get();
     for (auto it = lower; it != upper; it++) {
+      if (Snap) {
+        Snap->Pages.erase(it->first);
+      }
       for (const auto& Entry : it->second) {
         Erase(Entry, lk);
       }
@@ -195,16 +250,21 @@ struct GuestToHostMap {
     return HadEntries;
   }
 
-  void AddBlockRecord(uint64_t Begin, uint64_t Size, std::span<const uint64_t> Entries, const LookupCacheWriteLockToken&) {
-    Blocks.insert_or_assign(Begin, BlockRecord {Size, fextl::vector<uint64_t>(Entries.begin(), Entries.end())});
+  void AddBlockRecord(uint64_t Begin, uint64_t Size, std::span<const uint64_t> Entries, const LookupCacheWriteLockToken&,
+                      BlockOrigin Origin = BlockOrigin::New) {
+    Blocks.insert_or_assign(Begin, BlockRecord {Size, fextl::vector<uint64_t>(Entries.begin(), Entries.end()), Origin});
   }
 
-  void AddBlockRecord(uint64_t Begin, uint64_t Size, fextl::vector<uint64_t>&& Entries, const LookupCacheWriteLockToken&) {
-    Blocks.insert_or_assign(Begin, BlockRecord {Size, std::move(Entries)});
+  void AddBlockRecord(uint64_t Begin, uint64_t Size, fextl::vector<uint64_t>&& Entries, const LookupCacheWriteLockToken&,
+                      BlockOrigin Origin = BlockOrigin::New) {
+    Blocks.insert_or_assign(Begin, BlockRecord {Size, std::move(Entries), Origin});
   }
 
   // Removes the retired block containing the entry point Address from the reuse tables and returns it, if it is still valid.
   std::optional<ReusableBlock> TakeReusableBlock(uint64_t Address, const LookupCacheWriteLockToken&) {
+    if (ReuseBlocksLinked) {
+      return std::nullopt;
+    }
     auto It = ReuseBlockList.find(Address);
     if (It == ReuseBlockList.end() || !It->second.BlockBegin) {
       return std::nullopt;
@@ -233,6 +293,200 @@ struct GuestToHostMap {
     ReuseBlocks.clear();
   }
 
+  struct ReuseTables {
+    fextl::robin_map<uint64_t, BlockEntry> BlockList;
+    fextl::map<uint64_t, fextl::vector<uint64_t>> CodePages;
+    fextl::robin_map<uint64_t, BlockRecord> Blocks;
+  };
+
+  // Like DropReusableBlocks, but hands the tables to the caller, which frees them without holding any lock
+  ReuseTables TakeReuseTables(const LookupCacheWriteLockToken& lk) {
+    ReuseTables Tables {std::move(ReuseBlockList), std::move(ReuseCodePages), std::move(ReuseBlocks)};
+    DropReusableBlocks(lk);
+    return Tables;
+  }
+
+  struct SurvivingBlocks {
+    fextl::vector<ReusableBlock> Blocks;
+    // The linked exits of these blocks, with the index of the block each is in and how to undo the link
+    struct Link {
+      FEXCore::Context::ExitFunctionLinkData* Record;
+      size_t Block;
+      FEXCore::Context::BlockDelinkerFunc Delinker;
+    };
+    fextl::vector<Link> Links;
+  };
+
+  // Finds the blocks of this generation that are likely to run again, up to MaxBytes of host code in total, in address order. Those
+  // are the blocks that ran more than once (copied into this generation on demand after a code buffer turnover, or found by a lookup
+  // here), and the blocks their exits are linked to, recursively: linked code never gets looked up. Blocks that ran only once are left
+  // to be copied on demand. With the links frozen, the links found are all the links these blocks will have.
+  SurvivingBlocks FindSurvivingBlocks(size_t MaxBytes, const LookupCacheReadLockToken&, const std::lock_guard<std::mutex>&) const {
+    const auto Exits = SortedExits();
+
+    // Block start -> size
+    fextl::robin_map<uint64_t, uint64_t> Selected;
+    fextl::vector<uint64_t> Pending;
+    size_t Bytes = 0;
+    const auto Select = [&](uint64_t Begin) {
+      auto Record = Blocks.find(Begin);
+      if (Record == Blocks.end()) {
+        return;
+      }
+      const auto Size = FEXCore::AlignUp(Record->second.Size, 16);
+      if (Bytes + Size <= MaxBytes && Selected.try_emplace(Begin, Record->second.Size).second) {
+        Bytes += Size;
+        Pending.push_back(Begin);
+      }
+    };
+    for (const auto& [Begin, Record] : Blocks) {
+      if (Record.Origin == BlockOrigin::Reused) {
+        Select(Begin);
+      }
+    }
+    for (const auto& [Entry, Block] : BlockList) {
+      if (std::atomic_ref(Block.Used).load(std::memory_order_relaxed) && Block.BlockBegin) {
+        Select(Block.BlockBegin);
+      }
+    }
+    if (const auto* Snap = Carried.load(std::memory_order_acquire)) {
+      for (const auto& [Entry, CE] : Snap->Entries) {
+        if (std::atomic_ref(CE.Used).load(std::memory_order_relaxed)) {
+          if (auto It = BlockList.find(Entry); It != BlockList.end() && It->second.BlockBegin) {
+            Select(It->second.BlockBegin);
+          }
+        }
+      }
+    }
+    while (!Pending.empty()) {
+      const auto From = Pending.back();
+      Pending.pop_back();
+      for (const auto& Exit : ExitsWithin(Exits, From, Selected.at(From))) {
+        if (auto Target = BlockList.find(Exit.Target); Target != BlockList.end() && Target->second.BlockBegin) {
+          Select(Target->second.BlockBegin);
+        }
+      }
+    }
+
+    // In address order, which keeps the copies in the order the code was compiled in
+    fextl::vector<std::pair<uint64_t, uint64_t>> Ordered(Selected.begin(), Selected.end());
+    std::ranges::sort(Ordered);
+    SurvivingBlocks Survivors;
+    Survivors.Blocks.reserve(Ordered.size());
+    for (auto [Begin, Size] : Ordered) {
+      ReusableBlock Block {Begin, Size, {}, {}};
+      for (auto Entry : Blocks.find(Begin)->second.Entries) {
+        auto It = BlockList.find(Entry);
+        if (It != BlockList.end() && It->second.BlockBegin == Begin) {
+          if (Block.Entries.empty()) {
+            Block.CodePages = It->second.CodePages;
+          }
+          Block.Entries.emplace_back(Entry, It->second.HostCode);
+        }
+      }
+      if (Block.Entries.empty()) {
+        continue;
+      }
+      for (const auto& Exit : ExitsWithin(Exits, Begin, Size)) {
+        Survivors.Links.push_back(
+          {reinterpret_cast<FEXCore::Context::ExitFunctionLinkData*>(Exit.Address), Survivors.Blocks.size(), Exit.Delinker});
+      }
+      Survivors.Blocks.emplace_back(std::move(Block));
+    }
+    return Survivors;
+  }
+
+  // Set once the blocks of this generation are about to be copied into the next one: no link is recorded after that, so that the
+  // copies can be linked as the originals are (see ContextImpl::CarrySurvivingBlocks). Guarded by BlockLinksLock.
+  bool LinksFrozen {};
+
+  // Set from when this generation replaces another one until the blocks carried over from that one are in place: a thread that moves
+  // here meanwhile doesn't find its working set yet (see LookupCache::MoveToGuestToHostMap).
+  std::atomic<bool> CarryPending {};
+
+  // Immutable snapshot of blocks carried into this generation by ContextImpl::CarrySurvivingBlocks.
+  // Published once before CarryPending is cleared and only mutated or destroyed under exclusive
+  // CodeInvalidationMutex (InvalidateRange, ClearCache, Retire, or destruction).
+  // Allows threads moving into this generation to repopulate their thread-local L1/L2 caches in
+  // parallel without acquiring GuestToHostMap::Lock.
+  struct CarriedEntry {
+    uint64_t HostCode;
+    uint32_t CodePagesOffset;
+    uint32_t CodePagesCount;
+    // Set concurrently by threads whose CachedCodePages hit this carried entry, so the next
+    // turnover's FindSurvivingBlocks carries it forward.
+    mutable uint8_t Used {};
+
+    void MarkUsed() const {
+      if (std::atomic_ref Flag(Used); !Flag.load(std::memory_order_relaxed)) {
+        Flag.store(1, std::memory_order_relaxed);
+      }
+    }
+  };
+
+  struct CarriedSnapshot {
+    fextl::robin_set<uint64_t> Pages;
+    fextl::robin_map<uint64_t, CarriedEntry> Entries;
+    fextl::vector<uint64_t> CodePagesPool;
+
+    std::span<const uint64_t> CodePagesOf(const CarriedEntry& E) const {
+      return {CodePagesPool.data() + E.CodePagesOffset, E.CodePagesCount};
+    }
+  };
+
+  fextl::unique_ptr<CarriedSnapshot> CarriedStorage;
+  std::atomic<const CarriedSnapshot*> Carried {};
+
+  const CarriedSnapshot* GetCarriedSnapshot() const {
+    return Carried.load(std::memory_order_acquire);
+  }
+
+  void PublishCarriedSnapshot(fextl::unique_ptr<CarriedSnapshot> Snapshot, const LookupCacheWriteLockToken&) {
+    if (!CarriedStorage && Snapshot && !Snapshot->Entries.empty()) {
+      CarriedStorage = std::move(Snapshot);
+      Carried.store(CarriedStorage.get(), std::memory_order_release);
+    }
+  }
+
+  // Adds a block copied to NewBegin, see FindSurvivingBlocks. Entry points this generation already has keep their code.
+  void AddCarriedBlock(const ReusableBlock& Block, uint64_t NewBegin, const LookupCacheWriteLockToken& lk, CarriedSnapshot* Snapshot = nullptr) {
+    fextl::vector<uint64_t> Entries;
+    Entries.reserve(Block.Entries.size());
+    uint32_t CodePagesOffset = 0;
+    uint32_t CodePagesCount = 0;
+    if (Snapshot && !Block.CodePages.empty()) {
+      CodePagesOffset = static_cast<uint32_t>(Snapshot->CodePagesPool.size());
+      CodePagesCount = static_cast<uint32_t>(Block.CodePages.size());
+      Snapshot->CodePagesPool.insert(Snapshot->CodePagesPool.end(), Block.CodePages.begin(), Block.CodePages.end());
+      for (auto CodePage : Block.CodePages) {
+        Snapshot->Pages.insert(CodePage >> 12);
+      }
+    }
+    for (auto [Entry, OldHost] : Block.Entries) {
+      if (auto Existing = BlockList.find(Entry); Existing == BlockList.end()) {
+        Entries.push_back(Entry);
+        const uint64_t NewHost = NewBegin + (OldHost - Block.Begin);
+        AddBlockMapping(Entry, Block.CodePages, reinterpret_cast<void*>(NewHost), lk, NewBegin);
+        if (Snapshot) {
+          Snapshot->Entries.emplace(Entry, CarriedEntry {NewHost, CodePagesOffset, CodePagesCount});
+        }
+      } else if (Snapshot) {
+        const auto& ExistingEntry = Existing->second;
+        const uint32_t ExistingOffset = static_cast<uint32_t>(Snapshot->CodePagesPool.size());
+        const uint32_t ExistingCount = static_cast<uint32_t>(ExistingEntry.CodePages.size());
+        Snapshot->CodePagesPool.insert(Snapshot->CodePagesPool.end(), ExistingEntry.CodePages.begin(), ExistingEntry.CodePages.end());
+        for (auto CodePage : ExistingEntry.CodePages) {
+          Snapshot->Pages.insert(CodePage >> 12);
+        }
+        Snapshot->Entries.emplace(Entry, CarriedEntry {ExistingEntry.HostCode, ExistingOffset, ExistingCount});
+      }
+    }
+    for (auto CodePage : Block.CodePages) {
+      AddBlockExecutableRange(Entries, CodePage, FEXCore::Utils::FEX_PAGE_SIZE, lk);
+    }
+    AddBlockRecord(NewBegin, Block.Size, std::move(Entries), lk, BlockOrigin::Carried);
+  }
+
   void AddBlockLinkLocked(uint64_t GuestDestination, FEXCore::Context::ExitFunctionLinkData* HostLink,
                           const FEXCore::Context::BlockDelinkerFunc& delinker) {
     BlockLinks->insert({{GuestDestination, HostLink}, delinker});
@@ -258,11 +512,19 @@ struct GuestToHostMap {
 
   void ClearCache(const LookupCacheWriteLockToken&);
 
-  // Drops every block mapping, code-page record and block link of this (superseded) generation.
-  // Every recorded link is severed first so that no block of this generation can reach another one
-  // without going through the dispatcher. Requires the CodeInvalidationMutex to be held exclusively.
-  // KeepForReuse moves the generation's blocks to the reuse tables instead of dropping them.
-  void Retire(const LookupCacheWriteLockToken&, bool KeepForReuse);
+  // A recorded block link: the exit and how to undo its link
+  using RecordedLink = std::pair<FEXCore::Context::ExitFunctionLinkData*, FEXCore::Context::BlockDelinkerFunc>;
+
+  // Drops every block mapping, code-page record and block link of this (superseded) generation, and returns the links. The caller
+  // severs them, so that no block of this generation can reach another one without going through the dispatcher, and then calls
+  // LinksSevered. Requires the CodeInvalidationMutex to be held exclusively, and the generation to be retired already: no link of
+  // it is recorded anymore. KeepForReuse moves the generation's blocks to the reuse tables instead of dropping them; none of them
+  // can be taken before LinksSevered.
+  fextl::vector<RecordedLink> Retire(const LookupCacheWriteLockToken&, bool KeepForReuse);
+
+  void LinksSevered(const LookupCacheWriteLockToken&) {
+    ReuseBlocksLinked = false;
+  }
 };
 
 class LookupCache {
@@ -288,6 +550,13 @@ public:
     return Address ^ (Address >> L1_HASH_SHIFT);
   }
 
+  // Keep the entries of an L1 table across a resize of the dynamic L1 cache.
+  // GrowL1Table moves the entries of a table of NumSets sets that belong in the upper half of one twice as large there, where lookups
+  // and InvalidateCache look for them under the new mask. The NumSets sets after the table must be empty.
+  static void GrowL1Table(L1Set* Sets, size_t NumSets);
+  // ShrinkL1Table moves the entries of the upper half of a table of 2 * NumSets sets into the free ways of the lower half.
+  static void ShrinkL1Table(L1Set* Sets, size_t NumSets);
+
   LookupCache(FEXCore::Context::ContextImpl* CTX);
   ~LookupCache();
 
@@ -310,6 +579,10 @@ public:
 
     // L2 and L3 need to be locked
     uintptr_t HostPtr {};
+    bool FromL3 = false;
+    uint64_t InlineCodePages[4];
+    size_t InlineCodePageCount = 0;
+    fextl::vector<uint64_t> OverflowCodePages;
     {
       std::optional<FEXCore::SHMStats::AccumulationBlock<uint64_t>> LockTime(
         Thread->ThreadStats ? &Thread->ThreadStats->AccumulatedCacheReadLockTime : nullptr);
@@ -340,14 +613,29 @@ public:
         // Try L3
         auto Entry = Shared->FindBlock(Address, lk);
         if (Entry) {
-          CacheBlockMapping(Address, *Entry, false, lk);
+          Entry->MarkUsed();
           HostPtr = Entry->HostCode;
+          FromL3 = true;
+          if (Entry->CodePages.size() <= std::size(InlineCodePages)) {
+            InlineCodePageCount = Entry->CodePages.size();
+            std::copy(Entry->CodePages.begin(), Entry->CodePages.end(), InlineCodePages);
+          } else {
+            OverflowCodePages = Entry->CodePages;
+          }
         }
       }
     }
 
+    // Update thread-local CachedCodePages and L1/L2 outside GuestToHostMap::Lock so
+    // red-black tree / hash-set mutations and L2 allocations never extend read-lock holds.
+    if (FromL3) {
+      const std::span<const uint64_t> Pages = OverflowCodePages.empty() ? std::span<const uint64_t>(InlineCodePages, InlineCodePageCount) :
+                                                                          std::span<const uint64_t>(OverflowCodePages);
+      CacheBlockMappingNoLock(Address, Pages, HostPtr, false);
+    }
+
     if (HostPtr && DynamicL1Cache()) {
-      UpdateDynamicL1Stats(Thread, Address, HostPtr);
+      UpdateDynamicL1Stats(Thread);
     }
 
     FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedCacheMissCount, 1);
@@ -424,6 +712,7 @@ public:
         }
       }
 
+      Entry.MarkUsed();
       HostPtr = Entry.HostCode;
       FromL3 = true;
     }
@@ -464,7 +753,7 @@ public:
     return HostPtr;
   }
 
-  void UpdateDynamicL1Stats(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestAddress, uint64_t HostCode);
+  void UpdateDynamicL1Stats(FEXCore::Core::InternalThreadState* Thread);
 
   GuestToHostMap* Shared = nullptr;
 
@@ -517,8 +806,9 @@ public:
     Shared->AddBlockRecord(Begin, Size, Entries, lk);
   }
 
-  void AddBlockRecord(uint64_t Begin, uint64_t Size, fextl::vector<uint64_t>&& Entries, const LookupCacheWriteLockToken& lk) {
-    Shared->AddBlockRecord(Begin, Size, std::move(Entries), lk);
+  void AddBlockRecord(uint64_t Begin, uint64_t Size, fextl::vector<uint64_t>&& Entries, const LookupCacheWriteLockToken& lk,
+                      GuestToHostMap::BlockOrigin Origin = GuestToHostMap::BlockOrigin::New) {
+    Shared->AddBlockRecord(Begin, Size, std::move(Entries), lk, Origin);
   }
 
   // Records a compiled block, so that it can be copied into the next generation instead of being compiled again
@@ -528,7 +818,163 @@ public:
   }
 
   // Invalidates L1/L2 for a given guest block
-  void InvalidateCache(uint64_t Address, const LookupCacheWriteLockToken& lk) {
+  void InvalidateCache(uint64_t Address, const LookupCacheWriteLockToken&) {
+    DropCacheEntry(Address);
+  }
+
+  // Updates thread-local CachedCodePages and L1/L2 caches for a mapping already published
+  // to Shared. Requires CodeInvalidationMutex to be held (shared or exclusive), which prevents
+  // concurrent cross-thread invalidation of this thread's caches.
+  void CacheBlockMappingNoLock(uint64_t Address, std::span<const uint64_t> CodePages, uintptr_t HostCode, bool L1Only) {
+    for (const auto CodePage : CodePages) {
+      CachedCodePages[CodePage >> 12].insert(Address);
+    }
+    CacheHostCodeNoLock(Address, HostCode, L1Only);
+  }
+
+  // Moves this thread to NewMap, like ChangeGuestToHostMapping, but keeps the L1/L2 entries that NewMap has code for, pointed at
+  // that code. After a code buffer turnover, most of a thread's working set is in the newest generation already (carried over by
+  // RetireOldCodeBuffers); finding it again one cache miss at a time would cost a lock round trip per entry, with every other thread
+  // doing the same. Requires CodeInvalidationMutex to be held, which keeps other threads away from this thread's caches.
+  //
+  // Once CarrySurvivingBlocks has published its immutable CarriedSnapshot, every thread repopulates directly from that snapshot
+  // without touching NewMap.Lock, avoiding a multi-thread WritePriorityMutex read/write convoy.
+  //
+  // If NewMap is still waiting for those blocks, the entries it doesn't have yet stay listed, and the thread looks them up again once
+  // the blocks are there (see RetargetCarriedCode).
+  void MoveToGuestToHostMap(GuestToHostMap& NewMap) {
+    Shared = &NewMap;
+    RetargetPending = NewMap.CarryPending.load(std::memory_order_acquire);
+
+    if (!RetargetPending) {
+      if (const auto* Snap = NewMap.GetCarriedSnapshot()) {
+        for (auto PageIt = CachedCodePages.begin(); PageIt != CachedCodePages.end();) {
+          const auto Page = PageIt->first;
+          auto& Entries = PageIt->second;
+          if (!Snap->Pages.contains(Page)) {
+            for (const auto Address : Entries) {
+              DropCacheEntry(Address);
+            }
+            PageIt = CachedCodePages.erase(PageIt);
+            continue;
+          }
+          for (auto It = Entries.begin(); It != Entries.end();) {
+            const auto Address = *It;
+            const auto Found = Snap->Entries.find(Address);
+            if (Found == Snap->Entries.end()) {
+              DropCacheEntry(Address);
+              It = Entries.erase(It);
+              continue;
+            }
+            const auto& CE = Found->second;
+            // This thread ran it, see FindBlock
+            CE.MarkUsed();
+            // Listed on this page already. Its other pages, if any, may be listing it under other host code: list it there as well.
+            for (const auto CodePage : Snap->CodePagesOf(CE)) {
+              if ((CodePage >> 12) != Page) {
+                CachedCodePages[CodePage >> 12].insert(Address);
+              }
+            }
+            CacheHostCodeNoLock(Address, CE.HostCode, false);
+            ++It;
+          }
+          PageIt = Entries.empty() ? CachedCodePages.erase(PageIt) : std::next(PageIt);
+        }
+        return;
+      }
+    }
+
+    // Fallback when CarryPending is still set or no CarriedSnapshot was built (e.g. JIT symbol naming or direct map tests).
+    // Short-circuit immediately when NewMap has no code yet, and otherwise batch read-only lookups under NewMap.Lock so
+    // thread-local CachedCodePages / L1 / L2 mutations never hold GuestToHostMap::Lock.
+    bool NewMapEmpty = false;
+    {
+      auto lk = NewMap.AcquireReadLock();
+      NewMapEmpty = NewMap.CodePages.empty();
+    }
+    if (NewMapEmpty) {
+      for (auto& [Page, Entries] : CachedCodePages) {
+        for (const auto Address : Entries) {
+          DropCacheEntry(Address);
+        }
+      }
+      if (!RetargetPending) {
+        CachedCodePages.clear();
+      }
+      return;
+    }
+
+    struct ResolvedEntry {
+      uint64_t Address;
+      uint64_t HostCode;
+      fextl::vector<uint64_t> CodePages;
+    };
+    fextl::vector<ResolvedEntry> BatchResolved;
+    fextl::vector<uint64_t> BatchMissing;
+    BatchResolved.reserve(256);
+    BatchMissing.reserve(256);
+
+    for (auto PageIt = CachedCodePages.begin(); PageIt != CachedCodePages.end();) {
+      const auto Page = PageIt->first;
+      auto& Entries = PageIt->second;
+      BatchResolved.clear();
+      BatchMissing.clear();
+      bool PageInNewMap = false;
+
+      auto It = Entries.begin();
+      while (It != Entries.end()) {
+        auto lk = NewMap.AcquireReadLock();
+        PageInNewMap = NewMap.HasCodePage(Page << 12, lk);
+        if (!PageInNewMap) {
+          break;
+        }
+        for (size_t Count = 0; It != Entries.end() && Count < 256; ++It, ++Count) {
+          const auto Address = *It;
+          if (auto Entry = NewMap.FindBlock(Address, lk)) {
+            Entry->MarkUsed();
+            BatchResolved.push_back({Address, Entry->HostCode, Entry->CodePages});
+          } else {
+            BatchMissing.push_back(Address);
+          }
+        }
+      }
+
+      if (!PageInNewMap) {
+        for (const auto Address : Entries) {
+          DropCacheEntry(Address);
+        }
+        PageIt = RetargetPending ? std::next(PageIt) : CachedCodePages.erase(PageIt);
+        continue;
+      }
+
+      for (const auto Address : BatchMissing) {
+        DropCacheEntry(Address);
+        if (!RetargetPending) {
+          Entries.erase(Address);
+        }
+      }
+      for (const auto& Resolved : BatchResolved) {
+        for (const auto CodePage : Resolved.CodePages) {
+          if ((CodePage >> 12) != Page) {
+            CachedCodePages[CodePage >> 12].insert(Resolved.Address);
+          }
+        }
+        CacheHostCodeNoLock(Resolved.Address, Resolved.HostCode, false);
+      }
+      PageIt = Entries.empty() ? CachedCodePages.erase(PageIt) : std::next(PageIt);
+    }
+  }
+
+  // Looks up the entries MoveToGuestToHostMap couldn't find, once the blocks carried into this thread's generation are in place.
+  // Requires CodeInvalidationMutex to be held.
+  void RetargetCarriedCode() {
+    if (RetargetPending && !Shared->CarryPending.load(std::memory_order_acquire)) {
+      MoveToGuestToHostMap(*Shared);
+    }
+  }
+
+private:
+  void DropCacheEntry(uint64_t Address) {
     // Do 2-way L1
     auto& L1Bucket = reinterpret_cast<L1Set*>(L1Pointer)[HashL1Index(Address) & L1PointerMask];
     for (auto& Way : L1Bucket.Ways) {
@@ -560,6 +1006,7 @@ public:
     }
   }
 
+public:
   // Invalidates all L1/L2 entries for all guest block that intersect the given range
   bool InvalidateCacheRange(uint64_t Start, uint64_t Length) {
     auto lk = Shared->AcquireWriteLock();
@@ -586,6 +1033,7 @@ public:
   // Safe to call from another thread (cross-thread invalidation rules of ::InvalidateCache apply):
   // the owning thread may be executing JIT code concurrently and only ever observes a cleared guest
   // address, never a dangling host pointer. Requires the CodeInvalidationMutex to be held exclusively.
+  // The entries stay listed, for MoveToGuestToHostMap to get them back from the generation the thread moves to.
   void InvalidateAllCachedCode() {
     auto lk = Shared->AcquireWriteLock();
     for (auto& [Page, Entries] : CachedCodePages) {
@@ -593,7 +1041,6 @@ public:
         InvalidateCache(Entry, lk);
       }
     }
-    CachedCodePages.clear();
   }
 
   void ClearCache(const LookupCacheWriteLockToken&);
@@ -642,13 +1089,16 @@ private:
     L1Bucket.Ways[0].GuestCode = GuestAddress;
   }
 
-  void CacheBlockMapping(uint64_t Address, const GuestToHostMap::BlockEntry& Entry, bool L1Only, const LookupCacheBaseLockToken& lk) {
-    for (const auto& CodePage : Entry.CodePages) {
-      CachedCodePages[CodePage >> 12].insert(Address);
-    }
+  void ClearL2CacheNoLock();
 
+  void CacheBlockMapping(uint64_t Address, const GuestToHostMap::BlockEntry& Entry, bool L1Only, const LookupCacheBaseLockToken&) {
+    CacheBlockMappingNoLock(Address, Entry.CodePages, Entry.HostCode, L1Only);
+  }
+
+  // The L1/L2 part of CacheBlockMapping (thread-local; protected against cross-thread invalidation by CodeInvalidationMutex).
+  void CacheHostCodeNoLock(uint64_t Address, uint64_t HostCode, bool L1Only) {
     // Do L1
-    AddL1Entry(Address, Entry.HostCode);
+    AddL1Entry(Address, HostCode);
 
     if (!DisableL2Cache() && !L1Only) {
       // Do ful map
@@ -666,8 +1116,8 @@ private:
         uintptr_t NewPageBacking = AllocateBackingForPage();
         if (!NewPageBacking) {
           // Couldn't allocate, clear L2 and retry
-          ClearL2Cache(lk);
-          CacheBlockMapping(FullAddress, Entry, false, lk);
+          ClearL2CacheNoLock();
+          CacheHostCodeNoLock(FullAddress, HostCode, false);
           return;
         }
         Pointers[Address] = NewPageBacking;
@@ -679,7 +1129,7 @@ private:
 
       // This silently replaces existing mappings
       BlockPointers[PageOffset].GuestCode = FullAddress;
-      BlockPointers[PageOffset].HostCode = Entry.HostCode;
+      BlockPointers[PageOffset].HostCode = HostCode;
     }
   }
 
@@ -699,6 +1149,8 @@ private:
 
   // Maps from a page index to all blocks in the page that have at some point been fetched into L1/L2
   fextl::map<uint64_t, fextl::robin_set<uint64_t>> CachedCodePages;
+  // Some of CachedCodePages are only listed, to be looked up by RetargetCarriedCode
+  bool RetargetPending {};
 
   uintptr_t PagePointer;
   uintptr_t PageMemory;
