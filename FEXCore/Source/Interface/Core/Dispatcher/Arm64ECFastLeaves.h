@@ -62,6 +62,7 @@ struct Arm64ECTrampolineIslandOffsets {
   size_t FastLeafAcquireSRWEx {};
   size_t FastLeafAcquireSRWSh {};
   size_t FastLeafReleaseSRWSh {};
+  size_t FastLeafReleaseSRWEx {};
 };
 
 struct Arm64ECTrampolineLayout {
@@ -77,7 +78,8 @@ struct Arm64ECTrampolineLayout {
   static constexpr size_t FastAcquireSRWExOffset = FastLeaveCSOffset + LeafTrampolineSize;
   static constexpr size_t FastAcquireSRWShOffset = FastAcquireSRWExOffset + LeafTrampolineSize;
   static constexpr size_t FastReleaseSRWShOffset = FastAcquireSRWShOffset + LeafTrampolineSize;
-  static constexpr size_t RawSize = FastReleaseSRWShOffset + LeafTrampolineSize;
+  static constexpr size_t FastReleaseSRWExOffset = FastReleaseSRWShOffset + LeafTrampolineSize;
+  static constexpr size_t RawSize = FastReleaseSRWExOffset + LeafTrampolineSize;
   static constexpr size_t TotalAlignedSize = (RawSize + 15U) & ~size_t {15U};
 
   static constexpr size_t OffsetOf(FEXCore::HLE::Arm64ECFastLeafKind Kind) {
@@ -90,6 +92,7 @@ struct Arm64ECTrampolineLayout {
     case FEXCore::HLE::Arm64ECFastLeafKind::FastAcquireSRWEx: return FastAcquireSRWExOffset;
     case FEXCore::HLE::Arm64ECFastLeafKind::FastAcquireSRWSh: return FastAcquireSRWShOffset;
     case FEXCore::HLE::Arm64ECFastLeafKind::FastReleaseSRWSh: return FastReleaseSRWShOffset;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastReleaseSRWEx: return FastReleaseSRWExOffset;
     case FEXCore::HLE::Arm64ECFastLeafKind::None:
     case FEXCore::HLE::Arm64ECFastLeafKind::NoneUncacheable:
     default: return ExitTrampolineOffset;
@@ -131,6 +134,7 @@ inline size_t EmitArm64ECTrampolineIsland(ARMEmitter::Emitter& Emit, const Arm64
   EmitLeafTramp(Offsets.FastLeafAcquireSRWEx);
   EmitLeafTramp(Offsets.FastLeafAcquireSRWSh);
   EmitLeafTramp(Offsets.FastLeafReleaseSRWSh);
+  EmitLeafTramp(Offsets.FastLeafReleaseSRWEx);
 
   while ((Emit.GetCursorAddress<uintptr_t>() - Base) < Arm64ECTrampolineLayout::TotalAlignedSize) {
     Emit.nop();
@@ -306,6 +310,7 @@ inline Arm64ECFastLeafAddresses EmitArm64ECFastLeaves(ARMEmitter::Emitter& Emit,
     Addrs.FastLeafAcquireSRWEx = Addrs.LeafFallbackEC;
     Addrs.FastLeafAcquireSRWSh = Addrs.LeafFallbackEC;
     Addrs.FastLeafReleaseSRWSh = Addrs.LeafFallbackEC;
+    Addrs.FastLeafReleaseSRWEx = Addrs.LeafFallbackEC;
     return Addrs;
   }
 
@@ -499,6 +504,27 @@ inline Arm64ECFastLeafAddresses EmitArm64ECFastLeaves(ARMEmitter::Emitter& Emit,
   Emit.subs(Size::i32Bit, Reg::r13, Reg::r13, 1);
   (void)Emit.b(Condition::CC_NE, &l_SrwRelShLoop);
   (void)Emit.b(&l_LeafFallbackEC);
+
+  AlignCode16();
+  Addrs.FastLeafReleaseSRWEx = Emit.GetCursorAddress<uint64_t>();
+  Emit.ldr(WReg::w10, StateReg, Offsets.SuspendDoorbell);
+  (void)Emit.cbnz(Size::i32Bit, Reg::r10, &l_LeafFallbackEC);
+  // 8-byte alignment check guarantees both natural alignment for 64-bit casal and (x0 & 0xfff) <= 0xff8.
+  Emit.tst(Size::i64Bit, Reg::r0, 7);
+  (void)Emit.b(Condition::CC_NE, &l_LeafFallbackEC);
+  Emit.movz(XReg::x10, 1);        // expected = 0x0000000000010001 (excl=1, owners=1, shared_waiters=0)
+  Emit.movk(XReg::x10, 1, 16);
+  Emit.mov(XReg::x12, XReg::x10); // preserve expected value for post-CAS compare
+  Emit.mov(XReg::x11, XReg::zr);  // desired  = 0x0000000000000000 (unlocked)
+  Addrs.FastLeafReleaseSRWExFaultPC = Emit.GetCursorAddress<uint64_t>();
+  Emit.casal(XReg::x10, XReg::x11, Reg::r0);
+  Emit.cmp(Size::i64Bit, Reg::r10, Reg::r12);
+  (void)Emit.b(Condition::CC_NE, &l_LeafFallbackEC);
+  Emit.ldr<IndexType::POST>(XReg::x9, GuestRSP, 8);
+  Emit.ldp<IndexType::POST>(XReg::x10, XReg::x11, CallRetSP, 0x10);
+  Emit.sub(Size::i64Bit, Reg::r10, Reg::r9, Reg::r10);
+  (void)Emit.cbnz(Size::i64Bit, Reg::r10, &l_CallRetMiss);
+  Emit.ret(XReg::x11);
 
   return Addrs;
 }

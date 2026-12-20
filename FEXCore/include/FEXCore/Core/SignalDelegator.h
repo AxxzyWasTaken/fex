@@ -298,6 +298,170 @@ inline size_t VerifyArm64ECPureLeaf(const uint32_t* Insns, size_t MaxInsns = 64)
   return 0;
 }
 
+// Verify that an ARM64EC RtlReleaseSRWLockExclusive native body matches Wine's
+// 64-bit shared_waiters SRW lock layout (64-bit atomic exclusive-lock clear &
+// release on lock pointer, upper-32-bit shared_waiters check gating
+// RtlWakeAddressAll, direct ret when uncontended, and Wine's +2 owners offset
+// for RtlWakeAddressSingle). Rejects stock Wine (32-bit atomic / unconditional
+// RtlWakeAddressAll) and non-Wine implementations.
+inline size_t VerifyWineReleaseSRWExBody(const uint32_t* Insns, size_t MaxInsns, uint64_t NativeECAddr, uint64_t WakeSingleAddr,
+                                         uint64_t WakeAllAddr) {
+  if (!Insns || MaxInsns == 0 || (NativeECAddr & 3U) != 0 || WakeSingleAddr == 0 || WakeAllAddr == 0 || WakeSingleAddr == WakeAllAddr) {
+    return 0;
+  }
+
+  uint32_t LockPtrRegMask = 1U << 0;
+  size_t MaxReachableIdx = 0;
+
+  bool SawAtomic64Casal = false;
+  bool SawLdaxr64 = false;
+  bool SawStlxr64 = false;
+  bool SawAtomic32 = false;
+  size_t Atomic64Idx = MaxInsns;
+
+  bool SawExclBit0Check = false;
+  bool SawOwnersOffset2 = false;
+  bool SawUpper32Check = false;
+  size_t Upper32CheckIdx = MaxInsns;
+  bool SawBranchAfterUpper32 = false;
+  bool SawRet = false;
+  bool SawWakeSingle = false;
+  bool SawWakeAll = false;
+
+  for (size_t Idx = 0; Idx < MaxInsns; ++Idx) {
+    const uint32_t Insn = Insns[Idx];
+    const uint64_t Pc = NativeECAddr + Idx * sizeof(uint32_t);
+    bool IsUncondTerminator = false;
+
+    // Reject indirect branches/calls (br/blr) and exception-generating traps (svc/brk/hlt).
+    if ((Insn & 0xFFFFFC1FU) == 0xD61F0000U || (Insn & 0xFFFFFC1FU) == 0xD63F0000U || (Insn & 0xFF000000U) == 0xD4000000U) {
+      return 0;
+    }
+
+    // Track register copies of x0 (lock pointer): mov Xd, Xm or add Xd, Xn, #0.
+    if ((Insn & 0xFFE0FFE0U) == 0xAA0003E0U) {
+      const uint32_t Rd = Insn & 0x1FU;
+      const uint32_t Rm = (Insn >> 16U) & 0x1FU;
+      if (Rd < 31U && Rm < 31U && (LockPtrRegMask & (1U << Rm)) != 0) {
+        LockPtrRegMask |= (1U << Rd);
+      }
+    } else if ((Insn & 0xFFFFFC00U) == 0x91000000U) {
+      const uint32_t Rd = Insn & 0x1FU;
+      const uint32_t Rn = (Insn >> 5U) & 0x1FU;
+      if (Rd < 31U && Rn < 31U && (LockPtrRegMask & (1U << Rn)) != 0) {
+        LockPtrRegMask |= (1U << Rd);
+      }
+    }
+
+    // Verify &lock->owners address computation: add Xd, Xn, #2 (offsetof(srw_lock, owners) == 2).
+    if ((Insn & 0xFFFFFC00U) == 0x91000800U) {
+      const uint32_t Rn = (Insn >> 5U) & 0x1FU;
+      if (Rn < 31U && (LockPtrRegMask & (1U << Rn)) != 0) {
+        SawOwnersOffset2 = true;
+      }
+    }
+
+    // Require 64-bit atomic on lock pointer (casal x OR ldaxr x + stlxr x); reject 32-bit atomics.
+    if ((Insn & 0xFFE0FC00U) == 0xC8E0FC00U) {
+      const uint32_t Rn = (Insn >> 5U) & 0x1FU;
+      if (Rn < 31U && (LockPtrRegMask & (1U << Rn)) != 0) {
+        SawAtomic64Casal = true;
+        Atomic64Idx = std::min(Atomic64Idx, Idx);
+      }
+    } else if ((Insn & 0xFFFFFC00U) == 0xC85FFC00U) {
+      const uint32_t Rn = (Insn >> 5U) & 0x1FU;
+      if (Rn < 31U && (LockPtrRegMask & (1U << Rn)) != 0) {
+        SawLdaxr64 = true;
+      }
+    } else if ((Insn & 0xFFE0FC00U) == 0xC800FC00U) {
+      const uint32_t Rn = (Insn >> 5U) & 0x1FU;
+      if (Rn < 31U && (LockPtrRegMask & (1U << Rn)) != 0) {
+        SawStlxr64 = true;
+        Atomic64Idx = std::min(Atomic64Idx, Idx);
+      }
+    } else if ((Insn & 0xFFA07C00U) == 0x88A07C00U || (Insn & 0xFFFFFC00U) == 0x885FFC00U || (Insn & 0xFFE0FC00U) == 0x8800FC00U) {
+      SawAtomic32 = true;
+    }
+
+    // Verify bit-0 exclusive_lock test: tbz/tbnz Rt, #0 or tst w*/x*, #1.
+    if ((Insn & 0xFEF80000U) == 0x36000000U || (Insn & 0xFFFFFC1FU) == 0x7200001FU || (Insn & 0xFFFFFC1FU) == 0xF240001FU) {
+      SawExclBit0Check = true;
+    }
+
+    // Verify upper-32-bit shared_waiters check after the 64-bit atomic:
+    // lsr Xd, Xn, #32 (ubfm Xd, Xn, #32, #63) or tst Xn, #0xffffffff00000000.
+    if (Atomic64Idx < Idx && ((Insn & 0xFFFFFC00U) == 0xD360FC00U || (Insn & 0xFFFFFC1FU) == 0xF2607C1FU)) {
+      SawUpper32Check = true;
+      Upper32CheckIdx = std::min(Upper32CheckIdx, Idx);
+    }
+
+    if (Insn == 0xD65F03C0U) {
+      if (Atomic64Idx < Idx) {
+        SawRet = true;
+      }
+      IsUncondTerminator = true;
+    } else if ((Insn & 0xFC000000U) == 0x14000000U) {
+      const int32_t Off = Detail::SignExtendLeafOffset<26>(Insn & 0x03FFFFFFU);
+      const uint64_t TargetAddr = Pc + static_cast<int64_t>(Off) * 4;
+      if (TargetAddr == WakeSingleAddr) {
+        if (Atomic64Idx < Idx) {
+          SawWakeSingle = true;
+        }
+      } else if (TargetAddr == WakeAllAddr) {
+        if (Atomic64Idx < Idx) {
+          SawWakeAll = true;
+        }
+      } else {
+        const int64_t Target = static_cast<int64_t>(Idx) + Off;
+        if (Target < 0 || Target >= static_cast<int64_t>(MaxInsns)) {
+          return 0;
+        }
+        MaxReachableIdx = std::max(MaxReachableIdx, static_cast<size_t>(Target));
+      }
+      IsUncondTerminator = true;
+    } else if ((Insn & 0xFC000000U) == 0x94000000U) {
+      const int32_t Off = Detail::SignExtendLeafOffset<26>(Insn & 0x03FFFFFFU);
+      const uint64_t TargetAddr = Pc + static_cast<int64_t>(Off) * 4;
+      if (TargetAddr == WakeSingleAddr && Atomic64Idx < Idx) {
+        SawWakeSingle = true;
+      } else if (TargetAddr == WakeAllAddr && Atomic64Idx < Idx) {
+        SawWakeAll = true;
+      }
+    } else if ((Insn & 0xFF000010U) == 0x54000000U || (Insn & 0x7E000000U) == 0x34000000U) {
+      const int32_t Off = Detail::SignExtendLeafOffset<19>((Insn >> 5U) & 0x7FFFFU);
+      const int64_t Target = static_cast<int64_t>(Idx) + Off;
+      if (Target < 0 || Target >= static_cast<int64_t>(MaxInsns)) {
+        return 0;
+      }
+      MaxReachableIdx = std::max(MaxReachableIdx, static_cast<size_t>(Target));
+      if (Upper32CheckIdx < Idx) {
+        SawBranchAfterUpper32 = true;
+      }
+    } else if ((Insn & 0x7E000000U) == 0x36000000U) {
+      const int32_t Off = Detail::SignExtendLeafOffset<14>((Insn >> 5U) & 0x3FFFU);
+      const int64_t Target = static_cast<int64_t>(Idx) + Off;
+      if (Target < 0 || Target >= static_cast<int64_t>(MaxInsns)) {
+        return 0;
+      }
+      MaxReachableIdx = std::max(MaxReachableIdx, static_cast<size_t>(Target));
+      if (Upper32CheckIdx < Idx) {
+        SawBranchAfterUpper32 = true;
+      }
+    }
+
+    if (IsUncondTerminator && Idx >= MaxReachableIdx) {
+      const bool HasAtomic64 = SawAtomic64Casal || (SawLdaxr64 && SawStlxr64);
+      if (HasAtomic64 && !SawAtomic32 && SawExclBit0Check && SawOwnersOffset2 && SawUpper32Check && SawBranchAfterUpper32 && SawRet &&
+          SawWakeSingle && SawWakeAll) {
+        return (Idx + 1) * sizeof(uint32_t);
+      }
+      return 0;
+    }
+  }
+
+  return 0;
+}
+
 struct Arm64ECFastLeafAddresses {
   uint64_t DirectCallECLeaf0Arg {};
   uint64_t DirectCallECLeaf1Arg {};
@@ -318,6 +482,8 @@ struct Arm64ECFastLeafAddresses {
   uint64_t FastLeafReleaseSRWSh {};
   uint64_t FastLeafReleaseSRWShFaultPC {};
   uint64_t FastLeafReleaseSRWShCasFaultPC {};
+  uint64_t FastLeafReleaseSRWEx {};
+  uint64_t FastLeafReleaseSRWExFaultPC {};
   uint64_t LeafFallbackEC {};
 };
 
@@ -332,7 +498,7 @@ inline bool TryReplayArm64ECFastLeafFault(const Arm64ECFastLeafAddresses& Addrs,
   if (Pc == Addrs.FastLeafQPCFaultPC || Pc == Addrs.FastLeafEnterCSFaultPC || Pc == Addrs.FastLeafLeaveCSFaultPC ||
       Pc == Addrs.FastLeafLeaveCSWriteFaultPC || Pc == Addrs.FastLeafLeaveCSRecWriteFaultPC || Pc == Addrs.FastLeafAcquireSRWExFaultPC ||
       Pc == Addrs.FastLeafAcquireSRWShFaultPC || Pc == Addrs.FastLeafAcquireSRWShCasFaultPC || Pc == Addrs.FastLeafReleaseSRWShFaultPC ||
-      Pc == Addrs.FastLeafReleaseSRWShCasFaultPC) {
+      Pc == Addrs.FastLeafReleaseSRWShCasFaultPC || Pc == Addrs.FastLeafReleaseSRWExFaultPC) {
     Pc = Addrs.LeafFallbackEC;
     return true;
   }
