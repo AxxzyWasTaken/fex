@@ -344,13 +344,14 @@
       ]
     },
     "vpblendd xmm0, xmm1, 0111b": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 3 0b01 0x02 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x28, #3168]",
-        "tbx v16.16b, {v17.16b}, v2.16b",
+        "mov v0.16b, v17.16b",
+        "mov v0.s[3], v16.s[3]",
+        "mov v16.16b, v0.16b",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
@@ -387,13 +388,14 @@
       ]
     },
     "vpblendd xmm0, xmm1, 1011b": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 3 0b01 0x02 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x28, #3200]",
-        "tbx v16.16b, {v17.16b}, v2.16b",
+        "mov v0.16b, v17.16b",
+        "mov v0.s[2], v16.s[2]",
+        "mov v16.16b, v0.16b",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
@@ -408,24 +410,26 @@
       ]
     },
     "vpblendd xmm0, xmm1, 1101b": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 3 0b01 0x02 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x28, #3216]",
-        "tbx v16.16b, {v17.16b}, v2.16b",
+        "mov v0.16b, v17.16b",
+        "mov v0.s[1], v16.s[1]",
+        "mov v16.16b, v0.16b",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
     "vpblendd xmm0, xmm1, 1110b": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 3 0b01 0x02 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x28, #3232]",
-        "tbx v16.16b, {v17.16b}, v2.16b",
+        "mov v0.16b, v17.16b",
+        "mov v0.s[0], v16.s[0]",
+        "mov v16.16b, v0.16b",
         "stp xzr, xzr, [x28, #192]"
       ]
     },

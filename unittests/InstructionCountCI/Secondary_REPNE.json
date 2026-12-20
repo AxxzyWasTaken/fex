@@ -291,9 +291,9 @@
         "0xf2 0x0f 0x70"
       ],
       "ExpectedArm64ASM": [
-        "ldr x0, [x28, #2536]",
-        "ldr q2, [x0, #1280]",
-        "tbl v16.16b, {v17.16b}, v2.16b"
+        "zip1 v2.8h, v17.8h, v17.8h",
+        "mov v16.16b, v17.16b",
+        "mov v16.d[0], v2.d[0]"
       ]
     },
     "pshuflw xmm0, xmm1, 1": {

@@ -392,15 +392,14 @@
       ]
     },
     "pshufhw xmm0, xmm1, 01010000b": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "Comment": [
         "Upper elements Self-zip",
         "0xf3 0x0f 0x70"
       ],
       "ExpectedArm64ASM": [
-        "ldr x0, [x28, #2544]",
-        "ldr q2, [x0, #1280]",
-        "tbl v16.16b, {v17.16b}, v2.16b"
+        "zip2 v2.8h, v17.8h, v17.8h",
+        "trn1 v16.2d, v17.2d, v2.2d"
       ]
     },
     "pshufhw xmm0, xmm1, 1": {
