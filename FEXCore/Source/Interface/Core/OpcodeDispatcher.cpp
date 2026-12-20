@@ -4951,8 +4951,10 @@ void OpDispatchBuilder::ResetWorkingList() {
   RegCache.Written = 0;
   RegCache.Cached = 0;
   RegCache.Partial = 0;
+  ClearLastDefCache();
   RegCache.Index = 0;
   AddrCache.Reset();
+  ClearCachedNamedConstants();
 }
 
 void OpDispatchBuilder::UnhandledOp(OpcodeArgs) {
