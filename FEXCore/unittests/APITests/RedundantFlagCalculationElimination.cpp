@@ -8,6 +8,7 @@
 
 #include <FEXCore/Core/X86Enums.h>
 #include <FEXCore/IR/IR.h>
+#include <FEXCore/fextl/vector.h>
 
 #include <cstdint>
 
@@ -180,4 +181,327 @@ TEST_CASE("RFCE APFLG - narrow 8-bit compare against 0xffffffff with AF live use
   CHECK(Res.Src2Const == 0xffULL);
   CHECK(ComputeAF32(Res.Op, 0, static_cast<uint32_t>(Res.Src2Const)) == ComputeX86AFNarrow(false, 0, 0xffffffffU, 0xffU));
   CHECK(ComputeAF32(Res.Op, 0, static_cast<uint32_t>(Res.Src2Const)) == 1U);
+}
+
+TEST_CASE("RFCE - single-block fast path eliminates dead flags and fuses Bfe + Sbfe(LoadMem)") {
+  FEXCore::Utils::PooledAllocatorMalloc Allocator;
+  IREmitter IREmit(Allocator, false);
+  IREmit.ReownOrClaimBuffer();
+
+  auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 0, 0, 0);
+  auto Block = IREmit.CreateCodeNode();
+  IREmit.SetCurrentCodeBlock(Block);
+  Header.first->Blocks = IREmit.WrapNode(Block);
+
+  Ref R0 = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+  Ref R1 = IREmit._LoadRegister(1, RegClass::GPR, OpSize::i64Bit);
+  // AddWithFlags followed by InvalidateFlags should become plain Add, then narrow to i32Bit
+  // via Bfe(32, 0), and feed LoadMem -> Sbfe which folds to LoadMemSigned using the narrowed Add.
+  Ref Addr64 = IREmit._AddWithFlags(OpSize::i64Bit, R0, R1);
+  Ref Addr32 = IREmit._Bfe(OpSize::i64Bit, 32, 0, Addr64);
+  Ref Load = IREmit._LoadMem(RegClass::GPR, OpSize::i8Bit, Addr32, OpSize::i8Bit);
+  Ref Sbfe = IREmit._Sbfe(OpSize::i32Bit, 8, 0, Load);
+  Ref Store = IREmit._StoreRegister(Sbfe, OpSize::i32Bit);
+  Store->Reg = PhysicalRegister(RegClass::GPRFixed, 2).Raw;
+
+  IREmit._InvalidateFlags(~0U);
+  IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                       IREmit.Invalid());
+
+  auto Pass = CreateDeadFlagCalculationEliminination(/*APFLG=*/true, /*CSSC=*/true, /*SHA3=*/true);
+  Pass->Run(&IREmit);
+
+  auto IR = IREmit.ViewIR();
+  REQUIRE(IR.GetHeader()->BlockCount == 1);
+
+  bool FoundAdd32 = false;
+  bool FoundAddWithFlags = false;
+  bool FoundBfe = false;
+  bool FoundSbfe = false;
+  bool FoundLoadMem = false;
+  bool FoundLoadMemSigned = false;
+  Ref AddNode = nullptr;
+  Ref LoadSignedAddr = nullptr;
+
+  for (auto [CodeNode, IROp] : IR.GetCode(Block)) {
+    if (IROp->Op == OP_ADD && IROp->Size == OpSize::i32Bit) {
+      FoundAdd32 = true;
+      AddNode = CodeNode;
+    } else if (IROp->Op == OP_ADDWITHFLAGS) {
+      FoundAddWithFlags = true;
+    } else if (IROp->Op == OP_BFE) {
+      FoundBfe = true;
+    } else if (IROp->Op == OP_SBFE) {
+      FoundSbfe = true;
+    } else if (IROp->Op == OP_LOADMEM) {
+      FoundLoadMem = true;
+    } else if (IROp->Op == OP_LOADMEMSIGNED) {
+      FoundLoadMemSigned = true;
+      LoadSignedAddr = IR.GetNode(IROp->C<IROp_LoadMemSigned>()->Addr);
+    }
+  }
+
+  CHECK(FoundAdd32);
+  CHECK_FALSE(FoundAddWithFlags);
+  CHECK_FALSE(FoundBfe);
+  CHECK_FALSE(FoundSbfe);
+  CHECK_FALSE(FoundLoadMem);
+  CHECK(FoundLoadMemSigned);
+  CHECK(AddNode != nullptr);
+  CHECK(LoadSignedAddr == AddNode);
+}
+
+TEST_CASE("RFCE - single-block self-loop preserves loop-carried flags and eliminates dead writes") {
+  for (bool UseCondJump : {false, true}) {
+    FEXCore::Utils::PooledAllocatorMalloc Allocator;
+    IREmitter IREmit(Allocator, false);
+    IREmit.ReownOrClaimBuffer();
+
+    auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 0, 0, 0);
+    auto Block = IREmit.CreateCodeNode();
+    IREmit.SetCurrentCodeBlock(Block);
+    Header.first->Blocks = IREmit.WrapNode(Block);
+
+    Ref R0 = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+    Ref R1 = IREmit._LoadRegister(1, RegClass::GPR, OpSize::i64Bit);
+    // Reads carry from previous iteration of the self-loop.
+    Ref WithCarry = IREmit._Adc(OpSize::i64Bit, R0, R1);
+    // Dead flag write: overwritten by LiveFlags before the loop edge.
+    Ref DeadFlags = IREmit._AddWithFlags(OpSize::i64Bit, WithCarry, IREmit._InlineConstant(1));
+    // Live flag write: carries CF across the self-edge back to Adc.
+    Ref LiveFlags = IREmit._AddWithFlags(OpSize::i64Bit, DeadFlags, IREmit._InlineConstant(2));
+    Ref Store = IREmit._StoreRegister(LiveFlags, OpSize::i64Bit);
+    Store->Reg = PhysicalRegister(RegClass::GPRFixed, 0).Raw;
+
+    if (UseCondJump) {
+      IREmit._CondJump(IREmit.Invalid(), IREmit.Invalid(), Block, Block, CondClass::EQ, OpSize::i64Bit, true);
+    } else {
+      IREmit._Jump(Block);
+    }
+
+    auto Pass = CreateDeadFlagCalculationEliminination(/*APFLG=*/false, /*CSSC=*/true, /*SHA3=*/false);
+    Pass->Run(&IREmit);
+
+    auto IR = IREmit.ViewIR();
+    REQUIRE(IR.GetHeader()->BlockCount == 1);
+
+    uint32_t AddCount = 0;
+    uint32_t AddWithFlagsCount = 0;
+    for (auto [CodeNode, IROp] : IR.GetCode(Block)) {
+      if (IROp->Op == OP_ADD) {
+        ++AddCount;
+      } else if (IROp->Op == OP_ADDWITHFLAGS) {
+        ++AddWithFlagsCount;
+      }
+    }
+
+    CHECK(AddCount == 1);
+    CHECK(AddWithFlagsCount == 1);
+  }
+}
+
+TEST_CASE("RFCE - persistent CFG and ring worklist reuse across large multi-block, APFLG loop, and single-block runs") {
+  FEXCore::Utils::PooledAllocatorMalloc Allocator;
+  IREmitter IREmit(Allocator, false);
+  auto Pass = CreateDeadFlagCalculationEliminination(/*APFLG=*/true, /*CSSC=*/true, /*SHA3=*/true);
+
+  auto RunLargeMultiBlock = [&](uint32_t NumBlocks) {
+    IREmit.ReownOrClaimBuffer();
+    auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x20000, 0, 0, 0, 0);
+    fextl::vector<OrderedNode*> Blocks(NumBlocks);
+    for (uint32_t i = 0; i < NumBlocks; ++i) {
+      Blocks[i] = IREmit.CreateCodeNode(i == 0, i * 16);
+    }
+    Header.first->Blocks = IREmit.WrapNode(Blocks[0]);
+    for (uint32_t i = 1; i < NumBlocks; ++i) {
+      IREmit.LinkCodeBlocks(Blocks[i - 1], Blocks[i]);
+    }
+
+    for (uint32_t i = 0; i < NumBlocks; ++i) {
+      IREmit.SetCurrentCodeBlock(Blocks[i]);
+      Ref R0 = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+      Ref R1 = IREmit._LoadRegister(1, RegClass::GPR, OpSize::i64Bit);
+      Ref DeadAdd = IREmit._AddWithFlags(OpSize::i64Bit, R0, R1);
+      Ref FinalVal = IREmit._AddWithFlags(OpSize::i64Bit, DeadAdd, IREmit._InlineConstant(1));
+      Ref Store = IREmit._StoreRegister(FinalVal, OpSize::i64Bit);
+      Store->Reg = PhysicalRegister(RegClass::GPRFixed, 0).Raw;
+
+      if (i + 1 < NumBlocks) {
+        OrderedNode* Next = Blocks[i + 1];
+        // Add backedges to force repeated worklist PushFront wrap-around and growth.
+        OrderedNode* Alt = (i >= 2 && (i % 3 == 0)) ? Blocks[i - 2] : Blocks[NumBlocks - 1];
+        IREmit._CondJump(IREmit.Invalid(), IREmit.Invalid(), Next, Alt, CondClass::NEQ, OpSize::i64Bit, true);
+      } else {
+        IREmit._InvalidateFlags(~0U);
+        IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                             IREmit.Invalid());
+      }
+    }
+
+    Pass->Run(&IREmit);
+
+    auto IR = IREmit.ViewIR();
+    REQUIRE(IR.GetHeader()->BlockCount == NumBlocks);
+    uint32_t PlainAdds = 0;
+    uint32_t FlagAdds = 0;
+    for (auto [BlockNode, _] : IR.GetBlocks()) {
+      for (auto [CodeNode, IROp] : IR.GetCode(BlockNode)) {
+        if (IROp->Op == OP_ADD) {
+          ++PlainAdds;
+        } else if (IROp->Op == OP_ADDWITHFLAGS) {
+          ++FlagAdds;
+        }
+      }
+    }
+    // Every block's first AddWithFlags is killed by the second; the exit block's second
+    // AddWithFlags is also killed by InvalidateFlags.
+    CHECK(PlainAdds == NumBlocks + 1);
+    CHECK(FlagAdds == NumBlocks - 1);
+  };
+
+  auto RunAPFLGLoopSolve = [&]() {
+    IREmit.ReownOrClaimBuffer();
+    auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x30000, 0, 0, 0, 0);
+    OrderedNode* B0 = IREmit.CreateCodeNode(true, 0);
+    OrderedNode* B1 = IREmit.CreateCodeNode(false, 16);
+    Header.first->Blocks = IREmit.WrapNode(B0);
+    IREmit.LinkCodeBlocks(B0, B1);
+
+    // B0: loop body writing back PF/AF read from LoadNZCV (dead around loop once solved from nothing live).
+    IREmit.SetCurrentCodeBlock(B0);
+    Ref R0 = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+    Ref NZCV = IREmit._LoadNZCV();
+    Ref PF = IREmit._Bfe(OpSize::i32Bit, 1, 26, NZCV);
+    Ref AF = IREmit._Bfe(OpSize::i32Bit, 1, 27, NZCV);
+    Ref Inc = IREmit._AddWithFlags(OpSize::i64Bit, R0, IREmit._InlineConstant(1));
+    Ref St = IREmit._StoreRegister(Inc, OpSize::i64Bit);
+    St->Reg = PhysicalRegister(RegClass::GPRFixed, 0).Raw;
+    IREmit._StoreAPFLG(PF, AF, 3);
+    IREmit._CondJump(IREmit.Invalid(), IREmit.Invalid(), B0, B1, CondClass::NEQ, OpSize::i64Bit, true);
+
+    // B1: exit block killing all flags.
+    IREmit.SetCurrentCodeBlock(B1);
+    IREmit._InvalidateFlags(~0U);
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                         IREmit.Invalid());
+
+    Pass->Run(&IREmit);
+
+    auto IR = IREmit.ViewIR();
+    bool HasStoreAPFLG = false;
+    for (auto [CodeNode, IROp] : IR.GetCode(B0)) {
+      if (IROp->Op == OP_STOREAPFLG) {
+        HasStoreAPFLG = true;
+      }
+    }
+    CHECK_FALSE(HasStoreAPFLG);
+  };
+
+  auto RunSingleBlockExit = [&]() {
+    IREmit.ReownOrClaimBuffer();
+    auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x40000, 0, 0, 0, 0);
+    OrderedNode* B0 = IREmit.CreateCodeNode(true, 0);
+    Header.first->Blocks = IREmit.WrapNode(B0);
+    IREmit.SetCurrentCodeBlock(B0);
+    Ref R0 = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+    Ref Dead = IREmit._AddWithFlags(OpSize::i64Bit, R0, IREmit._InlineConstant(7));
+    Ref St = IREmit._StoreRegister(Dead, OpSize::i64Bit);
+    St->Reg = PhysicalRegister(RegClass::GPRFixed, 0).Raw;
+    IREmit._InvalidateFlags(~0U);
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                         IREmit.Invalid());
+
+    Pass->Run(&IREmit);
+
+    auto IR = IREmit.ViewIR();
+    bool FoundAdd = false;
+    bool FoundAddWithFlags = false;
+    for (auto [CodeNode, IROp] : IR.GetCode(B0)) {
+      FoundAdd |= (IROp->Op == OP_ADD);
+      FoundAddWithFlags |= (IROp->Op == OP_ADDWITHFLAGS);
+    }
+    CHECK(FoundAdd);
+    CHECK_FALSE(FoundAddWithFlags);
+  };
+
+  // Alternate across shapes on the exact same Pass instance to verify no stale CFG/Worklist/scratch state leaks.
+  RunSingleBlockExit();
+  RunLargeMultiBlock(40);
+  RunSingleBlockExit();
+  RunAPFLGLoopSolve();
+  RunLargeMultiBlock(20);
+  RunSingleBlockExit();
+}
+
+TEST_CASE("RFCE - OptimizeParity handles single-block fast path and multi-block predecessor propagation") {
+  FEXCore::Utils::PooledAllocatorMalloc Allocator;
+  IREmitter IREmit(Allocator, false);
+  auto Pass = CreateDeadFlagCalculationEliminination(/*APFLG=*/false, /*CSSC=*/false, /*SHA3=*/false);
+
+  // 2-block CFG: B0 writes 1-bit PF via NZCVSelect(0, 1) and jumps to B1;
+  // B1 reads Parity and should eliminate OP_PARITY because its sole predecessor B0 leaves partial PF.
+  {
+    IREmit.ReownOrClaimBuffer();
+    auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x50000, 0, 0, 0, 0);
+    Header.first->ReadsParity = true;
+    OrderedNode* B0 = IREmit.CreateCodeNode(true, 0);
+    OrderedNode* B1 = IREmit.CreateCodeNode(false, 16);
+    Header.first->Blocks = IREmit.WrapNode(B0);
+    IREmit.LinkCodeBlocks(B0, B1);
+
+    IREmit.SetCurrentCodeBlock(B0);
+    Ref PFBit = IREmit._NZCVSelect(OpSize::i32Bit, CondClass::EQ, IREmit._InlineConstant(1), IREmit._InlineConstant(0));
+    IREmit._StorePF(PFBit, OpSize::i32Bit);
+    IREmit._Jump(B1);
+
+    IREmit.SetCurrentCodeBlock(B1);
+    Ref RawPF = IREmit._LoadPF(OpSize::i32Bit);
+    Ref Parity = IREmit._Parity(RawPF, false, false);
+    Ref St = IREmit._StoreRegister(Parity, OpSize::i32Bit);
+    St->Reg = PhysicalRegister(RegClass::GPRFixed, 0).Raw;
+    IREmit._InvalidateFlags(~0U);
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                         IREmit.Invalid());
+
+    Pass->Run(&IREmit);
+
+    auto IR = IREmit.ViewIR();
+    bool HasParity = false;
+    for (auto [CodeNode, IROp] : IR.GetCode(B1)) {
+      if (IROp->Op == OP_PARITY) {
+        HasParity = true;
+      }
+    }
+    CHECK_FALSE(HasParity);
+  }
+
+  // Single-block fast path with ReadsParity = true: EntryPoint block has 0 predecessors,
+  // so OptimizeParity conservatively preserves OP_PARITY before any StorePF.
+  {
+    IREmit.ReownOrClaimBuffer();
+    auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x51000, 0, 0, 0, 0);
+    Header.first->ReadsParity = true;
+    OrderedNode* B0 = IREmit.CreateCodeNode(true, 0);
+    Header.first->Blocks = IREmit.WrapNode(B0);
+
+    IREmit.SetCurrentCodeBlock(B0);
+    Ref RawPF = IREmit._LoadPF(OpSize::i32Bit);
+    Ref Parity = IREmit._Parity(RawPF, false, false);
+    Ref St = IREmit._StoreRegister(Parity, OpSize::i32Bit);
+    St->Reg = PhysicalRegister(RegClass::GPRFixed, 0).Raw;
+    IREmit._InvalidateFlags(~0U);
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                         IREmit.Invalid());
+
+    Pass->Run(&IREmit);
+
+    auto IR = IREmit.ViewIR();
+    bool HasParity = false;
+    for (auto [CodeNode, IROp] : IR.GetCode(B0)) {
+      if (IROp->Op == OP_PARITY) {
+        HasParity = true;
+      }
+    }
+    CHECK(HasParity);
+  }
 }

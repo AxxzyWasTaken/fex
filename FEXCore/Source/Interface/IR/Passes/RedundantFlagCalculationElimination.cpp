@@ -17,12 +17,12 @@ $end_info$
 #include <FEXCore/Utils/CompilerDefs.h>
 #include <FEXCore/Utils/MathUtils.h>
 #include <FEXCore/Utils/Profiler.h>
-#include <FEXCore/fextl/deque.h>
 #include <FEXCore/fextl/vector.h>
 
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstdint>
 
 // Flag bit flags
 #define FLAG_V (1U << 0)
@@ -102,54 +102,162 @@ private:
   }
 };
 
+class WorklistRing {
+public:
+  void Clear() {
+    Head = 0;
+    Count = 0;
+  }
+
+  void Reserve(uint32_t MinCapacity) {
+    if (MinCapacity <= Storage.size()) {
+      return;
+    }
+    const uint32_t NewCap = std::max<uint32_t>(16U, std::bit_ceil(MinCapacity));
+    GrowTo(NewCap);
+  }
+
+  bool Empty() const {
+    return Count == 0;
+  }
+
+  uint32_t Size() const {
+    return Count;
+  }
+
+  void PushBack(uint32_t Val) {
+    if (Count == Storage.size()) {
+      Grow();
+    }
+    Storage[(Head + Count) & Mask] = Val;
+    ++Count;
+  }
+
+  void PushFront(uint32_t Val) {
+    if (Count == Storage.size()) {
+      Grow();
+    }
+    Head = (Head - 1U) & Mask;
+    Storage[Head] = Val;
+    ++Count;
+  }
+
+  uint32_t Back() const {
+    return Storage[(Head + Count - 1U) & Mask];
+  }
+
+  uint32_t PopBack() {
+    --Count;
+    return Storage[(Head + Count) & Mask];
+  }
+
+private:
+  void Grow() {
+    const uint32_t NewCap = Storage.empty() ? 16U : static_cast<uint32_t>(Storage.size() * 2U);
+    GrowTo(NewCap);
+  }
+
+  void GrowTo(uint32_t NewCap) {
+    const uint32_t OldCap = static_cast<uint32_t>(Storage.size());
+    Storage.resize(NewCap);
+    if (Count == 0) {
+      Head = 0;
+    } else if (Count > OldCap - Head) {
+      const uint32_t TailLen = OldCap - Head;
+      const uint32_t WrappedLen = Count - TailLen;
+      std::copy_n(Storage.data(), WrappedLen, Storage.data() + OldCap);
+    }
+    Mask = NewCap - 1U;
+  }
+
+  fextl::vector<uint32_t> Storage;
+  uint32_t Head = 0;
+  uint32_t Count = 0;
+  uint32_t Mask = 0;
+};
+
+struct PredEdge {
+  uint32_t Pred;
+  uint32_t Next;
+};
+
 struct BlockInfo {
-  fextl::vector<uint32_t> Predecessors;
   Ref Node;
+  uint32_t PredHead;
+  uint32_t PredCount;
   uint8_t Flags;
   bool InWorklist;
 };
 
 struct ControlFlowGraph {
+  static constexpr uint32_t InvalidEdge = UINT32_MAX;
+
   fextl::vector<BlockInfo> BlockMap;
-  IRListView& IR;
+  fextl::vector<PredEdge> PredEdges;
 
-  void Init(fextl::deque<uint32_t>& Worklist, uint32_t BlockCount) {
+  void Init(WorklistRing& Worklist, uint32_t BlockCount) {
     BlockMap.resize(BlockCount);
+    PredEdges.clear();
+    Worklist.Clear();
+    Worklist.Reserve(BlockCount);
 
-    for (unsigned ID = 0; ID < BlockCount; ++ID) {
+    for (uint32_t ID = 0; ID < BlockCount; ++ID) {
       // Add the block with conservative flags and already in the worklist.
-      auto Info = BlockInfo {{}, nullptr, FLAG_ALL, true};
-
-      // Add some initial capacity
-      Info.Predecessors.reserve(2);
-
-      BlockMap[ID] = std::move(Info);
-      Worklist.push_back(ID);
+      BlockMap[ID] = {
+        .Node = nullptr,
+        .PredHead = InvalidEdge,
+        .PredCount = 0,
+        .Flags = FLAG_ALL,
+        .InWorklist = true,
+      };
+      Worklist.PushBack(ID);
     }
+  }
+
+  void InitSingleBlock(Ref BlockNode) {
+    BlockMap.resize(1);
+    PredEdges.clear();
+    BlockMap[0] = {
+      .Node = BlockNode,
+      .PredHead = InvalidEdge,
+      .PredCount = 0,
+      .Flags = FLAG_ALL,
+      .InWorklist = false,
+    };
   }
 
   BlockInfo* Get(uint32_t Block) {
     return &BlockMap[Block];
   }
 
-  BlockInfo* Get(IROp_CodeBlock* Block) {
+  BlockInfo* Get(const IROp_CodeBlock* Block) {
     return &BlockMap[Block->ID];
   }
 
-  BlockInfo* Get(OrderedNodeWrapper Block) {
+  BlockInfo* Get(const IRListView& IR, OrderedNodeWrapper Block) {
     return Get(IR.GetOp<IR::IROp_CodeBlock>(Block));
   }
 
-  void RecordEdge(uint32_t From, OrderedNodeWrapper To) {
-    auto Info = Get(To);
-    Info->Predecessors.push_back(From);
+  void RecordEdge(const IRListView& IR, uint32_t From, OrderedNodeWrapper To) {
+    auto* Info = Get(IR, To);
+    const uint32_t EdgeIdx = static_cast<uint32_t>(PredEdges.size());
+    PredEdges.push_back({.Pred = From, .Next = Info->PredHead});
+    Info->PredHead = EdgeIdx;
+    ++Info->PredCount;
   }
 
-  void AddWorklist(fextl::deque<uint32_t>& Worklist, uint32_t Block) {
-    auto Info = Get(Block);
+  template<typename Fn>
+  void ForEachPredecessor(const BlockInfo* Info, Fn&& Callback) const {
+    for (uint32_t Edge = Info->PredHead; Edge != InvalidEdge; Edge = PredEdges[Edge].Next) {
+      Callback(PredEdges[Edge].Pred);
+    }
+  }
+
+  void AddWorklist(WorklistRing& Worklist, uint32_t Block) {
+    auto* Info = Get(Block);
     if (!Info->InWorklist) {
       Info->InWorklist = true;
-      Worklist.push_front(Block);
+      Worklist.PushFront(Block);
     }
   }
 };
@@ -191,8 +299,7 @@ private:
   void FoldCSSC(IREmitter* IREmit, IRListView& CurrentIR, ControlFlowGraph& CFG);
   void FoldVectorBitwise(IREmitter* IREmit, IRListView& CurrentIR);
   void FoldShiftedALU(IREmitter* IREmit, IRListView& CurrentIR);
-  void FoldSignExtendingLoads(IREmitter* IREmit, IRListView& CurrentIR);
-  void Narrow32BitBfe(IREmitter* IREmit, IRListView& CurrentIR);
+  void FoldSignExtendAndNarrowBfe(IREmitter* IREmit, IRListView& CurrentIR);
   CondClass X86ToArmFloatCond(CondClass X86);
   // kSolve: SolveFromNothingLive, which also narrows LoadNZCV reads and, with
   // kDryRun, computes the result without changing the IR (APFLG only).
@@ -210,7 +317,16 @@ private:
   [[gnu::always_inline]] FlagInfo ClassifyAPFLG(IROp_Header* IROp, FlagInfo Info);
   FlagInfo ClassifySpecial(IROp_Header* IROp);
 
+  ControlFlowGraph CFG;
+  WorklistRing Worklist;
   APFLGScratch Scratch;
+  struct CSSCScratchData {
+    fextl::vector<uint32_t> DeadStamp;
+    fextl::vector<uint32_t> CanonStamp;
+    fextl::vector<Ref> CanonOf;
+    uint32_t Gen = 0;
+  };
+  CSSCScratchData CSSCScratch;
   struct VecBitwiseScratch {
     fextl::vector<uint32_t> Stamp;
     fextl::vector<uint8_t> StoreKilled;
@@ -847,16 +963,16 @@ void DeadFlagCalculationEliminination::SinkCarryInvert(IREmitter* IREmit, IRList
       FlipCarryCond = (CondOp->Cond == CondClass::ULT || CondOp->Cond == CondClass::UGE);
     }
 
-    const bool TrueLiveC = (CFG.Get(CondOp->TrueBlock)->Flags & FLAG_C) != 0;
-    const bool FalseLiveC = (CFG.Get(CondOp->FalseBlock)->Flags & FLAG_C) != 0;
+    const bool TrueLiveC = (CFG.Get(CurrentIR, CondOp->TrueBlock)->Flags & FLAG_C) != 0;
+    const bool FalseLiveC = (CFG.Get(CurrentIR, CondOp->FalseBlock)->Flags & FLAG_C) != 0;
     if (TrueLiveC == FalseLiveC) {
       continue;
     }
 
     const OrderedNodeWrapper LiveTargetWrap = TrueLiveC ? CondOp->TrueBlock : CondOp->FalseBlock;
-    auto* LiveTargetInfo = CFG.Get(LiveTargetWrap);
+    auto* LiveTargetInfo = CFG.Get(CurrentIR, LiveTargetWrap);
     const auto* LiveTargetBlock = CurrentIR.GetOp<IR::IROp_CodeBlock>(LiveTargetWrap);
-    if (LiveTargetBlock->ID == BlockIROp->ID || LiveTargetBlock->EntryPoint || LiveTargetInfo->Predecessors.size() != 1) {
+    if (LiveTargetBlock->ID == BlockIROp->ID || LiveTargetBlock->EntryPoint || LiveTargetInfo->PredCount != 1) {
       continue;
     }
 
@@ -1231,16 +1347,25 @@ void DeadFlagCalculationEliminination::FoldCSSC(IREmitter* IREmit, IRListView& C
     }
   };
 
-  fextl::vector<uint8_t> SelectFlagsDead(OrigSSACount, 0);
-  fextl::vector<Ref> CanonOf(OrigSSACount, nullptr);
+  if (CSSCScratch.DeadStamp.size() < OrigSSACount) {
+    CSSCScratch.DeadStamp.resize(OrigSSACount, 0);
+    CSSCScratch.CanonStamp.resize(OrigSSACount, 0);
+    CSSCScratch.CanonOf.resize(OrigSSACount, nullptr);
+  }
+  if (++CSSCScratch.Gen == 0) {
+    std::fill(CSSCScratch.DeadStamp.begin(), CSSCScratch.DeadStamp.end(), 0);
+    std::fill(CSSCScratch.CanonStamp.begin(), CSSCScratch.CanonStamp.end(), 0);
+    CSSCScratch.Gen = 1;
+  }
+  const uint32_t Gen = CSSCScratch.Gen;
 
   auto LookupCanon = [&](Ref Node) -> Ref {
     if (!Node) {
       return nullptr;
     }
     const uint32_t ID = CurrentIR.GetID(Node).Value;
-    if (ID < OrigSSACount && CanonOf[ID] != nullptr) {
-      return CanonOf[ID];
+    if (ID < OrigSSACount && CSSCScratch.CanonStamp[ID] == Gen && CSSCScratch.CanonOf[ID] != nullptr) {
+      return CSSCScratch.CanonOf[ID];
     }
     return Node;
   };
@@ -1320,9 +1445,9 @@ void DeadFlagCalculationEliminination::FoldCSSC(IREmitter* IREmit, IRListView& C
     auto [ExitNode, ExitOp] = CodeLast();
     if (ExitOp->Op == IR::OP_CONDJUMP) {
       auto Op = ExitOp->C<IR::IROp_CondJump>();
-      FlagsRead = CFG.Get(Op->TrueBlock)->Flags | CFG.Get(Op->FalseBlock)->Flags;
+      FlagsRead = CFG.Get(CurrentIR, Op->TrueBlock)->Flags | CFG.Get(CurrentIR, Op->FalseBlock)->Flags;
     } else if (ExitOp->Op == IR::OP_JUMP) {
-      FlagsRead = CFG.Get(ExitOp->Args[0])->Flags;
+      FlagsRead = CFG.Get(CurrentIR, ExitOp->Args[0])->Flags;
     }
 
     auto Scan = CodeLast;
@@ -1333,7 +1458,7 @@ void DeadFlagCalculationEliminination::FoldCSSC(IREmitter* IREmit, IRListView& C
       } else if (IROp->Op == OP_NZCVSELECT) {
         const uint32_t ID = CurrentIR.GetID(CodeNode).Value;
         if (ID < OrigSSACount && (FlagsRead & LiveHostFlags) == 0) {
-          SelectFlagsDead[ID] = 1;
+          CSSCScratch.DeadStamp[ID] = Gen;
           HasCandidate = true;
         }
       }
@@ -1380,11 +1505,12 @@ void DeadFlagCalculationEliminination::FoldCSSC(IREmitter* IREmit, IRListView& C
       if (OpCode == OP_LOADREGISTER) {
         const auto* LoadOp = IROp->C<IROp_LoadRegister>();
         if ((LoadOp->Class == RegClass::GPRFixed || LoadOp->Class == RegClass::GPR) && LoadOp->Reg < 32) {
+          CSSCScratch.CanonStamp[ID] = Gen;
           if (RegValue[LoadOp->Reg] != nullptr) {
-            CanonOf[ID] = RegValue[LoadOp->Reg];
+            CSSCScratch.CanonOf[ID] = RegValue[LoadOp->Reg];
           } else {
             RegValue[LoadOp->Reg] = CodeNode;
-            CanonOf[ID] = CodeNode;
+            CSSCScratch.CanonOf[ID] = CodeNode;
           }
           if (RegStore[LoadOp->Reg] != nullptr) {
             ++RegStoreReads[LoadOp->Reg];
@@ -1410,7 +1536,8 @@ void DeadFlagCalculationEliminination::FoldCSSC(IREmitter* IREmit, IRListView& C
       }
 
       if (OpCode == OP_COPY) {
-        CanonOf[ID] = LookupCanon(CurrentIR.GetNode(IROp->Args[0]));
+        CSSCScratch.CanonStamp[ID] = Gen;
+        CSSCScratch.CanonOf[ID] = LookupCanon(CurrentIR.GetNode(IROp->Args[0]));
         continue;
       }
 
@@ -1450,7 +1577,7 @@ void DeadFlagCalculationEliminination::FoldCSSC(IREmitter* IREmit, IRListView& C
         LastFlagNode = nullptr;
 
         const OpSize Size = IROp->Size;
-        if (!SelectFlagsDead[ID] || !FlagNode || (Size != OpSize::i32Bit && Size != OpSize::i64Bit)) {
+        if (CSSCScratch.DeadStamp[ID] != Gen || !FlagNode || (Size != OpSize::i32Bit && Size != OpSize::i64Bit)) {
           continue;
         }
 
@@ -2198,9 +2325,9 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
   auto [ExitNode, ExitOp] = CodeLast();
   if (ExitOp->Op == IR::OP_CONDJUMP) {
     auto Op = ExitOp->C<IR::IROp_CondJump>();
-    FlagsRead = CFG.Get(Op->TrueBlock)->Flags | CFG.Get(Op->FalseBlock)->Flags;
+    FlagsRead = CFG.Get(CurrentIR, Op->TrueBlock)->Flags | CFG.Get(CurrentIR, Op->FalseBlock)->Flags;
   } else if (ExitOp->Op == IR::OP_JUMP) {
-    FlagsRead = CFG.Get(ExitOp->Args[0])->Flags;
+    FlagsRead = CFG.Get(CurrentIR, ExitOp->Args[0])->Flags;
   }
 
   // Track the PF/AF liveness consumed by the most recently kept
@@ -2410,18 +2537,16 @@ void DeadFlagCalculationEliminination::OptimizeParity(IREmitter* IREmit, IRListV
 
   for (auto [Block, BlockHeader] : CurrentIR.GetBlocks()) {
     const auto ID = BlockHeader->C<IROp_CodeBlock>()->ID;
-    const auto& Predecessors = CFG.Get(ID)->Predecessors;
+    const auto* Info = CFG.Get(ID);
     bool Full = false;
 
-    if (Predecessors.empty() || BlockHeader->C<IROp_CodeBlock>()->EntryPoint) {
+    if (Info->PredCount == 0 || BlockHeader->C<IROp_CodeBlock>()->EntryPoint) {
       // Conservatively assume there was full parity before the start block, and before any block that can also be entered from
       // outside the multiblock: its predecessors here don't set PF on that path.
       Full = true;
     } else {
       // If any predecessor needs full parity at the end, we need full parity.
-      for (auto Pred : Predecessors) {
-        Full |= (CFG.Get(Pred)->Flags == FULL);
-      }
+      CFG.ForEachPredecessor(Info, [&](uint32_t Pred) { Full |= (CFG.Get(Pred)->Flags == FULL); });
     }
 
     for (auto [CodeNode, IROp] : CurrentIR.GetCode(Block)) {
@@ -2494,26 +2619,26 @@ void DeadFlagCalculationEliminination::SolveFromNothingLive(IREmitter* IREmit, I
     Scratch.NeedPA.resize(Count);
   }
 
-  fextl::deque<uint32_t> Worklist;
-  for (uint32_t ID = 0; ID < CFG.BlockMap.size(); ++ID) {
+  const uint32_t BlockCount = static_cast<uint32_t>(CFG.BlockMap.size());
+  Worklist.Clear();
+  Worklist.Reserve(BlockCount);
+  for (uint32_t ID = 0; ID < BlockCount; ++ID) {
     CFG.BlockMap[ID].Flags = 0;
     CFG.BlockMap[ID].InWorklist = true;
-    Worklist.push_back(ID);
+    Worklist.PushBack(ID);
   }
 
-  for (; !Worklist.empty(); Worklist.pop_back()) {
-    auto Block = Worklist.back();
-    auto Info = CFG.Get(Block);
+  while (!Worklist.Empty()) {
+    const uint32_t Block = Worklist.PopBack();
+    auto* Info = CFG.Get(Block);
     Info->InWorklist = false;
 
     if (ProcessBlock<true, true, true>(IREmit, CurrentIR, Info->Node, CFG)) {
-      for (auto Pred : Info->Predecessors) {
-        CFG.AddWorklist(Worklist, Pred);
-      }
+      CFG.ForEachPredecessor(Info, [&](uint32_t Pred) { CFG.AddWorklist(Worklist, Pred); });
     }
   }
 
-  for (uint32_t ID = 0; ID < CFG.BlockMap.size(); ++ID) {
+  for (uint32_t ID = 0; ID < BlockCount; ++ID) {
     ProcessBlock<true, true, false>(IREmit, CurrentIR, CFG.BlockMap[ID].Node, CFG);
   }
 }
@@ -2808,160 +2933,7 @@ void DeadFlagCalculationEliminination::FoldShiftedALU(IREmitter* IREmit, IRListV
   }
 }
 
-void DeadFlagCalculationEliminination::FoldSignExtendingLoads(IREmitter* IREmit, IRListView& CurrentIR) {
-  for (auto [Block, _] : CurrentIR.GetBlocks()) {
-    auto Code = CurrentIR.GetCode(Block);
-    for (auto It = Code.begin(); It != Code.end();) {
-      auto [CodeNode, IROp] = It();
-      ++It;
-
-      if (IROp->Op != OP_SBFE) {
-        continue;
-      }
-
-      const auto* Sbfe = IROp->C<IR::IROp_Sbfe>();
-      if (Sbfe->lsb != 0) {
-        continue;
-      }
-
-      Ref LoadNode = CurrentIR.GetNode(Sbfe->Src);
-      if (LoadNode->GetUses() != 1) {
-        continue;
-      }
-
-      const auto* LoadHeader = CurrentIR.GetOp<IROp_Header>(Sbfe->Src);
-      if (LoadHeader->Op != OP_LOADMEM) {
-        continue;
-      }
-
-      const auto* LoadOp = LoadHeader->C<IR::IROp_LoadMem>();
-      if (LoadOp->Class != RegClass::GPR) {
-        continue;
-      }
-
-      const OpSize LoadSize = LoadHeader->Size;
-      const OpSize DestSize = IROp->Size;
-      const bool SupportedSizes =
-        (LoadSize == OpSize::i8Bit && (DestSize == OpSize::i16Bit || DestSize == OpSize::i32Bit || DestSize == OpSize::i64Bit)) ||
-        (LoadSize == OpSize::i16Bit && (DestSize == OpSize::i32Bit || DestSize == OpSize::i64Bit)) ||
-        (LoadSize == OpSize::i32Bit && DestSize == OpSize::i64Bit);
-      if (!SupportedSizes || Sbfe->Width != IR::OpSizeAsBits(LoadSize)) {
-        continue;
-      }
-
-      // Emit LoadMemSigned at LoadNode's original position so memory ordering
-      // and faulting RIP / fault address semantics remain identical.
-      Ref AddrNode = CurrentIR.GetNode(LoadOp->Addr);
-      Ref OffsetNode = LoadOp->Offset.IsInvalid() ? IREmit->Invalid() : CurrentIR.GetNode(LoadOp->Offset);
-      const OpSize Align = LoadOp->Align;
-      const MemOffsetType OffsetType = LoadOp->OffsetType;
-      const uint8_t OffsetScale = LoadOp->OffsetScale;
-
-      IREmit->SetWriteCursorBefore(LoadNode);
-      Ref NewLoad = IREmit->_LoadMemSigned(DestSize, LoadSize, AddrNode, OffsetNode, Align, OffsetType, OffsetScale);
-
-      if (CodeNode->GetUses() != 0) {
-        IREmit->ReplaceUsesWithAfter(CodeNode, NewLoad, CurrentIR.at(CodeNode));
-      }
-      IREmit->Remove(CodeNode);
-      IREmit->Remove(LoadNode);
-    }
-  }
-}
-
-void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
-  FEXCORE_PROFILE_SCOPED("PassManager::DFE");
-
-  auto CurrentIR = IREmit->ViewIR();
-  fextl::deque<uint32_t> Worklist;
-
-  Scratch.WriteBack = false;
-
-  // Initialize CFG
-  ControlFlowGraph CFG {.IR = CurrentIR};
-  CFG.Init(Worklist, CurrentIR.GetHeader()->BlockCount);
-
-  // Gather CFG
-  for (auto [BlockNode, BlockHeader] : CurrentIR.GetBlocks()) {
-    auto Block = BlockHeader->C<IROp_CodeBlock>();
-    auto CodeLast = CurrentIR.at(Block->Last);
-    --CodeLast;
-    auto [ExitNode, ExitOp] = CodeLast();
-    if (ExitOp->Op == IR::OP_CONDJUMP) {
-      auto Op = ExitOp->C<IR::IROp_CondJump>();
-
-      CFG.RecordEdge(Block->ID, Op->TrueBlock);
-      CFG.RecordEdge(Block->ID, Op->FalseBlock);
-    } else if (ExitOp->Op == IR::OP_JUMP) {
-      CFG.RecordEdge(Block->ID, ExitOp->Args[0]);
-    }
-
-    CFG.Get(Block->ID)->Node = BlockNode;
-  }
-
-  // After processing a block, if we made progress, we must process its
-  // predecessors to propagate globally. A block will be reprocessed only if
-  // there is a loop backedge.
-  for (; !Worklist.empty(); Worklist.pop_back()) {
-    auto Block = Worklist.back();
-    auto Info = CFG.Get(Block);
-    Info->InWorklist = false;
-
-    if (APFLG ? ProcessBlock<true, false, false>(IREmit, CurrentIR, Info->Node, CFG) :
-                ProcessBlock<false, false, false>(IREmit, CurrentIR, Info->Node, CFG)) {
-      for (auto Pred : Info->Predecessors) {
-        CFG.AddWorklist(Worklist, Pred);
-      }
-    }
-  }
-
-  if (APFLG && Scratch.WriteBack && CFG.BlockMap.size() > 1) {
-    CurrentIR = IREmit->ViewIR();
-    SolveFromNothingLive(IREmit, CurrentIR, CFG);
-  }
-
-  CurrentIR = IREmit->ViewIR();
-
-  SinkCarryInvert(IREmit, CurrentIR, CFG);
-
-  // Fold compares into branches now that we're otherwise optimized. This needs
-  // to run after eliminating carries etc and it needs the global flag metadata.
-  // But it only needs to run once, we don't do it in the loop.
-  for (auto [Block, _] : CurrentIR.GetBlocks()) {
-    // Grab the jump
-    auto BlockIROp = CurrentIR.GetOp<IR::IROp_CodeBlock>(Block);
-    auto CodeLast = CurrentIR.at(BlockIROp->Last);
-    --CodeLast;
-
-    auto [ExitNode, ExitOp] = CodeLast();
-    if (ExitOp->Op == IR::OP_CONDJUMP) {
-      auto Op = ExitOp->CW<IR::IROp_CondJump>();
-      uint32_t FlagsOut = CFG.Get(Op->TrueBlock)->Flags | CFG.Get(Op->FalseBlock)->Flags;
-
-      const unsigned LiveHostFlags = FLAG_NZCV | (APFLG ? (FLAG_P | FLAG_A) : 0);
-      if ((FlagsOut & LiveHostFlags) == 0 && Op->FromNZCV) {
-        FoldBranch(IREmit, CurrentIR, Op, ExitNode);
-      }
-    }
-  }
-
-  if (CSSC) {
-    FoldCSSC(IREmit, CurrentIR, CFG);
-  }
-
-  FoldVectorBitwise(IREmit, CurrentIR);
-  FoldShiftedALU(IREmit, CurrentIR);
-  FoldSignExtendingLoads(IREmit, CurrentIR);
-  Narrow32BitBfe(IREmit, CurrentIR);
-
-  // The parity optimization works on the deferred raw PF, which APFLG
-  // replaces with NZCV bit 26.
-  if (CurrentIR.GetHeader()->ReadsParity && !APFLG) {
-    OptimizeParity(IREmit, CurrentIR, CFG);
-  }
-}
-
-void DeadFlagCalculationEliminination::Narrow32BitBfe(IREmitter* IREmit, IRListView& CurrentIR) {
+void DeadFlagCalculationEliminination::FoldSignExtendAndNarrowBfe(IREmitter* IREmit, IRListView& CurrentIR) {
   auto IsInlineConst = [&](OrderedNodeWrapper Arg) -> bool {
     return !Arg.IsInvalid() && CurrentIR.GetOp<IROp_Header>(Arg)->Op == OP_INLINECONSTANT;
   };
@@ -3005,36 +2977,200 @@ void DeadFlagCalculationEliminination::Narrow32BitBfe(IREmitter* IREmit, IRListV
     }
   };
 
-  for (auto [BlockNode, _] : CurrentIR.GetBlocks()) {
-    for (auto [CodeNode, IROp] : CurrentIR.GetCode(BlockNode)) {
-      if (IROp->Op != OP_BFE || IROp->Size != OpSize::i64Bit) {
-        continue;
-      }
+  for (auto [Block, _] : CurrentIR.GetBlocks()) {
+    auto Code = CurrentIR.GetCode(Block);
+    for (auto It = Code.begin(); It != Code.end();) {
+      auto [CodeNode, IROp] = It();
+      ++It;
 
-      const auto* Bfe = IROp->C<IROp_Bfe>();
-      if (Bfe->lsb != 0 || Bfe->Width != 32) {
-        continue;
-      }
-
-      Ref SrcNode = CurrentIR.GetNode(Bfe->Src);
-      IROp_Header* SrcOp = CurrentIR.GetOp<IROp_Header>(Bfe->Src);
-      if (!CanNarrowTo32Bit(SrcOp)) {
-        continue;
-      }
-
-      if (SrcOp->Size == OpSize::i64Bit) {
-        if (SrcNode->GetUses() != 1) {
+      if (IROp->Op == OP_SBFE) {
+        const auto* Sbfe = IROp->C<IR::IROp_Sbfe>();
+        if (Sbfe->lsb != 0) {
           continue;
         }
-        SrcOp->Size = OpSize::i32Bit;
-        SrcOp->ElementSize = OpSize::i32Bit;
-      } else if (SrcOp->Size != OpSize::i32Bit) {
-        continue;
+
+        Ref LoadNode = CurrentIR.GetNode(Sbfe->Src);
+        if (LoadNode->GetUses() != 1) {
+          continue;
+        }
+
+        const auto* LoadHeader = CurrentIR.GetOp<IROp_Header>(Sbfe->Src);
+        if (LoadHeader->Op != OP_LOADMEM) {
+          continue;
+        }
+
+        const auto* LoadOp = LoadHeader->C<IR::IROp_LoadMem>();
+        if (LoadOp->Class != RegClass::GPR) {
+          continue;
+        }
+
+        const OpSize LoadSize = LoadHeader->Size;
+        const OpSize DestSize = IROp->Size;
+        const bool SupportedSizes =
+          (LoadSize == OpSize::i8Bit && (DestSize == OpSize::i16Bit || DestSize == OpSize::i32Bit || DestSize == OpSize::i64Bit)) ||
+          (LoadSize == OpSize::i16Bit && (DestSize == OpSize::i32Bit || DestSize == OpSize::i64Bit)) ||
+          (LoadSize == OpSize::i32Bit && DestSize == OpSize::i64Bit);
+        if (!SupportedSizes || Sbfe->Width != IR::OpSizeAsBits(LoadSize)) {
+          continue;
+        }
+
+        // Emit LoadMemSigned at LoadNode's original position so memory ordering
+        // and faulting RIP / fault address semantics remain identical.
+        Ref AddrNode = CurrentIR.GetNode(LoadOp->Addr);
+        Ref OffsetNode = LoadOp->Offset.IsInvalid() ? IREmit->Invalid() : CurrentIR.GetNode(LoadOp->Offset);
+        const OpSize Align = LoadOp->Align;
+        const MemOffsetType OffsetType = LoadOp->OffsetType;
+        const uint8_t OffsetScale = LoadOp->OffsetScale;
+
+        IREmit->SetWriteCursorBefore(LoadNode);
+        Ref NewLoad = IREmit->_LoadMemSigned(DestSize, LoadSize, AddrNode, OffsetNode, Align, OffsetType, OffsetScale);
+
+        if (CodeNode->GetUses() != 0) {
+          IREmit->ReplaceUsesWithAfter(CodeNode, NewLoad, CurrentIR.at(CodeNode));
+        }
+        IREmit->Remove(CodeNode);
+        IREmit->Remove(LoadNode);
+      } else if (IROp->Op == OP_BFE && IROp->Size == OpSize::i64Bit) {
+        const auto* Bfe = IROp->C<IROp_Bfe>();
+        if (Bfe->lsb != 0 || Bfe->Width != 32) {
+          continue;
+        }
+
+        Ref SrcNode = CurrentIR.GetNode(Bfe->Src);
+        IROp_Header* SrcOp = CurrentIR.GetOp<IROp_Header>(Bfe->Src);
+        if (!CanNarrowTo32Bit(SrcOp)) {
+          continue;
+        }
+
+        if (SrcOp->Size == OpSize::i64Bit) {
+          if (SrcNode->GetUses() != 1) {
+            continue;
+          }
+          SrcOp->Size = OpSize::i32Bit;
+          SrcOp->ElementSize = OpSize::i32Bit;
+        } else if (SrcOp->Size != OpSize::i32Bit) {
+          continue;
+        }
+
+        IREmit->ReplaceUsesWithAfter(CodeNode, SrcNode, CurrentIR.at(CodeNode));
+        IREmit->Remove(CodeNode);
+      }
+    }
+  }
+}
+
+void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
+  FEXCORE_PROFILE_SCOPED("PassManager::DFE");
+
+  auto CurrentIR = IREmit->ViewIR();
+  const uint32_t BlockCount = CurrentIR.GetHeader()->BlockCount;
+  if (BlockCount == 0) {
+    return;
+  }
+
+  Scratch.WriteBack = false;
+
+  bool SingleBlockNoSelfEdge = false;
+  if (BlockCount == 1) {
+    for (auto [BlockNode, BlockHeader] : CurrentIR.GetBlocks()) {
+      auto* Block = BlockHeader->C<IROp_CodeBlock>();
+      auto CodeLast = CurrentIR.at(Block->Last);
+      --CodeLast;
+      auto [ExitNode, ExitOp] = CodeLast();
+      if (Block->ID == 0 && ExitOp->Op != IR::OP_CONDJUMP && ExitOp->Op != IR::OP_JUMP) {
+        SingleBlockNoSelfEdge = true;
+        CFG.InitSingleBlock(BlockNode);
+        if (APFLG) {
+          ProcessBlock<true, false, false>(IREmit, CurrentIR, BlockNode, CFG);
+        } else {
+          ProcessBlock<false, false, false>(IREmit, CurrentIR, BlockNode, CFG);
+        }
+      }
+      break;
+    }
+  }
+
+  if (!SingleBlockNoSelfEdge) {
+    // Initialize CFG
+    CFG.Init(Worklist, BlockCount);
+
+    // Gather CFG
+    for (auto [BlockNode, BlockHeader] : CurrentIR.GetBlocks()) {
+      auto Block = BlockHeader->C<IROp_CodeBlock>();
+      auto CodeLast = CurrentIR.at(Block->Last);
+      --CodeLast;
+      auto [ExitNode, ExitOp] = CodeLast();
+      if (ExitOp->Op == IR::OP_CONDJUMP) {
+        auto Op = ExitOp->C<IR::IROp_CondJump>();
+
+        CFG.RecordEdge(CurrentIR, Block->ID, Op->TrueBlock);
+        CFG.RecordEdge(CurrentIR, Block->ID, Op->FalseBlock);
+      } else if (ExitOp->Op == IR::OP_JUMP) {
+        CFG.RecordEdge(CurrentIR, Block->ID, ExitOp->Args[0]);
       }
 
-      IREmit->ReplaceUsesWithAfter(CodeNode, SrcNode, CurrentIR.at(CodeNode));
-      IREmit->Remove(CodeNode);
+      CFG.Get(Block->ID)->Node = BlockNode;
     }
+
+    // After processing a block, if we made progress, we must process its
+    // predecessors to propagate globally. A block will be reprocessed only if
+    // there is a loop backedge.
+    while (!Worklist.Empty()) {
+      const uint32_t Block = Worklist.PopBack();
+      auto* Info = CFG.Get(Block);
+      Info->InWorklist = false;
+
+      if (APFLG ? ProcessBlock<true, false, false>(IREmit, CurrentIR, Info->Node, CFG) :
+                  ProcessBlock<false, false, false>(IREmit, CurrentIR, Info->Node, CFG)) {
+        CFG.ForEachPredecessor(Info, [&](uint32_t Pred) { CFG.AddWorklist(Worklist, Pred); });
+      }
+    }
+
+    if (APFLG && Scratch.WriteBack && CFG.BlockMap.size() > 1) {
+      CurrentIR = IREmit->ViewIR();
+      SolveFromNothingLive(IREmit, CurrentIR, CFG);
+    }
+  }
+
+  CurrentIR = IREmit->ViewIR();
+
+  if (!SingleBlockNoSelfEdge) {
+    SinkCarryInvert(IREmit, CurrentIR, CFG);
+
+    // Fold compares into branches now that we're otherwise optimized. This needs
+    // to run after eliminating carries etc and it needs the global flag metadata.
+    // But it only needs to run once, we don't do it in the loop.
+    for (auto [Block, _] : CurrentIR.GetBlocks()) {
+      // Grab the jump
+      auto BlockIROp = CurrentIR.GetOp<IR::IROp_CodeBlock>(Block);
+      auto CodeLast = CurrentIR.at(BlockIROp->Last);
+      --CodeLast;
+
+      auto [ExitNode, ExitOp] = CodeLast();
+      if (ExitOp->Op == IR::OP_CONDJUMP) {
+        auto Op = ExitOp->CW<IR::IROp_CondJump>();
+        uint32_t FlagsOut = CFG.Get(CurrentIR, Op->TrueBlock)->Flags | CFG.Get(CurrentIR, Op->FalseBlock)->Flags;
+
+        const unsigned LiveHostFlags = FLAG_NZCV | (APFLG ? (FLAG_P | FLAG_A) : 0);
+        if ((FlagsOut & LiveHostFlags) == 0 && Op->FromNZCV) {
+          FoldBranch(IREmit, CurrentIR, Op, ExitNode);
+        }
+      }
+    }
+  }
+
+  if (CSSC) {
+    FoldCSSC(IREmit, CurrentIR, CFG);
+  }
+
+  FoldVectorBitwise(IREmit, CurrentIR);
+  FoldShiftedALU(IREmit, CurrentIR);
+  FoldSignExtendAndNarrowBfe(IREmit, CurrentIR);
+
+  // The parity optimization works on the deferred raw PF, which APFLG
+  // replaces with NZCV bit 26.
+  if (CurrentIR.GetHeader()->ReadsParity && !APFLG) {
+    OptimizeParity(IREmit, CurrentIR, CFG);
   }
 }
 
