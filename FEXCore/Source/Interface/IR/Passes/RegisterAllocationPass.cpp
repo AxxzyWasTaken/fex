@@ -17,6 +17,7 @@ $end_info$
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/Profiler.h>
 #include <FEXCore/fextl/vector.h>
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstdint>
@@ -128,8 +129,16 @@ public:
   void Run(IREmitter* IREmit) override;
   void AddRegisters(IR::RegClass Class, uint32_t RegisterCount) override;
   bool TryPostRAMerge(Ref LastNode, Ref CodeNode, IROp_Header* IROp, bool SameGuestOpcode);
+  void SetGenerationsForTest(uint8_t SeenGenVal, uint32_t SpillSlotsGenVal) {
+    CurrentSeenGen = SeenGenVal;
+    CurrentSpillSlotsGenTag = (SpillSlotsGenVal & 0x0FFFu) << SpillGenShift;
+  }
 
 private:
+  static constexpr uint32_t SpillGenShift = 20;
+  static constexpr uint32_t SpillGenStep = 1U << SpillGenShift;
+  static constexpr uint32_t SpillSlotMask = SpillGenStep - 1U;
+
   RegisterClassData Classes[IR::NumClasses];
 
   IREmitter* IREmit {};
@@ -142,25 +151,43 @@ private:
   // Map of assigned registers. Does not grow beyond the initial set.
   fextl::vector<PhysicalRegister> SSAToReg;
 
-  // Maps defs to their assigned spill slot + 1, or 0 if not spilled.
-  fextl::vector<unsigned> SpillSlots;
+  // Maps defs to their assigned spill slot + 1, packed as (CurrentSpillSlotsGenTag | (Slot + 1)).
+  // Persistent across compiles and lazily allocated on the first non-rematerializable spill.
+  fextl::vector<uint32_t> SpillSlotsGen;
+  uint32_t CurrentSpillSlotsGenTag {};
+  bool HasSpillSlots {};
   // Per-(RegClass, OpSize) FIFO freelists of reusable spill slots.
   std::array<SpillSlotQueue, NumSpillPools> FreeSpillSlots;
   // Immutable pool index per allocated spill slot, or -1 if unpooled.
   fextl::vector<int8_t> SpillSlotPool;
-  // Whether each spill slot is currently live in the active block.
-  fextl::vector<bool> SpillSlotInUse;
+  // Whether each spill slot is currently live in the active block (0/1).
+  fextl::vector<uint8_t> SpillSlotInUse;
   // Spill slots acquired during the current block, for end-of-block release.
   fextl::vector<uint32_t> ActiveSpillSlots;
 
   // Next-use distance relative to the block end of each source, last first.
   fextl::vector<uint32_t> SourcesNextUses;
 
-  // Sources that have been seen
-  fextl::vector<bool> Seen;
+  // Sources that have been seen in the current compile, stamped by CurrentSeenGen.
+  fextl::vector<uint8_t> SeenGen;
+  uint8_t CurrentSeenGen {};
 
   // SourcesNextUses is read backwards, this tracks the index
   int64_t SourceIndex {};
+
+  uint32_t GetSpillSlot(uint32_t ID) const {
+    const uint32_t Diff = SpillSlotsGen[ID] ^ CurrentSpillSlotsGenTag;
+    return Diff <= SpillSlotMask ? Diff : 0U;
+  }
+
+  void SetSpillSlot(uint32_t ID, uint32_t SlotPlusOne) {
+    LOGMAN_THROW_A_FMT(SlotPlusOne <= SpillSlotMask, "Spill slot exceeds packed range");
+    SpillSlotsGen[ID] = CurrentSpillSlotsGenTag | SlotPlusOne;
+  }
+
+  void ClearSpillSlot(uint32_t ID) {
+    SpillSlotsGen[ID] = 0;
+  }
 
   static bool Rematerializable(const IROp_Header* IROp) {
     if (IROp->Op == OP_CONSTANT) {
@@ -193,15 +220,19 @@ private:
     }
 
     // Otherwise fill from stack
-    const uint32_t SlotPlusOne = SpillSlots[IR->GetID(Node).Value];
+    LOGMAN_THROW_A_FMT(HasSpillSlots, "Node must have been spilled");
+    const uint32_t SlotPlusOne = GetSpillSlot(IR->GetID(Node).Value);
     LOGMAN_THROW_A_FMT(SlotPlusOne >= 1, "Node must have been spilled");
 
     const auto RegClass = GetRegClassFromNode(IROp);
     return IREmit->_FillRegister(IROp->Size, IROp->ElementSize, SlotPlusOne - 1, RegClass);
   }
 
-  // IP of next-use of each source. IPs are measured from the end of the
-  // block, so we don't need to size the block up-front.
+  // IP of next-use of each source. IPs are measured from the end of the block,
+  // so we don't need to size the block up-front. Persistent and self-restoring:
+  // CalculateNextUses pushes each prior value onto SourcesNextUses in reverse
+  // order and the forward pass pops them back in forward order (SourceIndex == 0
+  // at block end), restoring every modified entry to 0.
   fextl::vector<uint32_t> NextUses;
 
   bool AnySpilled {};
@@ -268,7 +299,7 @@ private:
     return false;
   }
 
-  Ref DecodeSRANode(const IROp_Header* IROp, Ref Node) {
+  [[gnu::always_inline]] Ref DecodeSRANode(const IROp_Header* IROp, Ref Node) {
     if (IROp->Op == OP_LOADREGISTER || IROp->Op == OP_LOADPF || IROp->Op == OP_LOADAF) {
       return Node;
     } else if (IROp->Op == OP_STOREREGISTER) {
@@ -305,7 +336,7 @@ private:
     }
   }
 
-  bool IsTrivial(Ref Node, const IROp_Header* Header) const {
+  [[gnu::always_inline]] bool IsTrivial(Ref Node, const IROp_Header* Header) const {
     switch (Header->Op) {
     case OP_ALLOCATEGPR: return true;
     case OP_ALLOCATEGPRAFTER: return true;
@@ -327,7 +358,9 @@ private:
 
   void CalculateNextUses(IROp_CodeBlock* BlockIROp, IROp_Header* Until) {
     SourcesNextUses.clear();
-    NextUses.resize(IR->GetSSACount(), 0);
+    if (NextUses.size() < SSAToReg.size()) [[unlikely]] {
+      NextUses.resize(SSAToReg.size(), 0U);
+    }
 
     // IP relative to the end of the block.
     uint32_t IP = 1;
@@ -415,16 +448,24 @@ private:
 
     IROp_Header* Header = IR->GetOp<IROp_Header>(Candidate);
     uint32_t Value = IR->GetID(Candidate).Value;
-    bool Spilled = !SpillSlots.empty() && SpillSlots[Value] != 0;
+    bool Spilled = HasSpillSlots && GetSpillSlot(Value) != 0;
 
     // If we already spilled the Candidate, we don't need to spill again.
     // Similarly, if we can rematerialize the instruction, we don't spill it.
     if (!Spilled && !Rematerializable(Header)) {
       LOGMAN_THROW_A_FMT(Reg.AsRegClass() == GetRegClassFromNode(Header), "Consistent");
 
-      // SpillSlots allocation is deferred.
-      if (SpillSlots.empty()) {
-        SpillSlots.resize(IR->GetSSACount(), 0);
+      // SpillSlotsGen allocation and generation advance are deferred until first spill.
+      if (!HasSpillSlots) {
+        CurrentSpillSlotsGenTag += SpillGenStep;
+        if (CurrentSpillSlotsGenTag == 0) [[unlikely]] {
+          CurrentSpillSlotsGenTag = SpillGenStep;
+          std::fill(SpillSlotsGen.begin(), SpillSlotsGen.end(), 0U);
+        }
+        if (SpillSlotsGen.size() < SSAToReg.size()) [[unlikely]] {
+          SpillSlotsGen.resize(SSAToReg.size(), 0U);
+        }
+        HasSpillSlots = true;
       }
 
       const auto RegClass = Reg.AsRegClass();
@@ -435,11 +476,11 @@ private:
                         (TotalSlots >= MinSpillSlotsBeforeReuse && FreeSpillSlots[Pool].Size() >= 2))) {
         Slot = FreeSpillSlots[Pool].PopFront();
         LOGMAN_THROW_A_FMT(!SpillSlotInUse[Slot], "Reused spill slot still in use");
-        SpillSlotInUse[Slot] = true;
+        SpillSlotInUse[Slot] = 1;
       } else {
         Slot = IR->GetHeader()->SpillSlots++;
         SpillSlotPool.push_back(static_cast<int8_t>(Pool));
-        SpillSlotInUse.push_back(true);
+        SpillSlotInUse.push_back(1);
       }
 
       if (Pool >= 0) {
@@ -450,7 +491,7 @@ private:
       auto SpillOp = IREmit->_SpillRegister(OrderedNodeWrapper::FromImmediate(Reg.Raw), Slot, RegClass);
       SpillOp.first->Header.Size = Header->Size;
       SpillOp.first->Header.ElementSize = Header->ElementSize;
-      SpillSlots[Value] = Slot + 1;
+      SetSpillSlot(Value, Slot + 1);
     }
 
     // Now that we've spilled the value, take it out of the register file
@@ -850,9 +891,18 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
   auto IR_ = IREmit->ViewIR();
   IR = &IR_;
 
-  PreferredReg.resize(IR->GetSSACount(), PhysicalRegister::Invalid());
-  SSAToReg.resize(IR->GetSSACount(), PhysicalRegister::Invalid());
-  Seen.resize(IR->GetSSACount(), false);
+  const size_t SSACount = IR->GetSSACount();
+  PreferredReg.resize(SSACount, PhysicalRegister::Invalid());
+  SSAToReg.resize(SSACount, PhysicalRegister::Invalid());
+  HasSpillSlots = false;
+
+  if (++CurrentSeenGen == 0) [[unlikely]] {
+    CurrentSeenGen = 1;
+    std::fill(SeenGen.begin(), SeenGen.end(), uint8_t {0});
+  }
+  if (SeenGen.size() < SSACount) [[unlikely]] {
+    SeenGen.resize(SSACount, uint8_t {0});
+  }
 
   for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
     // Spilling is local, so reset this per-block
@@ -909,8 +959,8 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
           const auto& Arg = IROp->Args[i];
           if (!Arg.IsInvalid()) {
             const uint32_t Index = Arg.ID().Value;
-            if (!Seen[Index]) {
-              Seen[Index] = true;
+            if (SeenGen[Index] != CurrentSeenGen) {
+              SeenGen[Index] = CurrentSeenGen;
               IROp->Args[i].SetKill();
             }
           }
@@ -1026,21 +1076,22 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
 
         bool Kill = IROp->Args[s].HasKill();
         IROp->Args[s].ClearKill();
-        Ref Node = IR->GetNode(IROp->Args[s]);
-        auto ID = IR->GetID(Node).Value;
+        const auto ID = IROp->Args[s].ID().Value;
         auto Reg = SSAToReg[ID];
 
         if (!Reg.IsInvalid()) {
           if (Kill) {
-            LOGMAN_THROW_A_FMT(IsInRegisterFile(Node), "sources in file");
+            LOGMAN_THROW_A_FMT(IsInRegisterFile(IR->GetNode(IROp->Args[s])), "sources in file");
             FreeReg(Reg);
-            if (!SpillSlots.empty() && SpillSlots[ID] != 0) {
-              const uint32_t Slot = SpillSlots[ID] - 1;
-              SpillSlots[ID] = 0;
-              const int Pool = SpillSlotPool[Slot];
-              if (Pool >= 0 && SpillSlotInUse[Slot]) {
-                SpillSlotInUse[Slot] = false;
-                FreeSpillSlots[Pool].PushBack(Slot);
+            if (HasSpillSlots) {
+              if (const uint32_t SlotPlusOne = GetSpillSlot(ID); SlotPlusOne != 0) {
+                const uint32_t Slot = SlotPlusOne - 1;
+                ClearSpillSlot(ID);
+                const int Pool = SpillSlotPool[Slot];
+                if (Pool >= 0 && SpillSlotInUse[Slot]) {
+                  SpillSlotInUse[Slot] = 0;
+                  FreeSpillSlots[Pool].PushBack(Slot);
+                }
               }
             }
           }
@@ -1075,7 +1126,7 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
       LOGMAN_THROW_A_FMT(SourceIndex == 0, "Consistent source count in block");
       for (uint32_t Slot : ActiveSpillSlots) {
         if (SpillSlotInUse[Slot]) {
-          SpillSlotInUse[Slot] = false;
+          SpillSlotInUse[Slot] = 0;
           FreeSpillSlots[SpillSlotPool[Slot]].PushBack(Slot);
         }
       }
@@ -1085,17 +1136,21 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
 
   PreferredReg.clear();
   SSAToReg.clear();
-  SpillSlots.clear();
-  SpillSlotPool.clear();
-  SpillSlotInUse.clear();
-  ActiveSpillSlots.clear();
-  for (auto& Queue : FreeSpillSlots) {
-    Queue.Clear();
+  if (HasSpillSlots) [[unlikely]] {
+    SpillSlotPool.clear();
+    SpillSlotInUse.clear();
+    ActiveSpillSlots.clear();
+    for (auto& Queue : FreeSpillSlots) {
+      Queue.Clear();
+    }
   }
-  NextUses.clear();
-  Seen.clear();
 
   IR->GetHeader()->PostRA = true;
+}
+
+void SetRegisterAllocationPassGenerationsForTest(RegisterAllocationPass* Pass, uint8_t SeenGenVal, uint32_t SpillSlotsGenVal);
+void SetRegisterAllocationPassGenerationsForTest(RegisterAllocationPass* Pass, uint8_t SeenGenVal, uint32_t SpillSlotsGenVal) {
+  static_cast<ConstrainedRAPass*>(Pass)->SetGenerationsForTest(SeenGenVal, SpillSlotsGenVal);
 }
 
 fextl::unique_ptr<IR::Pass> CreateRegisterAllocationPass(const CPUIDEmu* CPUID) {
