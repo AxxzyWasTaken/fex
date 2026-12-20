@@ -1884,6 +1884,7 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
     // or block exit along with their exact intra-block LoadRegister read count.
     bool HasCandidate = false;
     bool HasMultiply = false;
+    bool HasIntAddSub = false;
     uint32_t KilledMask = 0;
     std::array<OpSize, 32> KilledSize {};
     std::array<uint32_t, 32> ReadsAfter {};
@@ -1894,10 +1895,14 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
       const IROps OpCode = IROp->Op;
       const uint32_t ID = CurrentIR.GetID(CodeNode).Value;
 
-      if (OpCode == OP_VOR || OpCode == OP_VXOR || (HasMultiply && OpCode == OP_VDUPELEMENT)) {
+      if (OpCode == OP_VOR || OpCode == OP_VXOR || (HasMultiply && OpCode == OP_VDUPELEMENT) ||
+          (HasIntAddSub && (OpCode == OP_VMUL || OpCode == OP_VMULELEMENT))) {
         HasCandidate = true;
       }
-      HasMultiply |= OpCode == OP_VFMUL || OpCode == OP_VFMLA || OpCode == OP_VMUL;
+      HasMultiply |=
+        OpCode == OP_VFMUL || OpCode == OP_VFMLA || OpCode == OP_VFNMLA || OpCode == OP_VFMLS || OpCode == OP_VFNMLS || OpCode == OP_VMUL;
+      HasIntAddSub |= (OpCode == OP_VADD || OpCode == OP_VSUB) && IROp->Size == OpSize::i128Bit &&
+                      (IROp->ElementSize == OpSize::i8Bit || IROp->ElementSize == OpSize::i16Bit || IROp->ElementSize == OpSize::i32Bit);
 
       if (OpCode == OP_STOREREGISTER) {
         const auto Phys = PhysicalRegister(CodeNode);
@@ -1940,9 +1945,26 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
     };
     std::array<FPRSlot, 32> Slots {};
 
+    auto MarkLocal = [&](Ref Node) {
+      const uint32_t NodeID = CurrentIR.GetID(Node).Value;
+      if (NodeID >= VecScratch.Stamp.size()) {
+        const size_t NewSize = std::max<size_t>(VecScratch.Stamp.size() * 2, static_cast<size_t>(NodeID) + 16);
+        VecScratch.Stamp.resize(NewSize, 0);
+        VecScratch.StoreKilled.resize(NewSize, 0);
+        VecScratch.StoreReads.resize(NewSize, 0);
+        VecScratch.CanonOf.resize(NewSize, nullptr);
+        VecScratch.LoadVal.resize(NewSize, nullptr);
+        VecScratch.LoadStore.resize(NewSize, nullptr);
+      }
+      VecScratch.Stamp[NodeID] = Gen;
+      VecScratch.CanonOf[NodeID] = Node;
+      VecScratch.LoadVal[NodeID] = nullptr;
+      VecScratch.LoadStore[NodeID] = nullptr;
+    };
+
     auto LookupCanon = [&](Ref Node) -> Ref {
       const uint32_t ID = CurrentIR.GetID(Node).Value;
-      if (ID < OrigSSACount && VecScratch.Stamp[ID] == Gen && VecScratch.CanonOf[ID] != nullptr) {
+      if (ID < VecScratch.Stamp.size() && VecScratch.Stamp[ID] == Gen && VecScratch.CanonOf[ID] != nullptr) {
         return VecScratch.CanonOf[ID];
       }
       return Node;
@@ -1970,7 +1992,7 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
         return false;
       }
       const uint32_t ID = Wrap.ID().Value;
-      if (ID >= OrigSSACount || VecScratch.Stamp[ID] != Gen) {
+      if (ID >= VecScratch.Stamp.size() || VecScratch.Stamp[ID] != Gen) {
         return false;
       }
       Ref Node = CurrentIR.GetNode(Wrap);
@@ -1987,8 +2009,8 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
         Ref ValNode = VecScratch.LoadVal[ID];
         const uint32_t SID = CurrentIR.GetID(StoreNode).Value;
         const uint32_t VID = CurrentIR.GetID(ValNode).Value;
-        if (SID < OrigSSACount && VecScratch.StoreKilled[SID] == 1 && VecScratch.StoreReads[SID] == 1 &&
-            VID < OrigSSACount && VecScratch.Stamp[VID] == Gen && ValNode->GetUses() == 1) {
+        if (SID < VecScratch.StoreKilled.size() && VecScratch.StoreKilled[SID] == 1 && VecScratch.StoreReads[SID] == 1 &&
+            VID < VecScratch.Stamp.size() && VecScratch.Stamp[VID] == Gen && ValNode->GetUses() == 1) {
           IROp_Header* ValOp = CurrentIR.GetOp<IROp_Header>(ValNode);
           if (ValOp->Op == ExpectedOp && ValOp->Size == Size) {
             Out = {.OpNode = ValNode, .Op = ValOp, .LoadNode = Node, .StoreNode = StoreNode};
@@ -2065,21 +2087,18 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
         continue;
       }
 
-      if (OpCode == OP_VAND || OpCode == OP_VANDN || OpCode == OP_VDUPELEMENT) {
-        if (ID < OrigSSACount) {
-          VecScratch.Stamp[ID] = Gen;
-          VecScratch.CanonOf[ID] = CodeNode;
-          VecScratch.LoadVal[ID] = nullptr;
-          VecScratch.LoadStore[ID] = nullptr;
-        }
+      if (OpCode == OP_VAND || OpCode == OP_VANDN || OpCode == OP_VDUPELEMENT || OpCode == OP_VMULELEMENT) {
+        MarkLocal(CodeNode);
         It = Next;
         continue;
       }
 
       // AArch64 can read one element of the second multiplicand directly. Keep FP operand
-      // order (NaN selection) and never contract separate guest multiply/add instructions.
-      if ((OpCode == OP_VFMUL || OpCode == OP_VFMLA || OpCode == OP_VMUL) && IROp->Size == OpSize::i128Bit &&
+      // order (NaN selection) and never contract separate guest FP multiply/add instructions.
+      const bool IsFMA = OpCode == OP_VFMLA || OpCode == OP_VFNMLA || OpCode == OP_VFMLS || OpCode == OP_VFNMLS;
+      if ((OpCode == OP_VFMUL || IsFMA || OpCode == OP_VMUL) && IROp->Size == OpSize::i128Bit &&
           (IROp->ElementSize == OpSize::i32Bit || (OpCode != OP_VMUL && IROp->ElementSize == OpSize::i64Bit))) {
+        Ref FoldedNode = nullptr;
         auto TryFoldElement = [&](unsigned LaneArg) {
           MatchedInner Dup {};
           if (!MatchLocalSingleUse(IROp->Args[LaneArg], OP_VDUPELEMENT, OpSize::i128Bit, Dup) || Dup.Op->ElementSize != IROp->ElementSize) {
@@ -2097,6 +2116,12 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
           Ref Result;
           if (OpCode == OP_VFMLA) {
             Result = IREmit->_VFMLAElement(IROp->ElementSize, Vector, Source, CurrentIR.GetNode(IROp->Args[2]), Index);
+          } else if (OpCode == OP_VFNMLA) {
+            Result = IREmit->_VFNMLAElement(IROp->ElementSize, Vector, Source, CurrentIR.GetNode(IROp->Args[2]), Index);
+          } else if (OpCode == OP_VFMLS) {
+            Result = IREmit->_VFMLSElement(IROp->ElementSize, Vector, Source, CurrentIR.GetNode(IROp->Args[2]), Index);
+          } else if (OpCode == OP_VFNMLS) {
+            Result = IREmit->_VFNMLSElement(IROp->ElementSize, Vector, Source, CurrentIR.GetNode(IROp->Args[2]), Index);
           } else if (OpCode == OP_VFMUL) {
             Result = IREmit->_VFMulElement(IROp->ElementSize, Vector, Source, Index);
           } else {
@@ -2105,10 +2130,64 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
           IREmit->ReplaceUsesWithAfter(CodeNode, Result, CurrentIR.at(CodeNode));
           IREmit->Remove(CodeNode);
           RemoveInner(Dup);
+          FoldedNode = Result;
           return true;
         };
         if (!TryFoldElement(1) && OpCode == OP_VMUL) {
           TryFoldElement(0);
+        }
+        if (OpCode == OP_VMUL) {
+          MarkLocal(FoldedNode ? FoldedNode : CodeNode);
+        }
+        It = Next;
+        continue;
+      }
+
+      if (OpCode == OP_VMUL && IROp->Size == OpSize::i128Bit && (IROp->ElementSize == OpSize::i8Bit || IROp->ElementSize == OpSize::i16Bit)) {
+        MarkLocal(CodeNode);
+        It = Next;
+        continue;
+      }
+
+      // Fold single-use integer vector multiply into ARM64 MLA/MLS (and 32-bit element-indexed variants).
+      // Wrapping integer arithmetic mod 2^N is exact, so combining multiply and add/sub preserves semantics.
+      if ((OpCode == OP_VADD || OpCode == OP_VSUB) && IROp->Size == OpSize::i128Bit &&
+          (IROp->ElementSize == OpSize::i8Bit || IROp->ElementSize == OpSize::i16Bit || IROp->ElementSize == OpSize::i32Bit)) {
+        auto TryFoldIntMul = [&](unsigned MulArg) -> bool {
+          MatchedInner Mul {};
+          bool IsElem = false;
+          if (IROp->ElementSize == OpSize::i32Bit && MatchLocalSingleUse(IROp->Args[MulArg], OP_VMULELEMENT, OpSize::i128Bit, Mul)) {
+            IsElem = true;
+          } else if (!MatchLocalSingleUse(IROp->Args[MulArg], OP_VMUL, OpSize::i128Bit, Mul) || Mul.Op->ElementSize != IROp->ElementSize) {
+            return false;
+          }
+
+          Ref Addend = CurrentIR.GetNode(IROp->Args[1 - MulArg]);
+          IREmit->SetWriteCursorBefore(CodeNode);
+          Ref Result;
+          if (IsElem) {
+            const auto* MulElem = Mul.Op->C<IROp_VMulElement>();
+            Ref Vector1 = CurrentIR.GetNode(MulElem->Vector1);
+            Ref Vector2 = CurrentIR.GetNode(MulElem->Vector2);
+            Result = OpCode == OP_VADD ? IREmit->_VMLAElement(Vector1, Vector2, Addend, MulElem->Index) :
+                                         IREmit->_VMLSElement(Vector1, Vector2, Addend, MulElem->Index);
+          } else {
+            const auto* MulOp = Mul.Op->C<IROp_VMul>();
+            Ref Vector1 = CurrentIR.GetNode(MulOp->Vector1);
+            Ref Vector2 = CurrentIR.GetNode(MulOp->Vector2);
+            Result = OpCode == OP_VADD ? IREmit->_VMLA(IROp->ElementSize, Vector1, Vector2, Addend) :
+                                         IREmit->_VMLS(IROp->ElementSize, Vector1, Vector2, Addend);
+          }
+          IREmit->ReplaceUsesWithAfter(CodeNode, Result, CurrentIR.at(CodeNode));
+          IREmit->Remove(CodeNode);
+          RemoveInner(Mul);
+          return true;
+        };
+
+        // VSub(Addend, Product) = Addend - Product is non-commutative: only Args[1] can be the product.
+        // For VAdd, prefer folding Args[1] first so Args[0] (typically the SSE/AVX destination) stays Addend.
+        if (!TryFoldIntMul(1) && OpCode == OP_VADD) {
+          TryFoldIntMul(0);
         }
         It = Next;
         continue;
