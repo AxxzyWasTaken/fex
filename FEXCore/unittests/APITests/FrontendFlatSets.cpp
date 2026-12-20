@@ -343,18 +343,99 @@ TEST_CASE("Frontend and OpDispatchBuilder - persistent reuse across alternating 
   auto* Impl = static_cast<FEXCore::Context::ContextImpl*>(Env.CTX.get());
   const uint64_t Base = reinterpret_cast<uint64_t>(Env.CodeBuf);
 
-  // Alternate large -> small -> large -> small and verify exact block & page counts every time.
+  // Alternate large -> small -> large -> small and verify decoded metadata and emitted IR every time.
+  struct IRSignature {
+    size_t BlockCount {};
+    size_t OpCount {};
+    size_t CondJumpCount {};
+    size_t JumpCount {};
+    size_t ExitCount {};
+    fextl::vector<uint32_t> BlockOffsets;
+    uint64_t Hash {0xcbf29ce484222325ULL};
+
+    void Mix(uint64_t Value) {
+      Hash ^= Value;
+      Hash *= 0x100000001b3ULL;
+    }
+
+    bool operator==(const IRSignature&) const = default;
+  };
+
   const size_t Offsets[] = {0x1000, 0x0000, 0x1000, 0x0000};
   const size_t ExpectedBlocks[] = {16, 1, 16, 1};
+  const uint64_t ExpectedInsts[] = {31, 2, 31, 2};
+  IRSignature Signatures[4];
+
   for (size_t i = 0; i < 4; ++i) {
     const uint64_t RIP = Base + Offsets[i];
     Env.Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Env.Thread, RIP, 0, /*Protect=*/true, /*IsFileBacked=*/false);
     auto Res = Impl->GenerateIR(Env.Thread, RIP, false, 0);
-    (void)Res;
+    REQUIRE(Res.IRView.has_value());
+    CHECK(Res.TotalInstructions == ExpectedInsts[i]);
+
     const auto* Info = Env.Thread->FrontendDecoder->GetDecodedBlockInfo();
     CHECK(Info->Blocks.size() == ExpectedBlocks[i]);
     CHECK(Info->CodePages.size() == 1);
     CHECK(Info->CodePages.contains(RIP & FEXCore::Utils::FEX_PAGE_MASK));
+
+    const auto& IR = *Res.IRView;
+    const auto* IRHeader = IR.GetHeader();
+    REQUIRE(IRHeader != nullptr);
+    CHECK(IRHeader->OriginalRIP == RIP);
+    CHECK(IRHeader->BlockCount == ExpectedBlocks[i]);
+
+    IRSignature Sig;
+    for (auto [BlockNode, BlockHeader] : IR.GetBlocks()) {
+      const auto* CodeBlock = BlockHeader->C<FEXCore::IR::IROp_CodeBlock>();
+      ++Sig.BlockCount;
+      Sig.BlockOffsets.push_back(CodeBlock->GuestEntryOffset);
+      Sig.Mix(CodeBlock->GuestEntryOffset);
+      Sig.Mix(CodeBlock->EntryPoint ? 1U : 0U);
+      for (auto [CodeNode, IROp] : IR.GetCode(BlockNode)) {
+        ++Sig.OpCount;
+        Sig.Mix(static_cast<uint64_t>(IROp->Op));
+        Sig.Mix(static_cast<uint64_t>(IROp->Size));
+        Sig.Mix(static_cast<uint64_t>(IROp->ElementSize));
+        if (IROp->Op == FEXCore::IR::OP_CONDJUMP) {
+          ++Sig.CondJumpCount;
+          const auto* CondOp = IROp->C<FEXCore::IR::IROp_CondJump>();
+          Sig.Mix(IR.GetOp<FEXCore::IR::IROp_CodeBlock>(CondOp->TrueBlock)->GuestEntryOffset);
+          Sig.Mix(IR.GetOp<FEXCore::IR::IROp_CodeBlock>(CondOp->FalseBlock)->GuestEntryOffset);
+        } else if (IROp->Op == FEXCore::IR::OP_JUMP) {
+          ++Sig.JumpCount;
+          const auto* JumpOp = IROp->C<FEXCore::IR::IROp_Jump>();
+          Sig.Mix(IR.GetOp<FEXCore::IR::IROp_CodeBlock>(JumpOp->TargetBlock)->GuestEntryOffset);
+        } else if (IROp->Op == FEXCore::IR::OP_EXITFUNCTION) {
+          ++Sig.ExitCount;
+        }
+      }
+    }
+
+    CHECK(Sig.BlockCount == ExpectedBlocks[i]);
+    CHECK(Sig.OpCount > 0);
+    CHECK(Sig.ExitCount >= 1);
+    if (ExpectedBlocks[i] > 1) {
+      CHECK(Sig.CondJumpCount >= 8);
+      CHECK(Sig.JumpCount >= 7);
+    } else {
+      CHECK(Sig.CondJumpCount == 0);
+      CHECK(Sig.JumpCount == 0);
+    }
+
+    fextl::vector<uint32_t> ExpectedOffsets;
+    ExpectedOffsets.reserve(Info->Blocks.size());
+    for (const auto& DecodedBlock : Info->Blocks) {
+      ExpectedOffsets.push_back(static_cast<uint32_t>(DecodedBlock.Entry - RIP));
+    }
+    fextl::vector<uint32_t> SortedIRBlockOffsets = Sig.BlockOffsets;
+    std::sort(SortedIRBlockOffsets.begin(), SortedIRBlockOffsets.end());
+    CHECK(SortedIRBlockOffsets == ExpectedOffsets);
+
+    Signatures[i] = std::move(Sig);
     Env.Thread->OpDispatcher->DelayedDisownBuffer();
   }
+
+  CHECK(Signatures[2] == Signatures[0]);
+  CHECK(Signatures[3] == Signatures[1]);
+  CHECK(Signatures[0].Hash != Signatures[1].Hash);
 }
