@@ -2081,9 +2081,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
     bool Pausing = false;
     fextl::vector<DecodedBlocks>::iterator BlockIt;
     if (!Paused || BlockResume == -1) {
-      auto BlockDecodeIt = BlocksToDecode.begin();
-      uint64_t RIPToDecode = *BlockDecodeIt;
-      BlocksToDecode.erase(BlockDecodeIt);
+      uint64_t RIPToDecode = BlocksToDecode.PopMin();
       VisitedBlocks.emplace(RIPToDecode);
 
       // Leave code that is already translated as an exit, which block linking turns into a branch to that translation. Decoding it
@@ -2101,8 +2099,8 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
 
       NextBlockStartAddress = ~0ULL;
       if (!BlocksToDecode.empty()) {
-        // We just erased the lowest, the front is then the second lowest
-        NextBlockStartAddress = *BlocksToDecode.begin();
+        // We just popped the lowest, the back is now the second lowest
+        NextBlockStartAddress = BlocksToDecode.Min();
       }
       if (BlockSuccIt != BlockInfo.Blocks.end() && BlockSuccIt->Entry < NextBlockStartAddress) {
         NextBlockStartAddress = BlockSuccIt->Entry;
@@ -2304,7 +2302,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
     if (EraseBlock) {
       BlockInfo.Blocks.erase(BlockIt);
     } else {
-      BlocksToDecode.merge(CurrentBlockTargets);
+      BlocksToDecode.MergeFrom(CurrentBlockTargets);
     }
 
     CurrentBlockTargets.clear();
@@ -2361,6 +2359,7 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
   BlockInfo.Blocks.clear();
   BlockInfo.InlinedLeaves.clear();
   VisitedBlocks.clear();
+  CurrentBlockTargets.clear();
   // Reset internal state management
   Paused = false;
   BlockResume = -1;
@@ -2403,7 +2402,7 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
   DecodedMaxAddress = EntryPoint;
 
   // Entry is a jump target
-  BlocksToDecode = {PC};
+  BlocksToDecode.Reset(PC);
 
   ProtectCodePages = Protect;
   BlockInfo.CodePages.clear();

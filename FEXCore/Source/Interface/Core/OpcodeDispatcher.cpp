@@ -4215,17 +4215,31 @@ void OpDispatchBuilder::CMPXCHGPairOp(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::CreateJumpBlocks(const fextl::vector<FEXCore::Frontend::Decoder::DecodedBlocks>* Blocks) {
+  JumpTargets.clear();
+  JumpTargets.reserve(Blocks->size());
+
   Ref PrevCodeBlock {};
+  bool StrictlySorted = true;
+  uint64_t PrevEntry = 0;
+
   for (auto& Target : *Blocks) {
     auto CodeNode = CreateCodeNode(Target.IsEntryPoint, Target.Entry - Entry);
 
-    JumpTargets.try_emplace(Target.Entry, JumpTargetInfo {CodeNode, false, Target.IsEntryPoint});
+    if (!JumpTargets.empty() && Target.Entry <= PrevEntry) {
+      StrictlySorted = false;
+    }
+    PrevEntry = Target.Entry;
+    JumpTargets.emplace_back(Target.Entry, JumpTargetInfo {CodeNode, false, Target.IsEntryPoint});
 
     if (PrevCodeBlock) {
       LinkCodeBlocks(PrevCodeBlock, CodeNode);
     }
 
     PrevCodeBlock = CodeNode;
+  }
+
+  if (!StrictlySorted) [[unlikely]] {
+    JumpTargets.SortAndDeduplicate();
   }
 }
 

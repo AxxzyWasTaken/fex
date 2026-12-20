@@ -19,6 +19,7 @@
 #include <FEXCore/fextl/map.h>
 #include <FEXCore/fextl/vector.h>
 
+#include <algorithm>
 #include <bit>
 #include <cstdint>
 #include <fmt/format.h>
@@ -1399,6 +1400,78 @@ private:
     bool IsEntryPoint;
   };
 
+  class FlatJumpTargetMap final {
+  public:
+    using value_type = std::pair<uint64_t, JumpTargetInfo>;
+    using iterator = fextl::vector<value_type>::iterator;
+    using const_iterator = fextl::vector<value_type>::const_iterator;
+
+    void clear() {
+      Entries.clear();
+    }
+    void reserve(size_t Capacity) {
+      Entries.reserve(Capacity);
+    }
+    bool empty() const {
+      return Entries.empty();
+    }
+    size_t size() const {
+      return Entries.size();
+    }
+
+    iterator begin() {
+      return Entries.begin();
+    }
+    iterator end() {
+      return Entries.end();
+    }
+    const_iterator begin() const {
+      return Entries.begin();
+    }
+    const_iterator end() const {
+      return Entries.end();
+    }
+
+    void emplace_back(uint64_t Key, JumpTargetInfo Value) {
+      Entries.emplace_back(Key, Value);
+    }
+
+    void SortAndDeduplicate() {
+      std::stable_sort(Entries.begin(), Entries.end(),
+                       [](const value_type& a, const value_type& b) { return a.first < b.first; });
+      auto UniqueEnd = std::unique(Entries.begin(), Entries.end(),
+                                   [](const value_type& a, const value_type& b) { return a.first == b.first; });
+      Entries.erase(UniqueEnd, Entries.end());
+    }
+
+    iterator find(uint64_t Key) {
+      if (Entries.empty() || Key < Entries.front().first || Key > Entries.back().first) {
+        return Entries.end();
+      }
+      auto It = std::lower_bound(Entries.begin(), Entries.end(), Key,
+                                 [](const value_type& Entry, uint64_t Target) { return Entry.first < Target; });
+      if (It != Entries.end() && It->first == Key) {
+        return It;
+      }
+      return Entries.end();
+    }
+
+    const_iterator find(uint64_t Key) const {
+      if (Entries.empty() || Key < Entries.front().first || Key > Entries.back().first) {
+        return Entries.end();
+      }
+      auto It = std::lower_bound(Entries.begin(), Entries.end(), Key,
+                                 [](const value_type& Entry, uint64_t Target) { return Entry.first < Target; });
+      if (It != Entries.end() && It->first == Key) {
+        return It;
+      }
+      return Entries.end();
+    }
+
+  private:
+    fextl::vector<value_type> Entries;
+  };
+
   FEXCore::Context::ContextImpl* CTX {};
   FEXCore::Core::InternalThreadState* Thread;
 
@@ -1428,7 +1501,7 @@ private:
   // FEX convention for CF at the end of blocks: INVERTED.
   const bool CFInvertedABI {true};
 
-  fextl::map<uint64_t, JumpTargetInfo> JumpTargets;
+  FlatJumpTargetMap JumpTargets;
   bool HandledLock {false};
   bool MayHaveChangedCode {false};
   bool DecodeFailure {false};
