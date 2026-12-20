@@ -6,10 +6,13 @@
 
 #include <FEXCore/fextl/vector.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <utility>
 
 namespace FEXCore::CPU {
+
+struct MultiblockSuspendAnalysisTestAccess;
 
 struct MultiblockSuspendAnalysis {
   // True iff the multiblock has no intra-block back-edges, has at least one indirect
@@ -23,6 +26,47 @@ struct MultiblockSuspendAnalysis {
   // Back-edge targets that lie on an intra-multiblock cycle containing a CALL, so loops
   // calling pure leaf-RET DAGs still check SuspendDoorbell once per iteration.
   fextl::vector<uint8_t> IsCallLoopBackEdgeTarget;
+
+private:
+  friend struct MultiblockSuspendAnalysisTestAccess;
+
+  template<typename NativeExitPred>
+  friend void AnalyzeMultiblockSuspend(const IR::IRListView* IR, uint64_t Entry, bool SingleInst, bool CheckTF, bool BlockDebugging,
+                                       NativeExitPred&& IsNativeECExit, fextl::vector<uint32_t>& BlockOrder,
+                                       MultiblockSuspendAnalysis& Out);
+
+  struct EdgePair {
+    uint32_t Count {};
+    uint32_t Dst[2] {};
+  };
+
+  struct PredEdge {
+    uint32_t Pred;
+    uint32_t Next;
+  };
+
+  // Persistent per-thread scratch storage reused across compiles so steady-state analysis
+  // performs zero heap allocations.
+  fextl::vector<EdgePair> Succs;
+  fextl::vector<uint8_t> IsCallBlock;
+  fextl::vector<std::pair<uint32_t, uint32_t>> BackEdges;
+  fextl::vector<uint8_t> HasGuestOffsetOrEntry;
+  fextl::vector<uint32_t> PredHead;
+  fextl::vector<PredEdge> PredEdges;
+  fextl::vector<uint32_t> FwdStamp;
+  fextl::vector<uint32_t> BwdStamp;
+  fextl::vector<uint32_t> Queue;
+  uint32_t StampGen {};
+
+  uint32_t NextStampGen() {
+    if (StampGen == ~0U) [[unlikely]] {
+      std::fill(FwdStamp.begin(), FwdStamp.end(), 0U);
+      std::fill(BwdStamp.begin(), BwdStamp.end(), 0U);
+      StampGen = 1;
+      return 1;
+    }
+    return ++StampGen;
+  }
 };
 
 template<typename NativeExitPred>
@@ -38,16 +82,6 @@ inline void AnalyzeMultiblockSuspend(const IR::IRListView* IR, uint64_t Entry, b
 
   if (BlockCount == 0) {
     return;
-  }
-
-  fextl::vector<uint8_t> HasGuestOffsetOrEntry(BlockCount, 0);
-  uint32_t Order = 0;
-  for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
-    const auto* BlockIROp = BlockHeader->C<IR::IROp_CodeBlock>();
-    BlockOrder[BlockIROp->ID] = Order++;
-    if (BlockIROp->EntryPoint || BlockIROp->GuestEntryOffset != 0) {
-      HasGuestOffsetOrEntry[BlockIROp->ID] = 1;
-    }
   }
 
   auto IsInlineRIP = [&](const IR::OrderedNodeWrapper& WNode, uint64_t* Value) -> bool {
@@ -72,27 +106,76 @@ inline void AnalyzeMultiblockSuspend(const IR::IRListView* IR, uint64_t Entry, b
     return false;
   };
 
+  // Fast path for single-block IR without a self-edge: avoids touching or zeroing
+  // the multi-block CFG scratch arrays. Single-block self-loops fall through below.
+  if (BlockCount == 1) {
+    auto BlocksRange = IR->GetBlocks();
+    auto BlockIt = BlocksRange.begin();
+    if (BlockIt == BlocksRange.end()) {
+      return;
+    }
+    auto [BlockNode, BlockHeader] = *BlockIt;
+    const auto* BlockIROp = BlockHeader->C<IR::IROp_CodeBlock>();
+    BlockOrder[BlockIROp->ID] = 0;
+
+    if (BlockIROp->Last == BlockIROp->Begin) {
+      return;
+    }
+
+    auto CodeLast = IR->at(BlockIROp->Last);
+    auto [LastNode, LastOp] = CodeLast();
+    if (LastOp->Op == IR::OP_ENDBLOCK) {
+      --CodeLast;
+    }
+    auto [ExitNode, ExitOp] = CodeLast();
+
+    if (ExitOp->Op != IR::OP_JUMP && ExitOp->Op != IR::OP_CONDJUMP) {
+      if (ExitOp->Op == IR::OP_EXITFUNCTION) {
+        const auto* ExitFnOp = ExitOp->C<IR::IROp_ExitFunction>();
+        if (ExitFnOp->Hint == IR::BranchHint::Call) {
+          if (!CheckTF && !BlockDebugging && !ExitFnOp->CallReturnBlock.IsInvalid()) {
+            const auto* ReturnBlock = IR->GetOp<IR::IROp_CodeBlock>(ExitFnOp->CallReturnBlock);
+            if (ReturnBlock->EntryPoint && ReturnBlock->GuestEntryOffset != 0) {
+              Out.IsCallReturnBlock[ReturnBlock->ID] = 1;
+            }
+          }
+        } else if (ExitFnOp->Hint == IR::BranchHint::Return) {
+          if (!SingleInst && !CheckTF && !BlockDebugging && !IsInlineRIP(ExitFnOp->NewRIP, nullptr)) {
+            Out.IsPureLeafRetDAG = true;
+          }
+        }
+      }
+      return;
+    }
+  }
+
+  Out.HasGuestOffsetOrEntry.assign(BlockCount, 0);
+  uint32_t Order = 0;
+  for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
+    const auto* BlockIROp = BlockHeader->C<IR::IROp_CodeBlock>();
+    BlockOrder[BlockIROp->ID] = Order++;
+    if (BlockIROp->EntryPoint || BlockIROp->GuestEntryOffset != 0) {
+      Out.HasGuestOffsetOrEntry[BlockIROp->ID] = 1;
+    }
+  }
+
   bool HasAnyBackEdge = false;
   bool HasAnyCall = false;
   bool HasIndirectReturn = false;
   bool AllBlocksLeafEligible = !SingleInst && !CheckTF && !BlockDebugging;
 
-  struct EdgePair {
-    uint32_t Count {};
-    uint32_t Dst[2] {};
-  };
-  fextl::vector<EdgePair> Succs(BlockCount);
-  fextl::vector<uint8_t> IsCallBlock(BlockCount, 0);
-  fextl::vector<std::pair<uint32_t, uint32_t>> BackEdges;
+  Out.Succs.assign(BlockCount, MultiblockSuspendAnalysis::EdgePair {});
+  Out.IsCallBlock.assign(BlockCount, 0);
+  Out.BackEdges.clear();
 
   auto AddEdge = [&](uint32_t SrcID, uint32_t DstID, bool CheckBackEdge) {
-    if (Succs[SrcID].Count < 2) {
-      Succs[SrcID].Dst[Succs[SrcID].Count++] = DstID;
+    if (Out.Succs[SrcID].Count < 2) {
+      Out.Succs[SrcID].Dst[Out.Succs[SrcID].Count++] = DstID;
     }
     if (CheckBackEdge && BlockOrder[DstID] <= BlockOrder[SrcID]) {
       Out.IsBackEdgeTarget[DstID] = 1;
       HasAnyBackEdge = true;
-      BackEdges.emplace_back(SrcID, DstID);
+      Out.BackEdges.emplace_back(SrcID, DstID);
     }
   };
 
@@ -123,7 +206,7 @@ inline void AnalyzeMultiblockSuspend(const IR::IRListView* IR, uint64_t Entry, b
       if (ExitFnOp->Hint == IR::BranchHint::Call) {
         AllBlocksLeafEligible = false;
         HasAnyCall = true;
-        IsCallBlock[SrcID] = 1;
+        Out.IsCallBlock[SrcID] = 1;
         if (!CheckTF && !BlockDebugging && !ExitFnOp->CallReturnBlock.IsInvalid()) {
           const auto* ReturnBlock = IR->GetOp<IR::IROp_CodeBlock>(ExitFnOp->CallReturnBlock);
           if (ReturnBlock->EntryPoint && ReturnBlock->GuestEntryOffset != 0) {
@@ -158,61 +241,73 @@ inline void AnalyzeMultiblockSuspend(const IR::IRListView* IR, uint64_t Entry, b
   Out.IsPureLeafRetDAG = AllBlocksLeafEligible && !HasAnyBackEdge && HasIndirectReturn;
 
   if (!CheckTF && !BlockDebugging && HasAnyBackEdge && HasAnyCall) {
-    fextl::vector<fextl::vector<uint32_t>> Preds(BlockCount);
+    Out.PredHead.assign(BlockCount, ~0U);
+    Out.PredEdges.clear();
+    if (Out.PredEdges.capacity() < static_cast<size_t>(BlockCount) * 2) {
+      Out.PredEdges.reserve(static_cast<size_t>(BlockCount) * 2);
+    }
     for (uint32_t u = 0; u < BlockCount; ++u) {
-      for (uint32_t i = 0; i < Succs[u].Count; ++i) {
-        Preds[Succs[u].Dst[i]].push_back(u);
+      for (uint32_t i = 0; i < Out.Succs[u].Count; ++i) {
+        const uint32_t v = Out.Succs[u].Dst[i];
+        const uint32_t EdgeIdx = static_cast<uint32_t>(Out.PredEdges.size());
+        Out.PredEdges.push_back({u, Out.PredHead[v]});
+        Out.PredHead[v] = EdgeIdx;
       }
     }
 
-    fextl::vector<uint8_t> FwdVis(BlockCount, 0);
-    fextl::vector<uint8_t> BwdVis(BlockCount, 0);
-    fextl::vector<uint32_t> Queue;
-    Queue.reserve(BlockCount);
+    if (Out.FwdStamp.size() < BlockCount) {
+      Out.FwdStamp.resize(BlockCount, 0);
+    }
+    if (Out.BwdStamp.size() < BlockCount) {
+      Out.BwdStamp.resize(BlockCount, 0);
+    }
+    if (Out.Queue.capacity() < BlockCount) {
+      Out.Queue.reserve(BlockCount);
+    }
 
-    for (const auto& [SrcID, DstID] : BackEdges) {
+    for (const auto& [SrcID, DstID] : Out.BackEdges) {
       if (Out.IsCallLoopBackEdgeTarget[DstID]) {
         continue;
       }
 
-      FwdVis.assign(BlockCount, 0);
-      Queue.clear();
-      FwdVis[DstID] = 1;
-      Queue.push_back(DstID);
-      for (size_t q = 0; q < Queue.size(); ++q) {
-        const uint32_t Cur = Queue[q];
-        for (uint32_t i = 0; i < Succs[Cur].Count; ++i) {
-          const uint32_t Nxt = Succs[Cur].Dst[i];
-          if (!FwdVis[Nxt]) {
-            FwdVis[Nxt] = 1;
-            Queue.push_back(Nxt);
+      const uint32_t Gen = Out.NextStampGen();
+      Out.Queue.clear();
+      Out.FwdStamp[DstID] = Gen;
+      Out.Queue.push_back(DstID);
+      for (size_t q = 0; q < Out.Queue.size(); ++q) {
+        const uint32_t Cur = Out.Queue[q];
+        for (uint32_t i = 0; i < Out.Succs[Cur].Count; ++i) {
+          const uint32_t Nxt = Out.Succs[Cur].Dst[i];
+          if (Out.FwdStamp[Nxt] != Gen) {
+            Out.FwdStamp[Nxt] = Gen;
+            Out.Queue.push_back(Nxt);
           }
         }
       }
 
-      BwdVis.assign(BlockCount, 0);
-      Queue.clear();
+      Out.Queue.clear();
       bool CycleHasCall = false;
-      if (FwdVis[SrcID]) {
-        BwdVis[SrcID] = 1;
-        Queue.push_back(SrcID);
-        for (size_t q = 0; q < Queue.size(); ++q) {
-          const uint32_t Cur = Queue[q];
-          if (IsCallBlock[Cur]) {
+      if (Out.FwdStamp[SrcID] == Gen) {
+        Out.BwdStamp[SrcID] = Gen;
+        Out.Queue.push_back(SrcID);
+        for (size_t q = 0; q < Out.Queue.size(); ++q) {
+          const uint32_t Cur = Out.Queue[q];
+          if (Out.IsCallBlock[Cur]) {
             CycleHasCall = true;
             break;
           }
-          for (uint32_t Prev : Preds[Cur]) {
-            if (FwdVis[Prev] && !BwdVis[Prev]) {
-              BwdVis[Prev] = 1;
-              Queue.push_back(Prev);
+          for (uint32_t Edge = Out.PredHead[Cur]; Edge != ~0U; Edge = Out.PredEdges[Edge].Next) {
+            const uint32_t Prev = Out.PredEdges[Edge].Pred;
+            if (Out.FwdStamp[Prev] == Gen && Out.BwdStamp[Prev] != Gen) {
+              Out.BwdStamp[Prev] = Gen;
+              Out.Queue.push_back(Prev);
             }
           }
         }
       }
 
       if (CycleHasCall) {
-        if (HasGuestOffsetOrEntry[DstID]) {
+        if (Out.HasGuestOffsetOrEntry[DstID]) {
           Out.IsCallLoopBackEdgeTarget[DstID] = 1;
         } else {
           // Defensive fallback: if a cycle back-edge target has no guest instruction offset,
