@@ -644,6 +644,8 @@ void InitArm64ECFastLeaves(HMODULE NtDll) {
     "RtlInitializeSRWLock",
     "RtlInitializeConditionVariable",
     "RtlGetCurrentProcessorNumberEx",
+    "RtlQueryDepthSList",
+    "RtlFirstEntrySList",
   };
   for (const char* Name : Direct1ArgExports) {
     RegisterNtDllFastLeaf(NtDll, Name, FEXCore::HLE::Arm64ECFastLeafKind::Direct1Arg);
