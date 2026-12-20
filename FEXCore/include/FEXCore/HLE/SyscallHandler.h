@@ -28,6 +28,7 @@ enum class Arm64ECFastLeafKind : uint8_t {
   FastAcquireSRWEx, // RtlAcquireSRWLockExclusive (Wine uncontended inline acquire)
   FastAcquireSRWSh, // RtlAcquireSRWLockShared (Wine uncontended inline acquire)
   FastReleaseSRWSh, // RtlReleaseSRWLockShared (Wine uncontended inline release)
+  FastReleaseSRWEx, // RtlReleaseSRWLockExclusive (Wine 64-bit shared_waiters uncontended inline release)
   // Not a fast leaf yet, but it may become one later in this process (registration was deferred):
   // compile the normal ExitFunctionEC path and keep the block out of the DiskCache.
   NoneUncacheable,

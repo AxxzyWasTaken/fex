@@ -489,11 +489,39 @@ bool IsPcInRegisteredDirectLeaf(uint64_t Pc, uint64_t TargetNativeECAddr) {
   return false;
 }
 
+uintptr_t ResolveNtDllNativeEC(HMODULE NtDll, const char* Name) {
+  if (!NtDll || !NtDllRedirectionLUT || NtDllRedirectionLUTSize == 0) {
+    return 0;
+  }
+
+  const uintptr_t FFS = reinterpret_cast<uintptr_t>(GetProcAddress(NtDll, Name));
+  if (!FFS || FFS < NtDllBase || (FFS - NtDllBase) >= NtDllRedirectionLUTSize) {
+    return 0;
+  }
+
+  const uint32_t DestRVA = NtDllRedirectionLUT[FFS - NtDllBase];
+  return DestRVA ? (NtDllBase + DestRVA) : 0;
+}
+
+size_t VerifyWineReleaseSRWExBody(HMODULE NtDll, uintptr_t NativeEC, size_t NativeAvailBytes) {
+  if ((NativeEC & 3U) != 0) {
+    return 0;
+  }
+  const uintptr_t WakeSingle = ResolveNtDllNativeEC(NtDll, "RtlWakeAddressSingle");
+  const uintptr_t WakeAll = ResolveNtDllNativeEC(NtDll, "RtlWakeAddressAll");
+  if (!WakeSingle || !WakeAll) {
+    return 0;
+  }
+  const size_t MaxInsns = std::min<size_t>(96, NativeAvailBytes / sizeof(uint32_t));
+  return FEXCore::VerifyWineReleaseSRWExBody(reinterpret_cast<const uint32_t*>(NativeEC), MaxInsns, NativeEC, WakeSingle, WakeAll);
+}
+
 // Verifies and records one ARM64EC fast leaf: FFS is the x64-callable fast-forward sequence in
 // the module's .hexpthk section and NativeEC the ARM64EC implementation it jumps to. Callers
 // must make sure nothing can rewrite either page concurrently (ProcessInit, or ThreadCreationMutex
 // held so that RevokeArm64ECFastLeavesInRangeLocked cannot run in between).
-bool RegisterFastLeafAtFFS(uintptr_t FFS, uintptr_t NativeEC, const char* Name, FEXCore::HLE::Arm64ECFastLeafKind Kind) {
+bool RegisterFastLeafAtFFS(uintptr_t FFS, uintptr_t NativeEC, const char* Name, FEXCore::HLE::Arm64ECFastLeafKind Kind,
+                           HMODULE NtDll = nullptr) {
   const bool IsDirectLeaf =
     Kind == FEXCore::HLE::Arm64ECFastLeafKind::Direct0Arg || Kind == FEXCore::HLE::Arm64ECFastLeafKind::Direct1Arg;
   if (NativeEC >= (1ULL << 47) || !RtlIsEcCode(NativeEC)) {
@@ -535,6 +563,13 @@ bool RegisterFastLeafAtFFS(uintptr_t FFS, uintptr_t NativeEC, const char* Name, 
       return false;
     }
     VerifiedBodySize = static_cast<uint32_t>(BodyBytes);
+  } else if (Kind == FEXCore::HLE::Arm64ECFastLeafKind::FastReleaseSRWEx) {
+    const size_t BodyBytes = VerifyWineReleaseSRWExBody(NtDll, NativeEC, NativeAvailBytes);
+    if (BodyBytes == 0) {
+      LogMan::Msg::DFmt("FEX: Rejecting ARM64EC fast leaf {} (native body does not match 64-bit shared_waiters SRWLock)", Name);
+      return false;
+    }
+    VerifiedBodySize = static_cast<uint32_t>(BodyBytes);
   }
 
   const size_t Idx = FastLeafCount.load(std::memory_order_relaxed);
@@ -545,7 +580,7 @@ bool RegisterFastLeafAtFFS(uintptr_t FFS, uintptr_t NativeEC, const char* Name, 
   FastLeafEntries[Idx].FFSAddr = FFS;
   FastLeafEntries[Idx].VerifiedBodySize = VerifiedBodySize;
   FastLeafEntries[Idx].Kind = Kind;
-  FastLeafEntries[Idx].CodeHashLen = static_cast<uint32_t>(std::min<size_t>(IsDirectLeaf ? VerifiedBodySize : 32, NativeAvailBytes));
+  FastLeafEntries[Idx].CodeHashLen = static_cast<uint32_t>(std::min<size_t>(VerifiedBodySize ? VerifiedBodySize : 32, NativeAvailBytes));
   FastLeafEntries[Idx].CodeHash = HashLeafCode(FFS, NativeEC, FastLeafEntries[Idx].CodeHashLen);
   FastLeafEntries[Idx].NativeRevoked.store(false, std::memory_order_relaxed);
   FastLeafEntries[Idx].Active.store(true, std::memory_order_release);
@@ -585,7 +620,7 @@ bool RegisterNtDllFastLeaf(HMODULE NtDll, const char* Name, FEXCore::HLE::Arm64E
     return FailRegistration();
   }
   const uintptr_t NativeEC = NtDllBase + DestRVA;
-  if (!RegisterFastLeafAtFFS(FFS, NativeEC, Name, Kind)) {
+  if (!RegisterFastLeafAtFFS(FFS, NativeEC, Name, Kind, NtDll)) {
     return FailRegistration();
   }
   return true;
@@ -611,14 +646,17 @@ void InitArm64ECFastLeaves(HMODULE NtDll) {
   // encoding (-1 unlocked -> 0 uncontended locked); native Windows uses bit 0
   // (-1 -> -2). Similarly, FastAcquireSRWEx/Sh and FastReleaseSRWSh assume
   // Wine's struct srw_lock layout (low16 = exclusive_waiters, high16 = owners).
-  // RtlReleaseSRWLockExclusive is intentionally excluded (Wine unconditionally
-  // wakes shared waiters). Restrict these synthetic paths to Wine runtimes.
+  // FastReleaseSRWEx is additionally gated by VerifyWineReleaseSRWExBody() so
+  // it only activates when ntdll tracks shared_waiters in the upper 32 bits
+  // and skips RtlWakeAddressAll on uncontended release (stock Wine is rejected).
+  // Restrict these synthetic paths to Wine runtimes.
   if (GetProcAddress(NtDll, "wine_get_version") != nullptr) {
     RegisterNtDllFastLeaf(NtDll, "RtlEnterCriticalSection", FEXCore::HLE::Arm64ECFastLeafKind::FastEnterCS);
     RegisterNtDllFastLeaf(NtDll, "RtlLeaveCriticalSection", FEXCore::HLE::Arm64ECFastLeafKind::FastLeaveCS);
     RegisterNtDllFastLeaf(NtDll, "RtlAcquireSRWLockExclusive", FEXCore::HLE::Arm64ECFastLeafKind::FastAcquireSRWEx);
     RegisterNtDllFastLeaf(NtDll, "RtlAcquireSRWLockShared", FEXCore::HLE::Arm64ECFastLeafKind::FastAcquireSRWSh);
     RegisterNtDllFastLeaf(NtDll, "RtlReleaseSRWLockShared", FEXCore::HLE::Arm64ECFastLeafKind::FastReleaseSRWSh);
+    RegisterNtDllFastLeaf(NtDll, "RtlReleaseSRWLockExclusive", FEXCore::HLE::Arm64ECFastLeafKind::FastReleaseSRWEx);
   }
 
   static constexpr const char* Direct0ArgExports[] = {
@@ -1001,6 +1039,8 @@ void ApplyFastLeafPointersToFrame(FEXCore::Core::CpuStateFrame* Frame) {
       IsRevoked(FEXCore::HLE::Arm64ECFastLeafKind::FastAcquireSRWSh) ? Addrs.LeafFallbackEC : Addrs.FastLeafAcquireSRWSh;
     Frame->Pointers.FastLeafReleaseSRWSh =
       IsRevoked(FEXCore::HLE::Arm64ECFastLeafKind::FastReleaseSRWSh) ? Addrs.LeafFallbackEC : Addrs.FastLeafReleaseSRWSh;
+    Frame->Pointers.FastLeafReleaseSRWEx =
+      IsRevoked(FEXCore::HLE::Arm64ECFastLeafKind::FastReleaseSRWEx) ? Addrs.LeafFallbackEC : Addrs.FastLeafReleaseSRWEx;
   }
 }
 
