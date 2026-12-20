@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "Interface/Core/LookupCache.h"
+#include "Interface/Core/JIT/JITClass.h"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -174,4 +175,37 @@ TEST_CASE("CodeBufferCarry - Retire drops CarriedSnapshot") {
     (void)Map.Retire(lk, false);
   }
   CHECK(Map.GetCarriedSnapshot() == nullptr);
+}
+
+TEST_CASE("CodeBufferCarry - a copied direct exit reaches its local thunk when the target moves out of range") {
+  using FEXCore::CPU::Arm64JITCore;
+  for (bool Call : {false, true}) {
+    struct alignas(8) {
+      uint32_t Marker;
+      uint32_t Padding;
+      uint32_t Caller;
+      uint32_t Return;
+      uint32_t Thunk[4];
+      ExitFunctionLinkData Record;
+    } Source {};
+    Source.Record.CallerOffset = -8;
+    if (Call) {
+      ARMEmitter::Emitter Emit(reinterpret_cast<uint8_t*>(&Source.Marker), sizeof(Source.Marker));
+      Emit.adr(FEXCore::CPU::TMP1, 0xC);
+    }
+
+    // Start with a direct B/BL to an instruction other than the local thunk.
+    const uint32_t Opcode = Call ? 0x94000000U : 0x14000000U;
+    Arm64JITCore::LinkBlockExit(&Source.Record, reinterpret_cast<uintptr_t>(&Source.Caller) + 64);
+    REQUIRE(Source.Caller == (Opcode | 16));
+
+    auto Copy = Source;
+    const auto FarTarget = reinterpret_cast<uintptr_t>(&Copy.Caller) + (128ULL << 20);
+    auto Undo = Arm64JITCore::LinkBlockExit(&Copy.Record, FarTarget);
+    CHECK(Copy.Caller == (Opcode | 2));
+    CHECK(static_cast<uint64_t>(Copy.Record.HostCode) == FarTarget);
+    CHECK(Undo(&Copy.Record, false) == &Copy.Thunk[0]);
+    CHECK(Copy.Thunk[0] == 0x14000002U);
+    CHECK(Copy.Caller == (Opcode | 2));
+  }
 }

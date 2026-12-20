@@ -558,7 +558,7 @@ namespace {
 } // namespace
 
 // Patches the exit of Record to branch to HostCode and returns how to undo it.
-static PatchedLink PatchBlockLink(FEXCore::Context::ExitFunctionLinkData* Record, uintptr_t HostCode) {
+static PatchedLink PatchBlockLink(FEXCore::Context::ExitFunctionLinkData* Record, uintptr_t HostCode, bool Copied = false) {
   // See ExitFunction in BranchOps.cpp for an assembly level view of the handled cases.
   uintptr_t JumpThunkStartAddress = reinterpret_cast<uintptr_t>(Record) - 0x10;
   uintptr_t CallerAddress = JumpThunkStartAddress + Record->CallerOffset;
@@ -595,7 +595,11 @@ static PatchedLink PatchBlockLink(FEXCore::Context::ExitFunctionLinkData* Record
     return {Delinker, reinterpret_cast<void*>(CallerAddress)};
   }
 
-  // This case is common between calls and jumps as the thunk callsite can be left untouched.
+  // A copied direct B/BL still has its old displacement. Redirect it to the local thunk
+  // before linking the far target. CarrySurvivingBlocks flushes the whole copy before publication.
+  if (Copied) {
+    DirectBlockDelinker(Record, KnownCallMarkerInst == ExpectedKnownCallMarkerInst, false);
+  }
   std::atomic_ref<uint64_t>(Record->HostCode).store(HostCode, std::memory_order::seq_cst);
 #ifdef ARCHITECTURE_arm64
   // Make memory write visible to other threads reading the same location
@@ -613,7 +617,7 @@ FEXCore::Context::BlockDelinkerFunc Arm64JITCore::LinkBlockExit(FEXCore::Context
   // A copy may have been linked indirectly where it was copied from, and a direct link leaves the jump thunk as it is: the thunk must
   // reach the linker once the direct link is undone.
   ResetJumpThunk(Record, false);
-  return PatchBlockLink(Record, HostCode).Delinker;
+  return PatchBlockLink(Record, HostCode, true).Delinker;
 }
 
 uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEXCore::Context::ExitFunctionLinkData* Record) {
