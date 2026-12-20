@@ -249,8 +249,40 @@ TEST_CASE("SuspendAnalysis - nested call loops, non-call loop isolation, and gen
   fextl::vector<uint32_t> BlockOrder;
   auto NoNative = [](uint64_t) { return false; };
 
+  // Prime generation-1 stamps first so FwdStamp[0..7] == 1 and BwdStamp[0..6] == 1 before forcing
+  // rollover. Without clearing BwdStamp on wraparound, stale gen-1 stamps on B5 would prevent the
+  // rollover BFS from discovering the inner call loop (false negative on B4).
+  {
+    IREmitter PrimeEmit(Alloc, false);
+    auto PrimeBlocks = CreateBlocks(PrimeEmit, 0x10000,
+                                    {
+                                      {true, 0x00},
+                                      {false, 0x10},
+                                      {false, 0x20},
+                                      {false, 0x30},
+                                      {false, 0x40},
+                                      {false, 0x50},
+                                      {false, 0x60},
+                                      {false, 0x70},
+                                    });
+    for (uint32_t i = 0; i < 6; ++i) {
+      PrimeEmit.SetCurrentCodeBlock(PrimeBlocks[i]);
+      PrimeEmit._Jump(PrimeBlocks[i + 1]);
+    }
+    PrimeEmit.SetCurrentCodeBlock(PrimeBlocks[6]);
+    EmitCondJump(PrimeEmit, PrimeBlocks[0], PrimeBlocks[7]);
+    PrimeEmit.SetCurrentCodeBlock(PrimeBlocks[7]);
+    EmitCall(PrimeEmit, 0x30080, 0x80, PrimeEmit.Invalid());
+
+    auto PrimeIR = PrimeEmit.ViewIR();
+    AnalyzeMultiblockSuspend(&PrimeIR, 0x10000, false, false, false, NoNative, BlockOrder, Out);
+    CHECK(MultiblockSuspendAnalysisTestAccess::GetStampGen(Out) == 1U);
+    CHECK(Out.IsCallLoopBackEdgeTarget == fextl::vector<uint8_t> {0, 0, 0, 0, 0, 0, 0, 0});
+    PrimeEmit.DelayedDisownBuffer();
+  }
+
   // Set StampGen to UINT32_MAX - 1 so the 1st back-edge uses UINT32_MAX, the 2nd triggers
-  // wraparound reset to 1, and the 3rd advances to 2.
+  // wraparound reset to 1 (colliding with the primed gen-1 stamps), and the 3rd advances to 2.
   MultiblockSuspendAnalysisTestAccess::SetStampGen(Out, ~0U - 1);
 
   AnalyzeMultiblockSuspend(&IR, 0x10000, false, false, false, NoNative, BlockOrder, Out);
@@ -264,6 +296,56 @@ TEST_CASE("SuspendAnalysis - nested call loops, non-call loop isolation, and gen
   CHECK(MultiblockSuspendAnalysisTestAccess::GetStampGen(Out) == 2U);
 
   Emit.DelayedDisownBuffer();
+
+  // Also test stale FwdStamp false-positive detection on rollover:
+  // 1) Prime gen-1 where B3 is forward-reachable from non-call loop B1 <-> B2 (B2 -> B3 is a
+  //    forward edge, so B2 -> B1 is the sole back-edge and sets FwdStamp[3] == 1, BwdStamp[3] == 0).
+  // 2) Force rollover (StampGen = UINT32_MAX -> 1) on a graph where B3 is a CALL predecessor of
+  //    non-call loop B1 <-> B2 (B0 -> B3(CALL->B1), B1 -> B2 -> B1/B4; B3 is NOT reachable from B1).
+  //    If FwdStamp were not cleared on rollover, backward BFS from B2 would walk B1 -> B3 and
+  //    falsely mark B1 as a call-loop back-edge target.
+  {
+    MultiblockSuspendAnalysis FwdOut;
+
+    IREmitter PrimeFwd(Alloc, false);
+    auto PBlocks = CreateBlocks(PrimeFwd, 0x10000, {{true, 0x00}, {false, 0x10}, {false, 0x20}, {false, 0x30}});
+    PrimeFwd.SetCurrentCodeBlock(PBlocks[0]);
+    PrimeFwd._Jump(PBlocks[1]);
+    PrimeFwd.SetCurrentCodeBlock(PBlocks[1]);
+    PrimeFwd._Jump(PBlocks[2]);
+    PrimeFwd.SetCurrentCodeBlock(PBlocks[2]);
+    EmitCondJump(PrimeFwd, PBlocks[1], PBlocks[3]);
+    PrimeFwd.SetCurrentCodeBlock(PBlocks[3]);
+    EmitCall(PrimeFwd, 0x30100, 0x40, PrimeFwd.Invalid());
+    auto PrimeFwdIR = PrimeFwd.ViewIR();
+    AnalyzeMultiblockSuspend(&PrimeFwdIR, 0x10000, false, false, false, NoNative, BlockOrder, FwdOut);
+    CHECK(MultiblockSuspendAnalysisTestAccess::GetStampGen(FwdOut) == 1U);
+    CHECK(FwdOut.IsCallLoopBackEdgeTarget == fextl::vector<uint8_t> {0, 0, 0, 0});
+    PrimeFwd.DelayedDisownBuffer();
+
+    IREmitter RollFwd(Alloc, false);
+    auto RBlocks = CreateBlocks(RollFwd, 0x10000,
+                                {{true, 0x00}, {true, 0x10}, {false, 0x20}, {false, 0x30}, {false, 0x40}});
+    RollFwd.SetCurrentCodeBlock(RBlocks[0]);
+    RollFwd._Jump(RBlocks[3]);
+    RollFwd.SetCurrentCodeBlock(RBlocks[1]);
+    RollFwd._Jump(RBlocks[2]);
+    RollFwd.SetCurrentCodeBlock(RBlocks[2]);
+    EmitCondJump(RollFwd, RBlocks[1], RBlocks[4]);
+    RollFwd.SetCurrentCodeBlock(RBlocks[3]);
+    EmitCall(RollFwd, 0x30200, 0x10, RBlocks[1]);
+    RollFwd.SetCurrentCodeBlock(RBlocks[4]);
+    EmitIndirectReturn(RollFwd);
+    auto RollFwdIR = RollFwd.ViewIR();
+
+    MultiblockSuspendAnalysisTestAccess::SetStampGen(FwdOut, ~0U);
+    AnalyzeMultiblockSuspend(&RollFwdIR, 0x10000, false, false, false, NoNative, BlockOrder, FwdOut);
+    CHECK(MultiblockSuspendAnalysisTestAccess::GetStampGen(FwdOut) == 1U);
+    CHECK(FwdOut.IsBackEdgeTarget == fextl::vector<uint8_t> {0, 1, 0, 0, 0});
+    CHECK(FwdOut.IsCallReturnBlock == fextl::vector<uint8_t> {0, 1, 0, 0, 0});
+    CHECK(FwdOut.IsCallLoopBackEdgeTarget == fextl::vector<uint8_t> {0, 0, 0, 0, 0});
+    RollFwd.DelayedDisownBuffer();
+  }
 }
 
 TEST_CASE("SuspendAnalysis - missing GuestEntryOffset fallback clears IsCallReturnBlock") {
