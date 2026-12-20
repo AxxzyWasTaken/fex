@@ -1954,6 +1954,76 @@ Ref OpDispatchBuilder::SHUFOpImpl(IR::OpSize DstSize, IR::OpSize ElementSize, Re
         auto RevLHS = _VRev64(OpSize::i128Bit, OpSize::i32Bit, LHS);
         return _VInsElement(OpSize::i128Bit, OpSize::i64Bit, 1, 1, RevLHS, RHS);
       }
+      case 0b01'00'10'11: {
+        // Upper 32-bit elements of LHS inverted, low 64-bits of RHS inserted: [a3, a2, b0, b1]
+        auto RevLHS = _VRev64(OpSize::i128Bit, OpSize::i32Bit, LHS);
+        return _VExtr(OpSize::i128Bit, OpSize::i8Bit, RHS, RevLHS, 8);
+      }
+      case 0b11'10'10'11: {
+        // Upper 32-bit elements of LHS inverted, high 64-bits of RHS inserted: [a3, a2, b2, b3]
+        auto RevLHS = _VRev64(OpSize::i128Bit, OpSize::i32Bit, LHS);
+        return _VZip2(OpSize::i128Bit, OpSize::i64Bit, RevLHS, RHS);
+      }
+      case 0b00'01'01'00: {
+        // Low 64-bits of LHS, lower 32-bit elements of RHS inverted: [a0, a1, b1, b0]
+        auto RevRHS = _VRev64(OpSize::i128Bit, OpSize::i32Bit, RHS);
+        return _VZip(OpSize::i128Bit, OpSize::i64Bit, LHS, RevRHS);
+      }
+      case 0b00'01'11'10: {
+        // High 64-bits of LHS, lower 32-bit elements of RHS inverted: [a2, a3, b1, b0]
+        auto RevRHS = _VRev64(OpSize::i128Bit, OpSize::i32Bit, RHS);
+        return _VExtr(OpSize::i128Bit, OpSize::i8Bit, RevRHS, LHS, 8);
+      }
+      case 0b10'11'01'00: {
+        // Low 64-bits of LHS, upper 32-bit elements of RHS inverted: [a0, a1, b3, b2]
+        auto RevRHS = _VRev64(OpSize::i128Bit, OpSize::i32Bit, RHS);
+        return _VInsElement(OpSize::i128Bit, OpSize::i64Bit, 1, 1, LHS, RevRHS);
+      }
+      case 0b10'11'11'10: {
+        // High 64-bits of LHS, upper 32-bit elements of RHS inverted: [a2, a3, b3, b2]
+        auto RevRHS = _VRev64(OpSize::i128Bit, OpSize::i32Bit, RHS);
+        return _VZip2(OpSize::i128Bit, OpSize::i64Bit, LHS, RevRHS);
+      }
+      case 0b01'00'10'01: {
+        // Middle 64-bits of LHS, low 64-bits of RHS: [a1, a2, b0, b1]
+        auto ExtLHS = _VExtr(OpSize::i128Bit, OpSize::i8Bit, LHS, LHS, 4);
+        return _VZip(OpSize::i128Bit, OpSize::i64Bit, ExtLHS, RHS);
+      }
+      case 0b11'10'10'01: {
+        // Middle 64-bits of LHS, high 64-bits of RHS: [a1, a2, b2, b3]
+        auto ExtLHS = _VExtr(OpSize::i128Bit, OpSize::i8Bit, LHS, LHS, 12);
+        return _VZip2(OpSize::i128Bit, OpSize::i64Bit, ExtLHS, RHS);
+      }
+      case 0b01'00'00'11: {
+        // Wrapped outer elements of LHS, low 64-bits of RHS: [a3, a0, b0, b1]
+        auto ExtLHS = _VExtr(OpSize::i128Bit, OpSize::i8Bit, LHS, LHS, 4);
+        return _VExtr(OpSize::i128Bit, OpSize::i8Bit, RHS, ExtLHS, 8);
+      }
+      case 0b11'10'00'11: {
+        // Wrapped outer elements of LHS, high 64-bits of RHS: [a3, a0, b2, b3]
+        auto ExtLHS = _VExtr(OpSize::i128Bit, OpSize::i8Bit, LHS, LHS, 4);
+        return _VZip2(OpSize::i128Bit, OpSize::i64Bit, ExtLHS, RHS);
+      }
+      case 0b10'01'01'00: {
+        // Low 64-bits of LHS, middle 64-bits of RHS: [a0, a1, b1, b2]
+        auto ExtRHS = _VExtr(OpSize::i128Bit, OpSize::i8Bit, RHS, RHS, 4);
+        return _VZip(OpSize::i128Bit, OpSize::i64Bit, LHS, ExtRHS);
+      }
+      case 0b10'01'11'10: {
+        // High 64-bits of LHS, middle 64-bits of RHS: [a2, a3, b1, b2]
+        auto ExtRHS = _VExtr(OpSize::i128Bit, OpSize::i8Bit, RHS, RHS, 4);
+        return _VExtr(OpSize::i128Bit, OpSize::i8Bit, ExtRHS, LHS, 8);
+      }
+      case 0b00'11'01'00: {
+        // Low 64-bits of LHS, wrapped outer elements of RHS: [a0, a1, b3, b0]
+        auto ExtRHS = _VExtr(OpSize::i128Bit, OpSize::i8Bit, RHS, RHS, 12);
+        return _VZip(OpSize::i128Bit, OpSize::i64Bit, LHS, ExtRHS);
+      }
+      case 0b00'11'11'10: {
+        // High 64-bits of LHS, wrapped outer elements of RHS: [a2, a3, b3, b0]
+        auto ExtRHS = _VExtr(OpSize::i128Bit, OpSize::i8Bit, RHS, RHS, 4);
+        return _VZip2(OpSize::i128Bit, OpSize::i64Bit, LHS, ExtRHS);
+      }
       case 0b00'00'00'00:
       case 0b00'00'01'01:
       case 0b00'00'10'10:
