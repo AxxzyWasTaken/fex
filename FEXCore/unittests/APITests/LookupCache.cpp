@@ -119,3 +119,49 @@ TEST_CASE("GuestToHostMap - AddBlockLink under shared read lock coexists with co
   }
   CHECK(DelinkCount.load() == 128);
 }
+
+TEST_CASE("LookupCache - 2-way L1 retains colliding pair and invalidates matching ways cleanly") {
+  FEXCore::Config::Initialize();
+  FEXCore::Config::Load();
+  auto CTX = FEXCore::Context::Context::CreateNewContext(FEXCore::HostFeatures {});
+  OvercommitHandler Handler;
+  CTX->SetSyscallHandler(&Handler);
+
+  FEXCore::GuestToHostMap Map;
+  auto Cache = std::make_unique<FEXCore::LookupCache>(static_cast<FEXCore::Context::ContextImpl*>(CTX.get()));
+  Cache->Shared = &Map;
+
+  const uint64_t SetMask = Cache->GetScaledL1PointerMask() >> FEXCore::ilog2(sizeof(FEXCore::LookupCache::L1Set));
+  const uint64_t CollisionStride = (SetMask + 1) << FEXCore::LookupCache::L1_HASH_SHIFT;
+  constexpr uint64_t GuestA = 0x0020'0000ULL;
+  const uint64_t GuestB = GuestA + CollisionStride;
+  REQUIRE((FEXCore::LookupCache::HashL1Index(GuestA) & SetMask) == (FEXCore::LookupCache::HashL1Index(GuestB) & SetMask));
+
+  const std::array<uint64_t, 1> PageA {GuestA & ~0xFFFULL};
+  const std::array<uint64_t, 1> PageB {GuestB & ~0xFFFULL};
+  auto* Set = &reinterpret_cast<FEXCore::LookupCache::L1Set*>(Cache->GetL1Pointer())[FEXCore::LookupCache::HashL1Index(GuestA) & SetMask];
+
+  {
+    auto WLk = Cache->AcquireWriteLock();
+    Cache->AddBlockMapping(GuestA, PageA, reinterpret_cast<void*>(0x1111'0000ULL), WLk);
+    CHECK(Set->Ways[0].GuestCode == GuestA);
+    CHECK(Set->Ways[0].HostCode == 0x1111'0000ULL);
+    CHECK(Set->Ways[1].GuestCode == 0);
+
+    // Colliding insert demotes GuestA to Way 1 and places GuestB in Way 0.
+    Cache->AddBlockMapping(GuestB, PageB, reinterpret_cast<void*>(0x2222'0000ULL), WLk);
+    CHECK(Set->Ways[0].GuestCode == GuestB);
+    CHECK(Set->Ways[0].HostCode == 0x2222'0000ULL);
+    CHECK(Set->Ways[1].GuestCode == GuestA);
+    CHECK(Set->Ways[1].HostCode == 0x1111'0000ULL);
+
+    // InvalidateCache clears Way 1 (GuestA) while leaving Way 0 (GuestB) intact.
+    Cache->InvalidateCache(GuestA, WLk);
+    CHECK(Set->Ways[0].GuestCode == GuestB);
+    CHECK(Set->Ways[1].GuestCode == 0);
+  }
+
+  Cache.reset();
+  CTX.reset();
+  FEXCore::Config::Shutdown();
+}

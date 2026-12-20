@@ -241,17 +241,47 @@ void Dispatcher::EmitDispatcher() {
 
       // If we've made it here then we have a real compiled block
       {
-        // update 2-way L1 cache (Way 0 only here; lockless path must not copy Way 0 -> Way 1
-        // to avoid resurrecting an entry concurrently cleared by cross-thread InvalidateCache).
+        // Update 2-way L1 cache locklessly: empty-way-first (or in-place if GuestCode already
+        // matches), else toggle 1-bit per-thread L1VictimOffset (0 <-> 16) to overwrite one way.
+        // Never copies Way 0 -> Way 1, preserving cross-thread InvalidateCache race-freedom.
         // Calculate (L1Pointer + ((HashL1Index(ripreg) & L1_SETS_MASK) << 5)) for the 32-byte set.
-        // L1Mask is pre-shifted; TMP3 (RipReg) and TMP4 (HostCode) are live across this update.
+        // L1Mask is pre-shifted; TMP3 (RipReg), TMP4 (HostCode), and NZCV are live across this update.
+        static_assert(sizeof(LookupCache::LookupCacheEntry) == 16, "L1VictimOffset toggles 0 <-> 16");
         eor(ARMEmitter::Size::i64Bit, TMP1, RipReg.R(), RipReg.R(), ARMEmitter::ShiftType::LSR, LookupCache::L1_HASH_SHIFT);
         ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Mask));
         and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP1.R(), ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::L1Set)));
         ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
         add(TMP1, TMP1, TMP2);
 
+        ARMEmitter::ForwardLabel l_StoreWay0;
+        ARMEmitter::ForwardLabel l_StoreWay1;
+
+        // Way 0 empty or already holds RipReg -> write Way 0.
+        ldr(TMP2, TMP1, offsetof(LookupCache::LookupCacheEntry, GuestCode));
+        (void)cbz(ARMEmitter::Size::i64Bit, TMP2, &l_StoreWay0);
+        sub(TMP2, TMP2, RipReg);
+        (void)cbz(ARMEmitter::Size::i64Bit, TMP2, &l_StoreWay0);
+
+        // Way 1 empty or already holds RipReg -> write Way 1.
+        ldr(TMP2, TMP1, sizeof(LookupCache::LookupCacheEntry) + offsetof(LookupCache::LookupCacheEntry, GuestCode));
+        (void)cbz(ARMEmitter::Size::i64Bit, TMP2, &l_StoreWay1);
+        sub(TMP2, TMP2, RipReg);
+        (void)cbz(ARMEmitter::Size::i64Bit, TMP2, &l_StoreWay1);
+
+        // Both ways hold other entries -> toggle 1-bit victim offset (0 <-> 16) and overwrite it.
+        ldrb(TMP2.W(), STATE, offsetof(FEXCore::Core::CpuStateFrame, L1VictimOffset));
+        eor(ARMEmitter::Size::i32Bit, TMP2.R(), TMP2.R(), sizeof(LookupCache::LookupCacheEntry));
+        strb(TMP2.W(), STATE, offsetof(FEXCore::Core::CpuStateFrame, L1VictimOffset));
+        add(TMP1, TMP1, TMP2);
+
+        (void)Bind(&l_StoreWay0);
         stp<ARMEmitter::IndexType::OFFSET>(TMP4, RipReg, TMP1, 0);
+
+        // Jump to the block
+        br(TMP4);
+
+        (void)Bind(&l_StoreWay1);
+        stp<ARMEmitter::IndexType::OFFSET>(TMP4, RipReg, TMP1, sizeof(LookupCache::LookupCacheEntry));
 
         // Jump to the block
         br(TMP4);

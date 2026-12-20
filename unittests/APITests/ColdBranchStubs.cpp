@@ -24,6 +24,13 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#ifdef VIXL_SIMULATOR
+#include <CodeEmitter/Emitter.h>
+#include <aarch64/decoder-aarch64.h>
+#include <aarch64/simulator-aarch64.h>
+#endif
+
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
@@ -97,7 +104,7 @@ struct JITTestEnv {
   DisasmCapture Capture;
   static constexpr size_t CodeBufSize = 4096;
 
-  JITTestEnv() {
+  explicit JITTestEnv(bool EnableL2Cache = false) {
     FEXCore::Config::Shutdown();
     FEXCore::Config::Initialize();
     FEXCore::Config::AddLayer(fextl::make_unique<EmptyLayer>());
@@ -109,6 +116,9 @@ struct JITTestEnv {
     FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLETELEMETRY, "1");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLE_VIXL_INDIRECT_RUNTIME_CALLS, "1");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_TSOENABLED, "0");
+    if (EnableL2Cache) {
+      FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLEL2CACHE, "0");
+    }
 
     auto HostFeatures = FEX::FetchHostFeatures(true);
     HostFeatures.IsInstCountCI = false;
@@ -444,3 +454,129 @@ TEST_CASE("ColdBranchStubs - RestoreRIPFromHostPC returns Frame->State.rip for D
   REQUIRE(Config.DispatcherBegin < Config.DispatcherEnd);
   CHECK(Env.CTX->RestoreRIPFromHostPC(Env.Thread, Config.DispatcherBegin) == ExpectedRetTarget);
 }
+
+#ifdef VIXL_SIMULATOR
+TEST_CASE("ColdBranchStubs - Dispatcher lockless L2->L1 fill uses empty-way-first then 1-bit rotating victim") {
+  JITTestEnv Env(true);
+  auto* Frame = Env.Thread->CurrentFrame;
+  auto* Cache = Env.Thread->LookupCache.get();
+  REQUIRE(Frame->Pointers.DispatcherLoopTop != 0);
+  REQUIRE(Frame->Pointers.L2Pointer != 0);
+
+  // Build 4 sentinel host blocks that record their index in x20 and terminate VIXL simulation via br x21.
+  constexpr size_t SentinelBufSize = 4096;
+  auto* SentinelBuf = static_cast<uint8_t*>(mmap(nullptr, SentinelBufSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  REQUIRE(SentinelBuf != MAP_FAILED);
+
+  std::array<uintptr_t, 4> Sentinels {};
+  {
+    ARMEmitter::Emitter Emit(SentinelBuf, SentinelBufSize);
+    for (size_t i = 0; i < Sentinels.size(); ++i) {
+      while ((Emit.GetCursorAddress<uintptr_t>() & 0xFU) != 0) {
+        Emit.nop();
+      }
+      Sentinels[i] = Emit.GetCursorAddress<uintptr_t>();
+      Emit.movz(ARMEmitter::XReg::x20, static_cast<uint32_t>(i + 1));
+      Emit.br(ARMEmitter::XReg::x21);
+    }
+  }
+
+  // Pick 4 guest RIPs that all hash to the same 2-way L1 set regardless of L1 size.
+  const uint64_t SetMask = Frame->State.L1Mask >> FEXCore::ilog2(sizeof(FEXCore::LookupCache::L1Set));
+  const uint64_t SetCount = SetMask + 1;
+  const uint64_t CollisionStride = SetCount << FEXCore::LookupCache::L1_HASH_SHIFT;
+  constexpr uint64_t BaseGuest = 0x0010'0000ULL;
+  std::array<uint64_t, 4> Guests {};
+  for (size_t i = 0; i < Guests.size(); ++i) {
+    Guests[i] = BaseGuest + i * CollisionStride;
+    REQUIRE((FEXCore::LookupCache::HashL1Index(Guests[i]) & SetMask) == (FEXCore::LookupCache::HashL1Index(Guests[0]) & SetMask));
+  }
+
+  // Populate L3 + L2 for all 4 guest addresses (AddBlockMapping fills L3+L1; FindBlock fills L2 from L3).
+  {
+    auto WLk = Cache->AcquireWriteLock();
+    for (size_t i = 0; i < Guests.size(); ++i) {
+      const std::array<uint64_t, 1> CodePages {Guests[i] & ~0xFFFULL};
+      Cache->Shared->AddBlockMapping(Guests[i], CodePages, reinterpret_cast<void*>(Sentinels[i]), WLk);
+    }
+  }
+  for (size_t i = 0; i < Guests.size(); ++i) {
+    REQUIRE(Cache->FindBlock(Env.Thread, Guests[i]) == Sentinels[i]);
+  }
+
+  auto* Set = &reinterpret_cast<FEXCore::LookupCache::L1Set*>(Frame->State.L1Pointer)[FEXCore::LookupCache::HashL1Index(Guests[0]) & SetMask];
+  std::memset(Set, 0, sizeof(*Set));
+  Frame->L1VictimOffset = 0;
+  Frame->State.flags[FEXCore::X86State::RFLAG_TF_RAW_LOC] = 0;
+
+  constexpr uint32_t TestNZCV = 0xB000'0000U; // N=1, Z=0, C=1, V=1
+
+  auto RunLoopTop = [&](uint64_t GuestRIP) -> uint64_t {
+    Frame->State.rip = GuestRIP;
+    vixl::aarch64::Decoder Decoder;
+    vixl::aarch64::Simulator Sim(&Decoder);
+    Sim.WriteXRegister(20, 0);
+    Sim.WriteXRegister(21, reinterpret_cast<uint64_t>(vixl::aarch64::Simulator::kEndOfSimAddress));
+    Sim.WriteXRegister(28, reinterpret_cast<uint64_t>(Frame));
+    Sim.ReadNzcv().SetRawValue(TestNZCV);
+    Sim.RunFrom(reinterpret_cast<const vixl::aarch64::Instruction*>(Frame->Pointers.DispatcherLoopTop));
+    CHECK(Sim.ReadNzcv().GetRawValue() == TestNZCV);
+    return static_cast<uint64_t>(Sim.ReadXRegister(20));
+  };
+
+  // 1. Both ways empty -> fills Way 0, leaves Way 1 empty and L1VictimOffset untouched.
+  CHECK(RunLoopTop(Guests[0]) == 1);
+  CHECK(Set->Ways[0].GuestCode == Guests[0]);
+  CHECK(Set->Ways[0].HostCode == Sentinels[0]);
+  CHECK(Set->Ways[1].GuestCode == 0);
+  CHECK(Frame->L1VictimOffset == 0);
+
+  // 2. Way 0 already holds Guests[0] -> updates Way 0 in-place without duplicating into Way 1.
+  CHECK(RunLoopTop(Guests[0]) == 1);
+  CHECK(Set->Ways[0].GuestCode == Guests[0]);
+  CHECK(Set->Ways[0].HostCode == Sentinels[0]);
+  CHECK(Set->Ways[1].GuestCode == 0);
+  CHECK(Frame->L1VictimOffset == 0);
+
+  // 3. Way 0 occupied, Way 1 empty -> fills Way 1 directly, preserving Way 0.
+  CHECK(RunLoopTop(Guests[1]) == 2);
+  CHECK(Set->Ways[0].GuestCode == Guests[0]);
+  CHECK(Set->Ways[0].HostCode == Sentinels[0]);
+  CHECK(Set->Ways[1].GuestCode == Guests[1]);
+  CHECK(Set->Ways[1].HostCode == Sentinels[1]);
+  CHECK(Frame->L1VictimOffset == 0);
+
+  // 4. Way 1 already holds Guests[1] -> updates Way 1 in-place without evicting Way 0.
+  CHECK(RunLoopTop(Guests[1]) == 2);
+  CHECK(Set->Ways[0].GuestCode == Guests[0]);
+  CHECK(Set->Ways[1].GuestCode == Guests[1]);
+  CHECK(Frame->L1VictimOffset == 0);
+
+  // 5. Both ways full -> toggles L1VictimOffset 0 -> 16 and overwrites Way 1 without copying Way 0 -> Way 1.
+  CHECK(RunLoopTop(Guests[2]) == 3);
+  CHECK(Frame->L1VictimOffset == sizeof(FEXCore::LookupCache::LookupCacheEntry));
+  CHECK(Set->Ways[0].GuestCode == Guests[0]);
+  CHECK(Set->Ways[0].HostCode == Sentinels[0]);
+  CHECK(Set->Ways[1].GuestCode == Guests[2]);
+  CHECK(Set->Ways[1].HostCode == Sentinels[2]);
+
+  // 6. Both ways full again -> toggles L1VictimOffset 16 -> 0 and overwrites Way 0, preserving Way 1.
+  CHECK(RunLoopTop(Guests[3]) == 4);
+  CHECK(Frame->L1VictimOffset == 0);
+  CHECK(Set->Ways[0].GuestCode == Guests[3]);
+  CHECK(Set->Ways[0].HostCode == Sentinels[3]);
+  CHECK(Set->Ways[1].GuestCode == Guests[2]);
+  CHECK(Set->Ways[1].HostCode == Sentinels[2]);
+
+  // 7. Cross-thread InvalidateCache clears Way 0 GuestCode=0 while leaving stale HostCode intact:
+  // lockless fill reuses Way 0 directly and never copies Way 0 -> Way 1.
+  Set->Ways[0].GuestCode = 0;
+  CHECK(RunLoopTop(Guests[0]) == 1);
+  CHECK(Set->Ways[0].GuestCode == Guests[0]);
+  CHECK(Set->Ways[0].HostCode == Sentinels[0]);
+  CHECK(Set->Ways[1].GuestCode == Guests[2]);
+  CHECK(Set->Ways[1].HostCode == Sentinels[2]);
+
+  munmap(SentinelBuf, SentinelBufSize);
+}
+#endif
