@@ -150,7 +150,7 @@
       ]
     },
     "lock sbb byte [rax], cl": {
-      "ExpectedInstructionCount": 20,
+      "ExpectedInstructionCount": 19,
       "Comment": "0x18",
       "ExpectedArm64ASM": [
         "cinc w20, w7, lo",
@@ -160,8 +160,7 @@
         "uxtb w20, w20",
         "uxtb x21, w7",
         "cinc w22, w21, lo",
-        "sub w23, w20, w22",
-        "uxtb w26, w23",
+        "sub w26, w20, w22",
         "cmp w20, w22",
         "cset x22, hs",
         "cmn wzr, w26, lsl #24",
@@ -176,7 +175,7 @@
       ]
     },
     "lock sbb word [rax], cx": {
-      "ExpectedInstructionCount": 20,
+      "ExpectedInstructionCount": 19,
       "Comment": "0x19",
       "ExpectedArm64ASM": [
         "cinc w20, w7, lo",
@@ -186,8 +185,7 @@
         "uxth w20, w20",
         "uxth x21, w7",
         "cinc w22, w21, lo",
-        "sub w23, w20, w22",
-        "uxth w26, w23",
+        "sub w26, w20, w22",
         "cmp w20, w22",
         "cset x22, hs",
         "cmn wzr, w26, lsl #16",
@@ -892,7 +890,7 @@
       ]
     },
     "lock sbb byte [rax], 1": {
-      "ExpectedInstructionCount": 17,
+      "ExpectedInstructionCount": 16,
       "Comment": "GROUP1 0x80 /3",
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
@@ -901,8 +899,7 @@
         "ldaddalb w1, w27, [x4]",
         "uxtb w21, w27",
         "cinc w20, w20, lo",
-        "sub w22, w21, w20",
-        "uxtb w26, w22",
+        "sub w26, w21, w20",
         "cmp w21, w20",
         "cset x20, hs",
         "cmn wzr, w26, lsl #24",
@@ -915,7 +912,7 @@
       ]
     },
     "lock sbb byte [rax], 0xFF": {
-      "ExpectedInstructionCount": 18,
+      "ExpectedInstructionCount": 17,
       "Comment": "GROUP1 0x80 /3",
       "ExpectedArm64ASM": [
         "mov w20, #0xff",
@@ -925,8 +922,7 @@
         "mvn w27, w21",
         "uxtb w21, w21",
         "cinc w20, w20, lo",
-        "sub w22, w21, w20",
-        "uxtb w26, w22",
+        "sub w26, w21, w20",
         "cmp w21, w20",
         "cset x20, hs",
         "cmn wzr, w26, lsl #24",
@@ -939,7 +935,7 @@
       ]
     },
     "lock sbb word [rax], 0x100": {
-      "ExpectedInstructionCount": 17,
+      "ExpectedInstructionCount": 16,
       "Comment": "GROUP1 0x81 /3",
       "ExpectedArm64ASM": [
         "mov w20, #0x100",
@@ -948,8 +944,7 @@
         "ldaddalh w1, w27, [x4]",
         "uxth w21, w27",
         "cinc w20, w20, lo",
-        "sub w22, w21, w20",
-        "uxth w26, w22",
+        "sub w26, w21, w20",
         "cmp w21, w20",
         "cset x20, hs",
         "cmn wzr, w26, lsl #16",
@@ -962,7 +957,7 @@
       ]
     },
     "lock sbb word [rax], 0xFFFF": {
-      "ExpectedInstructionCount": 18,
+      "ExpectedInstructionCount": 17,
       "Comment": "GROUP1 0x81 /3",
       "ExpectedArm64ASM": [
         "mov w20, #0xffff",
@@ -972,8 +967,7 @@
         "mvn w27, w21",
         "uxth w21, w21",
         "cinc w20, w20, lo",
-        "sub w22, w21, w20",
-        "uxth w26, w22",
+        "sub w26, w21, w20",
         "cmp w21, w20",
         "cset x20, hs",
         "cmn wzr, w26, lsl #16",
@@ -1031,7 +1025,7 @@
       ]
     },
     "lock sbb word [rax], 1": {
-      "ExpectedInstructionCount": 17,
+      "ExpectedInstructionCount": 16,
       "Comment": "GROUP1 0x83 /3",
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
@@ -1040,8 +1034,7 @@
         "ldaddalh w1, w27, [x4]",
         "uxth w21, w27",
         "cinc w20, w20, lo",
-        "sub w22, w21, w20",
-        "uxth w26, w22",
+        "sub w26, w21, w20",
         "cmp w21, w20",
         "cset x20, hs",
         "cmn wzr, w26, lsl #16",
