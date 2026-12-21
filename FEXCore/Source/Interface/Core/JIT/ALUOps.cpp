@@ -1380,8 +1380,8 @@ DEF_OP(FindMSB) {
   const auto Dst = GetReg(Node);
   const auto Src = GetReg(Op->Src);
 
-  movz(ARMEmitter::Size::i64Bit, TMP1, IR::OpSizeAsBits(OpSize) - 1);
-
+  // We assume the source is nonzero, so clz is in [0, Bits - 1] and
+  // (Bits - 1) - clz == clz ^ (Bits - 1).
   if (OpSize == IR::OpSize::i16Bit) {
     lsl(EmitSize, Dst, Src, 16);
     clz(EmitSize, Dst, Dst);
@@ -1389,7 +1389,7 @@ DEF_OP(FindMSB) {
     clz(EmitSize, Dst, Src);
   }
 
-  sub(ARMEmitter::Size::i64Bit, Dst, TMP1, Dst);
+  eor(EmitSize, Dst, Dst, IR::OpSizeAsBits(OpSize) - 1);
 }
 
 DEF_OP(FindTrailingZeroes) {

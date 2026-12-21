@@ -1465,6 +1465,37 @@ void OpDispatchBuilder::SHLImmediateOp(OpcodeArgs, bool SHL1Bit) {
   uint64_t Shift = GetConstantShift(Op, SHL1Bit);
   const auto Size = GetSrcBitSize(Op);
 
+  if (Shift == 1) {
+    // SHL r/m, 1 matches ADD r/m, r/m for result, SF, ZF, PF, CF (carry-out = old MSB),
+    // and OF (old MSB XOR new MSB); AF is architecturally undefined for SHL.
+    const auto SrcSize = OpSizeFromSrc(Op);
+    HandleNZCVWrite();
+
+    Ref Result;
+    if (SrcSize >= OpSize::i32Bit) {
+      Result = _AddWithFlags(SrcSize, Dest, Dest);
+      CalculatePFAFFromHost(Result);
+    } else {
+      _AddNZCV(SrcSize, Dest, Dest);
+      if (APFLG()) {
+        _APFLGFromCompare(Dest, Dest, true);
+      }
+      Result = Add(OpSize::i32Bit, Dest, Dest);
+      if (APFLG()) {
+        CalculatePFAFFromHost(Result);
+      } else {
+        CalculatePF(Result);
+      }
+    }
+
+    InvalidateAF();
+    CFInverted = false;
+    CalculateDeferredFlags();
+    StoreResultGPR(Op, Result);
+    AcidTestFlags(X86State::RFLAG_AF_RAW_LOC);
+    return;
+  }
+
   Ref Result = _Lshl(Size == 64 ? OpSize::i64Bit : OpSize::i32Bit, Dest, Constant(Shift));
 
   CalculateFlags_ShiftLeftImmediate(OpSizeFromSrc(Op), Result, Dest, Shift);
@@ -2941,7 +2972,8 @@ void OpDispatchBuilder::XADDOp(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::PopcountOp(OpcodeArgs) {
-  Ref Src = LoadSourceGPR(Op, Op->Src[0], Op->Flags, {.AllowUpperGarbage = CTX->HostFeatures.SupportsCSSC || GetSrcSize(Op) >= 4});
+  // DEF_OP(Popcount) masks <32-bit inputs on CSSC and ignores upper bytes on AdvSIMD (addp over low 2 bytes).
+  Ref Src = LoadSourceGPR(Op, Op->Src[0], Op->Flags, {.AllowUpperGarbage = true});
   Src = _Popcount(OpSizeFromSrc(Op), Src);
   StoreResultGPR(Op, Src);
 
