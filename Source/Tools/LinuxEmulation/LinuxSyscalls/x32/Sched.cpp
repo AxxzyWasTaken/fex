@@ -10,6 +10,7 @@ $end_info$
 #include "LinuxSyscalls/x32/Syscalls.h"
 #include "LinuxSyscalls/x32/Types.h"
 
+#include <FEXCore/Utils/X32ThreadSignalTimeHelpers.h>
 #include <stdint.h>
 #include <sched.h>
 #include <time.h>
@@ -24,7 +25,7 @@ void RegisterSched(FEX::HLE::SyscallHandler* Handler) {
   REGISTER_SYSCALL_IMPL_X32(sched_rr_get_interval, [](FEXCore::Core::CpuStateFrame* Frame, pid_t pid, struct timespec32* tp) -> uint64_t {
     struct timespec tp64 {};
     uint64_t Result = ::sched_rr_get_interval(pid, tp ? &tp64 : nullptr);
-    if (tp) {
+    if (FEXCore::Utils::X32Compat::ShouldWriteOnSyscallSuccess(Result, tp != nullptr)) {
       FaultSafeUserMemAccess::VerifyIsWritable(tp, sizeof(*tp));
       *tp = tp64;
     }
