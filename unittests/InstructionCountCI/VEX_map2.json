@@ -5733,43 +5733,39 @@
       ]
     },
     "pext eax, ebx, ecx": {
-      "ExpectedInstructionCount": 12,
+      "ExpectedInstructionCount": 10,
       "Comment": [
         "Map 2 0b10 0xf5 32-bit"
       ],
       "ExpectedArm64ASM": [
-        "cbz w7, #+0x2c",
-        "mov w0, w7",
-        "mov w2, w6",
+        "mov x0, x7",
+        "mov x2, x6",
         "mov w4, wzr",
-        "cbz w0, #+0x20",
+        "cbz w0, #+0x1c",
         "clz w1, w0",
         "lsl w2, w2, w1",
         "lsl w0, w0, w1",
         "extr w4, w4, w2, #31",
         "bfc w0, #31, #1",
-        "b #-0x18",
-        "mov w4, wzr"
+        "cbnz w0, #-0x14"
       ]
     },
     "pext rax, rbx, rcx": {
-      "ExpectedInstructionCount": 12,
+      "ExpectedInstructionCount": 10,
       "Comment": [
         "Map 2 0b10 0xf5 64-bit"
       ],
       "ExpectedArm64ASM": [
-        "cbz x7, #+0x2c",
         "mov x0, x7",
         "mov x2, x6",
         "mov x4, xzr",
-        "cbz x0, #+0x20",
+        "cbz x0, #+0x1c",
         "clz x1, x0",
         "lsl x2, x2, x1",
         "lsl x0, x0, x1",
         "extr x4, x4, x2, #63",
         "bfc x0, #63, #1",
-        "b #-0x18",
-        "mov x4, xzr"
+        "cbnz x0, #-0x14"
       ]
     },
     "pdep eax, ebx, ecx": {

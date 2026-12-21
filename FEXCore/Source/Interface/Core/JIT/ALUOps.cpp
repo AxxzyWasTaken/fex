@@ -901,28 +901,23 @@ DEF_OP(PExt) {
     const auto BitReg = TMP2;
     const auto ValueReg = TMP3;
 
-    ARMEmitter::ForwardLabel EarlyExit;
     ARMEmitter::BackwardLabel NextBit;
     ARMEmitter::ForwardLabel Done;
 
-    (void)cbz(EmitSize, Mask, &EarlyExit);
-    mov(EmitSize, MaskReg, Mask);
-    mov(EmitSize, ValueReg, Input);
+    // Copy inputs first so Dest aliasing Mask or Input is safe.
+    mov(ARMEmitter::Size::i64Bit, MaskReg, Mask);
+    mov(ARMEmitter::Size::i64Bit, ValueReg, Input);
     mov(EmitSize, Dest, ARMEmitter::Reg::zr);
+    (void)cbz(EmitSize, MaskReg, &Done);
 
     // Main loop
     (void)Bind(&NextBit);
-    (void)cbz(EmitSize, MaskReg, &Done);
     clz(EmitSize, BitReg, MaskReg);
     lslv(EmitSize, ValueReg, ValueReg, BitReg);
     lslv(EmitSize, MaskReg, MaskReg, BitReg);
     extr(EmitSize, Dest, Dest, ValueReg, OpSizeBitsM1);
     bfc(EmitSize, MaskReg, OpSizeBitsM1, 1);
-    (void)b(&NextBit);
-
-    // Early exit
-    (void)Bind(&EarlyExit);
-    mov(EmitSize, Dest, ARMEmitter::Reg::zr);
+    (void)cbnz(EmitSize, MaskReg, &NextBit);
 
     // All done with nothing to do.
     (void)Bind(&Done);
@@ -945,8 +940,6 @@ void Arm64JITCore::EmitDivllu(ARMEmitter::Register Quotient, ARMEmitter::Registe
                               ARMEmitter::Register Lower, ARMEmitter::Register Divisor) {
   const auto EmitSize = ARMEmitter::Size::i64Bit;
   ARMEmitter::ForwardLabel UpperReduced {};
-  ARMEmitter::ForwardLabel HighDigitDone {};
-  ARMEmitter::ForwardLabel LowDigitDone {};
 
   // We work in base 2**32.
   // A uint32 holds a single digit. A uint64 holds two digits.
@@ -1023,14 +1016,12 @@ void Arm64JITCore::EmitDivllu(ARMEmitter::Register Quotient, ARMEmitter::Registe
     extr(EmitSize, C2, RHat, NumLo, 32);
     // if (c1 > c2)
     //     qhat -= (c1 - c2 > den) ? 2 : 1;
-    // C1 holds c1 - c2 after the subs.
+    // C1 holds c1 - c2 after the subs; C2 (Remainder) is dead afterwards.
     subs(EmitSize, C1, C1, C2);
-    (void)b(ARMEmitter::Condition::CC_LS, &HighDigitDone);
-    sub(EmitSize, QHat, QHat, 1);
-    cmp(EmitSize, C1, Den);
-    (void)b(ARMEmitter::Condition::CC_LS, &HighDigitDone);
-    sub(EmitSize, QHat, QHat, 1);
-    (void)Bind(&HighDigitDone);
+    cset(EmitSize, C2, ARMEmitter::Condition::CC_HI);
+    ccmp(EmitSize, C1, Den, ARMEmitter::StatusFlags::None, ARMEmitter::Condition::CC_HI);
+    cinc(EmitSize, C2, C2, ARMEmitter::Condition::CC_HI);
+    sub(EmitSize, QHat, QHat, C2);
     // q1 = (uint32_t)qhat;
     // This move is a nop for us.
   }
@@ -1066,14 +1057,12 @@ void Arm64JITCore::EmitDivllu(ARMEmitter::Register Quotient, ARMEmitter::Registe
     bfi(EmitSize, C2, RHat, 32, 32);
     // if (c1 > c2)
     //     qhat -= (c1 - c2 > den) ? 2 : 1;
-    // C1 holds c1 - c2 after the subs.
+    // C1 holds c1 - c2 after the subs; C2 (NumLo) is dead afterwards.
     subs(EmitSize, C1, C1, C2);
-    (void)b(ARMEmitter::Condition::CC_LS, &LowDigitDone);
-    sub(EmitSize, QHat, QHat, 1);
-    cmp(EmitSize, C1, Den);
-    (void)b(ARMEmitter::Condition::CC_LS, &LowDigitDone);
-    sub(EmitSize, QHat, QHat, 1);
-    (void)Bind(&LowDigitDone);
+    cset(EmitSize, C2, ARMEmitter::Condition::CC_HI);
+    ccmp(EmitSize, C1, Den, ARMEmitter::StatusFlags::None, ARMEmitter::Condition::CC_HI);
+    cinc(EmitSize, C2, C2, ARMEmitter::Condition::CC_HI);
+    sub(EmitSize, QHat, QHat, C2);
     // q0 = (uint32_t)qhat;
     // This move is a nop for us.
   }
@@ -1140,10 +1129,8 @@ DEF_OP(Div) {
     ARMEmitter::ForwardLabel Only64Bit {};
     ARMEmitter::ForwardLabel LongDIVRet {};
 
-    // Check if the upper bits match the top bit of the lower 64-bits
-    // Sign extend the top bit of lower bits
-    sbfx(EmitSize, TMP1, Lower, 63, 1);
-    eor(EmitSize, TMP1, TMP1, Upper);
+    // Check if the upper bits match the sign-extended top bit of the lower 64 bits.
+    eor(EmitSize, TMP1, Upper, Lower, ARMEmitter::ShiftType::ASR, 63);
 
     // If the sign bit matches then the result is zero
     (void)cbz(EmitSize, TMP1, &Only64Bit);
@@ -1462,9 +1449,10 @@ DEF_OP(Rev) {
   const auto Dst = GetReg(Node);
   const auto Src = GetReg(Op->Src);
 
-  rev(EmitSize, Dst, Src);
   if (OpSize == IR::OpSize::i16Bit) {
-    lsr(EmitSize, Dst, Dst, 16);
+    rev16(EmitSize, Dst, Src);
+  } else {
+    rev(EmitSize, Dst, Src);
   }
 }
 
@@ -1568,10 +1556,12 @@ DEF_OP(MaskGenerateFromBitWidth) {
   auto Op = IROp->C<IR::IROp_MaskGenerateFromBitWidth>();
   auto BitWidth = GetReg(Op->BitWidth);
 
+  // BitWidth is masked to [0, 63] by callers (SSE4a EXTRQ/INSERTQ):
+  //   BitWidth == 0  -> (-1ULL) >> (-0 & 63)  == ~0ULL
+  //   BitWidth in 1..63 -> (-1ULL) >> (64 - BitWidth) == (1ULL << BitWidth) - 1
   LoadConstant(ARMEmitter::Size::i64Bit, TMP1, -1);
-  cmp(ARMEmitter::Size::i64Bit, BitWidth, 0);
-  lslv(ARMEmitter::Size::i64Bit, TMP2, TMP1, BitWidth);
-  csinv(ARMEmitter::Size::i64Bit, GetReg(Node), TMP1, TMP2, ARMEmitter::Condition::CC_EQ);
+  neg(ARMEmitter::Size::i64Bit, TMP2, BitWidth);
+  lsrv(ARMEmitter::Size::i64Bit, GetReg(Node), TMP1, TMP2);
 }
 
 DEF_OP(Select) {
