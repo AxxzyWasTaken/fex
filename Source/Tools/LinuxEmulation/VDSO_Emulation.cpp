@@ -12,6 +12,7 @@
 #include <FEXCore/Utils/MathUtils.h>
 #include <FEXCore/Utils/SignalScopeGuards.h>
 #include <FEXCore/Utils/TypeDefines.h>
+#include <FEXCore/Utils/VDSOLayout.h>
 #include <FEXCore/fextl/fmt.h>
 #include <FEXCore/fextl/map.h>
 #include <FEXHeaderUtils/Syscalls.h>
@@ -706,9 +707,8 @@ static void LoadFEXGeneratedCode(FEXCore::Core::InternalThreadState* Thread, boo
     return;
   }
 
-  // Hardcoded to one page for now
-  auto PageSize = sysconf(_SC_PAGESIZE);
-  PageSize = PageSize > 0 ? PageSize : FEXCore::Utils::FEX_PAGE_SIZE;
+  // Hardcoded to one host page for now
+  const size_t PageSize = FEXCore::Utils::NormalizeVDSOHostPageSize(sysconf(_SC_PAGESIZE));
   Mapping->X86GeneratedCodeSize = PageSize;
 
   if (Is64Bit) {
@@ -721,16 +721,13 @@ static void LoadFEXGeneratedCode(FEXCore::Core::InternalThreadState* Thread, boo
     }
   } else {
     // We need to have the sigret handler in the lower 32bits of memory space
-    // Scan top down and try to allocate a location
-    for (size_t Location = 0xFFFF'E000; Location != 0x0; Location -= PageSize) {
-      auto Ptr = Handler->GuestMmap(Is64Bit, Thread, reinterpret_cast<void*>(Location), PageSize, PROT_READ | PROT_WRITE,
+    // Scan top down and try to allocate a host-page-aligned location
+    const auto ScanPlan = FEXCore::Utils::ComputeVDSOGeneratedCode32BitScanPlan(PageSize);
+    Mapping->X86GeneratedCodePtr = FEXCore::Utils::ScanVDSOTopDown(ScanPlan, [&](uint64_t Location, uint64_t MapSize) -> void* {
+      auto Ptr = Handler->GuestMmap(Is64Bit, Thread, reinterpret_cast<void*>(Location), MapSize, PROT_READ | PROT_WRITE,
                                     MAP_FIXED_NOREPLACE | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-
-      if (!FEX::HLE::HasSyscallError(Ptr)) {
-        Mapping->X86GeneratedCodePtr = Ptr;
-        break;
-      }
-    }
+      return FEX::HLE::HasSyscallError(Ptr) ? nullptr : Ptr;
+    });
   }
 
   // Can't do anything about this
@@ -813,40 +810,24 @@ VDSOMapping LoadVDSOThunks(FEXCore::Core::InternalThreadState* Thread, bool Is64
 
   if (VDSOFD != -1) {
     // Get file size
-    Mapping.VDSOSize = lseek(VDSOFD, 0, SEEK_END);
+    const off_t FileSize = lseek(VDSOFD, 0, SEEK_END);
+    const size_t PageSize = FEXCore::Utils::NormalizeVDSOHostPageSize(sysconf(_SC_PAGESIZE));
+    const auto ScanPlan = FEXCore::Utils::ComputeVDSOThunkScanPlan(Is64Bit, FEXCore::Allocator::GetHostVABits(), FileSize,
+                                                                    std::min(sizeof(Elf32_Ehdr), sizeof(Elf64_Ehdr)), PageSize);
 
-    if (Mapping.VDSOSize >= std::min(sizeof(Elf32_Ehdr), sizeof(Elf64_Ehdr))) {
+    if (ScanPlan.Valid()) {
       // Reset to beginning
       lseek(VDSOFD, 0, SEEK_SET);
-      Mapping.VDSOSize = FEXCore::AlignUp(Mapping.VDSOSize, FEXCore::Utils::FEX_PAGE_SIZE);
+      Mapping.VDSOSize = ScanPlan.MapSize;
 
-      auto VABits = FEXCore::Allocator::GetHostVABits();
-      uint64_t VDSOHint {};
-      if (Is64Bit) {
-        if (VABits > 47) {
-          // If VA size is at least as large as minimum x86 specification, then set to max.
-          VABits = 47;
-        }
+      // Scan top down and try to allocate a host-page-aligned location
+      void* VDSOPointerBase = FEXCore::Utils::ScanVDSOTopDown(ScanPlan, [&](uint64_t Hint, uint64_t MapSize) -> void* {
+        auto Ptr = Handler->GuestMmap(Is64Bit, Thread, reinterpret_cast<void*>(Hint), MapSize, PROT_READ | PROT_EXEC,
+                                      MAP_FIXED_NOREPLACE | MAP_SHARED, VDSOFD, 0);
+        return FEX::HLE::HasSyscallError(Ptr) ? nullptr : Ptr;
+      });
 
-        // Calculate the highest point the vdso could go.
-        VDSOHint = (1ULL << VABits) - Mapping.VDSOSize;
-      } else {
-        VDSOHint = 0x1'0000'0000ULL - Mapping.VDSOSize;
-      }
-
-      auto PageSize = sysconf(_SC_PAGESIZE);
-      PageSize = PageSize > 0 ? PageSize : FEXCore::Utils::FEX_PAGE_SIZE;
-
-      // Scan top down and try to allocate a location
-      void* VDSOPointerBase {};
-      do {
-        VDSOPointerBase = Handler->GuestMmap(Is64Bit, Thread, reinterpret_cast<void*>(VDSOHint), Mapping.VDSOSize, PROT_READ | PROT_EXEC,
-                                             MAP_FIXED_NOREPLACE | MAP_SHARED, VDSOFD, 0);
-        // Scan-downward until we fit.
-        VDSOHint -= PageSize;
-      } while (FEX::HLE::HasSyscallError(VDSOPointerBase) && static_cast<int64_t>(VDSOHint) > 0);
-
-      if (FEX::HLE::HasSyscallError(VDSOPointerBase)) {
+      if (!VDSOPointerBase) {
         LogMan::Msg::EFmt("Couldn't Map VDSO");
         close(VDSOFD);
         return {};
