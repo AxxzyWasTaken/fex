@@ -1748,68 +1748,63 @@ void OpDispatchBuilder::AVX128_VPERM2(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::AVX128_VTESTP(OpcodeArgs, IR::OpSize ElementSize) {
+  LOGMAN_THROW_A_FMT(ElementSize == OpSize::i32Bit || ElementSize == OpSize::i64Bit, "Unexpected VTESTP element size");
   const auto Size = GetSrcSize(Op);
   const auto Is128Bit = Size == Core::CPUState::XMM_SSE_REG_SIZE;
 
+  const bool SelfTest = Op->Dest.IsGPR() && Op->Src[0].IsGPR() && Op->Dest.Data.GPR.GPR == Op->Src[0].Data.GPR.GPR;
   auto Src1 = AVX128_LoadSource_WithOpSize(Op, Op->Dest, Op->Flags, !Is128Bit);
-  auto Src2 = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128Bit);
 
-  // For 128-bit, we use the common path.
-  if (Is128Bit) {
-    VTESTOpImpl(OpSize::i128Bit, ElementSize, Src1.Low, Src2.Low);
+  // Unsigned 32-bit max preserves bit 31 as the logical OR of input sign bits:
+  // max_u32(a, b) >= 0x80000000 iff (a >= 0x80000000 || b >= 0x80000000).
+  // For 64-bit elements, unzipping the odd 32-bit halves brings each double's
+  // sign bit (bit 63) into bit 31 of a 32-bit lane.
+  if (SelfTest) {
+    // Self-test fast path: Dest & Dest == Dest, and ~Dest & Dest == 0 unconditionally -> CF = 1.
+    Ref Combined = Is128Bit ? Src1.Low : _VOr(OpSize::i128Bit, Src1.Low, Src1.High);
+    Ref Max {};
+    if (ElementSize == OpSize::i32Bit) {
+      Max = _VUMaxV(OpSize::i128Bit, OpSize::i32Bit, Combined);
+    } else {
+      Ref Hi32 = _VUnZip2(OpSize::i128Bit, OpSize::i32Bit, Combined, Combined);
+      Max = _VUMaxP(OpSize::i64Bit, OpSize::i32Bit, Hi32, Hi32);
+    }
+    Ref GPR = _VExtractToGPR(OpSize::i128Bit, OpSize::i32Bit, Max, 0);
+    Ref ZF = _Lshr(OpSize::i32Bit, GPR, Constant(31));
+    SetNZ_ZeroCV(OpSize::i32Bit, ZF);
+    // SetNZ_ZeroCV sets hardware C = 1 with CFInverted = true (x86 CF = 0);
+    // flipping CFInverted makes x86 CF = 1 directly with no extra instructions.
+    CarryInvert();
+    ZeroPF_AF();
     return;
   }
 
-  // For 256-bit, we need to split up the operation. This is nontrivial.
-  // Let's go the simple route here.
-  Ref ZF, CFInv;
+  auto Src2 = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128Bit);
 
-  const auto ElementSizeInBits = IR::OpSizeAsBits(ElementSize);
-
-  {
-    // Calculate ZF first.
-    auto AndLow = _VAnd(OpSize::i128Bit, Src2.Low, Src1.Low);
-    auto AndHigh = _VAnd(OpSize::i128Bit, Src2.High, Src1.High);
-
-    auto ShiftLow = _VUShrI(OpSize::i128Bit, ElementSize, AndLow, ElementSizeInBits - 1);
-    auto ShiftHigh = _VUShrI(OpSize::i128Bit, ElementSize, AndHigh, ElementSizeInBits - 1);
-    // Only have the signs now, add it all
-    auto AddResult = _VAdd(OpSize::i128Bit, ElementSize, ShiftHigh, ShiftLow);
-    Ref AddWide {};
-    if (ElementSize == OpSize::i32Bit) {
-      AddWide = _VAddV(OpSize::i128Bit, ElementSize, AddResult);
-    } else {
-      AddWide = _VAddP(OpSize::i128Bit, ElementSize, AddResult, AddResult);
-    }
-
-    // ExtGPR will either be [0, 8] or [0, 16] If 0 then set Flag.
-    ZF = _VExtractToGPR(OpSize::i128Bit, ElementSize, AddWide, 0);
+  Ref ZfVec = _VAnd(OpSize::i128Bit, Src2.Low, Src1.Low);
+  Ref CfVec = _VAndn(OpSize::i128Bit, Src2.Low, Src1.Low);
+  if (!Is128Bit) {
+    // Merge both 128-bit halves with OR before sign-bit reduction so they share one reduction.
+    ZfVec = _VOr(OpSize::i128Bit, ZfVec, _VAnd(OpSize::i128Bit, Src2.High, Src1.High));
+    CfVec = _VOr(OpSize::i128Bit, CfVec, _VAndn(OpSize::i128Bit, Src2.High, Src1.High));
   }
 
-  {
-    // Calculate CF Second
-    auto AndLow = _VAndn(OpSize::i128Bit, Src2.Low, Src1.Low);
-    auto AndHigh = _VAndn(OpSize::i128Bit, Src2.High, Src1.High);
-
-    auto ShiftLow = _VUShrI(OpSize::i128Bit, ElementSize, AndLow, ElementSizeInBits - 1);
-    auto ShiftHigh = _VUShrI(OpSize::i128Bit, ElementSize, AndHigh, ElementSizeInBits - 1);
-    // Only have the signs now, add it all
-    auto AddResult = _VAdd(OpSize::i128Bit, ElementSize, ShiftHigh, ShiftLow);
-    Ref AddWide {};
-    if (ElementSize == OpSize::i32Bit) {
-      AddWide = _VAddV(OpSize::i128Bit, ElementSize, AddResult);
-    } else {
-      AddWide = _VAddP(OpSize::i128Bit, ElementSize, AddResult, AddResult);
-    }
-
-    // ExtGPR will either be [0, 8] or [0, 16] If 0 then set Flag.
-    auto ExtGPR = _VExtractToGPR(OpSize::i128Bit, ElementSize, AddWide, 0);
-    CFInv = To01(OpSize::i64Bit, ExtGPR);
+  // Pack ZfVec's reduced sign bit into lane 0 (bit 31) and CfVec's into lane 1 (bit 63)
+  // so both cross SIMD->GPR in a single 64-bit fmov.
+  Ref Pair {};
+  if (ElementSize == OpSize::i32Bit) {
+    Pair = _VUMaxP(OpSize::i128Bit, OpSize::i32Bit, ZfVec, CfVec);
+  } else {
+    Pair = _VUnZip2(OpSize::i128Bit, OpSize::i32Bit, ZfVec, CfVec);
   }
+  Ref Reduced = _VUMaxP(OpSize::i128Bit, OpSize::i32Bit, Pair, Pair);
+  Ref Both = _VExtractToGPR(OpSize::i128Bit, OpSize::i64Bit, Reduced, 0);
 
-  // As in PTest, this sets Z appropriately while zeroing the rest of NZCV.
+  // Shifting right by 31 yields 0 or 1, guaranteeing bit 31 is 0 so SetNZ_ZeroCV(i32Bit)
+  // clears SF and OF while setting ZF = (bit31 == 0).
+  Ref ZF = _Lshr(OpSize::i32Bit, Both, Constant(31));
   SetNZ_ZeroCV(OpSize::i32Bit, ZF);
-  SetCFInverted(CFInv);
+  SetCFInverted(Both, 63, true);
   ZeroPF_AF();
 }
 
