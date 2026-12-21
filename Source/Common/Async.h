@@ -57,6 +57,8 @@ struct poll_reactor {
 private:
   std::vector<pollfd> PollFDs;
   std::optional<int> CurrentFD; // FD that is currently being processed
+  bool Dispatching = false;
+  bool CurrentFDCanceled = false;
 
   bool is_stopped = false;
   int AsyncStopReadFD = -1;
@@ -155,6 +157,7 @@ public:
         return error::timeout;
       } else {
         // Walk the FDs and see if we got any results
+        Dispatching = true;
         for (auto& ActiveFD : PollFDs) {
           if (ActiveFD.revents == 0) {
             continue;
@@ -166,6 +169,7 @@ public:
           if (ActiveFD.revents & POLLIN) {
             // NOTE: For sockets, this is triggered on close, too. Pipes only report POLLHUP, however.
             CurrentFD = ActiveFD.fd;
+            CurrentFDCanceled = false;
 
             auto It = callbacks.find(ActiveFD.fd);
             if (It == callbacks.end() || !It->second) {
@@ -174,8 +178,12 @@ public:
             auto Callback = std::move(It->second);
             callbacks.erase(It);
             auto Ret = Callback(error::success);
-            if (Ret == post_callback::repeat) {
-              callbacks[ActiveFD.fd] = std::move(Callback);
+            if (CurrentFDCanceled) {
+              ActiveFD.revents = 0;
+            } else if (Ret == post_callback::repeat) {
+              if (!callbacks.contains(ActiveFD.fd)) {
+                callbacks[ActiveFD.fd] = std::move(Callback);
+              }
             } else if (Ret == post_callback::drop) {
               // If no new callback was registered, drop the FD from the list and skip any remaining events
               if (!callbacks.contains(ActiveFD.fd)) {
@@ -188,6 +196,8 @@ public:
             CurrentFD.reset();
           }
           if (ActiveFD.revents & (POLLHUP | POLLERR | POLLNVAL | POLLRDHUP)) {
+            CurrentFD = ActiveFD.fd;
+            CurrentFDCanceled = false;
             auto It = callbacks.find(ActiveFD.fd);
             if (It != callbacks.end()) {
               auto Callback = std::move(It->second);
@@ -196,12 +206,16 @@ public:
                 is_stopped |= (Callback(error::eof) == post_callback::stop_reactor);
               }
             }
-            // Error or hangup, erase the socket from our list
-            QueuedEvents.push_back(Event {.FD = {.fd = ActiveFD.fd}, .Erase = true});
+            // Error or hangup, erase the socket from our list unless a new handler was bound for this FD.
+            if (!callbacks.contains(ActiveFD.fd)) {
+              QueuedEvents.push_back(Event {.FD = {.fd = ActiveFD.fd}, .Erase = true});
+            }
+            CurrentFD.reset();
           }
 
           ActiveFD.revents = 0;
         }
+        Dispatching = false;
 
         if (is_stopped) {
           cleanup();
@@ -228,11 +242,58 @@ public:
     [[maybe_unused]] auto Previous = std::exchange(callbacks[FD.fd], std::move(Callback));
     assert(!Previous && "May not queue multiple async operations");
 
-    // Update events if the FD is already tracked, otherwise queue insertion.
+    if (CurrentFD == FD.fd) {
+      CurrentFDCanceled = false;
+    }
+
+    // Drop any pending queued events for this FD (e.g. a deferred erase from cancel() earlier
+    // in the same dispatch cycle) so update_fd_list() does not erase the newly bound handler.
+    bool HadQueuedErase = false;
+    std::erase_if(QueuedEvents, [&](const Event& E) {
+      if (E.FD.fd == FD.fd) {
+        HadQueuedErase |= E.Erase;
+        return true;
+      }
+      return false;
+    });
+
+    // Update events if the FD is already tracked (or refresh the slot in-place if it was
+    // pending erase in this dispatch cycle); otherwise queue insertion.
     if (auto It = std::find_if(PollFDs.begin(), PollFDs.end(), [&](auto& Prev) { return FD.fd == Prev.fd; }); It != PollFDs.end()) {
-      It->events = FD.events;
+      if (HadQueuedErase) {
+        *It = FD;
+      } else {
+        It->events = FD.events;
+      }
     } else if (CurrentFD != FD.fd) {
       QueuedEvents.push_back(Event {.FD = FD, .Insert = true});
+    }
+  }
+
+  // Unregisters an FD and its callback from the reactor before closing the FD.
+  // Safe to call both from inside a reactor callback and on the reactor thread between runs.
+  void cancel(int FD) {
+    if (FD < 0) {
+      return;
+    }
+
+    callbacks.erase(FD);
+    if (CurrentFD == FD) {
+      CurrentFDCanceled = true;
+    }
+
+    std::erase_if(QueuedEvents, [FD](const Event& E) { return E.FD.fd == FD; });
+
+    if (auto It = std::find_if(PollFDs.begin(), PollFDs.end(), [FD](const pollfd& P) { return P.fd == FD; }); It != PollFDs.end()) {
+      if (Dispatching) {
+        // Cannot mutate PollFDs while run_one() is iterating it; suppress any remaining
+        // revents in the current ppoll() batch and defer removal to update_fd_list().
+        It->revents = 0;
+        QueuedEvents.push_back(Event {.FD = {.fd = FD}, .Erase = true});
+      } else {
+        std::iter_swap(It, std::prev(PollFDs.end()));
+        PollFDs.pop_back();
+      }
     }
   }
 
@@ -256,7 +317,11 @@ private:
       }
 
       if (Event.Insert) {
-        PollFDs.push_back(Event.FD);
+        if (auto It = std::find_if(PollFDs.begin(), PollFDs.end(), [&](auto& FD) { return FD.fd == Event.FD.fd; }); It != PollFDs.end()) {
+          *It = Event.FD;
+        } else {
+          PollFDs.push_back(Event.FD);
+        }
       }
     }
     QueuedEvents.clear();

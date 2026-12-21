@@ -262,3 +262,201 @@ TEST_CASE("fasio::poll_reactor stop_async is safe before enable_async_stop and i
   ::close(GuardPipe[0]);
   ::close(GuardPipe[1]);
 }
+
+TEST_CASE("fasio::poll_reactor cancel unregisters FD before close and preserves replacement client", "[fasio]") {
+  fasio::poll_reactor Reactor;
+
+  // 1. Cancel outside dispatch before closing FD: must not fire POLLNVAL or callback,
+  //    even if a newly opened FD reuses the same descriptor number.
+  int Pipe1[2] {-1, -1};
+  REQUIRE(::pipe2(Pipe1, O_CLOEXEC) == 0);
+  int StaleCalls = 0;
+  Reactor.bind_handler(
+    pollfd {.fd = Pipe1[0], .events = POLLIN, .revents = 0},
+    [&](fasio::error) {
+      ++StaleCalls;
+      return fasio::post_callback::drop;
+    });
+
+  // Flush queued insert into PollFDs with a short timeout.
+  REQUIRE(Reactor.run_one(std::chrono::milliseconds {1}) == fasio::error::timeout);
+
+  Reactor.cancel(Pipe1[0]);
+  ::close(Pipe1[0]);
+  ::close(Pipe1[1]);
+
+  int PipeReuse[2] {-1, -1};
+  REQUIRE(::pipe2(PipeReuse, O_CLOEXEC) == 0);
+  const char Ping = 'x';
+  REQUIRE(::write(PipeReuse[1], &Ping, 1) == 1);
+  REQUIRE(Reactor.run_one(std::chrono::milliseconds {5}) == fasio::error::timeout);
+  CHECK(StaleCalls == 0);
+  ::close(PipeReuse[0]);
+  ::close(PipeReuse[1]);
+
+  // 2. Cancel inside an accept callback when client 2 replaces client 1 while client 1
+  //    also has pending readiness in the same ppoll() batch.
+  std::string SockName = "fex-test-cancel-replace-" + std::to_string(::getpid());
+  auto Acceptor = fasio::tcp_acceptor::create(Reactor, true, SockName);
+  REQUIRE(Acceptor.has_value());
+
+  std::optional<fasio::tcp_socket> ActiveClient;
+  uint64_t ActiveGen = 0;
+  fextl::vector<std::byte> RecvBuf;
+  RecvBuf.reserve(64);
+  int Client1Callbacks = 0;
+  int Client2Callbacks = 0;
+  std::string Client2Message;
+
+  auto ArmRead = [&](uint64_t Gen) {
+    fasio::async_read_until(
+      *ActiveClient, fasio::dynamic_vector_buffer {RecvBuf},
+      [](auto Begin, auto End) {
+        for (auto It = Begin; It != End; ++It) {
+          if (*It == static_cast<std::byte>('\n')) {
+            return std::pair {It + 1, true};
+          }
+        }
+        return std::pair {End, false};
+      },
+      [&, Gen](fasio::error ec, size_t Bytes) {
+        if (Gen == 1) {
+          ++Client1Callbacks;
+        } else if (Gen == 2) {
+          ++Client2Callbacks;
+          if (ec == fasio::error::success && Bytes <= RecvBuf.size()) {
+            Client2Message.assign(reinterpret_cast<const char*>(RecvBuf.data()), Bytes);
+          }
+        }
+        // Stale generation guard: must never close a newer client socket.
+        if (Gen != ActiveGen) {
+          return;
+        }
+        if (ec != fasio::error::success && ActiveClient) {
+          Reactor.cancel(ActiveClient->FD);
+          ::close(ActiveClient->FD);
+          ActiveClient.reset();
+          ++ActiveGen;
+        }
+      });
+  };
+
+  Acceptor->async_accept([&](fasio::error ec, std::optional<fasio::tcp_socket> Socket) {
+    REQUIRE(ec == fasio::error::success);
+    REQUIRE(Socket.has_value());
+    if (ActiveClient) {
+      Reactor.cancel(ActiveClient->FD);
+      ::close(ActiveClient->FD);
+      ActiveClient.reset();
+    }
+    ActiveClient.emplace(*std::move(Socket));
+    RecvBuf.clear();
+    const uint64_t Gen = ++ActiveGen;
+    ArmRead(Gen);
+    return fasio::post_callback::repeat;
+  });
+
+  auto ConnectPeer = [&]() {
+    int FD = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    REQUIRE(FD >= 0);
+    sockaddr_un Addr {};
+    Addr.sun_family = AF_UNIX;
+    Addr.sun_path[0] = '\0';
+    memcpy(Addr.sun_path + 1, SockName.data(), SockName.size());
+    REQUIRE(::connect(FD, reinterpret_cast<sockaddr*>(&Addr), sizeof(Addr.sun_family) + 1 + SockName.size()) == 0);
+    return FD;
+  };
+
+  // Connect client 1 and accept it.
+  int Peer1 = ConnectPeer();
+  REQUIRE(Reactor.run_one(std::chrono::milliseconds {500}) == fasio::error::success);
+  REQUIRE(ActiveClient.has_value());
+  CHECK(ActiveGen == 1);
+
+  // Flush client 1's read registration into PollFDs.
+  REQUIRE(Reactor.run_one(std::chrono::milliseconds {5}) == fasio::error::timeout);
+
+  // Simultaneously connect client 2 AND close Peer1 (triggering POLLIN|POLLHUP on client 1)
+  // so both Acceptor and client 1 are ready in the same ppoll() batch.
+  int Peer2 = ConnectPeer();
+  ::close(Peer1);
+  REQUIRE(Reactor.run_one(std::chrono::milliseconds {500}) == fasio::error::success);
+  REQUIRE(ActiveClient.has_value());
+  CHECK(ActiveGen == 2);
+  CHECK(Client1Callbacks == 0);
+
+  // Client 2 must still be alive and able to deliver packets cleanly.
+  const char* Msg = "hello-client-2\n";
+  REQUIRE(::write(Peer2, Msg, strlen(Msg)) == static_cast<ssize_t>(strlen(Msg)));
+  REQUIRE(Reactor.run_one(std::chrono::milliseconds {500}) == fasio::error::success);
+  CHECK(Client1Callbacks == 0);
+  CHECK(Client2Callbacks == 1);
+  CHECK(Client2Message == "hello-client-2\n");
+  REQUIRE(ActiveClient.has_value());
+
+  Reactor.cancel(ActiveClient->FD);
+  ::close(ActiveClient->FD);
+  ActiveClient.reset();
+  Reactor.cancel(Acceptor->FD);
+  ::close(Peer2);
+}
+
+TEST_CASE("fasio::poll_reactor cancel and rebind same FD during dispatch preserves new handler", "[fasio]") {
+  int Pipe1[2] {-1, -1};
+  int Pipe2[2] {-1, -1};
+  REQUIRE(::pipe2(Pipe1, O_CLOEXEC) == 0);
+  REQUIRE(::pipe2(Pipe2, O_CLOEXEC) == 0);
+
+  fasio::poll_reactor Reactor;
+  int OldTargetCalls = 0;
+  int NewTargetCalls = 0;
+
+  Reactor.bind_handler(
+    pollfd {.fd = Pipe1[0], .events = POLLIN, .revents = 0},
+    [&](fasio::error ec) {
+      REQUIRE(ec == fasio::error::success);
+      char Byte {};
+      REQUIRE(::read(Pipe1[0], &Byte, 1) == 1);
+
+      // Cancel Pipe2[0] and immediately rebind a fresh handler for Pipe2[0] in the same dispatch.
+      Reactor.cancel(Pipe2[0]);
+      Reactor.bind_handler(
+        pollfd {.fd = Pipe2[0], .events = POLLIN, .revents = 0},
+        [&](fasio::error ec2) {
+          REQUIRE(ec2 == fasio::error::success);
+          char Byte2 {};
+          REQUIRE(::read(Pipe2[0], &Byte2, 1) == 1);
+          ++NewTargetCalls;
+          return fasio::post_callback::drop;
+        });
+      return fasio::post_callback::drop;
+    });
+
+  Reactor.bind_handler(
+    pollfd {.fd = Pipe2[0], .events = POLLIN, .revents = 0},
+    [&](fasio::error) {
+      ++OldTargetCalls;
+      return fasio::post_callback::drop;
+    });
+
+  // Flush both FDs into PollFDs.
+  REQUIRE(Reactor.run_one(std::chrono::milliseconds {5}) == fasio::error::timeout);
+
+  // Trigger Pipe1[0] and Pipe2[0] together: Pipe1's callback cancels Pipe2's old handler
+  // and binds a new handler for Pipe2[0]. Old handler must not fire; new handler must fire next.
+  const char Byte = 'a';
+  REQUIRE(::write(Pipe1[1], &Byte, 1) == 1);
+  REQUIRE(::write(Pipe2[1], &Byte, 1) == 1);
+  REQUIRE(Reactor.run_one(std::chrono::milliseconds {500}) == fasio::error::success);
+  CHECK(OldTargetCalls == 0);
+  CHECK(NewTargetCalls == 0);
+
+  REQUIRE(Reactor.run_one(std::chrono::milliseconds {500}) == fasio::error::success);
+  CHECK(OldTargetCalls == 0);
+  CHECK(NewTargetCalls == 1);
+
+  ::close(Pipe1[0]);
+  ::close(Pipe1[1]);
+  ::close(Pipe2[0]);
+  ::close(Pipe2[1]);
+}
