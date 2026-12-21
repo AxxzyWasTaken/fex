@@ -283,6 +283,239 @@ void OpDispatchBuilder::AESImcOp(OpcodeArgs, bool IsAVX) {
   }
 }
 
+void OpDispatchBuilder::ClearRegCacheDefReferences(Ref Node) {
+  uint64_t Mask = RegCache.LastDefValid;
+  while (Mask != 0) {
+    const uint32_t Idx = std::countr_zero(Mask);
+    Mask &= Mask - 1;
+    if (RegCache.LastDef[Idx] == Node) {
+      RegCache.LastDef[Idx] = nullptr;
+    }
+    if (RegCache.PrevDef[Idx] == Node) {
+      RegCache.PrevDef[Idx] = nullptr;
+    }
+  }
+}
+
+Ref OpDispatchBuilder::EmitFusedAESRound(IROps Kind, Ref State, Ref Key, int DestXMM, bool IsVEX) {
+  static_assert(IROp_VAESEnc::Key_Index == 1);
+  static_assert(IROp_VAESEncLast::Key_Index == 1);
+  static_assert(IROp_VAESDec::Key_Index == 1);
+  static_assert(IROp_VAESDecLast::Key_Index == 1);
+
+  auto EmitKind = [this, Kind](Ref InState, Ref InKey, Ref InPreXor) -> Ref {
+    switch (Kind) {
+    case OP_VAESENC: return _VAESEnc(OpSize::i128Bit, InState, InKey, InPreXor);
+    case OP_VAESENCLAST: return _VAESEncLast(OpSize::i128Bit, InState, InKey, InPreXor);
+    case OP_VAESDEC: return _VAESDec(OpSize::i128Bit, InState, InKey, InPreXor);
+    case OP_VAESDECLAST: return _VAESDecLast(OpSize::i128Bit, InState, InKey, InPreXor);
+    default: FEX_UNREACHABLE;
+    }
+  };
+
+  auto GetFixedFPRRaw = [this](Ref Node) -> uint8_t {
+    const auto* Hdr = GetOpHeader(WrapNode(Node));
+    if (Hdr->Op == OP_LOADREGISTER) {
+      const auto* LoadOp = Hdr->C<IR::IROp_LoadRegister>();
+      if (LoadOp->Class == RegClass::FPR) {
+        return PhysicalRegister(RegClass::FPRFixed, LoadOp->Reg).Raw;
+      }
+    }
+    return PhysicalRegister::Invalid().Raw;
+  };
+
+  // Verify that between StoreNode (exclusive) and CurrentWriteCursor (inclusive):
+  // 1. Only strictly non-faulting register/ALU/metadata ops appear (no memory loads/stores,
+  //    atomics, barriers, syscalls, or control flow) so guest register state is exact on any fault.
+  // 2. No other op reads DestXMM (other than our own `State` LoadRegister) or writes DestXMM.
+  // 3. No op writes any fixed physical register read by `PullArg0`/`PullArg1`.
+  auto CanFuseAcross = [this, State, DestXMM](Ref StoreNode, uint8_t PullPhys0, uint8_t PullPhys1) -> bool {
+    const uint8_t DestPhysRaw = PhysicalRegister(RegClass::FPRFixed, DestXMM).Raw;
+    const uint8_t InvalidPhysRaw = PhysicalRegister::Invalid().Raw;
+
+    auto IsNonFaultingOp = [](IROps CheckOp) -> bool {
+      switch (CheckOp) {
+      case OP_GUESTOPCODE:
+      case OP_LOADREGISTER:
+      case OP_STOREREGISTER:
+      case OP_CONSTANT:
+      case OP_INLINECONSTANT:
+      case OP_LOADNAMEDVECTORCONSTANT:
+      case OP_LOADNAMEDVECTORINDEXEDCONSTANT:
+      case OP_ALLOCATEGPR:
+      case OP_ALLOCATEFPR:
+      case OP_ALLOCATEGPRAFTER:
+      case OP_VAESENC:
+      case OP_VAESENCLAST:
+      case OP_VAESDEC:
+      case OP_VAESDECLAST:
+      case OP_VAESIMC:
+      case OP_VAESKEYGENASSIST:
+      case OP_PCLMUL:
+      case OP_VMOV:
+      case OP_VXOR:
+      case OP_VAND:
+      case OP_VANDN:
+      case OP_VOR:
+      case OP_VORN:
+      case OP_VADD:
+      case OP_VSUB:
+      case OP_VSHLI:
+      case OP_VUSHRI:
+      case OP_VSSHRI:
+      case OP_VINSELEMENT:
+      case OP_VINSGPR:
+      case OP_VEXTR:
+      case OP_VTBL1:
+      case OP_VTBL2:
+      case OP_VDUPELEMENT:
+      case OP_VDUPFROMGPR:
+      case OP_VEXTRACTTOGPR:
+      case OP_ADD:
+      case OP_SUB:
+      case OP_AND:
+      case OP_ANDN:
+      case OP_OR:
+      case OP_XOR:
+      case OP_LSHL:
+      case OP_LSHR:
+      case OP_ASHR:
+      case OP_BFE:
+      case OP_BFI:
+        return true;
+      default:
+        return false;
+      }
+    };
+
+    Ref Cursor = StoreNode;
+    Ref End = GetWriteCursor();
+    constexpr uint32_t MaxWalkNodes = 64;
+    for (uint32_t Steps = 0; Steps < MaxWalkNodes; ++Steps) {
+      if (Cursor == End) {
+        return true;
+      }
+      if (Cursor->Header.Next.IsInvalid()) {
+        return false;
+      }
+      Cursor = UnwrapNode(Cursor->Header.Next);
+
+      const auto* Hdr = GetOpHeader(WrapNode(Cursor));
+      const IROps Op = Hdr->Op;
+
+      if (!IsNonFaultingOp(Op)) {
+        return false;
+      }
+
+      if (Op == OP_LOADREGISTER) {
+        const auto* LoadOp = Hdr->C<IR::IROp_LoadRegister>();
+        if (Cursor != State && LoadOp->Class == RegClass::FPR && LoadOp->Reg == static_cast<uint32_t>(DestXMM)) {
+          return false;
+        }
+      } else if (Op == OP_STOREREGISTER) {
+        const uint8_t StorePhysRaw = Cursor->Reg;
+        if (StorePhysRaw == DestPhysRaw || (PullPhys0 != InvalidPhysRaw && StorePhysRaw == PullPhys0) ||
+            (PullPhys1 != InvalidPhysRaw && StorePhysRaw == PullPhys1)) {
+          return false;
+        }
+      }
+    }
+    return false;
+  };
+
+  auto RefreshFixedFPRLoad = [this](Ref Node) -> Ref {
+    const auto* Hdr = GetOpHeader(WrapNode(Node));
+    if (Hdr->Op == OP_LOADREGISTER) {
+      const auto* LoadOp = Hdr->C<IR::IROp_LoadRegister>();
+      if (LoadOp->Class == RegClass::FPR) {
+        return LoadXMMRegister(LoadOp->Reg);
+      }
+    }
+    return Node;
+  };
+
+  if (DestXMM >= 0 && DestXMM < 16 && State != Key) {
+    // Only fuse when `State` is the fresh SRA LoadRegister for DestXMM from this instruction.
+    const auto* StateLoadHdr = GetOpHeader(WrapNode(State));
+    const bool StateIsDestLoad = StateLoadHdr->Op == OP_LOADREGISTER && StateLoadHdr->C<IR::IROp_LoadRegister>()->Class == RegClass::FPR &&
+                                 StateLoadHdr->C<IR::IROp_LoadRegister>()->Reg == static_cast<uint32_t>(DestXMM);
+
+    const Ref Prev = StateIsDestLoad ? RegCache.LastDef[FPR0Index + DestXMM] : nullptr;
+    if (Prev && Prev->GetUses() == 1 && !Prev->Header.Next.IsInvalid()) {
+      Ref StoreNode = UnwrapNode(Prev->Header.Next);
+      const auto* StoreHdr = GetOpHeader(WrapNode(StoreNode));
+      const uint8_t DestPhysRaw = PhysicalRegister(RegClass::FPRFixed, DestXMM).Raw;
+      const bool IsSoleStore = StoreHdr->Op == OP_STOREREGISTER && StoreNode->Reg == DestPhysRaw &&
+                               StoreHdr->C<IR::IROp_StoreRegister>()->Value == WrapNode(Prev);
+
+      if (IsSoleStore) {
+        const auto* PrevHdr = GetOpHeader(WrapNode(Prev));
+        if (PrevHdr->Size == OpSize::i128Bit) {
+          if (PrevHdr->Op == OP_VXOR && (GetGuestVectorLength() == OpSize::i128Bit || IsVEX)) {
+            // Fuse whitening XOR directly into ARM64 AESE/AESD's XOR operand:
+            // Round(A ^ B) ^ Key == RoundOp(A, PreXor=B) ^ Key.
+            // On SVE256 hosts, only allow fusing OP_VXOR into VEX VAES* (not legacy SSE AES*):
+            // a 128-bit VEX vpxor/vxorps/vxorpd stores directly via StoreResultFPR to zero
+            // ymm[255:128], so deleting its StoreNode before a legacy SSE AES*Op (which
+            // inserts into DestVector via StoreResult_WithAVXInsert) would lose the upper-128
+            // zeroing.
+            const auto* XorOp = PrevHdr->C<IR::IROp_VXor>();
+            Ref OldA = UnwrapNode(XorOp->Vector1);
+            Ref OldB = UnwrapNode(XorOp->Vector2);
+            if (CanFuseAcross(StoreNode, GetFixedFPRRaw(OldA), GetFixedFPRRaw(OldB))) {
+              Ref FreshA = RefreshFixedFPRLoad(OldA);
+              Ref FreshB = RefreshFixedFPRLoad(OldB);
+              Ref Result = EmitKind(FreshA, Key, FreshB);
+              if (State->GetUses() == 0) {
+                const uint32_t RegIndex = FPR0Index + DestXMM;
+                if (RegCache.Value[RegIndex] == State) {
+                  RegCache.Cached &= ~(1ull << RegIndex);
+                  RegCache.Value[RegIndex] = nullptr;
+                }
+                Remove(State);
+              }
+              Remove(StoreNode);
+              ClearRegCacheDefReferences(Prev);
+              Remove(Prev);
+              if (OldA != FreshA && OldA->GetUses() == 0) {
+                Remove(OldA);
+              }
+              if (OldB != FreshB && OldB != OldA && OldB->GetUses() == 0) {
+                Remove(OldB);
+              }
+              return Result;
+            }
+          } else if (PrevHdr->Op == OP_VAESENC || PrevHdr->Op == OP_VAESENCLAST || PrevHdr->Op == OP_VAESDEC ||
+                     PrevHdr->Op == OP_VAESDECLAST) {
+            // Fuse prior AES round's trailing key XOR into this round's AESE/AESD XOR operand:
+            // Round2(Round1_no_xor ^ PrevKey) ^ Key == Round2Op(Round1_no_xor, PreXor=PrevKey) ^ Key.
+            const OrderedNodeWrapper PrevKeyWrap = PrevHdr->Args[1];
+            if (!PrevKeyWrap.IsInvalid()) {
+              Ref OldPrevKey = UnwrapNode(PrevKeyWrap);
+              const uint8_t PrevKeyPhys = GetFixedFPRRaw(OldPrevKey);
+              // StoreNode remains live and overwrites DestPhysRaw, so if OldPrevKey reads
+              // DestPhysRaw (e.g. `aesenc xmm6, xmm6` followed by `aesenc xmm6, xmm7`),
+              // refreshing it after StoreNode would observe the overwritten state instead of
+              // the original key.
+              if (PrevKeyPhys != DestPhysRaw && CanFuseAcross(StoreNode, PrevKeyPhys, PhysicalRegister::Invalid().Raw)) {
+                Ref FreshPrevKey = RefreshFixedFPRLoad(OldPrevKey);
+                ReplaceNodeArgument(Prev, 1, Invalid());
+                Ref Result = EmitKind(State, Key, FreshPrevKey);
+                if (OldPrevKey != FreshPrevKey && OldPrevKey->GetUses() == 0) {
+                  Remove(OldPrevKey);
+                }
+                return Result;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return EmitKind(State, Key, LoadZeroVector(OpSize::i128Bit));
+}
+
 void OpDispatchBuilder::AESEncOp(OpcodeArgs) {
   if (!CTX->HostFeatures.SupportsAES) {
     UnimplementedOp(Op);
@@ -290,7 +523,10 @@ void OpDispatchBuilder::AESEncOp(OpcodeArgs) {
   }
   Ref Dest = LoadSourceFPR(Op, Op->Dest, Op->Flags);
   Ref Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
-  Ref Result = _VAESEnc(OpSize::i128Bit, Dest, Src, LoadZeroVector(OpSize::i128Bit));
+  const int DestXMM = (Op->Dest.IsGPR() && Op->Dest.Data.GPR.GPR >= X86State::REG_XMM_0 && Op->Dest.Data.GPR.GPR <= X86State::REG_XMM_15)
+                        ? static_cast<int>(Op->Dest.Data.GPR.GPR - X86State::REG_XMM_0)
+                        : -1;
+  Ref Result = EmitFusedAESRound(OP_VAESENC, Dest, Src, DestXMM, false);
   StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, Result);
 }
 
@@ -300,10 +536,10 @@ void OpDispatchBuilder::VAESEncOp(OpcodeArgs) {
 
   Ref State = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
   Ref Key = LoadSourceFPR(Op, Op->Src[1], Op->Flags);
-  Ref ZeroVec = LoadZeroVector(DstSize);
 
   Ref Result {};
   if (Is256Bit) {
+    Ref ZeroVec = LoadZeroVector(DstSize);
     // TODO: Handle as one operation once vixl supports it.
     auto UpperState = _VDupElement(DstSize, OpSize::i128Bit, State, 1);
     auto UpperKey = _VDupElement(DstSize, OpSize::i128Bit, Key, 1);
@@ -313,7 +549,11 @@ void OpDispatchBuilder::VAESEncOp(OpcodeArgs) {
 
     Result = _VInsElement(DstSize, OpSize::i128Bit, 1, 0, Lower, Upper);
   } else {
-    Result = _VAESEnc(DstSize, State, Key, ZeroVec);
+    const int DestXMM = (Op->Dest.IsGPR() && Op->Src[0].IsGPR() && Op->Dest.Data.GPR.GPR == Op->Src[0].Data.GPR.GPR &&
+                         Op->Dest.Data.GPR.GPR >= X86State::REG_XMM_0 && Op->Dest.Data.GPR.GPR <= X86State::REG_XMM_15)
+                          ? static_cast<int>(Op->Dest.Data.GPR.GPR - X86State::REG_XMM_0)
+                          : -1;
+    Result = EmitFusedAESRound(OP_VAESENC, State, Key, DestXMM, true);
   }
 
   StoreResultFPR(Op, Result);
@@ -326,7 +566,10 @@ void OpDispatchBuilder::AESEncLastOp(OpcodeArgs) {
   }
   Ref Dest = LoadSourceFPR(Op, Op->Dest, Op->Flags);
   Ref Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
-  Ref Result = _VAESEncLast(OpSize::i128Bit, Dest, Src, LoadZeroVector(OpSize::i128Bit));
+  const int DestXMM = (Op->Dest.IsGPR() && Op->Dest.Data.GPR.GPR >= X86State::REG_XMM_0 && Op->Dest.Data.GPR.GPR <= X86State::REG_XMM_15)
+                        ? static_cast<int>(Op->Dest.Data.GPR.GPR - X86State::REG_XMM_0)
+                        : -1;
+  Ref Result = EmitFusedAESRound(OP_VAESENCLAST, Dest, Src, DestXMM, false);
   StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, Result);
 }
 
@@ -336,10 +579,10 @@ void OpDispatchBuilder::VAESEncLastOp(OpcodeArgs) {
 
   Ref State = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
   Ref Key = LoadSourceFPR(Op, Op->Src[1], Op->Flags);
-  Ref ZeroVec = LoadZeroVector(DstSize);
 
   Ref Result {};
   if (Is256Bit) {
+    Ref ZeroVec = LoadZeroVector(DstSize);
     // TODO: Handle as one operation once vixl supports it.
     auto UpperState = _VDupElement(DstSize, OpSize::i128Bit, State, 1);
     auto UpperKey = _VDupElement(DstSize, OpSize::i128Bit, Key, 1);
@@ -349,7 +592,11 @@ void OpDispatchBuilder::VAESEncLastOp(OpcodeArgs) {
 
     Result = _VInsElement(DstSize, OpSize::i128Bit, 1, 0, Lower, Upper);
   } else {
-    Result = _VAESEncLast(DstSize, State, Key, ZeroVec);
+    const int DestXMM = (Op->Dest.IsGPR() && Op->Src[0].IsGPR() && Op->Dest.Data.GPR.GPR == Op->Src[0].Data.GPR.GPR &&
+                         Op->Dest.Data.GPR.GPR >= X86State::REG_XMM_0 && Op->Dest.Data.GPR.GPR <= X86State::REG_XMM_15)
+                          ? static_cast<int>(Op->Dest.Data.GPR.GPR - X86State::REG_XMM_0)
+                          : -1;
+    Result = EmitFusedAESRound(OP_VAESENCLAST, State, Key, DestXMM, true);
   }
 
   StoreResultFPR(Op, Result);
@@ -362,7 +609,10 @@ void OpDispatchBuilder::AESDecOp(OpcodeArgs) {
   }
   Ref Dest = LoadSourceFPR(Op, Op->Dest, Op->Flags);
   Ref Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
-  Ref Result = _VAESDec(OpSize::i128Bit, Dest, Src, LoadZeroVector(OpSize::i128Bit));
+  const int DestXMM = (Op->Dest.IsGPR() && Op->Dest.Data.GPR.GPR >= X86State::REG_XMM_0 && Op->Dest.Data.GPR.GPR <= X86State::REG_XMM_15)
+                        ? static_cast<int>(Op->Dest.Data.GPR.GPR - X86State::REG_XMM_0)
+                        : -1;
+  Ref Result = EmitFusedAESRound(OP_VAESDEC, Dest, Src, DestXMM, false);
   StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, Result);
 }
 
@@ -372,10 +622,10 @@ void OpDispatchBuilder::VAESDecOp(OpcodeArgs) {
 
   Ref State = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
   Ref Key = LoadSourceFPR(Op, Op->Src[1], Op->Flags);
-  Ref ZeroVec = LoadZeroVector(DstSize);
 
   Ref Result {};
   if (Is256Bit) {
+    Ref ZeroVec = LoadZeroVector(DstSize);
     // TODO: Handle as one operation once vixl supports it.
     auto UpperState = _VDupElement(DstSize, OpSize::i128Bit, State, 1);
     auto UpperKey = _VDupElement(DstSize, OpSize::i128Bit, Key, 1);
@@ -385,7 +635,11 @@ void OpDispatchBuilder::VAESDecOp(OpcodeArgs) {
 
     Result = _VInsElement(DstSize, OpSize::i128Bit, 1, 0, Lower, Upper);
   } else {
-    Result = _VAESDec(DstSize, State, Key, ZeroVec);
+    const int DestXMM = (Op->Dest.IsGPR() && Op->Src[0].IsGPR() && Op->Dest.Data.GPR.GPR == Op->Src[0].Data.GPR.GPR &&
+                         Op->Dest.Data.GPR.GPR >= X86State::REG_XMM_0 && Op->Dest.Data.GPR.GPR <= X86State::REG_XMM_15)
+                          ? static_cast<int>(Op->Dest.Data.GPR.GPR - X86State::REG_XMM_0)
+                          : -1;
+    Result = EmitFusedAESRound(OP_VAESDEC, State, Key, DestXMM, true);
   }
 
   StoreResultFPR(Op, Result);
@@ -398,7 +652,10 @@ void OpDispatchBuilder::AESDecLastOp(OpcodeArgs) {
   }
   Ref Dest = LoadSourceFPR(Op, Op->Dest, Op->Flags);
   Ref Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
-  Ref Result = _VAESDecLast(OpSize::i128Bit, Dest, Src, LoadZeroVector(OpSize::i128Bit));
+  const int DestXMM = (Op->Dest.IsGPR() && Op->Dest.Data.GPR.GPR >= X86State::REG_XMM_0 && Op->Dest.Data.GPR.GPR <= X86State::REG_XMM_15)
+                        ? static_cast<int>(Op->Dest.Data.GPR.GPR - X86State::REG_XMM_0)
+                        : -1;
+  Ref Result = EmitFusedAESRound(OP_VAESDECLAST, Dest, Src, DestXMM, false);
   StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, Result);
 }
 
@@ -408,10 +665,10 @@ void OpDispatchBuilder::VAESDecLastOp(OpcodeArgs) {
 
   Ref State = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
   Ref Key = LoadSourceFPR(Op, Op->Src[1], Op->Flags);
-  Ref ZeroVec = LoadZeroVector(DstSize);
 
   Ref Result {};
   if (Is256Bit) {
+    Ref ZeroVec = LoadZeroVector(DstSize);
     // TODO: Handle as one operation once vixl supports it.
     auto UpperState = _VDupElement(DstSize, OpSize::i128Bit, State, 1);
     auto UpperKey = _VDupElement(DstSize, OpSize::i128Bit, Key, 1);
@@ -421,7 +678,11 @@ void OpDispatchBuilder::VAESDecLastOp(OpcodeArgs) {
 
     Result = _VInsElement(DstSize, OpSize::i128Bit, 1, 0, Lower, Upper);
   } else {
-    Result = _VAESDecLast(DstSize, State, Key, ZeroVec);
+    const int DestXMM = (Op->Dest.IsGPR() && Op->Src[0].IsGPR() && Op->Dest.Data.GPR.GPR == Op->Src[0].Data.GPR.GPR &&
+                         Op->Dest.Data.GPR.GPR >= X86State::REG_XMM_0 && Op->Dest.Data.GPR.GPR <= X86State::REG_XMM_15)
+                          ? static_cast<int>(Op->Dest.Data.GPR.GPR - X86State::REG_XMM_0)
+                          : -1;
+    Result = EmitFusedAESRound(OP_VAESDECLAST, State, Key, DestXMM, true);
   }
 
   StoreResultFPR(Op, Result);
