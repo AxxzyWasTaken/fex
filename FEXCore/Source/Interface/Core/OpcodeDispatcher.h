@@ -307,16 +307,23 @@ public:
 
   template<typename F>
   void ForeachDirection(F&& Routine) {
-    // Otherwise, prepare to branch.
-    auto Zero = Constant(0);
+    // Load raw signed DF (+1 for forward, -1 for backward).
+    // When DF is already a known constant in this block (e.g. after CLD/STD),
+    // emit only the active direction and skip the branch + duplicate loop.
+    Ref RawDF = LoadDF();
+    uint64_t ConstDF {};
+    if (IsValueConstant(WrapNode(RawDF), &ConstDF)) {
+      Routine(static_cast<int64_t>(ConstDF) < 0 ? -1 : 1);
+      return;
+    }
 
-    // If the shift is zero, do not touch the flags.
+    // Prepare to branch. Forward (DF=0 -> RawDF=+1, bit 63 == 0) is the hot
+    // fallthrough path; only backward (DF=1 -> RawDF=-1, bit 63 == 1) branches.
     auto ForwardBlock = CreateNewCodeBlockAfter(GetCurrentBlock());
     auto BackwardBlock = CreateNewCodeBlockAfter(ForwardBlock);
     auto ExitBlock = CreateNewCodeBlockAfter(BackwardBlock);
 
-    auto DF = GetRFLAG(X86State::RFLAG_DF_RAW_LOC);
-    CondJump(DF, Zero, ForwardBlock, BackwardBlock, CondClass::EQ);
+    CondJump(RawDF, _InlineConstant(63), BackwardBlock, ForwardBlock, CondClass::TSTNZ);
 
     for (auto D = 0; D < 2; ++D) {
       SetCurrentCodeBlock(D ? BackwardBlock : ForwardBlock);

@@ -3370,14 +3370,12 @@
       ]
     },
     "repz cmpsb": {
-      "ExpectedInstructionCount": 25,
+      "ExpectedInstructionCount": 23,
       "Comment": "0xa6",
       "ExpectedArm64ASM": [
-        "cbz x7, #+0x64",
+        "cbz x7, #+0x5c",
         "ldrsb x20, [x28, #1018]",
-        "lsr x20, x20, #63",
-        "cbz x20, #+0x8",
-        "b #+0x24",
+        "tbnz x20, #63, #+0x24",
         "ldrb w26, [x11]",
         "ldrb w27, [x10]",
         "subs x7, x7, #0x1 (1)",
@@ -3401,14 +3399,12 @@
       ]
     },
     "repz cmpsw": {
-      "ExpectedInstructionCount": 25,
+      "ExpectedInstructionCount": 23,
       "Comment": "0xa7",
       "ExpectedArm64ASM": [
-        "cbz x7, #+0x64",
+        "cbz x7, #+0x5c",
         "ldrsb x20, [x28, #1018]",
-        "lsr x20, x20, #63",
-        "cbz x20, #+0x8",
-        "b #+0x24",
+        "tbnz x20, #63, #+0x24",
         "ldrh w26, [x11]",
         "ldrh w27, [x10]",
         "subs x7, x7, #0x1 (1)",
@@ -3432,14 +3428,12 @@
       ]
     },
     "repz cmpsd": {
-      "ExpectedInstructionCount": 23,
+      "ExpectedInstructionCount": 21,
       "Comment": "0xa7",
       "ExpectedArm64ASM": [
-        "cbz x7, #+0x5c",
+        "cbz x7, #+0x54",
         "ldrsb x20, [x28, #1018]",
-        "lsr x20, x20, #63",
-        "cbz x20, #+0x8",
-        "b #+0x24",
+        "tbnz x20, #63, #+0x24",
         "ldr w26, [x11]",
         "ldr w27, [x10]",
         "subs x7, x7, #0x1 (1)",
@@ -3461,14 +3455,12 @@
       ]
     },
     "repz cmpsq": {
-      "ExpectedInstructionCount": 23,
+      "ExpectedInstructionCount": 21,
       "Comment": "0xa7",
       "ExpectedArm64ASM": [
-        "cbz x7, #+0x5c",
+        "cbz x7, #+0x54",
         "ldrsb x20, [x28, #1018]",
-        "lsr x20, x20, #63",
-        "cbz x20, #+0x8",
-        "b #+0x24",
+        "tbnz x20, #63, #+0x24",
         "ldr x26, [x11]",
         "ldr x27, [x10]",
         "subs x7, x7, #0x1 (1)",
@@ -3490,14 +3482,12 @@
       ]
     },
     "repnz cmpsb": {
-      "ExpectedInstructionCount": 25,
+      "ExpectedInstructionCount": 23,
       "Comment": "0xa6",
       "ExpectedArm64ASM": [
-        "cbz x7, #+0x64",
+        "cbz x7, #+0x5c",
         "ldrsb x20, [x28, #1018]",
-        "lsr x20, x20, #63",
-        "cbz x20, #+0x8",
-        "b #+0x24",
+        "tbnz x20, #63, #+0x24",
         "ldrb w26, [x11]",
         "ldrb w27, [x10]",
         "subs x7, x7, #0x1 (1)",
@@ -3521,14 +3511,12 @@
       ]
     },
     "repnz cmpsw": {
-      "ExpectedInstructionCount": 25,
+      "ExpectedInstructionCount": 23,
       "Comment": "0xa7",
       "ExpectedArm64ASM": [
-        "cbz x7, #+0x64",
+        "cbz x7, #+0x5c",
         "ldrsb x20, [x28, #1018]",
-        "lsr x20, x20, #63",
-        "cbz x20, #+0x8",
-        "b #+0x24",
+        "tbnz x20, #63, #+0x24",
         "ldrh w26, [x11]",
         "ldrh w27, [x10]",
         "subs x7, x7, #0x1 (1)",
@@ -3552,14 +3540,12 @@
       ]
     },
     "repnz cmpsd": {
-      "ExpectedInstructionCount": 23,
+      "ExpectedInstructionCount": 21,
       "Comment": "0xa7",
       "ExpectedArm64ASM": [
-        "cbz x7, #+0x5c",
+        "cbz x7, #+0x54",
         "ldrsb x20, [x28, #1018]",
-        "lsr x20, x20, #63",
-        "cbz x20, #+0x8",
-        "b #+0x24",
+        "tbnz x20, #63, #+0x24",
         "ldr w26, [x11]",
         "ldr w27, [x10]",
         "subs x7, x7, #0x1 (1)",
@@ -3581,14 +3567,12 @@
       ]
     },
     "repnz cmpsq": {
-      "ExpectedInstructionCount": 23,
+      "ExpectedInstructionCount": 21,
       "Comment": "0xa7",
       "ExpectedArm64ASM": [
-        "cbz x7, #+0x5c",
+        "cbz x7, #+0x54",
         "ldrsb x20, [x28, #1018]",
-        "lsr x20, x20, #63",
-        "cbz x20, #+0x8",
-        "b #+0x24",
+        "tbnz x20, #63, #+0x24",
         "ldr x26, [x11]",
         "ldr x27, [x10]",
         "subs x7, x7, #0x1 (1)",
@@ -4003,13 +3987,11 @@
       ]
     },
     "rep lodsb": {
-      "ExpectedInstructionCount": 17,
+      "ExpectedInstructionCount": 15,
       "Comment": "0xac",
       "ExpectedArm64ASM": [
         "ldrsb x20, [x28, #1018]",
-        "lsr x20, x20, #63",
-        "cbz x20, #+0x8",
-        "b #+0x20",
+        "tbnz x20, #63, #+0x20",
         "cbz x7, #+0x18",
         "ldrb w20, [x10]",
         "bfxil x4, x20, #0, #8",
@@ -4026,13 +4008,11 @@
       ]
     },
     "rep lodsw": {
-      "ExpectedInstructionCount": 17,
+      "ExpectedInstructionCount": 15,
       "Comment": "0xad",
       "ExpectedArm64ASM": [
         "ldrsb x20, [x28, #1018]",
-        "lsr x20, x20, #63",
-        "cbz x20, #+0x8",
-        "b #+0x20",
+        "tbnz x20, #63, #+0x20",
         "cbz x7, #+0x18",
         "ldrh w20, [x10]",
         "bfxil x4, x20, #0, #16",
@@ -4049,13 +4029,11 @@
       ]
     },
     "rep lodsd": {
-      "ExpectedInstructionCount": 15,
+      "ExpectedInstructionCount": 13,
       "Comment": "0xad",
       "ExpectedArm64ASM": [
         "ldrsb x20, [x28, #1018]",
-        "lsr x20, x20, #63",
-        "cbz x20, #+0x8",
-        "b #+0x1c",
+        "tbnz x20, #63, #+0x1c",
         "cbz x7, #+0x14",
         "ldr w4, [x10]",
         "sub x7, x7, #0x1 (1)",
@@ -4070,13 +4048,11 @@
       ]
     },
     "rep lodsq": {
-      "ExpectedInstructionCount": 15,
+      "ExpectedInstructionCount": 13,
       "Comment": "0xad",
       "ExpectedArm64ASM": [
         "ldrsb x20, [x28, #1018]",
-        "lsr x20, x20, #63",
-        "cbz x20, #+0x8",
-        "b #+0x1c",
+        "tbnz x20, #63, #+0x1c",
         "cbz x7, #+0x14",
         "ldr x4, [x10]",
         "sub x7, x7, #0x1 (1)",
@@ -4139,13 +4115,11 @@
       ]
     },
     "repz scasb": {
-      "ExpectedInstructionCount": 23,
+      "ExpectedInstructionCount": 21,
       "Comment": "0xae",
       "ExpectedArm64ASM": [
         "ldrsb x20, [x28, #1018]",
-        "lsr x20, x20, #63",
-        "cbz x20, #+0x8",
-        "b #+0x2c",
+        "tbnz x20, #63, #+0x2c",
         "cbz x7, #+0x24",
         "ldrb w20, [x11]",
         "eor x27, x4, x20",
@@ -4168,13 +4142,11 @@
       ]
     },
     "repz scasw": {
-      "ExpectedInstructionCount": 23,
+      "ExpectedInstructionCount": 21,
       "Comment": "0xaf",
       "ExpectedArm64ASM": [
         "ldrsb x20, [x28, #1018]",
-        "lsr x20, x20, #63",
-        "cbz x20, #+0x8",
-        "b #+0x2c",
+        "tbnz x20, #63, #+0x2c",
         "cbz x7, #+0x24",
         "ldrh w20, [x11]",
         "eor x27, x4, x20",
@@ -4197,13 +4169,11 @@
       ]
     },
     "repz scasd": {
-      "ExpectedInstructionCount": 19,
+      "ExpectedInstructionCount": 17,
       "Comment": "0xaf",
       "ExpectedArm64ASM": [
         "ldrsb x20, [x28, #1018]",
-        "lsr x20, x20, #63",
-        "cbz x20, #+0x8",
-        "b #+0x24",
+        "tbnz x20, #63, #+0x24",
         "cbz x7, #+0x1c",
         "ldr w20, [x11]",
         "eor x27, x4, x20",
@@ -4222,13 +4192,11 @@
       ]
     },
     "repz scasq": {
-      "ExpectedInstructionCount": 19,
+      "ExpectedInstructionCount": 17,
       "Comment": "0xaf",
       "ExpectedArm64ASM": [
         "ldrsb x20, [x28, #1018]",
-        "lsr x20, x20, #63",
-        "cbz x20, #+0x8",
-        "b #+0x24",
+        "tbnz x20, #63, #+0x24",
         "cbz x7, #+0x1c",
         "ldr x20, [x11]",
         "eor x27, x4, x20",
@@ -4247,13 +4215,11 @@
       ]
     },
     "repnz scasb": {
-      "ExpectedInstructionCount": 23,
+      "ExpectedInstructionCount": 21,
       "Comment": "0xae",
       "ExpectedArm64ASM": [
         "ldrsb x20, [x28, #1018]",
-        "lsr x20, x20, #63",
-        "cbz x20, #+0x8",
-        "b #+0x2c",
+        "tbnz x20, #63, #+0x2c",
         "cbz x7, #+0x24",
         "ldrb w20, [x11]",
         "eor x27, x4, x20",
@@ -4276,13 +4242,11 @@
       ]
     },
     "repnz scasw": {
-      "ExpectedInstructionCount": 23,
+      "ExpectedInstructionCount": 21,
       "Comment": "0xaf",
       "ExpectedArm64ASM": [
         "ldrsb x20, [x28, #1018]",
-        "lsr x20, x20, #63",
-        "cbz x20, #+0x8",
-        "b #+0x2c",
+        "tbnz x20, #63, #+0x2c",
         "cbz x7, #+0x24",
         "ldrh w20, [x11]",
         "eor x27, x4, x20",
@@ -4305,13 +4269,11 @@
       ]
     },
     "repnz scasd": {
-      "ExpectedInstructionCount": 19,
+      "ExpectedInstructionCount": 17,
       "Comment": "0xaf",
       "ExpectedArm64ASM": [
         "ldrsb x20, [x28, #1018]",
-        "lsr x20, x20, #63",
-        "cbz x20, #+0x8",
-        "b #+0x24",
+        "tbnz x20, #63, #+0x24",
         "cbz x7, #+0x1c",
         "ldr w20, [x11]",
         "eor x27, x4, x20",
@@ -4330,13 +4292,11 @@
       ]
     },
     "repnz scasq": {
-      "ExpectedInstructionCount": 19,
+      "ExpectedInstructionCount": 17,
       "Comment": "0xaf",
       "ExpectedArm64ASM": [
         "ldrsb x20, [x28, #1018]",
-        "lsr x20, x20, #63",
-        "cbz x20, #+0x8",
-        "b #+0x24",
+        "tbnz x20, #63, #+0x24",
         "cbz x7, #+0x1c",
         "ldr x20, [x11]",
         "eor x27, x4, x20",
