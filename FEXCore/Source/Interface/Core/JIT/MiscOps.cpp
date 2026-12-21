@@ -146,13 +146,16 @@ DEF_OP(SetRoundingMode) {
     bfi(ARMEmitter::Size::i64Bit, TMP1, TMP2, 22, 2);
   }
 
-  // Insert the FTZ flag
-  lsr(ARMEmitter::Size::i64Bit, TMP2, Src, 2);
-  bfi(ARMEmitter::Size::i64Bit, TMP1, TMP2, 24, 1);
+  if (Op->SetDAZ) {
+    // Only MXCSR updates carry FTZ (FPCR.FZ) and DAZ (FPCR.FIZ); x87 control word
+    // updates must only change FPCR.RMode and preserve existing FTZ/DAZ state.
+    lsr(ARMEmitter::Size::i64Bit, TMP2, Src, 2);
+    bfi(ARMEmitter::Size::i64Bit, TMP1, TMP2, 24, 1);
 
-  if (Op->SetDAZ && HostSupportsAFP) {
-    // Extract DAZ from MXCSR and insert to in FPCR.FIZ
-    bfxil(ARMEmitter::Size::i64Bit, TMP1, MXCSR, 6, 1);
+    if (HostSupportsAFP) {
+      // Extract DAZ from MXCSR and insert into FPCR.FIZ
+      bfxil(ARMEmitter::Size::i64Bit, TMP1, MXCSR, 6, 1);
+    }
   }
 
   // Now save the new FPCR

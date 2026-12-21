@@ -31,8 +31,8 @@ void OpDispatchBuilder::X87LDENVF64(OpcodeArgs) {
 
   auto NewFCW = _LoadMemGPR(OpSize::i16Bit, Mem, OpSize::i16Bit);
   // ignore the rounding precision, we're always 64-bit in F64.
-  // extract rounding mode
-  Ref roundingMode = _Bfe(OpSize::i32Bit, 3, 10, NewFCW);
+  // extract rounding mode (bits [11:10]; bit 12 is x87 Infinity Control, not FTZ).
+  Ref roundingMode = _Bfe(OpSize::i32Bit, 2, 10, NewFCW);
   _SetRoundingMode(roundingMode, false, roundingMode);
   _StoreContextGPR(OpSize::i16Bit, NewFCW, offsetof(FEXCore::Core::CPUState, FCW));
 
@@ -50,8 +50,8 @@ void OpDispatchBuilder::X87FLDCWF64(OpcodeArgs) {
 
   Ref NewFCW = LoadSourceGPR(Op, Op->Src[0], Op->Flags);
   // ignore the rounding precision, we're always 64-bit in F64.
-  // extract rounding mode
-  Ref roundingMode = _Bfe(OpSize::i32Bit, 3, 10, NewFCW);
+  // extract rounding mode (bits [11:10]; bit 12 is x87 Infinity Control, not FTZ).
+  Ref roundingMode = _Bfe(OpSize::i32Bit, 2, 10, NewFCW);
   _SetRoundingMode(roundingMode, false, roundingMode);
   _StoreContextGPR(OpSize::i16Bit, NewFCW, offsetof(FEXCore::Core::CPUState, FCW));
 }

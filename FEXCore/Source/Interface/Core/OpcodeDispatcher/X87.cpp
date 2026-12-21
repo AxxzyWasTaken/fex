@@ -569,12 +569,8 @@ void OpDispatchBuilder::X87FRSTOR(OpcodeArgs) {
   _StoreContextGPR(OpSize::i16Bit, NewFCW, offsetof(FEXCore::Core::CPUState, FCW));
   if (ReducedPrecisionMode) {
     // ignore the rounding precision, we're always 64-bit in F64.
-    // extract rounding mode
-    Ref roundingMode = NewFCW;
-    auto roundShift = Constant(10);
-    auto roundMask = Constant(3);
-    roundingMode = _Lshr(OpSize::i32Bit, roundingMode, roundShift);
-    roundingMode = _And(OpSize::i32Bit, roundingMode, roundMask);
+    // extract rounding mode (bits [11:10]; bit 12 is x87 Infinity Control, not FTZ).
+    Ref roundingMode = _Bfe(OpSize::i32Bit, 2, 10, NewFCW);
     _SetRoundingMode(roundingMode, false, roundingMode);
   }
 

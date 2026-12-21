@@ -17,6 +17,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -27,6 +28,7 @@
 #include <set>
 #include <string>
 #include <sys/mman.h>
+#include <thread>
 
 namespace {
 class EmptyLayer final : public FEXCore::Config::Layer {
@@ -807,5 +809,231 @@ TEST_CASE("DiskCache - a mapped reader can load a block appended before it reads
     }
   }
   CHECK(MapCacheFiles::Live == 0);
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - rejects blob headers whose section counts overflow 32-bit size math") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEFILEMAPPING, "0");
+  {
+    Process P;
+    P.Compile(0);
+    P.Reopen();
+    REQUIRE(P.Hits(0));
+
+    const auto Files = CacheFiles(Dir);
+    REQUIRE(Files.size() == 1);
+    auto CacheFile = BucketDir(Dir) / *Files.begin();
+    const fextl::string BasePath = CacheFile.replace_extension().c_str();
+    const auto DataFile = BasePath + ".foz";
+
+    FEXCore::DiskCache::IndexedDB Reader;
+    REQUIRE(Reader.Open(BasePath, true));
+    FEXCore::DiskCache::Index Index;
+    bool FoundMetadata {};
+    Reader.PopulateIndex(Index, FoundMetadata);
+    REQUIRE(FoundMetadata);
+    REQUIRE(Index.size() == 1);
+    const uint64_t BlobOffset = Index.begin()->second.MainEntry.Offset;
+
+    // 0x40000000 * (sizeof(uint64_t) + sizeof(uint32_t)) == 0x300000000 == 0 (mod 2^32).
+    // 32-bit SizeNeeded arithmetic wraps back to EntrySizeWithoutGuestCode and overflows HitData.Blob.
+    FEXCore::DiskCache::BlobFixedHeader Header {};
+    {
+      std::fstream File(DataFile.c_str(), std::ios::binary | std::ios::in | std::ios::out);
+      File.seekg(static_cast<std::streamoff>(BlobOffset));
+      REQUIRE(File.read(reinterpret_cast<char*>(&Header), sizeof(Header)));
+      Header.EntryPointCount += 0x40000000U;
+      File.seekp(static_cast<std::streamoff>(BlobOffset));
+      REQUIRE(File.write(reinterpret_cast<const char*>(&Header), sizeof(Header)).flush());
+    }
+
+    P.Reopen();
+    CHECK_FALSE(P.Hits(0));
+  }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - rejects empty GuestSize and handles zero-length trailing guest extents") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  {
+    Process P;
+    P.Compile(0);
+    P.Reopen();
+
+    const auto Files = CacheFiles(Dir);
+    REQUIRE(Files.size() == 1);
+    auto CacheFile = BucketDir(Dir) / *Files.begin();
+    const fextl::string BasePath = CacheFile.replace_extension().c_str();
+    const auto IndexFile = BasePath + "_idx.foz";
+
+    FEXCore::DiskCache::IndexedDB Reader;
+    REQUIRE(Reader.Open(BasePath, true));
+    FEXCore::DiskCache::Index InitialIndex;
+    bool FoundMetadata {};
+    Reader.PopulateIndex(InitialIndex, FoundMetadata);
+    REQUIRE(InitialIndex.size() == 1);
+    const auto& ValidEntry = InitialIndex.begin()->second.MainEntry;
+
+    // (a) Append a syntactically well-formed index record with GuestSize == 0; PopulateIndex must reject it.
+    struct __attribute__((packed)) IndexExtra {
+      XXH128_hash_t GuestHash;
+      uint64_t GuestFootprint;
+      uint32_t GuestSize;
+      uint32_t GuestExtentsCount;
+    };
+    FEXCore::DiskCache::MesaFOZ::foz_payload_key Key {};
+    memcpy(Key.bytes, "fedcba9876543210fedcba9876543210", 32);
+    const uint32_t ZeroExtent[2] {0, 0};
+    const FEXCore::DiskCache::MesaFOZ::mesa_index_db_file_entry Common {
+      .hash = InitialIndex.begin()->first ^ 0x12345678ULL,
+      .size = ValidEntry.Size,
+      .last_access_time = 0,
+      .cache_db_file_offset = ValidEntry.Offset,
+    };
+    const IndexExtra Extra {
+      .GuestHash = ValidEntry.GuestHash,
+      .GuestFootprint = 0x9999ULL,
+      .GuestSize = 0,
+      .GuestExtentsCount = 2,
+    };
+    const uint32_t PayloadSize = sizeof(Common) + sizeof(Extra) + sizeof(ZeroExtent);
+    const FEXCore::DiskCache::MesaFOZ::foz_payload_header Header {
+      .payload_size = PayloadSize,
+      .format = 1,
+      .crc = 0,
+      .uncompressed_size = PayloadSize,
+    };
+    {
+      std::ofstream Out(IndexFile.c_str(), std::ios::binary | std::ios::app);
+      Out.write(reinterpret_cast<const char*>(Key.bytes), sizeof(Key.bytes));
+      Out.write(reinterpret_cast<const char*>(&Header), sizeof(Header));
+      Out.write(reinterpret_cast<const char*>(&Common), sizeof(Common));
+      Out.write(reinterpret_cast<const char*>(&Extra), sizeof(Extra));
+      Out.write(reinterpret_cast<const char*>(ZeroExtent), sizeof(ZeroExtent));
+      REQUIRE(Out.good());
+    }
+
+    FEXCore::DiskCache::Index Index;
+    FoundMetadata = false;
+    Reader.PopulateIndex(Index, FoundMetadata);
+    CHECK(FoundMetadata);
+    CHECK(Index.size() == 1);
+
+    // (b) Store a multi-page block whose trailing DataMask ends at CurEndExtent, producing a valid {8, 0} extent.
+    // The 8-byte block starts 4 bytes before a page boundary; bytes [4, 8) on the next page are masked out,
+    // so Lookup must accept the block and report only the first page without corrupting GuestPages.
+    using Decoder = FEXCore::Frontend::Decoder;
+    const uint64_t Page0 = reinterpret_cast<uint64_t>(P.Code);
+    const uint64_t Base = Page0 + 4096 - 4;
+    FEXCore::ExecutableFileInfo File;
+    const FEXCore::ExecutableFileSectionInfo Region {File, Page0, Page0, Page0 + Process::CodeSize};
+    auto& Cache = P.Impl->DiskCache;
+
+    std::optional<uint64_t> GuestCodeKey;
+    {
+      std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+      REQUIRE_FALSE(Cache.Lookup(P.Thread, Region, Base, GuestCodeKey));
+      REQUIRE(GuestCodeKey);
+
+      Decoder::DecodedBlockInformation Info {};
+      Decoder::DecodedBlocks Block {.Entry = Base, .Size = 8, .BlockStatus = Decoder::DecodedBlockStatus::SUCCESS};
+      Block.DataMasks.push_back({.FieldAddress = Base + 4, .Type = Decoder::DataMaskType::NOP, .ValueSize = 4});
+      Info.Blocks.push_back(std::move(Block));
+
+      uint8_t HostCode[12] {};
+      HostCode[0] = 0x5A;
+      FEXCore::CPU::CPUBackend::CompiledCode Compiled {.BlockBegin = HostCode, .EntryPoints = {{Base, HostCode}}, .Size = sizeof(HostCode)};
+      REQUIRE(Cache.Store(P.Thread, Region, Base, *GuestCodeKey, {reinterpret_cast<const uint8_t*>(Base), 8}, Compiled, {}, &Info));
+    }
+
+    P.Reopen();
+    {
+      std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+      std::optional<uint64_t> LookupKey;
+      const auto Hit = Cache.Lookup(P.Thread, Region, Base, LookupKey);
+      REQUIRE(Hit);
+      REQUIRE(Hit->HostCode.size() == 12);
+      CHECK(Hit->HostCode[0] == 0x5A);
+      REQUIRE(Hit->GuestPages.size() == 1);
+      CHECK(Hit->GuestPages[0] == Page0);
+    }
+  }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - concurrent MoreEntries store and lookup with zero memory LRU") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEMEMORYSIZE, "0");
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEFILEMAPPING, "0");
+  {
+    Process P;
+    using Decoder = FEXCore::Frontend::Decoder;
+    const auto Base = P.RIP(0);
+    FEXCore::ExecutableFileInfo File;
+    const FEXCore::ExecutableFileSectionInfo Region {File, Base, Base, Base + Process::CodeSize};
+    auto& Cache = P.Impl->DiskCache;
+
+    auto* ReaderThread = P.CTX->CreateThread();
+    auto* ReaderFrame = ReaderThread->CurrentFrame;
+    ReaderFrame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_GDT] = &P.GDT[0];
+    ReaderFrame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT] = &P.GDT[0];
+    ReaderFrame->State.cs_idx = FEXCore::Core::CPUState::DEFAULT_USER_CS << 3;
+    ReaderFrame->State.cs_cached = P.Thread->CurrentFrame->State.cs_cached;
+
+    // Seed MainEntry + multiple MoreEntries colliding on the same LookupKey (same file offset) with distinct hashes.
+    constexpr uint32_t Variants = 24;
+    std::optional<uint64_t> SharedKey;
+    {
+      std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+      REQUIRE_FALSE(Cache.Lookup(P.Thread, Region, Base, SharedKey));
+      REQUIRE(SharedKey);
+    }
+
+    std::atomic<bool> Stop {false};
+    std::thread Reader([&] {
+      while (!Stop.load(std::memory_order_relaxed)) {
+        std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+        std::optional<uint64_t> Key;
+        (void)Cache.Lookup(ReaderThread, Region, Base, Key);
+      }
+    });
+
+    for (uint32_t Variant = 0; Variant < Variants; ++Variant) {
+      std::unique_lock MutateLock(P.CTX->GetCodeInvalidationMutex());
+      P.Code[0] = 0xB8;
+      memcpy(&P.Code[1], &Variant, sizeof(Variant));
+      P.Code[5] = 0xC3;
+      MutateLock.unlock();
+
+      std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+      Decoder::DecodedBlockInformation Info {};
+      Info.Blocks.push_back({.Entry = Base, .Size = 6, .BlockStatus = Decoder::DecodedBlockStatus::SUCCESS});
+      uint8_t HostCode[12] {};
+      HostCode[0] = static_cast<uint8_t>(Variant);
+      FEXCore::CPU::CPUBackend::CompiledCode Compiled {.BlockBegin = HostCode, .EntryPoints = {{Base, HostCode}}, .Size = sizeof(HostCode)};
+      REQUIRE(Cache.Store(P.Thread, Region, Base, *SharedKey, {P.Code, 6}, Compiled, {}, &Info));
+    }
+
+    Stop.store(true, std::memory_order_relaxed);
+    Reader.join();
+    P.CTX->DestroyThread(ReaderThread);
+
+    P.Reopen();
+    for (uint32_t Variant = 0; Variant < Variants; ++Variant) {
+      P.Code[0] = 0xB8;
+      memcpy(&P.Code[1], &Variant, sizeof(Variant));
+      P.Code[5] = 0xC3;
+      std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+      std::optional<uint64_t> Key;
+      const auto Hit = Cache.Lookup(P.Thread, Region, Base, Key);
+      REQUIRE(Hit);
+      REQUIRE(Hit->HostCode.size() == 12);
+      CHECK(Hit->HostCode[0] == static_cast<uint8_t>(Variant));
+    }
+  }
   FEXCore::Config::Shutdown();
 }

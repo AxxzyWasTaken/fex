@@ -6,6 +6,8 @@
 #include "FEXCore/Utils/MathUtils.h"
 #include "Interface/IR/IR.h"
 
+#include <limits>
+
 namespace FEXCore::IR {
 
 Ref LoadEffectiveAddress(IREmitter* IREmit, const AddressMode& A, IR::OpSize GPRSize, bool AddSegmentBase, bool AllowUpperGarbage,
@@ -239,20 +241,57 @@ AddressMode SelectAddressMode(IREmitter* IREmit, const AddressMode& A, IR::OpSiz
     };
   }
 
-  // Anchor caching for large/negative single-base offsets (e.g. negative stack frames `[rbp - 0x180]`
-  // or unaligned large XMM offsets `[rbx + 0x104]`): split into a 256-byte aligned anchor plus a
-  // residual in [0, 255] (guaranteed SIMM9 for all sizes/alignments <= 16B). Require the anchor
-  // immediate to fit ARM64's 1-instruction ADD/SUB immediate so single accesses never regress while
-  // nearby accesses in the same 256-byte window reuse the cached anchor in 1 instruction.
-  if (!AtomicTSO && !Is32Bit && GPRSizeMatchesAddrSize && !OffsetIsSIMM9 && !OffsetIsUnsignedScaled && A.Offset != 0 &&
+  // Anchor caching for large/negative single-base offsets:
+  // 1. 256-byte aligned anchor + SIMM9 residual [0, 255] when the anchor fits a 1-instruction
+  //    ADD/SUB immediate (non-TSO <= 16B and LRCPC2 TSO GPR <= 8B).
+  // 2. 4 KiB page-aligned anchor + aligned unsigned-scaled residual [0, 4095] for aligned
+  //    non-TSO offsets outside the 256-byte 1-instruction ADD/SUB set (up to +-16 MiB),
+  //    turning 2-3 instruction large-offset accesses into 2 instructions on miss and 1 on hit.
+  // 3. 4 KiB page-boundary anchor + negative SIMM9 residual [-256, -1] for offsets just below
+  //    a 4 KiB multiple (e.g. [rbp - 0x1008] or unaligned [rbx + 0x1FF4]) on both non-TSO and
+  //    LRCPC2 TSO, reusing the same 4 KiB anchor across the page boundary.
+  const bool CanUseAnchor = !AtomicTSO || (!Vector && HostSupportsTSOImm9 && AccessSize <= OpSize::i64Bit);
+  const bool OffsetAlreadyFolds =
+    AtomicTSO ? (!Vector && HostSupportsTSOImm9 && OffsetIsSIMM9) : (OffsetIsSIMM9 || OffsetIsUnsignedScaled);
+  if (CanUseAnchor && !Is32Bit && GPRSizeMatchesAddrSize && !OffsetAlreadyFolds && A.Offset != 0 &&
       A.HasBase() && !A.HasIndex() && !A.Segment && AccessSize <= OpSize::i128Bit &&
       CacheCtx && CacheCtx->Cache && A.Cacheable && A.BaseGPR < CacheCtx->Cache->GPRVersion.size()) {
-    const int64_t AnchorOffset = A.Offset & ~0xFFLL;
-    const int64_t Residual = A.Offset - AnchorOffset; // Always in [0, 255]
-    const uint64_t AbsAnchor = AnchorOffset < 0 ? -static_cast<uint64_t>(AnchorOffset) : static_cast<uint64_t>(AnchorOffset);
-    const bool FitsImmAddSub = AbsAnchor <= 0xFFFULL || ((AbsAnchor & 0xFFFULL) == 0 && (AbsAnchor >> 12) <= 0xFFFULL);
+    constexpr int64_t MaxPageAnchorOffset = 0xFFF000LL;
+    auto FitsImmAddSub = [](int64_t Offset) {
+      if (Offset == 0 || Offset == std::numeric_limits<int64_t>::min()) {
+        return false;
+      }
+      const uint64_t Abs = Offset < 0 ? -static_cast<uint64_t>(Offset) : static_cast<uint64_t>(Offset);
+      return Abs <= 0xFFFULL || ((Abs & 0xFFFULL) == 0 && (Abs >> 12) <= 0xFFFULL);
+    };
 
-    if (AnchorOffset != 0 && FitsImmAddSub) {
+    int64_t AnchorOffset = 0;
+    int64_t Residual = 0;
+
+    // Tier 1: 256-byte aligned anchor with SIMM9 residual in [0, 255].
+    const int64_t Anchor256 = A.Offset & ~0xFFLL;
+    if (FitsImmAddSub(Anchor256)) {
+      AnchorOffset = Anchor256;
+      Residual = A.Offset - AnchorOffset;
+    } else if (!AtomicTSO && (A.Offset & (AccessSizeAsImm - 1)) == 0 &&
+               A.Offset >= -MaxPageAnchorOffset && A.Offset <= (MaxPageAnchorOffset + 0xFFFLL)) {
+      // Tier 2: 4 KiB page-aligned anchor with aligned unsigned-scaled residual in [0, 4095].
+      const int64_t PageAnchor = A.Offset & ~0xFFFLL;
+      if (FitsImmAddSub(PageAnchor)) {
+        AnchorOffset = PageAnchor;
+        Residual = A.Offset - AnchorOffset;
+      }
+    } else if (A.Offset >= -(MaxPageAnchorOffset + 256) && A.Offset <= (MaxPageAnchorOffset - 1) &&
+               (A.Offset & 0xFFFLL) >= 0xF00LL) {
+      // Tier 3: 4 KiB page-boundary anchor with negative SIMM9 residual in [-256, -1].
+      const int64_t BoundaryAnchor = (A.Offset & ~0xFFFLL) + 0x1000LL;
+      if (FitsImmAddSub(BoundaryAnchor)) {
+        AnchorOffset = BoundaryAnchor;
+        Residual = A.Offset - AnchorOffset;
+      }
+    }
+
+    if (AnchorOffset != 0) {
       const AddrBaseCache::AnchorKey Key {
         .BaseVer = CacheCtx->Cache->GPRVersion[A.BaseGPR],
         .BaseGPR = A.BaseGPR,
