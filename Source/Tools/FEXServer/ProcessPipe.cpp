@@ -11,6 +11,7 @@
 
 #include <FEXCore/Core/CodeCache.h>
 #include <FEXCore/HLE/SourcecodeResolver.h>
+#include <FEXCore/Utils/FEXServerHelpers.h>
 
 #include <fmt/ranges.h>
 #include <inttypes.h>
@@ -53,6 +54,8 @@ static std::optional<fasio::tcp_acceptor> ServerFSAcceptor;
 static int NumClients = 0;
 static time_t RequestTimeout {10};
 static bool Foreground {false};
+static std::atomic<bool> ReactorShutdownArmed {false};
+static_assert(std::atomic<bool>::is_always_lock_free, "ReactorShutdownArmed must be lock-free for async-signal-safe Shutdown()");
 static std::vector<struct pollfd> PollFDs {};
 
 // FD count watching
@@ -66,8 +69,17 @@ static std::string NewCodeMapDirectory;
 // Path to directory for processed code maps (suitable for cache generation)
 static std::string ReadyCodeMapDirectory;
 
+static std::string ResolveOfflineCompilerPath() {
+  std::error_code ec;
+  auto Exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+  if (ec || Exe.empty()) {
+    return "FEXOfflineCompiler";
+  }
+  return (Exe.parent_path() / "FEXOfflineCompiler").string();
+}
+
 // Path to FEXOfflineCompiler executable (inferred from FEXServer install location)
-const std::string OfflineCompilerPath = (std::filesystem::read_symlink("/proc/self/exe").parent_path() / "FEXOfflineCompiler").string();
+const std::string OfflineCompilerPath = ResolveOfflineCompilerPath();
 
 void SetWatchFD(int FD) {
   WatchFD = FD;
@@ -76,8 +88,17 @@ void SetWatchFD(int FD) {
 static size_t GetNumFilesOpen() {
   // Walk /proc/self/fd/ to see how many open files we currently have
   const std::filesystem::path self {"/proc/self/fd/"};
-
-  return std::distance(std::filesystem::directory_iterator {self}, std::filesystem::directory_iterator {});
+  std::error_code ec;
+  std::filesystem::directory_iterator It {self, ec};
+  if (ec) {
+    return 0;
+  }
+  size_t Count = 0;
+  const std::filesystem::directory_iterator End {};
+  for (; !ec && It != End; It.increment(ec)) {
+    ++Count;
+  }
+  return Count;
 }
 
 static void GetMaxFDs() {
@@ -227,7 +248,7 @@ bool InitializeServerPipe() {
 
 static fasio::poll_reactor Reactor;
 
-static void HandleSocketData(fasio::tcp_socket&);
+static bool HandleSocketData(fasio::tcp_socket&);
 
 bool InitializeServerSocket(bool abstract) {
   fextl::string ServerSocketName;
@@ -269,12 +290,11 @@ bool InitializeServerSocket(bool abstract) {
         .revents = 0,
       },
       [Socket = std::move(Socket).value()](fasio::error ec) mutable {
-        if (ec != fasio::error::success) {
+        if (ec != fasio::error::success || !HandleSocketData(Socket)) {
           close(Socket.FD);
           --NumClients;
           return fasio::post_callback::drop;
         }
-        HandleSocketData(Socket);
         // Wait for next data
         return fasio::post_callback::repeat;
       });
@@ -328,9 +348,8 @@ ImportPendingCodeMaps(const FEXCore::ExecutableFileInfo& MainFileId, bool HasMul
 
     // Acquire exclusive lock to ensure the client process is done writing data.
     // Also ensure the file is non-empty, otherwise we're racing the client in acquiring the initial lock.
-    struct stat FileStats;
-    fstat(FD, &FileStats);
-    if (FileStats.st_size == 0 || flock(FD, LOCK_EX | LOCK_NB) != 0) {
+    struct stat FileStats {};
+    if (fstat(FD, &FileStats) != 0 || FileStats.st_size == 0 || flock(FD, LOCK_EX | LOCK_NB) != 0) {
       fmt::print("Code map {} is still in use, skipping\n", CodeMap);
       // Still being written to by a client process, so skip this file
       // TODO: Rename from X.n.bin to X.0.bin (once the latter has been removed!) to ensure we'll catch it on next run
@@ -506,7 +525,7 @@ static int RunOfflineCompiler(const char* CodeMap) {
   return EmbedSubprocess(OfflineCompilerPath.c_str(), const_cast<char* const*>(&ExecveArgs[0]));
 };
 
-static void HandleSocketData(fasio::tcp_socket& Socket) {
+static bool HandleSocketData(fasio::tcp_socket& Socket) {
   std::vector<uint8_t> Data(1500);
 
   // Get the current number of FDs of the process before we start handling sockets.
@@ -525,13 +544,13 @@ static void HandleSocketData(fasio::tcp_socket& Socket) {
       if (inFD != -1) {
         close(inFD);
       }
-      return;
+      return false;
     } else {
       perror("read");
       if (inFD != -1) {
         close(inFD);
       }
-      return;
+      return false;
     }
   }
 
@@ -727,19 +746,13 @@ static void HandleSocketData(fasio::tcp_socket& Socket) {
         },
       };
 
-      // Find first code map that doesn't exist yet
-      int Index = 0;
-      std::string Filename;
-      do {
-        Filename = fmt::format("{}/{}.{}.bin", NewCodeMapDirectory,
-                               FEXCore::CodeMap::GetBaseFilename(
-                                 FEXCore::ExecutableFileInfo {nullptr, filename_hash, (fextl::string)BinaryPath.string()}, !HasMultiblock),
-                               Index++);
-      } while (std::filesystem::exists(Filename));
+      std::error_code fs_ec;
+      std::filesystem::create_directories(NewCodeMapDirectory, fs_ec);
+      std::filesystem::create_directories(ReadyCodeMapDirectory, fs_ec);
 
-      std::filesystem::create_directories(NewCodeMapDirectory);
-      std::filesystem::create_directories(ReadyCodeMapDirectory);
-      auto CodeMapFD = open(Filename.c_str(), O_CREAT | O_CLOEXEC | O_WRONLY, 0644);
+      const auto BaseName = FEXCore::CodeMap::GetBaseFilename(
+        FEXCore::ExecutableFileInfo {nullptr, filename_hash, (fextl::string)BinaryPath.string()}, !HasMultiblock);
+      int CodeMapFD = FEXCore::Utils::FEXServer::CreateUniqueCodeMapFD(NewCodeMapDirectory, BaseName);
 
       fasio::mutable_buffer Data = {.Data = std::as_writable_bytes(std::span(&Res, 1)),
                                     .FD = (CodeMapFD != -1 ? std::optional {&CodeMapFD} : std::nullopt)};
@@ -757,13 +770,13 @@ static void HandleSocketData(fasio::tcp_socket& Socket) {
     // Invalid
     case FEXServerClient::PacketType::TYPE_ERROR:
     default:
-      // Something sent us an invalid packet. Drop this client and continue
+      // Something sent us an invalid packet. Drop this client via the reactor callback
+      // so the FD is closed once and unregistered without risking FD-reuse clobbering.
       LogMan::Msg::EFmt("Invalid FEXServer packet received: {:02x}", fmt::join(buffer.Data, ""));
       if (inFD != -1) {
         close(inFD);
       }
-      close(Socket.FD);
-      return;
+      return false;
     }
   }
 
@@ -775,6 +788,7 @@ static void HandleSocketData(fasio::tcp_socket& Socket) {
     LogMan::Msg::EFmt("Received unused FD argument");
     close(inFD);
   }
+  return true;
 }
 
 static void CloseConnections() {
@@ -808,7 +822,9 @@ void WaitForRequests() {
       });
   }
 
-  Reactor.enable_async_stop();
+  if (Reactor.enable_async_stop()) {
+    ReactorShutdownArmed.store(true, std::memory_order_release);
+  }
 
   while (true) {
     std::optional Timeout = std::chrono::seconds {RequestTimeout};
@@ -835,7 +851,11 @@ void SetConfiguration(bool Foreground, uint32_t PersistentTimeout) {
   ReadyCodeMapDirectory = FEX::Config::GetCacheDirectory() + "codemap/ready";
 }
 
-void Shutdown() {
+bool Shutdown() {
+  if (!ReactorShutdownArmed.load(std::memory_order_acquire)) {
+    return false;
+  }
   Reactor.stop_async();
+  return true;
 }
 } // namespace ProcessPipe

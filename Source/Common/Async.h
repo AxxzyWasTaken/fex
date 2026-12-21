@@ -7,6 +7,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <fcntl.h>
@@ -58,7 +59,9 @@ private:
   std::optional<int> CurrentFD; // FD that is currently being processed
 
   bool is_stopped = false;
-  int AsyncStopRequest[2] = {-1, -1};
+  int AsyncStopReadFD = -1;
+  std::atomic<int> AsyncStopWriteFD {-1};
+  static_assert(std::atomic<int>::is_always_lock_free, "AsyncStopWriteFD must be lock-free for async-signal-safe stop_async()");
 
   // Maps FD to callback
   fextl::map<int, fextl::move_only_function<post_callback(error)>> callbacks;
@@ -72,34 +75,41 @@ private:
 
 public:
   ~poll_reactor() {
-    if (AsyncStopRequest[0] != -1) {
-      ::close(AsyncStopRequest[0]);
+    if (AsyncStopReadFD != -1) {
+      ::close(AsyncStopReadFD);
+      AsyncStopReadFD = -1;
     }
-    if (AsyncStopRequest[1] != -1) {
-      ::close(AsyncStopRequest[1]);
+    const int WriteFD = AsyncStopWriteFD.exchange(-1, std::memory_order_acq_rel);
+    if (WriteFD != -1) {
+      ::close(WriteFD);
     }
   }
 
-  // Adds an internal FD to wake up and exit the reactor when stop_async() is called from any thread.
-  void enable_async_stop() {
-    if (::pipe2(AsyncStopRequest, O_CLOEXEC) != 0) {
-      AsyncStopRequest[0] = -1;
-      AsyncStopRequest[1] = -1;
-      return;
+  // Adds an internal FD to wake up and exit the reactor when stop_async() is called from any thread or signal handler.
+  bool enable_async_stop() {
+    if (AsyncStopReadFD != -1) {
+      return true;
     }
-    PollFDs.push_back(pollfd {.fd = AsyncStopRequest[0], .events = POLLHUP, .revents = 0});
-    callbacks[AsyncStopRequest[0]] = [](error) {
+    int PipeFDs[2] = {-1, -1};
+    if (::pipe2(PipeFDs, O_CLOEXEC) != 0) {
+      return false;
+    }
+    AsyncStopReadFD = PipeFDs[0];
+    PollFDs.push_back(pollfd {.fd = AsyncStopReadFD, .events = POLLHUP, .revents = 0});
+    callbacks[AsyncStopReadFD] = [](error) {
       return post_callback::stop_reactor;
     };
+    AsyncStopWriteFD.store(PipeFDs[1], std::memory_order_release);
+    return true;
   }
 
+  // Async-signal-safe, lock-free, and idempotent: safe to call repeatedly, concurrently, or before enable_async_stop().
   void stop_async() {
-    if (AsyncStopRequest[1] == -1) {
-      ERROR_AND_DIE_FMT("Tried to use stop_async without calling enable_async_stop during setup");
+    const int WriteFD = AsyncStopWriteFD.exchange(-1, std::memory_order_acq_rel);
+    if (WriteFD != -1) {
+      // Wake up run() thread by closing this pipe endpoint
+      ::close(WriteFD);
     }
-    // Wake up run() thread by closing this pipe endpoint
-    ::close(AsyncStopRequest[1]);
-    AsyncStopRequest[1] = -1;
   }
 
   void cleanup() {
