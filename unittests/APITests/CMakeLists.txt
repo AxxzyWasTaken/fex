@@ -70,6 +70,11 @@ target_link_libraries(XkbCompat PRIVATE ${LIBS} CommonTools Catch2::Catch2WithMa
 catch_discover_tests(XkbCompat
   TEST_SUFFIX ".XkbCompat.APITest")
 
+add_executable(Socket32SyscallFaults Socket32SyscallFaults.cpp)
+target_link_libraries(Socket32SyscallFaults PRIVATE ${LIBS} CommonTools LinuxEmulation Catch2::Catch2WithMain)
+catch_discover_tests(Socket32SyscallFaults
+  TEST_SUFFIX ".Socket32SyscallFaults.APITest")
+
 add_executable(FDSelectSyscallFaults FDSelectSyscallFaults.cpp)
 target_link_libraries(FDSelectSyscallFaults PRIVATE ${LIBS} CommonTools LinuxEmulation Catch2::Catch2WithMain)
 catch_discover_tests(FDSelectSyscallFaults
@@ -115,4 +120,4 @@ add_custom_target(api_tests
 foreach(API_TEST ${TESTS})
   add_dependencies(api_tests ${API_TEST})
 endforeach()
-add_dependencies(api_tests DirectSyscallPassthrough ThunkDBPrefixes VMATracking ProcMaps XkbCompat FDSelectSyscallFaults)
+add_dependencies(api_tests DirectSyscallPassthrough ThunkDBPrefixes VMATracking ProcMaps XkbCompat Socket32SyscallFaults FDSelectSyscallFaults)

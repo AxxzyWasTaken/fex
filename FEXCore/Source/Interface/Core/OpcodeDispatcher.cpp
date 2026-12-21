@@ -1964,6 +1964,13 @@ void OpDispatchBuilder::MULX(OpcodeArgs) {
   if (Op->Dest.Data.GPR.GPR == Op->Src[0].Data.GPR.GPR) {
     Ref ResultHi = _UMulH(OpSize, Src1, Src2);
     StoreResultGPR(Op, Op->Dest, ResultHi);
+  } else if (OpSize == OpSize::i32Bit) {
+    Ref Product = _UMull(Src1, Src2);
+    Ref ResultLo = _Bfe(OpSize::i64Bit, 32, 0, Product);
+    Ref ResultHi = _Bfe(OpSize::i64Bit, 32, 32, Product);
+
+    StoreGPRRegister(Op->Src[0].Data.GPR.GPR, ResultLo, GPRSize);
+    StoreGPRRegister(Op->Dest.Data.GPR.GPR, ResultHi, GPRSize);
   } else {
     Ref ResultLo = _UMul(OpSize, Src1, Src2);
     Ref ResultHi = _UMulH(OpSize, Src1, Src2);
