@@ -326,6 +326,13 @@ public:
   void DisableXIDCheck() {
     NeedToCheckXID = false;
   }
+  bool HasInjectedXkbShim() const {
+    return InjectedXkbShim;
+  }
+  void RegisterXkbCompatShim(std::string_view GuestPath, std::string_view HostPath) {
+    FM.AddCompatOverlay(GuestPath, HostPath);
+    InjectedXkbShim = true;
+  }
 
   constexpr static uint64_t TASK_MAX_64BIT = (1ULL << 48);
   constexpr static size_t MAX_LDT_ENTRIES = 8192;
@@ -403,6 +410,7 @@ private:
 
   FEX::CodeLoader* LocalLoader {};
   bool NeedToCheckXID {true};
+  bool InjectedXkbShim {false};
 
 #ifdef DEBUG_STRACE
   void Strace(FEXCore::Core::CpuStateFrame* Frame, uint64_t Ret);
