@@ -18,17 +18,20 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <optional>
 #include <pthread.h>
 #include <set>
 #include <string>
 #include <sys/mman.h>
 #include <thread>
+#include <vector>
 
 namespace {
 class EmptyLayer final : public FEXCore::Config::Layer {
@@ -1033,6 +1036,246 @@ TEST_CASE("DiskCache - concurrent MoreEntries store and lookup with zero memory 
       REQUIRE(Hit);
       REQUIRE(Hit->HostCode.size() == 12);
       CHECK(Hit->HostCode[0] == static_cast<uint8_t>(Variant));
+    }
+  }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - PopulateIndex recognizes short metadata blobs without duplicating them") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEFILEMAPPING, "0");
+  {
+    const auto DBBase = fextl::string((Dir.Path / "short_meta").string());
+    FEXCore::DiskCache::IndexedDB Writer;
+    REQUIRE(Writer.Open(DBBase, false));
+
+    FEXCore::DiskCache::MesaFOZ::foz_payload_key MetaKey {};
+    memset(MetaKey.bytes, 0xFF, sizeof(MetaKey.bytes));
+    // Metadata payload smaller than sizeof(BlobFixedHeader) (36 bytes).
+    const uint8_t ShortMeta[16] {1, 2, 3, 4, 5, 6, 7, 8};
+    uint8_t IndexExtra[32] {};
+    FEXCore::DiskCache::MesaFOZ::mesa_index_db_file_entry Entry {};
+    REQUIRE(Writer.StoreCacheBlob(MetaKey, ~0ULL, ShortMeta, Entry, IndexExtra));
+
+    FEXCore::DiskCache::IndexedDB Reader;
+    REQUIRE(Reader.Open(DBBase, true));
+    FEXCore::DiskCache::Index Index;
+    bool FoundMetadata = false;
+    Reader.PopulateIndex(Index, FoundMetadata);
+    CHECK(FoundMetadata);
+    CHECK(Index.empty());
+  }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - disabling file mapping does not clear the global FileMapper callback") {
+  TempDir Dir;
+  MapCacheFiles Mapped;
+
+  SetupConfig(Dir, 1ULL << 30);
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEFILEMAPPING, "0");
+  {
+    Process P;
+    P.Compile(0);
+    P.Reopen();
+    CHECK(MapCacheFiles::Peak == 0);
+  }
+
+  // Re-enable mapping in a later context without re-registering SetFileMapper.
+  SetupConfig(Dir, 1ULL << 30);
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEFILEMAPPING, "1");
+  {
+    Process P;
+    P.Compile(0);
+    P.Reopen();
+    CHECK(MapCacheFiles::Peak > 0);
+  }
+  CHECK(MapCacheFiles::Live == 0);
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - Lookup rejects corrupt EntryPointHostOffsets and missing primary entrypoint") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEMEMORYSIZE, "0");
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEFILEMAPPING, "0");
+  {
+    Process P;
+    using Decoder = FEXCore::Frontend::Decoder;
+    const auto Base = P.RIP(0);
+    FEXCore::ExecutableFileInfo File;
+    const FEXCore::ExecutableFileSectionInfo Region {File, Base, Base, Base + Process::CodeSize};
+    auto& Cache = P.Impl->DiskCache;
+
+    std::optional<uint64_t> Key;
+    {
+      std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+      REQUIRE_FALSE(Cache.Lookup(P.Thread, Region, Base, Key));
+      REQUIRE(Key);
+
+      Decoder::DecodedBlockInformation Info {};
+      Info.Blocks.push_back({.Entry = Base, .Size = 6, .BlockStatus = Decoder::DecodedBlockStatus::SUCCESS});
+      uint8_t HostCode[16] {};
+      HostCode[0] = 0xAB;
+      HostCode[1] = 0xCD;
+      HostCode[2] = 0xEF;
+      HostCode[3] = 0x12;
+      FEXCore::CPU::CPUBackend::CompiledCode Compiled {.BlockBegin = HostCode, .EntryPoints = {{Base, HostCode}}, .Size = sizeof(HostCode)};
+      REQUIRE(Cache.Store(P.Thread, Region, Base, *Key, {P.Code, 6}, Compiled, {}, &Info));
+    }
+
+    // Flush to disk and verify a clean hit first.
+    P.Reopen();
+    {
+      std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+      std::optional<uint64_t> LookupKey;
+      REQUIRE(Cache.Lookup(P.Thread, Region, Base, LookupKey).has_value());
+    }
+
+    // Find the stored host-code sentinel inside the cache .foz file.
+    const auto Files = CacheFiles(Dir);
+    REQUIRE(Files.size() == 1);
+    const auto CachePath = BucketDir(Dir) / *Files.begin();
+    std::vector<uint8_t> Bytes;
+    {
+      std::ifstream In(CachePath, std::ios::binary);
+      Bytes.assign(std::istreambuf_iterator<char>(In), std::istreambuf_iterator<char>());
+    }
+    const uint8_t Marker[4] {0xAB, 0xCD, 0xEF, 0x12};
+    auto It = std::search(Bytes.begin(), Bytes.end(), std::begin(Marker), std::end(Marker));
+    REQUIRE(It != Bytes.end());
+    const size_t HostCodeOff = static_cast<size_t>(It - Bytes.begin());
+    const size_t EntryRIPOff = HostCodeOff + 16;
+    const size_t EntryHostOff = EntryRIPOff + sizeof(uint64_t);
+    REQUIRE(EntryHostOff + sizeof(uint32_t) <= Bytes.size());
+
+    // (a) Corrupt EntryPointHostOffsets[0] to be >= HostSize (16).
+    {
+      auto Mutated = Bytes;
+      const uint32_t BadHostOff = 16;
+      memcpy(Mutated.data() + EntryHostOff, &BadHostOff, sizeof(BadHostOff));
+      std::ofstream Out(CachePath, std::ios::binary | std::ios::trunc);
+      Out.write(reinterpret_cast<const char*>(Mutated.data()), static_cast<std::streamsize>(Mutated.size()));
+    }
+    P.Reopen();
+    {
+      std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+      std::optional<uint64_t> LookupKey;
+      CHECK_FALSE(Cache.Lookup(P.Thread, Region, Base, LookupKey).has_value());
+    }
+
+    // (b) Restore HostOffset, corrupt EntryPointRIPs[0] so primary relative RIP != 0.
+    {
+      auto Mutated = Bytes;
+      const uint64_t BadRelRIP = 0x10;
+      memcpy(Mutated.data() + EntryRIPOff, &BadRelRIP, sizeof(BadRelRIP));
+      std::ofstream Out(CachePath, std::ios::binary | std::ios::trunc);
+      Out.write(reinterpret_cast<const char*>(Mutated.data()), static_cast<std::streamsize>(Mutated.size()));
+    }
+    P.Reopen();
+    {
+      std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+      std::optional<uint64_t> LookupKey;
+      CHECK_FALSE(Cache.Lookup(P.Thread, Region, Base, LookupKey).has_value());
+    }
+  }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - high generation rollover prunes in O(files) and advances past full newest generation") {
+  TempDir Dir;
+  constexpr uint64_t TinyLimit = 8192;
+  SetupConfig(Dir, TinyLimit);
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEMEMORYSIZE, "0");
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEFILEMAPPING, "0");
+  {
+    Process P;
+    P.Compile(0);
+    P.Reopen();
+
+    const auto Files0 = CacheFiles(Dir);
+    REQUIRE(Files0.size() == 1);
+    const std::string Gen0Name = *Files0.begin();
+    REQUIRE(Gen0Name.ends_with(".foz"));
+    const std::string BaseStem = Gen0Name.substr(0, Gen0Name.size() - 4);
+    const auto Bucket = BucketDir(Dir);
+
+    // Seed a high-numbered generation that is ALREADY full (size >= TinyLimit).
+    constexpr uint32_t HighGen = 50'000'000U;
+    const auto HighBase = fextl::string((Bucket / (BaseStem + "." + std::to_string(HighGen))).string());
+    {
+      FEXCore::DiskCache::IndexedDB FullGen;
+      REQUIRE(FullGen.Open(HighBase, false));
+    }
+    // Pad both gen 0 and HighGen .foz to TinyLimit so the very next store rolls over past HighGen to HighGen + 1.
+    for (const auto& Path : {Bucket / Gen0Name, std::filesystem::path((HighBase + ".foz").c_str())}) {
+      std::ofstream Pad(Path, std::ios::binary | std::ios::app);
+      std::vector<char> Zeros(TinyLimit, 0);
+      Pad.write(Zeros.data(), static_cast<std::streamsize>(Zeros.size()));
+    }
+
+    const auto Start = std::chrono::steady_clock::now();
+    P.Compile(1);
+    P.Reopen();
+    const auto ElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - Start).count();
+    CHECK(ElapsedMs < 5000);
+
+    const auto FilesAfter = CacheFiles(Dir);
+    // Generation 0 must be pruned; rollover must have advanced past full HighGen to HighGen + 1.
+    CHECK(FilesAfter.count(Gen0Name) == 0);
+    CHECK(FilesAfter.count(BaseStem + "." + std::to_string(HighGen) + ".foz") == 1);
+    CHECK(FilesAfter.count(BaseStem + "." + std::to_string(HighGen + 1) + ".foz") == 1);
+    CHECK(P.Hits(1));
+  }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - Store keys identical GuestHash by GuestFootprint cleanly") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEMEMORYSIZE, "0");
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEFILEMAPPING, "0");
+  {
+    Process P;
+    using Decoder = FEXCore::Frontend::Decoder;
+    const auto Base = P.RIP(0);
+    FEXCore::ExecutableFileInfo File;
+    const FEXCore::ExecutableFileSectionInfo Region {File, Base, Base, Base + Process::CodeSize};
+    auto& Cache = P.Impl->DiskCache;
+
+    std::optional<uint64_t> Key;
+    {
+      std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+      REQUIRE_FALSE(Cache.Lookup(P.Thread, Region, Base, Key));
+      REQUIRE(Key);
+
+      // Variant A: 8-byte block with bytes [4, 8) NOP-masked -> hashes only [0, 4), footprint F1.
+      Decoder::DecodedBlockInformation InfoA {};
+      Decoder::DecodedBlocks BlockA {.Entry = Base, .Size = 8, .BlockStatus = Decoder::DecodedBlockStatus::SUCCESS};
+      BlockA.DataMasks.push_back({.FieldAddress = Base + 4, .Type = Decoder::DataMaskType::NOP, .ValueSize = 4});
+      InfoA.Blocks.push_back(std::move(BlockA));
+      uint8_t HostA[12] {};
+      HostA[0] = 0x11;
+      FEXCore::CPU::CPUBackend::CompiledCode CompiledA {.BlockBegin = HostA, .EntryPoints = {{Base, HostA}}, .Size = sizeof(HostA)};
+      REQUIRE(Cache.Store(P.Thread, Region, Base, *Key, {P.Code, 8}, CompiledA, {}, &InfoA));
+
+      // Variant B: 4-byte unmasked block -> identical GuestHash over [0, 4), different GuestFootprint F2.
+      Decoder::DecodedBlockInformation InfoB {};
+      InfoB.Blocks.push_back({.Entry = Base, .Size = 4, .BlockStatus = Decoder::DecodedBlockStatus::SUCCESS});
+      uint8_t HostB[12] {};
+      HostB[0] = 0x22;
+      FEXCore::CPU::CPUBackend::CompiledCode CompiledB {.BlockBegin = HostB, .EntryPoints = {{Base, HostB}}, .Size = sizeof(HostB)};
+      REQUIRE(Cache.Store(P.Thread, Region, Base, *Key, {P.Code, 4}, CompiledB, {}, &InfoB));
+    }
+
+    P.Reopen();
+    {
+      std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+      std::optional<uint64_t> LookupKey;
+      const auto Hit = Cache.Lookup(P.Thread, Region, Base, LookupKey);
+      REQUIRE(Hit);
+      CHECK((Hit->HostCode[0] == 0x11 || Hit->HostCode[0] == 0x22));
     }
   }
   FEXCore::Config::Shutdown();
