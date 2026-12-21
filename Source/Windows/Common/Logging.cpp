@@ -47,8 +47,10 @@ void Init() {
 
   WineDbgOut = reinterpret_cast<decltype(WineDbgOut)>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "__wine_dbg_output"));
   if (!WineDbgOut) {
-    const auto Path = fextl::fmt::format("{}\\fex-{}.log", getenv("LOCALAPPDATA"), GetCurrentProcessId());
-    LogFile = fopen(Path.c_str(), "a");
+    if (const char* LocalAppData = getenv("LOCALAPPDATA"); LocalAppData && LocalAppData[0] != '\0') {
+      const auto Path = fextl::fmt::format("{}\\fex-{}.log", LocalAppData, GetCurrentProcessId());
+      LogFile = fopen(Path.c_str(), "a");
+    }
   }
   LogMan::Throw::InstallHandler(AssertHandler);
   LogMan::Msg::InstallHandler(MsgHandler);

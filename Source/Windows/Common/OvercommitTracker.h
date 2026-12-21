@@ -2,6 +2,7 @@
 #pragma once
 
 #include <FEXCore/Utils/IntervalList.h>
+#include <FEXCore/Utils/WinRuntimeHelpers.h>
 #include <thread>
 #include <shared_mutex>
 
@@ -21,13 +22,21 @@ public:
     : IsWine {IsWine} {}
 
   void MarkRange(uint64_t Start, uint64_t Length) {
+    uint64_t End = 0;
+    if (!FEXCore::WinRuntime::TryMakeOvercommitInterval(Start, Length, End)) {
+      return;
+    }
     std::unique_lock Lock {OvercommitIntervalsMutex};
-    OvercommitIntervals.Insert({Start, Start + Length});
+    OvercommitIntervals.Insert({Start, End});
   }
 
   void UnmarkRange(uint64_t Start, uint64_t Length) {
+    uint64_t End = 0;
+    if (!FEXCore::WinRuntime::TryMakeOvercommitInterval(Start, Length, End)) {
+      return;
+    }
     std::unique_lock Lock {OvercommitIntervalsMutex};
-    OvercommitIntervals.Remove({Start, Start + Length});
+    OvercommitIntervals.Remove({Start, End});
   }
 
   bool HandleAccessViolation(uint64_t FaultAddress) {
@@ -36,16 +45,27 @@ public:
 
     if (Query.Enclosed) {
       if (IsWine) {
-        MEMORY_BASIC_INFORMATION Info;
-        NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(FaultAddress), MemoryBasicInformation, &Info, sizeof(Info), nullptr);
-        const auto CommitSize = reinterpret_cast<SIZE_T>(Info.BaseAddress) + Info.RegionSize - reinterpret_cast<SIZE_T>(Info.AllocationBase);
-        VirtualAlloc(reinterpret_cast<void*>(Info.AllocationBase), CommitSize, MEM_COMMIT, PAGE_READWRITE);
+        MEMORY_BASIC_INFORMATION Info {};
+        if (!NT_SUCCESS(NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(FaultAddress), MemoryBasicInformation, &Info,
+                                             sizeof(Info), nullptr))) {
+          return false;
+        }
+        size_t CommitSize = 0;
+        if (!FEXCore::WinRuntime::ComputeWineOvercommitSize(reinterpret_cast<uintptr_t>(Info.AllocationBase),
+                                                            reinterpret_cast<uintptr_t>(Info.BaseAddress), Info.RegionSize, CommitSize)) {
+          return false;
+        }
+        return VirtualAlloc(Info.AllocationBase, CommitSize, MEM_COMMIT, PAGE_READWRITE) != nullptr;
       } else {
         static constexpr size_t MaxFaultCommitSize = 1024 * 64;
-        const auto AlignedFaultAddress = reinterpret_cast<void*>(FaultAddress & FEXCore::Utils::FEX_PAGE_MASK);
-        VirtualAlloc(AlignedFaultAddress, std::min(Query.Size, MaxFaultCommitSize), MEM_COMMIT, PAGE_READWRITE);
+        uint64_t AlignedFaultAddress = 0;
+        size_t CommitSize = 0;
+        if (!FEXCore::WinRuntime::ComputeNativeOvercommitSize(FaultAddress, Query.Interval.End, FEXCore::Utils::FEX_PAGE_MASK,
+                                                              MaxFaultCommitSize, AlignedFaultAddress, CommitSize)) {
+          return false;
+        }
+        return VirtualAlloc(reinterpret_cast<void*>(AlignedFaultAddress), CommitSize, MEM_COMMIT, PAGE_READWRITE) != nullptr;
       }
-      return true;
     }
     return false;
   }
