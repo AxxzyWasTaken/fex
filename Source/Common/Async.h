@@ -125,14 +125,29 @@ public:
     // Process events queued before entering wait loop
     update_fd_list();
 
-    timespec ts = to_timespec(Timeout.value_or(std::chrono::nanoseconds {0}));
+    const bool HasTimeout = Timeout.has_value();
+    const auto ClampedTimeout = HasTimeout ? std::max(*Timeout, std::chrono::nanoseconds {0}) : std::chrono::nanoseconds {0};
+    const auto Deadline = HasTimeout ? (std::chrono::steady_clock::now() + ClampedTimeout) : std::chrono::steady_clock::time_point {};
 
-    // ppoll may return EINTR/EAGAIN, so a loop is used here. Normally, we return in the first iteration.
+    // ppoll may return EINTR, so recompute remaining monotonic timeout instead of resetting it.
     while (true) {
-      int Result = ::ppoll(PollFDs.data(), PollFDs.size(), Timeout ? &ts : nullptr, nullptr);
+      timespec ts {};
+      if (HasTimeout) {
+        const auto Remaining = Deadline - std::chrono::steady_clock::now();
+        if (Remaining <= std::chrono::nanoseconds {0}) {
+          ts = timespec {0, 0};
+        } else {
+          ts = to_timespec(std::chrono::duration_cast<std::chrono::nanoseconds>(Remaining));
+        }
+      }
+
+      int Result = ::ppoll(PollFDs.data(), PollFDs.size(), HasTimeout ? &ts : nullptr, nullptr);
 
       if (Result < 0) {
-        if (errno == EINTR || errno == EAGAIN) {
+        if (errno == EINTR) {
+          if (HasTimeout && std::chrono::steady_clock::now() >= Deadline) {
+            return error::timeout;
+          }
           continue;
         }
         return error::generic_errno;
@@ -213,8 +228,10 @@ public:
     [[maybe_unused]] auto Previous = std::exchange(callbacks[FD.fd], std::move(Callback));
     assert(!Previous && "May not queue multiple async operations");
 
-    // Add the FD to the poll list if it's not already contained
-    if (CurrentFD != FD.fd && PollFDs.end() == std::find_if(PollFDs.begin(), PollFDs.end(), [&](auto& Prev) { return FD.fd == Prev.fd; })) {
+    // Update events if the FD is already tracked, otherwise queue insertion.
+    if (auto It = std::find_if(PollFDs.begin(), PollFDs.end(), [&](auto& Prev) { return FD.fd == Prev.fd; }); It != PollFDs.end()) {
+      It->events = FD.events;
+    } else if (CurrentFD != FD.fd) {
       QueuedEvents.push_back(Event {.FD = FD, .Insert = true});
     }
   }
@@ -461,7 +478,9 @@ struct posix_descriptor {
     if (&Other == this) {
       return *this;
     }
-    posix_descriptor::~posix_descriptor();
+    if (FD != -1) {
+      ::close(FD);
+    }
     Reactor = Other.Reactor;
     FD = std::exchange(Other.FD, -1);
     return *this;
