@@ -16,10 +16,10 @@
 namespace FEXCore::FileLoading {
 
 #ifndef _WIN32
-static ssize_t PReadNoIntr(int FD, void* Buf, size_t Count, off_t Offset) {
+static ssize_t ReadNoIntr(int FD, void* Buf, size_t Count) {
   ssize_t Read;
   do {
-    Read = pread(FD, Buf, Count, Offset);
+    Read = ::read(FD, Buf, Count);
   } while (Read == -1 && errno == EINTR);
   return Read;
 }
@@ -27,76 +27,85 @@ static ssize_t PReadNoIntr(int FD, void* Buf, size_t Count, off_t Offset) {
 template<typename T>
 static bool LoadFileImpl(T& Data, const fextl::string& Filepath, size_t FixedSize) {
   Data.clear();
-  int FD = open(Filepath.c_str(), O_RDONLY);
+  int FD = open(Filepath.c_str(), O_RDONLY | O_CLOEXEC);
 
   if (FD == -1) {
     return false;
   }
 
-  size_t FileSize {};
-  if (FixedSize == 0) {
-    struct stat buf {};
-    if (fstat(FD, &buf) == 0 && buf.st_size > 0) {
-      FileSize = static_cast<size_t>(buf.st_size);
-    }
-  } else {
-    FileSize = FixedSize;
-  }
-
   size_t CurrentOffset = 0;
   ssize_t Read = 0;
   bool LoadedFile {};
-  if (FileSize) {
-    // File size is known upfront
-    Data.resize(FileSize);
-    size_t Remaining = FileSize;
-    while (CurrentOffset != FileSize && (Read = PReadNoIntr(FD, &Data.at(CurrentOffset), Remaining, static_cast<off_t>(CurrentOffset))) > 0) {
+  if (FixedSize != 0) {
+    // Caller requested an exact byte count.
+    Data.resize(FixedSize);
+    size_t Remaining = FixedSize;
+    while (CurrentOffset != FixedSize && (Read = ReadNoIntr(FD, &Data.at(CurrentOffset), Remaining)) > 0) {
       CurrentOffset += static_cast<size_t>(Read);
       Remaining -= static_cast<size_t>(Read);
     }
 
-    LoadedFile = CurrentOffset == FileSize && Read != -1;
+    LoadedFile = CurrentOffset == FixedSize && Read != -1;
     if (!LoadedFile) {
       Data.clear();
     }
   } else {
-    // The file is either empty or its size is unknown (e.g. procfs data).
-    // Try reading in chunks instead
+    // Pre-size from fstat() when available, but accept early EOF (e.g. sysfs files
+    // reporting st_size == PAGE_SIZE on 4K/16K kernels with shorter payloads) and
+    // continue reading in chunks if the file grows or has unknown size (procfs/FIFOs).
     constexpr size_t READ_SIZE = 4096;
-    Data.resize(READ_SIZE);
+    size_t InitialSize = READ_SIZE;
+    struct stat buf {};
+    if (fstat(FD, &buf) == 0 && S_ISREG(buf.st_mode) && buf.st_size > 0) {
+      InitialSize = static_cast<size_t>(buf.st_size);
+    }
 
-    while ((Read = PReadNoIntr(FD, &Data.at(CurrentOffset), READ_SIZE, static_cast<off_t>(CurrentOffset))) > 0) {
-      CurrentOffset += static_cast<size_t>(Read);
-      if ((CurrentOffset + READ_SIZE) > Data.size()) {
+    Data.resize(InitialSize);
+    while (true) {
+      if (CurrentOffset == Data.size()) {
         Data.resize(CurrentOffset + READ_SIZE);
       }
+      const size_t Remaining = Data.size() - CurrentOffset;
+      Read = ReadNoIntr(FD, &Data.at(CurrentOffset), Remaining);
+      if (Read <= 0) {
+        break;
+      }
+      CurrentOffset += static_cast<size_t>(Read);
     }
 
     if (Read == -1) {
       Data.clear();
-      close(FD);
-      return false;
+      LoadedFile = false;
+    } else {
+      Data.resize(CurrentOffset);
+      LoadedFile = true;
     }
-
-    // Final resize to ensure there is no garbage data past the end.
-    Data.resize(CurrentOffset);
-
-    LoadedFile = true;
   }
   close(FD);
   return LoadedFile;
 }
 
 ssize_t LoadFileToBuffer(const fextl::string& Filepath, std::span<char> Buffer) {
-  int FD = open(Filepath.c_str(), O_RDONLY);
+  int FD = open(Filepath.c_str(), O_RDONLY | O_CLOEXEC);
 
   if (FD == -1) {
     return -1;
   }
 
-  ssize_t Read = PReadNoIntr(FD, Buffer.data(), Buffer.size(), 0);
+  size_t TotalRead = 0;
+  ssize_t Read = 0;
+  while (TotalRead < Buffer.size()) {
+    Read = ReadNoIntr(FD, Buffer.data() + TotalRead, Buffer.size() - TotalRead);
+    if (Read <= 0) {
+      break;
+    }
+    TotalRead += static_cast<size_t>(Read);
+  }
   close(FD);
-  return Read;
+  if (Read == -1) {
+    return -1;
+  }
+  return static_cast<ssize_t>(TotalRead);
 }
 
 #else
