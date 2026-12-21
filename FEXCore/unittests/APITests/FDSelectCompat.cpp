@@ -11,7 +11,9 @@
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
+#include <fstream>
 #include <limits>
+#include <string>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
@@ -119,7 +121,7 @@ TEST_CASE("FDSelectCompat: fd_set size calculations and 32<->64 bitset conversio
   CHECK(Guest[1] == 0xFFFF0005U);
 }
 
-TEST_CASE("FDSelectCompat: nfds = INT_MAX clamps against open FDs with trailing PROT_NONE guard page") {
+TEST_CASE("FDSelectCompat: nfds = INT_MAX clamps to the descriptor table with trailing PROT_NONE guard page") {
   const long PageSize = ::sysconf(_SC_PAGESIZE);
   REQUIRE(PageSize > 0);
   const size_t GuardedLen = static_cast<size_t>(PageSize) * 2;
@@ -128,28 +130,34 @@ TEST_CASE("FDSelectCompat: nfds = INT_MAX clamps against open FDs with trailing 
   auto* Base = static_cast<uint8_t*>(Mapping);
   REQUIRE(::mprotect(Base + PageSize, static_cast<size_t>(PageSize), PROT_NONE) == 0);
 
-  // Place a 128-byte (1024-bit) fd_set flush against the PROT_NONE guard page.
-  constexpr size_t SmallFDSetBytes = 128;
-  auto* GuardedGuestRead = reinterpret_cast<uint32_t*>(Base + PageSize - SmallFDSetBytes);
-  std::memset(GuardedGuestRead, 0, SmallFDSetBytes);
-
   int p[2] {-1, -1};
   REQUIRE(::pipe2(p, O_CLOEXEC) == 0);
-  REQUIRE(p[0] < 1024);
   REQUIRE(::write(p[1], "Z", 1) == 1);
 
-  GuardedGuestRead[p[0] / 32] = uint32_t {1} << (p[0] & 31);
+  // Closing the high fd in another test does not shrink the kernel's table.
+  // Check the clamp independently and end both bitmaps exactly at the guard.
+  std::ifstream Status {"/proc/self/status"};
+  std::string Key;
+  while (Status >> Key && Key != "FDSize:") {
+    Status.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+  }
+  int FDSize {};
+  REQUIRE(static_cast<bool>(Status >> FDSize));
+  REQUIRE(FDSize > p[0]);
+  REQUIRE(FDSize % 64 == 0);
+  const size_t FDSetBytes = static_cast<size_t>(FDSize) / 8;
+  REQUIRE(FDSetBytes <= static_cast<size_t>(PageSize));
 
-  // 32-bit clamped path: INT_MAX must clamp to actual open FD upper bound (<= 1024),
-  // avoiding 768 MiB OOM and avoiding any OOB read into the PROT_NONE guard page.
   const int ClampedNFDs = ClampSelectNFDs(std::numeric_limits<int>::max());
-  REQUIRE(ClampedNFDs > p[0]);
-  REQUIRE(ClampedNFDs <= 1024);
-  REQUIRE(ComputeFDSet32Words(ClampedNFDs) * sizeof(uint32_t) <= SmallFDSetBytes);
+  REQUIRE(ClampedNFDs == FDSize);
+  REQUIRE(ComputeFDSet32Words(ClampedNFDs) * sizeof(uint32_t) == FDSetBytes);
+  auto* GuardedGuestRead = reinterpret_cast<uint32_t*>(Base + PageSize - FDSetBytes);
+  std::memset(GuardedGuestRead, 0, FDSetBytes);
+  GuardedGuestRead[p[0] / 32] = uint32_t {1} << (p[0] & 31);
 
   HostFDSetBuffer HostRead {};
   ConvertGuest32FDSetToHost(ClampedNFDs, GuardedGuestRead, HostRead);
-  CHECK(HostRead.DataPtr == HostRead.StackStorage.data());
+  CHECK(HostRead.DataPtr == (FDSetBytes <= sizeof(HostRead.StackStorage) ? HostRead.StackStorage.data() : HostRead.HeapStorage.data()));
 
   struct timespec TS {0, 0};
   const int64_t Res32 = InvokeHostPSelect6(SYS_pselect6, ClampedNFDs, &HostRead, nullptr, nullptr, &TS, nullptr, 0);
@@ -158,9 +166,9 @@ TEST_CASE("FDSelectCompat: nfds = INT_MAX clamps against open FDs with trailing 
   ConvertHostFDSetToGuest32(ClampedNFDs, HostRead, GuardedGuestRead);
   CHECK((GuardedGuestRead[p[0] / 32] & (uint32_t {1} << (p[0] & 31))) != 0);
 
-  // 64-bit raw SYS_pselect6 path with INT_MAX on a 128-byte fd_set flush against PROT_NONE.
-  auto* Guarded64Read = reinterpret_cast<uint64_t*>(Base + PageSize - SmallFDSetBytes);
-  std::memset(Guarded64Read, 0, SmallFDSetBytes);
+  // Use the same boundary for the native 64-bit syscall.
+  auto* Guarded64Read = reinterpret_cast<uint64_t*>(Base + PageSize - FDSetBytes);
+  std::memset(Guarded64Read, 0, FDSetBytes);
   Guarded64Read[p[0] / 64] = uint64_t {1} << (p[0] & 63);
   struct timespec TS64 {0, 0};
   const long Res64 = ::syscall(SYS_pselect6, std::numeric_limits<int>::max(), Guarded64Read, nullptr, nullptr, &TS64, nullptr);
