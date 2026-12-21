@@ -206,10 +206,10 @@ private:
   FEX_CONFIG_OPT(Is64BitMode, IS64BIT_MODE);
   uint32_t CurrentPID {};
   int RootFSFD {AT_FDCWD};
-  int ProcFD {0};
+  int ProcFD {-1};
   int64_t RootFSFDInode = 0;
   int64_t ProcFDInode = 0;
   int64_t CodeMapInode = 0;
-  dev_t ProcFSDev;
+  dev_t ProcFSDev {};
 };
 } // namespace FEX::HLE
