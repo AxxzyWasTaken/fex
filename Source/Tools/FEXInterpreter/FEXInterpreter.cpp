@@ -32,6 +32,7 @@ $end_info$
 #include <FEXCore/Core/DiskCacheFileMapper.h>
 #include <FEXCore/Utils/Allocator.h>
 #include <FEXCore/Utils/FileLoading.h>
+#include <FEXCore/Utils/InterpreterAOTHelpers.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/MathUtils.h>
 #include <FEXCore/Utils/Telemetry.h>
@@ -82,9 +83,23 @@ void MsgHandler(LogMan::DebugLevels Level, const char* Message) {
 
   const auto Style = DisableOutputColors ? fmt::text_style {} : LogMan::DebugLevelStyle(Level);
   const auto Output = fextl::fmt::format("{} {}\n", fmt::styled(LogMan::DebugLevelStr(Level), Style), Message);
-  write(OutputFD, Output.c_str(), Output.size());
-  if (Level == LogMan::DebugLevels::ASSERT) {
-    fsync(OutputFD);
+  if (OutputFD >= 0) {
+    const char* Ptr = Output.c_str();
+    size_t Remaining = Output.size();
+    while (Remaining > 0) {
+      const ssize_t Written = write(OutputFD, Ptr, Remaining);
+      if (Written > 0) {
+        Ptr += static_cast<size_t>(Written);
+        Remaining -= static_cast<size_t>(Written);
+      } else if (Written == -1 && errno == EINTR) {
+        continue;
+      } else {
+        break;
+      }
+    }
+    if (Level == LogMan::DebugLevels::ASSERT) {
+      fsync(OutputFD);
+    }
   }
 }
 
@@ -123,7 +138,7 @@ void Init() {
     // can run in to problems of writing to some file
     auto LogFD = OutputFD;
     if (LogFile == "stderr") {
-      LogFD = dup(STDERR_FILENO);
+      LogFD = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 0);
     } else if (LogFile == "server") {
       Logging::FEXServer::FEXServerFD = FEXServerClient::RequestLogFD(FEXServerClient::GetServerFD());
       if (FEXServer::FEXServerFD != -1) {
@@ -195,10 +210,16 @@ void Shutdown(fextl::vector<FEXCore::Allocator::MemoryRegion>&& MemoryRegions) {
 } // namespace FEX::Allocator
 
 static void* DiskCacheFilemapper(FEXCore::File::File::FileHandleType Handle, uint64_t MapSize) {
-  int mapFD = dup(Handle);
+  if (MapSize == 0) {
+    return nullptr;
+  }
+  const int mapFD = fcntl(Handle, F_DUPFD_CLOEXEC, 0);
+  if (mapFD == -1) {
+    return nullptr;
+  }
   void* Result = FEXCore::Allocator::mmap(nullptr, MapSize, PROT_READ, MAP_SHARED | MAP_NORESERVE, mapFD, 0);
   close(mapFD);
-  if (Result == (void*)-1) {
+  if (Result == MAP_FAILED) {
     return nullptr;
   }
   return Result;
@@ -218,22 +239,25 @@ bool InterpreterHandler(fextl::string* Filename, const fextl::string& RootFS, fe
   }
 
   std::array<char, 257> Header;
-  const auto ChunkSize = 257l;
-  const auto ReadSize = pread(FD, Header.data(), ChunkSize, 0);
+  ssize_t ReadSize {};
+  do {
+    ReadSize = pread(FD, Header.data(), Header.size(), 0);
+  } while (ReadSize == -1 && errno == EINTR);
   close(FD);
 
-  const auto Data = std::span<char>(Header.data(), ReadSize);
-
-  // Is the file large enough for shebang
+  // Is the file large enough for shebang (and check ReadSize before building span)
   if (ReadSize <= 2) {
     return false;
   }
 
+  const auto Data = std::span<const char>(Header.data(), static_cast<size_t>(ReadSize));
+
   // Handle shebang files
-  if (Data[0] == '#' && Data[1] == '!') {
-    std::string_view InterpreterLine {Data.begin() + 2, // strip off "#!" prefix
-                                      std::find(Data.begin(), Data.end(), '\n')};
-    const auto ShebangArguments = FHU::ParseArgumentsFromString(InterpreterLine);
+  if (const auto InterpreterLine = FEXCore::Utils::InterpreterAOT::ExtractShebangLine(Data)) {
+    const auto ShebangArguments = FHU::ParseArgumentsFromString(*InterpreterLine);
+    if (ShebangArguments.empty()) {
+      return false;
+    }
 
     // Executable argument
     *Filename = ShebangArguments.at(0);
@@ -469,16 +493,9 @@ int main(int argc, char** argv, char** const envp) {
 
   FEXCore::Telemetry::Initialize();
 
-  if (!LDPath().empty() && Program.ProgramPath.starts_with(LDPath())) {
+  if (const size_t StripLen = FEXCore::Utils::InterpreterAOT::StripRootFSPrefix(Program.ProgramPath, LDPath()); StripLen > 0) {
     // From this point on, ProgramPath needs to not have the LDPath prefixed on to it.
-    auto RootFSLength = LDPath().size();
-    if (Program.ProgramPath.at(RootFSLength) != '/') {
-      // Ensure the modified path starts as an absolute path.
-      // This edge case can occur when ROOTFS ends with '/' and passed a path like `<ROOTFS>usr/bin/true`.
-      --RootFSLength;
-    }
-
-    Program.ProgramPath.erase(0, RootFSLength);
+    Program.ProgramPath.erase(0, StripLen);
   }
 
   bool ProgramExists = InterpreterHandler(&Program.ProgramPath, LDPath(), &Args);
@@ -559,8 +576,11 @@ int main(int argc, char** argv, char** const envp) {
   auto StackTracker = FEX::LinuxEmulation::Threads::SetupThreadHandlers();
 
   FEXCore::DiskCache::SetFileMapper(DiskCacheFilemapper, [](void* Address, uint64_t Size) {
-    // Match the allocator's mmap rounding for a read-only generation's partial last page.
-    FEXCore::Allocator::munmap(Address, FEXCore::AlignUp(Size, FEXCore::Utils::FEX_PAGE_SIZE));
+    // Match the allocator's mmap rounding for a read-only generation's partial last host page.
+    const uint64_t UnmapSize = FEXCore::Utils::InterpreterAOT::ComputeDiskCacheUnmapSize(Size, FEXCore::Allocator::GetHostPageSize());
+    if (Address != nullptr && UnmapSize != 0) {
+      FEXCore::Allocator::munmap(Address, UnmapSize);
+    }
   });
 
   auto MemoryRegions = FEX::Allocator::InitMemoryRegions(Loader.Is64BitMode());
