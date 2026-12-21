@@ -626,9 +626,17 @@ DEF_OP(Ashr) {
     if (OpSize >= IR::OpSize::i32Bit) {
       asr(EmitSize, Dst, Src1, (unsigned int)Const);
     } else {
-      sbfx(EmitSize, TMP1, Src1, 0, IR::OpSizeAsBits(OpSize));
-      asr(EmitSize, Dst, TMP1, (unsigned int)Const);
-      ubfx(EmitSize, Dst, Dst, 0, IR::OpSizeAsBits(OpSize));
+      const unsigned Bits = IR::OpSizeAsBits(OpSize);
+      const unsigned Shift = static_cast<unsigned>(Const) & 31U;
+      if (Shift == 0) {
+        ubfx(EmitSize, Dst, Src1, 0, Bits);
+      } else if (Shift < Bits) {
+        sbfx(EmitSize, Dst, Src1, Shift, Bits - Shift);
+        ubfx(EmitSize, Dst, Dst, 0, Bits);
+      } else {
+        sbfx(EmitSize, Dst, Src1, Bits - 1, 1);
+        ubfx(EmitSize, Dst, Dst, 0, Bits);
+      }
     }
   } else {
     const auto Src2 = GetReg(Op->Src2);
@@ -1784,10 +1792,10 @@ DEF_OP(VExtractToGPR) {
 
   const auto PerformMove = [&](const ARMEmitter::VRegister reg, int index) {
     switch (OpSize) {
-    case IR::OpSize::i8Bit: umov<ARMEmitter::SubRegSize::i8Bit>(Dst, Vector, index); break;
-    case IR::OpSize::i16Bit: umov<ARMEmitter::SubRegSize::i16Bit>(Dst, Vector, index); break;
-    case IR::OpSize::i32Bit: umov<ARMEmitter::SubRegSize::i32Bit>(Dst, Vector, index); break;
-    case IR::OpSize::i64Bit: umov<ARMEmitter::SubRegSize::i64Bit>(Dst, Vector, index); break;
+    case IR::OpSize::i8Bit: umov<ARMEmitter::SubRegSize::i8Bit>(Dst, reg, index); break;
+    case IR::OpSize::i16Bit: umov<ARMEmitter::SubRegSize::i16Bit>(Dst, reg, index); break;
+    case IR::OpSize::i32Bit: umov<ARMEmitter::SubRegSize::i32Bit>(Dst, reg, index); break;
+    case IR::OpSize::i64Bit: umov<ARMEmitter::SubRegSize::i64Bit>(Dst, reg, index); break;
     default: LOGMAN_MSG_A_FMT("Unhandled ExtractElementSize: {}", OpSize); break;
     }
   };
