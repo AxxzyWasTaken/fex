@@ -8,7 +8,10 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
+#include <optional>
+#include <string_view>
 
 namespace FEXCore::Utils {
 
@@ -144,6 +147,45 @@ inline void* ScanVDSOTopDown(const VDSOTopDownScanPlan& Plan, TryMapFn&& TryMap)
   }
 
   return nullptr;
+}
+
+// Determines whether FEX must allocate its fallback generated-code page for
+// __fex_callback_ret and (in 32-bit mode only) __kernel_sigreturn / __kernel_rt_sigreturn.
+// 64-bit guests never use the 32-bit sigreturn trampolines, so once __fex_callback_ret
+// is already resolved from libVDSO-guest.so no extra anonymous host page is needed.
+[[nodiscard]]
+constexpr bool NeedsVDSOGeneratedCodePage(bool Is64Bit, bool HasCallbackRet, bool HasSigReturn32, bool HasRtSigReturn32) {
+  if (!HasCallbackRet) {
+    return true;
+  }
+  return !Is64Bit && !(HasSigReturn32 && HasRtSigReturn32);
+}
+
+[[nodiscard]]
+constexpr bool ValidateVDSOByteRange(size_t ImageSize, uint64_t Offset, uint64_t Size) {
+  return Offset <= ImageSize && Size <= (ImageSize - Offset);
+}
+
+[[nodiscard]]
+constexpr size_t ComputeVDSOSymbolCount(uint64_t SectionSize, uint64_t EntSize, size_t MinSymSize) {
+  if (EntSize < MinSymSize) {
+    return 0;
+  }
+  return static_cast<size_t>(SectionSize / EntSize);
+}
+
+[[nodiscard]]
+inline std::optional<std::string_view> ReadVDSOBoundedString(const char* Table, size_t TableSize, uint64_t NameOffset) {
+  if (!Table || NameOffset >= TableSize) {
+    return std::nullopt;
+  }
+  const char* Start = Table + NameOffset;
+  const size_t MaxLen = TableSize - static_cast<size_t>(NameOffset);
+  const void* Nul = std::memchr(Start, '\0', MaxLen);
+  if (!Nul) {
+    return std::nullopt;
+  }
+  return std::string_view(Start, static_cast<size_t>(static_cast<const char*>(Nul) - Start));
 }
 
 } // namespace FEXCore::Utils
