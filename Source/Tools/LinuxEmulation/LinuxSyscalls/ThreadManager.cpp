@@ -8,9 +8,11 @@
 
 #include <FEXHeaderUtils/Syscalls.h>
 #include <FEXCore/Utils/Allocator.h>
+#include <FEXCore/Utils/CallRetStackLayout.h>
 #include <FEXCore/Utils/Profiler.h>
 #include <FEXCore/fextl/fmt.h>
 
+#include <cerrno>
 #include <sys/mman.h>
 #include <sys/personality.h>
 #include <sys/stat.h>
@@ -167,8 +169,6 @@ void ThreadManager::SetThreadName(const char* name) {
   pthread_setname_np(pthread_self(), name);
 }
 
-constexpr size_t CALLRET_STACK_ALLOC_SIZE = FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE + 2 * FEXCore::Utils::FEX_PAGE_SIZE;
-
 FEX::HLE::ThreadStateObject*
 ThreadManager::CreateThread(const FEXCore::Core::CPUState* NewThreadState, uint64_t ParentTID, FEX::HLE::ThreadStateObject* InheritThread) {
   auto ThreadStateObject = new FEX::HLE::ThreadStateObject;
@@ -181,19 +181,27 @@ ThreadManager::CreateThread(const FEXCore::Core::CPUState* NewThreadState, uint6
   ThreadStateObject->Thread = CTX->CreateThread(NewThreadState);
   auto Frame = ThreadStateObject->Thread->CurrentFrame;
 
-  // Allocate the call-ret stack with guard pages on both sides
-  auto AllocBase =
-    reinterpret_cast<uint64_t>(FEXCore::Allocator::mmap(nullptr, CALLRET_STACK_ALLOC_SIZE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  const size_t GuardSize = FEXCore::Utils::GetCallRetStackGuardSize();
+  const size_t AllocSize = FEXCore::Utils::ComputeCallRetStackAllocSize(GuardSize);
 
-  FEXCore::Allocator::VirtualName("FEXMem_CallRetStacks", reinterpret_cast<void*>(AllocBase), CALLRET_STACK_ALLOC_SIZE);
+  // Allocate the call-ret stack with host-page-aligned guard pages on both sides
+  void* AllocPtr = FEXCore::Allocator::mmap(nullptr, AllocSize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  LOGMAN_THROW_A_FMT(AllocPtr != MAP_FAILED, "Failed to mmap call-ret stack (size=0x{:x}, errno={})", AllocSize, errno);
+  const auto AllocBase = reinterpret_cast<uint64_t>(AllocPtr);
+
+  FEXCore::Allocator::VirtualName("FEXMem_CallRetStacks", AllocPtr, AllocSize);
 
   // Disable HUGEPAGE on callret stacks.
-  FEXCore::Allocator::VirtualTHPControl(reinterpret_cast<void*>(AllocBase), CALLRET_STACK_ALLOC_SIZE, FEXCore::Allocator::THPControl::Disable);
+  FEXCore::Allocator::VirtualTHPControl(AllocPtr, AllocSize, FEXCore::Allocator::THPControl::Disable);
 
-  // Set the base used for invalidation to the start past the guard pages
-  ThreadStateObject->Thread->CallRetStackBase = reinterpret_cast<void*>(AllocBase + FEXCore::Utils::FEX_PAGE_SIZE);
-  ::mprotect(ThreadStateObject->Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE, PROT_READ | PROT_WRITE);
-  Frame->State.callret_sp = ThreadStateObject->GetCallRetStackInfo().DefaultLocation;
+  // Set the base used for invalidation to the start past the lower guard page
+  const auto Layout = FEXCore::Utils::ComputeCallRetStackLayout(AllocBase, GuardSize);
+  ThreadStateObject->CallRetStackGuardSize = Layout.GuardSize;
+  ThreadStateObject->Thread->CallRetStackBase = reinterpret_cast<void*>(Layout.StackBase);
+  const int ProtectRes = ::mprotect(ThreadStateObject->Thread->CallRetStackBase, Layout.StackSize, PROT_READ | PROT_WRITE);
+  LOGMAN_THROW_A_FMT(ProtectRes == 0, "Failed to mprotect call-ret stack (base=0x{:x}, size=0x{:x}, errno={})", Layout.StackBase,
+                     Layout.StackSize, errno);
+  Frame->State.callret_sp = Layout.DefaultLocation;
 
   ThreadStateObject->Thread->FrontendPtr = ThreadStateObject;
   if (ProfileStats()) {
@@ -304,7 +312,9 @@ void ThreadManager::HandleThreadDeletion(FEX::HLE::ThreadStateObject* Thread, bo
   }
 
   // Free the call-ret stack
-  FEXCore::Allocator::munmap(reinterpret_cast<void*>(Thread->GetCallRetStackInfo().AllocationBase), CALLRET_STACK_ALLOC_SIZE);
+  const auto CallRetStackInfo = Thread->GetCallRetStackInfo();
+  FEXCore::Allocator::munmap(reinterpret_cast<void*>(CallRetStackInfo.AllocationBase),
+                             CallRetStackInfo.AllocationEnd - CallRetStackInfo.AllocationBase);
 
   // If the LDT segment exists then deallocate it.
   if (Thread->ldt_entry_count) {
