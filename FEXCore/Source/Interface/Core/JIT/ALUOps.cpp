@@ -492,10 +492,8 @@ DEF_OP(MulH) {
   const auto Src2 = GetReg(Op->Src2);
 
   if (OpSize == IR::OpSize::i32Bit) {
-    sxtw(TMP1, Src1.W());
-    sxtw(TMP2, Src2.W());
-    mul(ARMEmitter::Size::i64Bit, Dst, TMP1, TMP2);
-    ubfx(ARMEmitter::Size::i64Bit, Dst, Dst, 32, 32);
+    smull(Dst.X(), Src1.W(), Src2.W());
+    lsr(ARMEmitter::Size::i64Bit, Dst, Dst, 32);
   } else {
     smulh(Dst.X(), Src1.X(), Src2.X());
   }
@@ -512,10 +510,8 @@ DEF_OP(UMulH) {
   const auto Src2 = GetReg(Op->Src2);
 
   if (OpSize == IR::OpSize::i32Bit) {
-    uxtw(ARMEmitter::Size::i64Bit, TMP1, Src1);
-    uxtw(ARMEmitter::Size::i64Bit, TMP2, Src2);
-    mul(ARMEmitter::Size::i64Bit, Dst, TMP1, TMP2);
-    ubfx(ARMEmitter::Size::i64Bit, Dst, Dst, 32, 32);
+    umull(Dst.X(), Src1.W(), Src2.W());
+    lsr(ARMEmitter::Size::i64Bit, Dst, Dst, 32);
   } else {
     umulh(Dst.X(), Src1.X(), Src2.X());
   }

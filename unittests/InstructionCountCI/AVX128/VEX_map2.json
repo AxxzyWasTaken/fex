@@ -2539,16 +2539,15 @@
       ]
     },
     "db 0xc4, 0xe2, 0x7e, 0x72, 0xdc ; {vex} vcvtneps2bf16 xmm3, ymm4": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "Comment": [
         "Map 2 0b01 0x72 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldr q2, [x28, #256]",
         "bfcvtn v3.4h, v20.4s",
-        "mov v0.16b, v3.16b",
-        "bfcvtn2 v0.8h, v2.4s",
-        "mov v19.16b, v0.16b",
+        "mov v19.16b, v3.16b",
+        "bfcvtn2 v19.8h, v2.4s",
         "stp xzr, xzr, [x28, #240]"
       ]
     },
@@ -6548,7 +6547,7 @@
       ]
     },
     "vaesenc ymm0, ymm1, ymm2": {
-      "ExpectedInstructionCount": 11,
+      "ExpectedInstructionCount": 10,
       "Comment": [
         "Map 2 0b01 0xdc 256-bit"
       ],
@@ -6559,10 +6558,9 @@
         "aese v0.16b, v2.16b",
         "aesmc v0.16b, v0.16b",
         "eor v16.16b, v0.16b, v18.16b",
-        "mov v0.16b, v3.16b",
-        "aese v0.16b, v2.16b",
-        "aesmc v0.16b, v0.16b",
-        "eor v2.16b, v0.16b, v4.16b",
+        "aese v2.16b, v3.16b",
+        "aesmc v2.16b, v2.16b",
+        "eor v2.16b, v2.16b, v4.16b",
         "str q2, [x28, #192]"
       ]
     },
@@ -6580,7 +6578,7 @@
       ]
     },
     "vaesenclast ymm0, ymm1, ymm2": {
-      "ExpectedInstructionCount": 9,
+      "ExpectedInstructionCount": 8,
       "Comment": [
         "Map 2 0b01 0xdd 256-bit"
       ],
@@ -6590,9 +6588,8 @@
         "mov v0.16b, v17.16b",
         "aese v0.16b, v2.16b",
         "eor v16.16b, v0.16b, v18.16b",
-        "mov v0.16b, v3.16b",
-        "aese v0.16b, v2.16b",
-        "eor v2.16b, v0.16b, v4.16b",
+        "aese v2.16b, v3.16b",
+        "eor v2.16b, v2.16b, v4.16b",
         "str q2, [x28, #192]"
       ]
     },
@@ -6611,7 +6608,7 @@
       ]
     },
     "vaesdec ymm0, ymm1, ymm2": {
-      "ExpectedInstructionCount": 11,
+      "ExpectedInstructionCount": 10,
       "Comment": [
         "Map 2 0b01 0xde 256-bit"
       ],
@@ -6622,10 +6619,9 @@
         "aesd v0.16b, v2.16b",
         "aesimc v0.16b, v0.16b",
         "eor v16.16b, v0.16b, v18.16b",
-        "mov v0.16b, v3.16b",
-        "aesd v0.16b, v2.16b",
-        "aesimc v0.16b, v0.16b",
-        "eor v2.16b, v0.16b, v4.16b",
+        "aesd v2.16b, v3.16b",
+        "aesimc v2.16b, v2.16b",
+        "eor v2.16b, v2.16b, v4.16b",
         "str q2, [x28, #192]"
       ]
     },
@@ -6643,7 +6639,7 @@
       ]
     },
     "vaesdeclast ymm0, ymm1, ymm2": {
-      "ExpectedInstructionCount": 9,
+      "ExpectedInstructionCount": 8,
       "Comment": [
         "Map 2 0b01 0xdf 256-bit"
       ],
@@ -6653,9 +6649,8 @@
         "mov v0.16b, v17.16b",
         "aesd v0.16b, v2.16b",
         "eor v16.16b, v0.16b, v18.16b",
-        "mov v0.16b, v3.16b",
-        "aesd v0.16b, v2.16b",
-        "eor v2.16b, v0.16b, v4.16b",
+        "aesd v2.16b, v3.16b",
+        "eor v2.16b, v2.16b, v4.16b",
         "str q2, [x28, #192]"
       ]
     }

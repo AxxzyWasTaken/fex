@@ -107,6 +107,136 @@ static void HandleSegfaultForCodeCacheFinalization(FEXCore::Core::InternalThread
   }
 }
 
+void SyscallHandler::UnprotectSMCPageLocked(FEXCore::Core::InternalThreadState* Thread, uintptr_t MappingBase,
+                                            const VMATracking::VMAEntry& VMAEntry, uintptr_t FaultAddress) {
+  const size_t SMCPageSize = GetSMCPageSize();
+  const auto FaultBase = FEXCore::Utils::AlignDownSMCPage(FaultAddress, SMCPageSize);
+
+  auto UnprotectRegionCallback = [](uintptr_t Start, uintptr_t Length) {
+    auto rv = mprotect((void*)Start, Length, PROT_READ | PROT_WRITE);
+    LogMan::Throw::AFmt(rv == 0, "mprotect({}, {}) failed", Start, Length);
+  };
+
+  if (VMAEntry.Flags.Shared) {
+    LOGMAN_THROW_A_FMT(VMAEntry.Resource, "VMA tracking error");
+
+    const uint64_t EntryEnd = MappingBase + VMAEntry.Length;
+    const uint64_t FaultStart = std::max<uint64_t>(FaultBase, MappingBase);
+    const uint64_t FaultEnd = std::min<uint64_t>(FaultBase + SMCPageSize, EntryEnd);
+    const uint64_t Offset = FaultStart - MappingBase + VMAEntry.Offset;
+    const uint64_t OffsetEnd = Offset + (FaultEnd - FaultStart);
+
+    LOGMAN_THROW_A_FMT(VMAEntry.Resource->VMARoot, "VMA tracking error");
+
+    auto ComputeMirroredRange = [&](const VMATracking::VMAEntry* VMA) {
+      const uint64_t OverlapStart = std::max<uint64_t>(Offset, VMA->Offset);
+      const uint64_t OverlapEnd = std::min<uint64_t>(OffsetEnd, VMATracking::VMAOffsetEnd(VMA->Offset, VMA->Length));
+      const uint64_t MirroredStart = OverlapStart - VMA->Offset + VMA->Base;
+      return FEXCore::Utils::ComputeSMCHostPageRange(MirroredStart, OverlapEnd - OverlapStart, SMCPageSize);
+    };
+
+    // Flush all mirrors, promote hot pages to inline SMC checks if needed, then remap the page writable in the writable ones,
+    // all without code being compiled in between.
+    // Otherwise a thread could translate the page again from a mirror that is already flushed, while the writable mirrors are
+    // still protected, and keep that translation once they are unprotected: the writes that follow wouldn't fault.
+    // Pass nullptr for CallingThread: we are inside the SIGSEGV handler with signals masked by lk above, so we must not
+    // use DeferredSignalRefCountGuard (whose store to a PROT_NONE InterruptFaultPage would kill the process with SIGSEGV masked).
+    TM.InvalidateGuestCodeRanges(nullptr, [&](auto&& Invalidate) {
+      VMATracking::VMAEntry* Mirrors[8];
+      size_t NumMirrors = 0;
+      bool OverflowedMirrors = false;
+
+      bool Invalidated = false;
+      VMAEntry.Resource->ForEachOverlappingOffset(Offset, OffsetEnd, [&](VMATracking::VMAEntry* VMA) {
+        if (NumMirrors < std::size(Mirrors)) {
+          Mirrors[NumMirrors++] = VMA;
+        } else {
+          OverflowedMirrors = true;
+        }
+        const auto Range = ComputeMirroredRange(VMA);
+        if (!Range.Empty()) {
+          Invalidated |= Invalidate(Range.Base, Range.Size());
+        }
+      });
+
+      auto ForEachMirror = [&](auto&& Fn) {
+        if (!OverflowedMirrors) {
+          for (size_t i = 0; i < NumMirrors; ++i) {
+            Fn(Mirrors[i]);
+          }
+        } else {
+          VMAEntry.Resource->ForEachOverlappingOffset(Offset, OffsetEnd, Fn);
+        }
+      };
+
+      if (SMCChecks == FEXCore::Config::CONFIG_SMC_MTRACK) {
+        const uint64_t NowTicks = GetSMCFaultClockTicks();
+        const uint64_t WindowTicks = GetSMCFaultWindowTicks();
+        std::unique_lock InlineLock(InlineSMCMutex);
+        bool Promote = InlineSMCIntervals.Query(FaultBase).Enclosed;
+        if (!Promote && Invalidated) {
+          Promote = RecordSMCFaultLocked(FaultBase, NowTicks, WindowTicks);
+        }
+        if (Promote) {
+          ForEachMirror([&](VMATracking::VMAEntry* VMA) {
+            const auto Range = ComputeMirroredRange(VMA);
+            if (!Range.Empty()) {
+              InlineSMCIntervals.Insert({Range.Base, Range.End});
+              for (uint64_t Page = Range.Base; Page < Range.End; Page += SMCPageSize) {
+                EraseSMCFaultPageLocked(Page);
+              }
+            }
+          });
+        }
+      }
+
+      ForEachMirror([&](VMATracking::VMAEntry* VMA) {
+        if (!VMA->Prot.Writable) {
+          return;
+        }
+        const auto Range = ComputeMirroredRange(VMA);
+        if (!Range.Empty()) {
+          UnprotectRegionCallback(Range.Base, Range.Size());
+        }
+      });
+    });
+  } else {
+    // Pass nullptr for CallingThread for the same reason as above (inside SIGSEGV handler with signals masked).
+    TM.InvalidateGuestCodeRanges(nullptr, [&](auto&& Invalidate) {
+      const bool Invalidated = Invalidate(FaultBase, SMCPageSize);
+
+      if (Invalidated && SMCChecks == FEXCore::Config::CONFIG_SMC_MTRACK) {
+        const uint64_t NowTicks = GetSMCFaultClockTicks();
+        const uint64_t WindowTicks = GetSMCFaultWindowTicks();
+        std::unique_lock InlineLock(InlineSMCMutex);
+        if (RecordSMCFaultLocked(FaultBase, NowTicks, WindowTicks)) {
+          InlineSMCIntervals.Insert({FaultBase, FaultBase + SMCPageSize});
+        }
+      }
+
+      UnprotectRegionCallback(FaultBase, SMCPageSize);
+    });
+  }
+
+  FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
+}
+
+bool SyscallHandler::TryHandleSMCWriteFault(FEXCore::Core::InternalThreadState* Thread, uintptr_t FaultAddress) {
+  const auto InterruptFaultPage = reinterpret_cast<uintptr_t>(&Thread->InterruptFaultPage);
+  if (FaultAddress >= InterruptFaultPage && FaultAddress < InterruptFaultPage + sizeof(Thread->InterruptFaultPage)) {
+    return false;
+  }
+
+  auto lk = FEXCore::MaskSignalsAndLockMutex<std::shared_lock>(VMATracking.Mutex);
+  auto Entry = VMATracking.FindVMAEntry(FaultAddress);
+  if (Entry == VMATracking.VMAs.end() || !Entry->second.Prot.Writable) {
+    return false;
+  }
+
+  UnprotectSMCPageLocked(Thread, Entry->first, Entry->second, FaultAddress);
+  return true;
+}
+
 // Handles segfaults from:
 // - call-ret shadow stack overflow
 // - guest-side self-modifying code (SMC)
@@ -161,114 +291,7 @@ bool SyscallHandler::HandleSegfault(FEXCore::Core::InternalThreadState* Thread, 
 
     const size_t SMCPageSize = GetSMCPageSize();
     const auto FaultBase = FEXCore::Utils::AlignDownSMCPage(FaultAddress, SMCPageSize);
-
-    auto UnprotectRegionCallback = [](uintptr_t Start, uintptr_t Length) {
-      auto rv = mprotect((void*)Start, Length, PROT_READ | PROT_WRITE);
-      LogMan::Throw::AFmt(rv == 0, "mprotect({}, {}) failed", Start, Length);
-    };
-
-    if (Entry->second.Flags.Shared) {
-      LOGMAN_THROW_A_FMT(Entry->second.Resource, "VMA tracking error");
-
-      const uint64_t EntryEnd = Entry->first + Entry->second.Length;
-      const uint64_t FaultStart = std::max<uint64_t>(FaultBase, Entry->first);
-      const uint64_t FaultEnd = std::min<uint64_t>(FaultBase + SMCPageSize, EntryEnd);
-      const uint64_t Offset = FaultStart - Entry->first + Entry->second.Offset;
-      const uint64_t OffsetEnd = Offset + (FaultEnd - FaultStart);
-
-      LOGMAN_THROW_A_FMT(Entry->second.Resource->VMARoot, "VMA tracking error");
-
-      auto ComputeMirroredRange = [&](const VMATracking::VMAEntry* VMA) {
-        const uint64_t OverlapStart = std::max<uint64_t>(Offset, VMA->Offset);
-        const uint64_t OverlapEnd = std::min<uint64_t>(OffsetEnd, VMATracking::VMAOffsetEnd(VMA->Offset, VMA->Length));
-        const uint64_t MirroredStart = OverlapStart - VMA->Offset + VMA->Base;
-        return FEXCore::Utils::ComputeSMCHostPageRange(MirroredStart, OverlapEnd - OverlapStart, SMCPageSize);
-      };
-
-      // Flush all mirrors, promote hot pages to inline SMC checks if needed, then remap the page writable in the writable ones,
-      // all without code being compiled in between.
-      // Otherwise a thread could translate the page again from a mirror that is already flushed, while the writable mirrors are
-      // still protected, and keep that translation once they are unprotected: the writes that follow wouldn't fault.
-      // Pass nullptr for CallingThread: we are inside the SIGSEGV handler with signals masked by lk above, so we must not
-      // use DeferredSignalRefCountGuard (whose store to a PROT_NONE InterruptFaultPage would kill the process with SIGSEGV masked).
-      _SyscallHandler->TM.InvalidateGuestCodeRanges(nullptr, [&](auto&& Invalidate) {
-        VMATracking::VMAEntry* Mirrors[8];
-        size_t NumMirrors = 0;
-        bool OverflowedMirrors = false;
-
-        bool Invalidated = false;
-        Entry->second.Resource->ForEachOverlappingOffset(Offset, OffsetEnd, [&](VMATracking::VMAEntry* VMA) {
-          if (NumMirrors < std::size(Mirrors)) {
-            Mirrors[NumMirrors++] = VMA;
-          } else {
-            OverflowedMirrors = true;
-          }
-          const auto Range = ComputeMirroredRange(VMA);
-          if (!Range.Empty()) {
-            Invalidated |= Invalidate(Range.Base, Range.Size());
-          }
-        });
-
-        auto ForEachMirror = [&](auto&& Fn) {
-          if (!OverflowedMirrors) {
-            for (size_t i = 0; i < NumMirrors; ++i) {
-              Fn(Mirrors[i]);
-            }
-          } else {
-            Entry->second.Resource->ForEachOverlappingOffset(Offset, OffsetEnd, Fn);
-          }
-        };
-
-        if (_SyscallHandler->SMCChecks == FEXCore::Config::CONFIG_SMC_MTRACK) {
-          const uint64_t NowTicks = GetSMCFaultClockTicks();
-          const uint64_t WindowTicks = GetSMCFaultWindowTicks();
-          std::unique_lock InlineLock(_SyscallHandler->InlineSMCMutex);
-          bool Promote = _SyscallHandler->InlineSMCIntervals.Query(FaultBase).Enclosed;
-          if (!Promote && Invalidated) {
-            Promote = _SyscallHandler->RecordSMCFaultLocked(FaultBase, NowTicks, WindowTicks);
-          }
-          if (Promote) {
-            ForEachMirror([&](VMATracking::VMAEntry* VMA) {
-              const auto Range = ComputeMirroredRange(VMA);
-              if (!Range.Empty()) {
-                _SyscallHandler->InlineSMCIntervals.Insert({Range.Base, Range.End});
-                for (uint64_t Page = Range.Base; Page < Range.End; Page += SMCPageSize) {
-                  _SyscallHandler->EraseSMCFaultPageLocked(Page);
-                }
-              }
-            });
-          }
-        }
-
-        ForEachMirror([&](VMATracking::VMAEntry* VMA) {
-          if (!VMA->Prot.Writable) {
-            return;
-          }
-          const auto Range = ComputeMirroredRange(VMA);
-          if (!Range.Empty()) {
-            UnprotectRegionCallback(Range.Base, Range.Size());
-          }
-        });
-      });
-    } else {
-      // Pass nullptr for CallingThread for the same reason as above (inside SIGSEGV handler with signals masked).
-      _SyscallHandler->TM.InvalidateGuestCodeRanges(nullptr, [&](auto&& Invalidate) {
-        const bool Invalidated = Invalidate(FaultBase, SMCPageSize);
-
-        if (Invalidated && _SyscallHandler->SMCChecks == FEXCore::Config::CONFIG_SMC_MTRACK) {
-          const uint64_t NowTicks = GetSMCFaultClockTicks();
-          const uint64_t WindowTicks = GetSMCFaultWindowTicks();
-          std::unique_lock InlineLock(_SyscallHandler->InlineSMCMutex);
-          if (_SyscallHandler->RecordSMCFaultLocked(FaultBase, NowTicks, WindowTicks)) {
-            _SyscallHandler->InlineSMCIntervals.Insert({FaultBase, FaultBase + SMCPageSize});
-          }
-        }
-
-        UnprotectRegionCallback(FaultBase, SMCPageSize);
-      });
-    }
-
-    FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
+    _SyscallHandler->UnprotectSMCPageLocked(Thread, Entry->first, Entry->second, FaultAddress);
 
     auto CTX = Thread->CTX;
     const uint64_t PC = ArchHelpers::Context::GetPc(ucontext);

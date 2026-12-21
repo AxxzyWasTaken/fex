@@ -26,23 +26,13 @@ void OpDispatchBuilder::SHA1NEXTEOp(OpcodeArgs) {
   Ref Dest = LoadSourceFPR(Op, Op->Dest, Op->Flags);
   Ref Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
 
-  Ref Result {};
-  if (CTX->HostFeatures.SupportsSVE128()) {
-    auto ZeroVec = LoadZeroVector(OpSize::i128Bit);
-    auto Tmp = _VInsElement(OpSize::i128Bit, OpSize::i32Bit, 3, 3, ZeroVec, Dest);
-    auto Xar = _VXar(OpSize::i128Bit, OpSize::i32Bit, ZeroVec, Tmp, 2);
-    Result = _VAdd(OpSize::i128Bit, OpSize::i32Bit, Src, Xar);
-  } else {
-    // ARMv8 SHA1 extension provides a `SHA1H` instruction which does a fixed rotate by 30.
-    // This only operates on element 0 rather than element 3. We don't have the luxury of rewriting the x86 SHA algorithm to take advantage of this.
-    // Move the element to zero, rotate, and then move back (Using duplicates).
-    // Saves one instruction versus that path that doesn't support SHA extension.
-    auto Duplicated = _VDupElement(OpSize::i128Bit, OpSize::i32Bit, Dest, 3);
-    auto Sha1HRotated = _VSha1H(Duplicated);
-    auto RotatedNode = _VDupElement(OpSize::i128Bit, OpSize::i32Bit, Sha1HRotated, 0);
-    auto Tmp = _VAdd(OpSize::i128Bit, OpSize::i32Bit, Src, RotatedNode);
-    Result = _VInsElement(OpSize::i128Bit, OpSize::i32Bit, 3, 3, Src, Tmp);
-  }
+  // ARMv8 SHA1H rotates lane 0 left by 30 and architecturally zeros bits [127:32].
+  // Rotating the 128-bit vector right by 1 32-bit lane (EXT #4) places that result
+  // in lane 3 with lanes 0..2 zeroed, so a single vector add updates lane 3 only.
+  auto Duplicated = _VDupElement(OpSize::i128Bit, OpSize::i32Bit, Dest, 3);
+  auto Sha1HRotated = _VSha1H(Duplicated);
+  auto RotatedLane3 = _VExtr(OpSize::i128Bit, OpSize::i32Bit, Sha1HRotated, Sha1HRotated, 1);
+  Ref Result = _VAdd(OpSize::i128Bit, OpSize::i32Bit, Src, RotatedLane3);
 
   StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, Result);
 }
@@ -144,11 +134,7 @@ void OpDispatchBuilder::SHA256MSG2Op(OpcodeArgs) {
   Ref Dest = LoadSourceFPR(Op, Op->Dest, Op->Flags);
   Ref Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
 
-  auto Src1 = _VExtr(OpSize::i128Bit, OpSize::i32Bit, Dest, Dest, 3);
-  auto DupDst = _VDupElement(OpSize::i128Bit, OpSize::i32Bit, Dest, 3);
-  auto Src2 = _VZip2(OpSize::i128Bit, OpSize::i64Bit, DupDst, Src);
-
-  auto Result = _VSha256U1(Src1, Src2);
+  auto Result = _VSha256U1(Dest, Src);
 
   StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, Result);
 }
@@ -168,6 +154,25 @@ void OpDispatchBuilder::SHA256RNDS2Op(OpcodeArgs) {
     // Generates a suitable SHA256 `efgh` configuration from x86 format.
     auto Tmp = _VZip(OpSize::i128Bit, OpSize::i64Bit, Src2, Src1);
     return _VRev64(OpSize::i128Bit, OpSize::i32Bit, Tmp);
+  };
+
+  // Match rev64.4s(ZipOp.2d(B, A)) produced by shuffle_abcd (OP_VZIP2) or shuffle_efgh (OP_VZIP).
+  auto MatchShuffledPair = [this](Ref Node, IROps ZipOp, Ref& OutA, Ref& OutB) -> bool {
+    if (!Node) {
+      return false;
+    }
+    const auto* RevHdr = GetOpHeader(WrapNode(Node));
+    if (RevHdr->Op != OP_VREV64 || RevHdr->Size != OpSize::i128Bit || RevHdr->ElementSize != OpSize::i32Bit) {
+      return false;
+    }
+    const Ref ZipNode = UnwrapNode(RevHdr->Args[0]);
+    const auto* ZipHdr = GetOpHeader(WrapNode(ZipNode));
+    if (ZipHdr->Op != ZipOp || ZipHdr->Size != OpSize::i128Bit || ZipHdr->ElementSize != OpSize::i64Bit) {
+      return false;
+    }
+    OutB = UnwrapNode(ZipHdr->Args[0]);
+    OutA = UnwrapNode(ZipHdr->Args[1]);
+    return OutA != nullptr && OutB != nullptr;
   };
 
   // Peephole: Attempt to identify this pattern:
@@ -237,7 +242,19 @@ void OpDispatchBuilder::SHA256RNDS2Op(OpcodeArgs) {
     // Figure out based on A what the source of the first SHA256RNDS2 was.
     const Ref FirstSrc = GetArgIfOp(GetArgIfOp(GetArgIfOp(A, OP_VSHA256H, 0), OP_VREV64, 0), OP_VZIP2, 0);
     // True if X holds the result of the first SHA256RNDS2, and its source register was Y.
-    const bool IsFirstResult = FirstSrc && IsValueLoadRegister(WrapNode(FirstSrc), RegClass::FPR, Y);
+    bool IsFirstResult = FirstSrc && IsValueLoadRegister(WrapNode(FirstSrc), RegClass::FPR, Y);
+    if (!IsFirstResult) {
+      // Also recognize the chained involution case where the first SHA256RNDS2 directly
+      // reused (PrevA, PrevB) from Y = shuffle_efgh(PrevA, PrevB) and X = shuffle_abcd(PrevA, PrevB).
+      const Ref PrevA = GetArgIfOp(A, OP_VSHA256H, 0);
+      const Ref PrevB = GetArgIfOp(A, OP_VSHA256H, 1);
+      Ref YPrevA = nullptr;
+      Ref YPrevB = nullptr;
+      if (PrevA && PrevB && GetArgIfOp(B, OP_VSHA256H2, 0) == PrevB && GetArgIfOp(B, OP_VSHA256H2, 1) == PrevA &&
+          MatchShuffledPair(RegCache.LastDef[YIndex], OP_VZIP, YPrevA, YPrevB) && YPrevA == PrevA && YPrevB == PrevB) {
+        IsFirstResult = true;
+      }
+    }
     if (!IsFirstResult) {
       goto no_peephole;
     }
@@ -250,13 +267,27 @@ void OpDispatchBuilder::SHA256RNDS2Op(OpcodeArgs) {
   }
 
 no_peephole:
-  Ref Dest = LoadSourceFPR(Op, Op->Dest, Op->Flags);
-  Ref Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
+  Ref ABCD {};
+  Ref EFGH {};
+  if (Op->Dest.IsGPR() && Op->Src[0].IsGPR()) {
+    const int DestIndex = FPR0Index + (Op->Dest.Data.GPR.GPR - X86State::REG_XMM_0);
+    const int SrcIndex = FPR0Index + (Op->Src[0].Data.GPR.GPR - X86State::REG_XMM_0);
+    Ref DestA = nullptr, DestB = nullptr, SrcA = nullptr, SrcB = nullptr;
+    if (DestIndex != SrcIndex && MatchShuffledPair(RegCache.LastDef[DestIndex], OP_VZIP2, DestA, DestB) &&
+        MatchShuffledPair(RegCache.LastDef[SrcIndex], OP_VZIP, SrcA, SrcB) && DestA == SrcA && DestB == SrcB) {
+      // (shuffle_abcd, shuffle_efgh) is an involution: reuse (A, B) directly.
+      ABCD = DestA;
+      EFGH = DestB;
+    }
+  }
+  if (!ABCD) {
+    Ref Dest = LoadSourceFPR(Op, Op->Dest, Op->Flags);
+    Ref Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
+    ABCD = shuffle_abcd(Dest, Src);
+    EFGH = shuffle_efgh(Dest, Src);
+  }
   // Hardcoded to XMM0
   auto XMM0 = LoadXMMRegister(0);
-
-  auto ABCD = shuffle_abcd(Dest, Src);
-  auto EFGH = shuffle_efgh(Dest, Src);
 
   // x86 uses only the lower 64 bits of the key for two rounds.
   // ARM64 does four rounds, so in order to support the peephole optimization,

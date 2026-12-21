@@ -29,11 +29,11 @@
         "mov rbx, [rbp - 0x2800]"
       ],
       "ExpectedArm64ASM": [
-        "sub x20, x9, #0x3000 (12288)",
-        "ldr x4, [x20, #2816]",
-        "ldr x7, [x20, #2808]",
-        "ldr x5, [x20, #2800]",
-        "ldr x6, [x20, #2048]"
+        "sub x20, x9, #0x8000 (32768)",
+        "ldr x4, [x20, #23296]",
+        "ldr x7, [x20, #23288]",
+        "ldr x5, [x20, #23280]",
+        "ldr x6, [x20, #22528]"
       ]
     },
     "Single positive offset over 64 KiB uses add lsl 12": {
@@ -43,8 +43,8 @@
         "mov rax, [rbx + 0x12340]"
       ],
       "ExpectedArm64ASM": [
-        "add x20, x6, #0x12000 (73728)",
-        "ldr x4, [x20, #832]"
+        "add x20, x6, #0x10000 (65536)",
+        "ldr x4, [x20, #9024]"
       ]
     },
     "Multiple positive offsets over 64 KiB share 4 KiB anchor": {
@@ -56,10 +56,10 @@
         "mov rdx, [rbx + 0x12800]"
       ],
       "ExpectedArm64ASM": [
-        "add x20, x6, #0x12000 (73728)",
-        "ldr x4, [x20, #832]",
-        "ldr x7, [x20, #840]",
-        "ldr x5, [x20, #2048]"
+        "add x20, x6, #0x10000 (65536)",
+        "ldr x4, [x20, #9024]",
+        "ldr x7, [x20, #9032]",
+        "ldr x5, [x20, #10240]"
       ]
     },
     "Tier 1 and Tier 2 share same 4 KiB anchor": {
@@ -96,9 +96,9 @@
         "movdqa xmm1, [rbx + 0x12ff0]"
       ],
       "ExpectedArm64ASM": [
-        "add x20, x6, #0x12000 (73728)",
-        "ldr q16, [x20, #832]",
-        "ldr q17, [x20, #4080]"
+        "add x20, x6, #0x10000 (65536)",
+        "ldr q16, [x20, #9024]",
+        "ldr q17, [x20, #12272]"
       ]
     }
   }
