@@ -56,6 +56,8 @@ public:
 
   void InheritSeccompFilters(FEX::HLE::ThreadStateObject* Parent, FEX::HLE::ThreadStateObject* Child);
   void FreeSeccompFilters(FEX::HLE::ThreadStateObject* Thread);
+  bool TryLockBeforeFork();
+  void UnlockAfterFork(bool Child);
 
   struct ExecuteFilterResult {
     bool EarlyReturn {};
