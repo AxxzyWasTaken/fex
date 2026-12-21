@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <fcntl.h>
 #ifndef _WIN32
 #include <sys/mman.h>
@@ -121,6 +122,29 @@ void ClearHooks() {
 }
 #pragma GCC diagnostic pop
 
+FEX_DEFAULT_VISIBILITY size_t DetermineHostVABits(size_t HostPageSize, bool (*ProbePage)(void* Addr, size_t Size)) {
+  const size_t ProbeSize = HostPageSize >= FEXCore::Utils::FEX_PAGE_SIZE ? HostPageSize : FEXCore::Utils::FEX_PAGE_SIZE;
+
+  static constexpr std::array<size_t, 7> TLBSizes = {
+    57, 52, 48, 47, 42, 39, 36,
+  };
+
+  for (auto Bits : TLBSizes) {
+    // We can't actually determine VA size on ARM safely.
+    // Instead, try allocating a single host page at the top of the range.
+    // Align the probe address and size to the host page size so MAP_FIXED_NOREPLACE
+    // succeeds on 16 KiB and 64 KiB Linux kernels as well as 4 KiB kernels.
+    // If this succeeds OR the page is reported as already existing,
+    // we know we're in valid VA space. Otherwise, we must go lower.
+    void* Addr = reinterpret_cast<void*>((1ULL << Bits) - ProbeSize);
+    if (ProbePage(Addr, ProbeSize)) {
+      return Bits;
+    }
+  }
+
+  return 0;
+}
+
 FEX_DEFAULT_VISIBILITY size_t GetHostVABits() {
   static uint64_t HostVABits = 0;
 
@@ -128,25 +152,18 @@ FEX_DEFAULT_VISIBILITY size_t GetHostVABits() {
     return HostVABits;
   }
 
-  static constexpr std::array<uintptr_t, 7> TLBSizes = {
-    57, 52, 48, 47, 42, 39, 36,
-  };
-
-  for (auto Bits : TLBSizes) {
-
-    // We can't actually determine VA size on ARM safely.
-    // Instead, try allocating the page at the top of the range.
-    // If this succeeds OR the page is reported as already existing,
-    // we know we're in valid VA space. Otherwise, we must go lower.
-    void* Addr = reinterpret_cast<void*>((1ULL << Bits) - FEXCore::Utils::FEX_PAGE_SIZE);
-    void* Ptr = ::mmap(Addr, FEXCore::Utils::FEX_PAGE_SIZE, PROT_NONE, MAP_FIXED_NOREPLACE | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (Ptr != (void*)~0ULL) {
-      ::munmap(Ptr, FEXCore::Utils::FEX_PAGE_SIZE);
+  const size_t Bits = DetermineHostVABits(GetHostPageSize(), [](void* Addr, size_t Size) -> bool {
+    void* Ptr = ::mmap(Addr, Size, PROT_NONE, MAP_FIXED_NOREPLACE | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (Ptr != MAP_FAILED) {
+      ::munmap(Ptr, Size);
+      return true;
     }
-    if (Ptr != (void*)~0ULL || errno == EEXIST) {
-      HostVABits = Bits;
-      return Bits;
-    }
+    return errno == EEXIST;
+  });
+
+  if (Bits != 0) {
+    HostVABits = Bits;
+    return Bits;
   }
 
   LOGMAN_MSG_A_FMT("Couldn't determine host VA size");
@@ -157,23 +174,68 @@ FEX_DEFAULT_VISIBILITY size_t GetHostVABits() {
 
 fextl::vector<MemoryRegion> CollectMemoryGaps(uintptr_t Begin, uintptr_t End, int MapsFD) {
   fextl::vector<MemoryRegion> Regions;
+  if (Begin >= End) {
+    return Regions;
+  }
 
   uintptr_t RegionEnd = 0;
 
   char Buffer[2048];
   const char* Cursor = Buffer;
-  ssize_t Remaining = 0;
+  size_t Remaining = 0;
 
   bool EndOfFileReached = false;
+  bool SkippingLongLine = false;
+
+  auto ParseLine = [&](const char* LineBegin, const char* LineEnd) -> bool {
+    // Parse mapped region in the format "fffff7cc3000-fffff7cc4000 r--p ..."
+    uintptr_t RegionBegin {};
+    auto result = std::from_chars(LineBegin, LineEnd, RegionBegin, 16);
+    LogMan::Throw::AFmt(result.ec == std::errc {} && result.ptr < LineEnd && *result.ptr == '-', "Unexpected line format");
+    const char* Next = result.ptr + 1;
+
+    // Add gap between the previous region and the current one
+    const auto MapBegin = std::max(RegionEnd, Begin);
+    const auto MapEnd = std::min(RegionBegin, End);
+    if (MapEnd > MapBegin) {
+      Regions.push_back({(void*)MapBegin, MapEnd - MapBegin});
+    }
+
+    result = std::from_chars(Next, LineEnd, RegionEnd, 16);
+    LogMan::Throw::AFmt(result.ec == std::errc {} && result.ptr < LineEnd && *result.ptr == ' ', "Unexpected line format");
+
+    STEAL_LOG("[%d] parsed line: RegionBegin=%016lX RegionEnd=%016lX\n", __LINE__, RegionBegin, RegionEnd);
+
+    // Early return if we are completely beyond the allocation space.
+    return RegionEnd >= End;
+  };
 
   while (true) {
     const auto line_begin = Cursor;
     auto line_end = std::find(line_begin, Cursor + Remaining, '\n');
 
+    if (SkippingLongLine) {
+      if (line_end != Cursor + Remaining) {
+        Remaining -= static_cast<size_t>((line_end + 1) - line_begin);
+        Cursor = line_end + 1;
+        SkippingLongLine = false;
+        continue;
+      }
+      // Discard the remaining tail of the overlong line and read more.
+      Cursor = Buffer;
+      Remaining = 0;
+      line_end = Buffer;
+    }
+
     // Check if the buffered data covers the entire line.
     // If not, try buffering more data.
     if (line_end == Cursor + Remaining) {
       if (EndOfFileReached) {
+        if (!SkippingLongLine && Remaining > 0) {
+          if (ParseLine(Cursor, Cursor + Remaining)) {
+            return Regions;
+          }
+        }
         // No more data to buffer. Add remaining memory and return.
         const auto MapBegin = std::max(RegionEnd, Begin);
         STEAL_LOG("[%d] EndOfFile; MapBegin: %016lX MapEnd: %016lX\n", __LINE__, MapBegin, End);
@@ -185,49 +247,42 @@ fextl::vector<MemoryRegion> CollectMemoryGaps(uintptr_t Begin, uintptr_t End, in
       }
 
       // Move pending content back to the beginning, then buffer more data.
-      std::copy(Cursor, Cursor + Remaining, std::begin(Buffer));
-      auto PendingBytes = Remaining;
-      do {
-        Remaining = read(MapsFD, Buffer + PendingBytes, sizeof(Buffer) - PendingBytes);
-      } while (Remaining == -1 && errno == EAGAIN);
+      if (Remaining > 0 && Cursor != Buffer) {
+        std::memmove(Buffer, Cursor, Remaining);
+      }
+      Cursor = Buffer;
 
-      if (Remaining < sizeof(Buffer) - PendingBytes) {
-        EndOfFileReached = true;
+      if (Remaining == sizeof(Buffer)) {
+        // A single /proc/self/maps line (e.g. a path up to PATH_MAX) can exceed Buffer.
+        // The "begin-end " range prefix always fits at the start of Buffer, so parse it
+        // now and discard the remainder of the line until '\n'.
+        if (ParseLine(Buffer, Buffer + Remaining)) {
+          return Regions;
+        }
+        Remaining = 0;
+        SkippingLongLine = true;
+        continue;
       }
 
-      Remaining += PendingBytes;
+      ssize_t BytesRead {};
+      do {
+        BytesRead = read(MapsFD, Buffer + Remaining, sizeof(Buffer) - Remaining);
+      } while (BytesRead == -1 && (errno == EAGAIN || errno == EINTR));
 
-      Cursor = Buffer;
+      if (BytesRead <= 0) {
+        EndOfFileReached = true;
+      } else {
+        Remaining += static_cast<size_t>(BytesRead);
+      }
+
       continue;
     }
 
-    // Parse mapped region in the format "fffff7cc3000-fffff7cc4000 r--p ..."
-    {
-      uintptr_t RegionBegin {};
-      auto result = std::from_chars(Cursor, line_end, RegionBegin, 16);
-      LogMan::Throw::AFmt(result.ec == std::errc {} && *result.ptr == '-', "Unexpected line format");
-      Cursor = result.ptr + 1;
-
-      // Add gap between the previous region and the current one
-      const auto MapBegin = std::max(RegionEnd, Begin);
-      const auto MapEnd = std::min(RegionBegin, End);
-      if (MapEnd > MapBegin) {
-        Regions.push_back({(void*)MapBegin, MapEnd - MapBegin});
-      }
-
-      result = std::from_chars(Cursor, line_end, RegionEnd, 16);
-      LogMan::Throw::AFmt(result.ec == std::errc {} && *result.ptr == ' ', "Unexpected line format");
-      Cursor = result.ptr + 1;
-
-      STEAL_LOG("[%d] parsed line: RegionBegin=%016lX RegionEnd=%016lX\n", __LINE__, RegionBegin, RegionEnd);
-
-      if (RegionEnd >= End) {
-        // Early return if we are completely beyond the allocation space.
-        return Regions;
-      }
+    if (ParseLine(Cursor, line_end)) {
+      return Regions;
     }
 
-    Remaining -= line_end + 1 - line_begin;
+    Remaining -= static_cast<size_t>((line_end + 1) - line_begin);
     Cursor = line_end + 1;
   }
   FEX_UNREACHABLE;
@@ -351,6 +406,9 @@ fextl::vector<MemoryRegion> StealMemoryRegion(uintptr_t Begin, uintptr_t End) {
   for (auto RegionIt = Regions.begin(); RegionIt != Regions.end(); ++RegionIt) {
     auto Alloc = ::mmap(RegionIt->Ptr, RegionIt->Size, PROT_NONE, MAP_ANONYMOUS | MAP_NORESERVE | MAP_PRIVATE | MAP_FIXED_NOREPLACE, -1, 0);
 
+    LogMan::Throw::AFmt(Alloc != MAP_FAILED, "StealMemoryRegion: mmap({}, {:x}) failed: {}", fmt::ptr(RegionIt->Ptr), RegionIt->Size, errno);
+    LogMan::Throw::AFmt(Alloc == RegionIt->Ptr, "mmap returned {} instead of {}", Alloc, fmt::ptr(RegionIt->Ptr));
+
     if (SupportsDontDump) {
       // Mark these regions as don't dump so that coredump doesn't try dumping large unmapped regions.
       // Ideally coredump would be smart enough to only dump resident pages, but here we are.
@@ -359,15 +417,15 @@ fextl::vector<MemoryRegion> StealMemoryRegion(uintptr_t Begin, uintptr_t End) {
         SupportsDontDump = false;
       }
     }
-
-    LogMan::Throw::AFmt(Alloc != MAP_FAILED, "StealMemoryRegion: mmap({}, {:x}) failed: {}", fmt::ptr(RegionIt->Ptr), RegionIt->Size, errno);
-    LogMan::Throw::AFmt(Alloc == RegionIt->Ptr, "mmap returned {} instead of {}", Alloc, fmt::ptr(RegionIt->Ptr));
   }
 
   return Regions;
 }
 
 fextl::vector<MemoryRegion> Setup48BitAllocatorIfExists(size_t PageSize) {
+  if (PageSize > 0) {
+    HostPageSizeBytes = PageSize;
+  }
   size_t Bits = FEXCore::Allocator::GetHostVABits();
   if (Bits < 48) {
     return {};
