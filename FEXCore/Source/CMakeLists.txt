@@ -63,6 +63,7 @@ set(SRCS
   Interface/IR/IRDumper.cpp
   Interface/IR/IREmitter.cpp
   Interface/IR/PassManager.cpp
+  Interface/IR/Passes/AtomicConstantFoldPass.cpp
   Interface/IR/Passes/IRDumperPass.cpp
   Interface/IR/Passes/IRValidation.cpp
   Interface/IR/Passes/PartialRegisterBfiElimination.cpp

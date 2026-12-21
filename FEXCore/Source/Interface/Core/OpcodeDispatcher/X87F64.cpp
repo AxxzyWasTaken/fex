@@ -406,18 +406,16 @@ void OpDispatchBuilder::X87FXTRACTF64(OpcodeArgs) {
 
   Ref Gpr = _VExtractToGPR(OpSize::i64Bit, OpSize::i64Bit, Node, 0);
 
-  // zero case
-  Ref ExpZV = _VCastFromGPR(OpSize::i64Bit, OpSize::i64Bit, Constant(0xfff0'0000'0000'0000UL));
-  Ref SigZV = Node;
-
-  // Inf/NaN case
+  // Inf/NaN and zero cases: derive -Inf from +Inf via scalar fneg.
   Ref ExpInfOnlyV = _VCastFromGPR(OpSize::i64Bit, OpSize::i64Bit, Constant(0x7ff0'0000'0000'0000UL));
+  Ref ExpZV = _VFNeg(OpSize::i64Bit, OpSize::i64Bit, ExpInfOnlyV);
+  Ref SigZV = Node;
   Ref ExpNanV = Node;
   Ref SigInfV = Node;
 
   // non zero case
-  Ref ExpNZ = _Bfe(OpSize::i64Bit, 11, 52, Gpr);
-  ExpNZ = Sub(OpSize::i64Bit, ExpNZ, Constant(1023));
+  Ref BiasedExp = _Bfe(OpSize::i64Bit, 11, 52, Gpr);
+  Ref ExpNZ = Sub(OpSize::i64Bit, BiasedExp, Constant(1023));
   Ref ExpNZV = _Float_FromGPR_S(OpSize::i64Bit, OpSize::i64Bit, ExpNZ);
 
   Ref SigNZ = _And(OpSize::i64Bit, Gpr, Constant(0x800f'ffff'ffff'ffffLL));
@@ -427,12 +425,10 @@ void OpDispatchBuilder::X87FXTRACTF64(OpcodeArgs) {
   SaveNZCV();
 
   // Mantissa non-zero => NaN (exp result = input); else Inf (exp result = +Inf)
-  Ref Mantissa = _And(OpSize::i64Bit, Gpr, Constant(0x000f'ffff'ffff'ffffULL));
-  _TestNZ(OpSize::i64Bit, Mantissa, Constant(~0ULL));
+  _TestNZ(OpSize::i64Bit, Gpr, Constant(0x000f'ffff'ffff'ffffULL));
   Ref ExpInfV = _NZCVSelectV(OpSize::i64Bit, CondClass::EQ, ExpInfOnlyV, ExpNanV);
 
   // Biased exponent == 0x7ff => Inf/NaN path, else non-zero-case.
-  Ref BiasedExp = _Bfe(OpSize::i64Bit, 11, 52, Gpr);
   SubWithFlags(OpSize::i64Bit, BiasedExp, 0x7ff);
   Ref ExpNZOrInf = _NZCVSelectV(OpSize::i64Bit, CondClass::EQ, ExpInfV, ExpNZV);
   Ref SigNZOrInf = _NZCVSelectV(OpSize::i64Bit, CondClass::EQ, SigInfV, SigNZV);
