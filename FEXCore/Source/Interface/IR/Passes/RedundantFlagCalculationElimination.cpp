@@ -277,10 +277,12 @@ struct APFLGScratch {
 
 class DeadFlagCalculationEliminination final : public FEXCore::IR::Pass {
 public:
-  explicit DeadFlagCalculationEliminination(bool APFLG, bool CSSC = false, bool SHA3 = false)
+  explicit DeadFlagCalculationEliminination(bool APFLG, bool CSSC = false, bool SHA3 = false, bool AFP = false, bool SVE256 = false)
     : APFLG {APFLG}
     , CSSC {CSSC}
-    , SHA3 {SHA3} { }
+    , SHA3 {SHA3}
+    , AFP {AFP}
+    , SVE256 {SVE256} { }
 
   void Run(IREmitter* IREmit) override;
 
@@ -298,6 +300,7 @@ private:
   void SinkCarryInvert(IREmitter* IREmit, IRListView& CurrentIR, ControlFlowGraph& CFG);
   void FoldCSSC(IREmitter* IREmit, IRListView& CurrentIR, ControlFlowGraph& CFG);
   void FoldVectorBitwise(IREmitter* IREmit, IRListView& CurrentIR);
+  void FoldScalarZeroInsert(IREmitter* IREmit, IRListView& CurrentIR);
   void FoldBitwiseExtrAndBitfield(IREmitter* IREmit, IRListView& CurrentIR);
   void FoldShiftedALU(IREmitter* IREmit, IRListView& CurrentIR);
   void FoldSignExtendAndNarrowBfe(IREmitter* IREmit, IRListView& CurrentIR);
@@ -315,6 +318,8 @@ private:
   const bool APFLG;
   const bool CSSC;
   const bool SHA3;
+  const bool AFP;
+  const bool SVE256;
   [[gnu::always_inline]] FlagInfo ClassifyAPFLG(IROp_Header* IROp, FlagInfo Info);
   FlagInfo ClassifySpecial(IROp_Header* IROp);
 
@@ -338,6 +343,20 @@ private:
     uint32_t Gen = 0;
   };
   VecBitwiseScratch VecScratch;
+  struct ScalarZeroScratchData {
+    fextl::vector<uint32_t> Stamp;
+    fextl::vector<uint8_t> ZeroAbove;
+    fextl::vector<uint8_t> LoadReg;
+    fextl::vector<Ref> LoadZeroStore;
+    uint32_t Gen = 0;
+  };
+  ScalarZeroScratchData ScalarZeroScratch;
+  struct ShiftLoadScratchData {
+    fextl::vector<uint32_t> Stamp;
+    fextl::vector<uint32_t> RegVersion;
+    uint32_t Gen = 0;
+  };
+  ShiftLoadScratchData ShiftLoadScratch;
   [[gnu::always_inline]] void Touch(uint32_t ID, Ref Node);
   template<bool kDryRun>
   [[gnu::always_inline]] uint32_t Uses(IRListView& CurrentIR, Ref Node);
@@ -3311,7 +3330,482 @@ void DeadFlagCalculationEliminination::FoldBitwiseExtrAndBitfield(IREmitter* IRE
   }
 }
 
+void DeadFlagCalculationEliminination::FoldScalarZeroInsert(IREmitter* IREmit, IRListView& CurrentIR) {
+  const uint32_t OrigSSACount = CurrentIR.GetSSACount();
+  if (ScalarZeroScratch.Stamp.size() < OrigSSACount) {
+    ScalarZeroScratch.Stamp.resize(OrigSSACount, 0);
+    ScalarZeroScratch.ZeroAbove.resize(OrigSSACount, 128);
+    ScalarZeroScratch.LoadReg.resize(OrigSSACount, 0xFF);
+    ScalarZeroScratch.LoadZeroStore.resize(OrigSSACount, nullptr);
+  }
+
+  auto IsZeroVectorOp = [](const IROp_Header* H) -> bool {
+    if (H->Op == OP_LOADNAMEDVECTORCONSTANT) {
+      return H->C<IROp_LoadNamedVectorConstant>()->Constant == NamedVectorConstant::NAMED_VECTOR_ZERO;
+    }
+    if (H->Op == OP_VECTORIMM) {
+      return H->C<IROp_VectorImm>()->Immediate == 0;
+    }
+    return false;
+  };
+
+  auto IsFPRClass = [](RegClass Class) -> bool {
+    return Class == RegClass::FPRFixed || Class == RegClass::FPR;
+  };
+
+  // Safe ops that do not implicitly clobber guest FPRs outside explicit StoreRegister.
+  auto PreservesFPRRegs = [](IROps Op) -> bool {
+    if (!IR::HasSideEffects(Op)) {
+      return true;
+    }
+    switch (Op) {
+    case OP_BEGINBLOCK:
+    case OP_ENDBLOCK:
+    case OP_GUESTOPCODE:
+    case OP_INLINECONSTANT:
+    case OP_INLINEENTRYPOINTOFFSET:
+    case OP_LOADREGISTER:
+    case OP_STOREREGISTER:
+    case OP_LOADMEM:
+    case OP_LOADMEMSIGNED:
+    case OP_LOADMEMPAIR:
+    case OP_LOADMEMTSO:
+    case OP_STOREMEM:
+    case OP_STOREMEMPAIR:
+    case OP_STOREMEMTSO:
+    case OP_VLOADNONTEMPORAL:
+    case OP_VSTORENONTEMPORAL:
+    case OP_VSTORENONTEMPORALPAIR:
+    case OP_PUSH:
+    case OP_PUSHTWO:
+    case OP_POP:
+    case OP_POPTWO:
+    case OP_PREFETCH:
+    case OP_FENCE:
+    case OP_LOADCONTEXT:
+    case OP_LOADCONTEXTINDEXED:
+    case OP_LOADCONTEXTPAIR:
+    case OP_STOREPF:
+    case OP_STOREAF:
+    case OP_STORENZCV:
+    case OP_STOREAPFLG:
+    case OP_APFLGFROMCOMPARE:
+    case OP_INVALIDATEFLAGS:
+    case OP_ADDWITHFLAGS:
+    case OP_SUBWITHFLAGS:
+    case OP_ANDWITHFLAGS:
+    case OP_ADCWITHFLAGS:
+    case OP_ADCZEROWITHFLAGS:
+    case OP_SBBWITHFLAGS:
+    case OP_SHIFTFLAGS:
+    case OP_ROTATEFLAGS:
+    case OP_ADDNZCV:
+    case OP_SUBNZCV:
+    case OP_ADCNZCV:
+    case OP_SBBNZCV:
+    case OP_CONDADDNZCV:
+    case OP_CONDSUBNZCV:
+    case OP_SETSMALLNZV:
+    case OP_AXFLAG:
+    case OP_CMPPAIRZ:
+    case OP_TESTNZ:
+    case OP_TESTZ:
+    case OP_CARRYINVERT:
+    case OP_RMIFNZCV:
+    case OP_FCMP:
+    case OP_JUMP:
+    case OP_CONDJUMP:
+    case OP_STORECONTEXT:
+    case OP_STORECONTEXTINDEXED:
+    case OP_STORECONTEXTPAIR:
+      // Context stores write CPUState fields (e.g. AVX high-128), not architectural XMM/V registers.
+      return true;
+    default: return false;
+    }
+  };
+
+  // Strict non-faulting ops across which an unread dead VZero StoreRegister can be eliminated.
+  auto IsNonFaultingForZeroStore = [](IROps Op) -> bool {
+    if (Op == OP_GUESTOPCODE || Op == OP_VBROADCASTFROMMEM || Op == OP_LOADMEMX87SVEOPTPREDICATE) {
+      return false;
+    }
+    if (!IR::HasSideEffects(Op)) {
+      return true;
+    }
+    switch (Op) {
+    case OP_BEGINBLOCK:
+    case OP_INLINECONSTANT:
+    case OP_INLINEENTRYPOINTOFFSET:
+    case OP_LOADREGISTER:
+    case OP_STOREREGISTER:
+    case OP_LOADCONTEXT:
+    case OP_STOREPF:
+    case OP_STOREAF:
+    case OP_STORENZCV:
+    case OP_STOREAPFLG:
+    case OP_APFLGFROMCOMPARE:
+    case OP_INVALIDATEFLAGS:
+    case OP_ADDWITHFLAGS:
+    case OP_SUBWITHFLAGS:
+    case OP_ANDWITHFLAGS:
+    case OP_ADDNZCV:
+    case OP_SUBNZCV:
+    case OP_ADCNZCV:
+    case OP_SBBNZCV:
+    case OP_SETSMALLNZV:
+    case OP_AXFLAG:
+    case OP_CMPPAIRZ:
+    case OP_TESTNZ:
+    case OP_TESTZ:
+    case OP_CARRYINVERT:
+    case OP_RMIFNZCV:
+    case OP_FCMP: return true;
+    default: return false;
+    }
+  };
+
+  for (auto [Block, _] : CurrentIR.GetBlocks()) {
+    if (++ScalarZeroScratch.Gen == 0) {
+      std::fill(ScalarZeroScratch.Stamp.begin(), ScalarZeroScratch.Stamp.end(), 0);
+      ScalarZeroScratch.Gen = 1;
+    }
+    const uint32_t Gen = ScalarZeroScratch.Gen;
+
+    auto EnsureSlot = [&](uint32_t ID) {
+      if (ID >= ScalarZeroScratch.Stamp.size()) {
+        const size_t NewSize = std::max<size_t>(ScalarZeroScratch.Stamp.size() * 2, static_cast<size_t>(ID) + 16);
+        ScalarZeroScratch.Stamp.resize(NewSize, 0);
+        ScalarZeroScratch.ZeroAbove.resize(NewSize, 128);
+        ScalarZeroScratch.LoadReg.resize(NewSize, 0xFF);
+        ScalarZeroScratch.LoadZeroStore.resize(NewSize, nullptr);
+      }
+    };
+
+    auto SetZeroAbove = [&](Ref Node, uint8_t Bits, uint8_t LoadedReg = 0xFF, Ref LoadedZeroStore = nullptr) {
+      const uint32_t ID = CurrentIR.GetID(Node).Value;
+      EnsureSlot(ID);
+      ScalarZeroScratch.Stamp[ID] = Gen;
+      ScalarZeroScratch.ZeroAbove[ID] = Bits;
+      ScalarZeroScratch.LoadReg[ID] = LoadedReg;
+      ScalarZeroScratch.LoadZeroStore[ID] = LoadedZeroStore;
+    };
+
+    auto GetZeroAbove = [&](OrderedNodeWrapper Wrap) -> uint8_t {
+      if (Wrap.IsInvalid()) {
+        return 128;
+      }
+      const uint32_t ID = Wrap.ID().Value;
+      if (ID < ScalarZeroScratch.Stamp.size() && ScalarZeroScratch.Stamp[ID] == Gen) {
+        return ScalarZeroScratch.ZeroAbove[ID];
+      }
+      return 128;
+    };
+
+    std::array<uint8_t, 32> RegZeroAbove {};
+    RegZeroAbove.fill(128);
+    std::array<Ref, 32> RegZeroStore {};
+    std::array<uint32_t, 32> RegZeroStoreReads {};
+    std::array<bool, 32> RegZeroStoreNoFault {};
+
+    auto ClearZeroStore = [&](uint8_t R) {
+      RegZeroStore[R] = nullptr;
+      RegZeroStoreReads[R] = 0;
+      RegZeroStoreNoFault[R] = false;
+    };
+
+    auto CleanupDeadLoadOrZero = [&](Ref Node) {
+      if (!Node || Node->GetUses() != 0) {
+        return;
+      }
+      const auto* H = CurrentIR.GetOp<IROp_Header>(Node);
+      if (H->Op == OP_LOADREGISTER) {
+        const uint32_t ID = CurrentIR.GetID(Node).Value;
+        if (ID < ScalarZeroScratch.Stamp.size() && ScalarZeroScratch.Stamp[ID] == Gen) {
+          const uint8_t R = ScalarZeroScratch.LoadReg[ID];
+          const Ref ZeroStore = ScalarZeroScratch.LoadZeroStore[ID];
+          if (R < 32 && ZeroStore != nullptr && ZeroStore == RegZeroStore[R] && RegZeroStoreReads[R] > 0) {
+            --RegZeroStoreReads[R];
+          }
+        }
+        IREmit->Remove(Node);
+      } else if (IsZeroVectorOp(H)) {
+        IREmit->Remove(Node);
+      }
+    };
+
+    auto Code = CurrentIR.GetCode(Block);
+    for (auto It = Code.begin(); It != Code.end();) {
+      auto [CodeNode, IROp] = It();
+      ++It;
+
+      const IROps Op = IROp->Op;
+      if (!IsNonFaultingForZeroStore(Op)) {
+        RegZeroStoreNoFault.fill(false);
+      }
+
+      if (Op == OP_LOADREGISTER) {
+        const auto* LoadOp = IROp->C<IROp_LoadRegister>();
+        if (IsFPRClass(LoadOp->Class) && LoadOp->Reg < 32) {
+          const uint8_t R = static_cast<uint8_t>(LoadOp->Reg);
+          if (RegZeroStore[R] != nullptr) {
+            ++RegZeroStoreReads[R];
+          }
+          SetZeroAbove(CodeNode, RegZeroAbove[R], R, RegZeroStore[R]);
+        }
+        continue;
+      }
+
+      if (Op == OP_STOREREGISTER) {
+        const auto Phys = PhysicalRegister(CodeNode);
+        if (IsFPRClass(Phys.AsRegClass()) && Phys.Reg < 32) {
+          const uint8_t R = static_cast<uint8_t>(Phys.Reg);
+          // If an earlier VZero StoreRegister to R had all its loads eliminated
+          // and no potentially-faulting op intervened, it is completely dead.
+          if (RegZeroStore[R] != nullptr && RegZeroStoreReads[R] == 0 && RegZeroStoreNoFault[R]) {
+            Ref OldStore = RegZeroStore[R];
+            Ref OldVal = CurrentIR.GetNode(CurrentIR.GetOp<IROp_Header>(OldStore)->Args[0]);
+            IREmit->Remove(OldStore);
+            if (OldVal && OldVal->GetUses() == 0 && IsZeroVectorOp(CurrentIR.GetOp<IROp_Header>(OldVal))) {
+              IREmit->Remove(OldVal);
+            }
+          }
+          ClearZeroStore(R);
+
+          if (IROp->Size == OpSize::i128Bit) {
+            const uint8_t Bits = GetZeroAbove(IROp->Args[0]);
+            RegZeroAbove[R] = Bits;
+            const auto* ValHdr = CurrentIR.GetOp<IROp_Header>(IROp->Args[0]);
+            if (IsZeroVectorOp(ValHdr)) {
+              RegZeroStore[R] = CodeNode;
+              RegZeroStoreReads[R] = 0;
+              RegZeroStoreNoFault[R] = true;
+            }
+          } else {
+            RegZeroAbove[R] = 128;
+          }
+        }
+        continue;
+      }
+
+      if (IsZeroVectorOp(IROp)) {
+        SetZeroAbove(CodeNode, 0);
+        continue;
+      }
+
+      if (Op == OP_LOADMEM || Op == OP_LOADMEMTSO) {
+        const auto Class = Op == OP_LOADMEM ? IROp->C<IROp_LoadMem>()->Class : IROp->C<IROp_LoadMemTSO>()->Class;
+        if (Class == RegClass::FPR) {
+          if (IROp->Size <= OpSize::i32Bit) {
+            SetZeroAbove(CodeNode, 32);
+          } else if (IROp->Size == OpSize::i64Bit) {
+            SetZeroAbove(CodeNode, 64);
+          }
+        }
+        continue;
+      }
+
+      if (Op == OP_VCASTFROMGPR) {
+        // FMOV (general->SIMD) unconditionally zeroes bits [127:esize], even under FEAT_AFP.
+        if (IROp->ElementSize <= OpSize::i32Bit) {
+          SetZeroAbove(CodeNode, 32);
+        } else if (IROp->ElementSize == OpSize::i64Bit) {
+          SetZeroAbove(CodeNode, 64);
+        }
+        continue;
+      }
+
+      if (Op == OP_FLOAT_FROMGPR_S ||
+          (Op == OP_VECTOR_STOF && IROp->Size == IROp->ElementSize && (IROp->ElementSize == OpSize::i32Bit || IROp->ElementSize == OpSize::i64Bit))) {
+        // Under FEAT_AFP (FPCR.NEP == 1), scalar SCVTF merges [127:esize] from Vd rather than zeroing.
+        if (!AFP) {
+          if (IROp->ElementSize <= OpSize::i32Bit) {
+            SetZeroAbove(CodeNode, 32);
+          } else if (IROp->ElementSize == OpSize::i64Bit) {
+            SetZeroAbove(CodeNode, 64);
+          }
+        }
+        continue;
+      }
+
+      if (Op == OP_FLOAT_FTOF) {
+        // Under FEAT_AFP (FPCR.NEP == 1), 1-input scalar FCVT merges [127:esize] from Vd, not Vn.
+        if (!AFP) {
+          const uint8_t DstBits = IROp->ElementSize <= OpSize::i32Bit ? 32 : (IROp->ElementSize == OpSize::i64Bit ? 64 : 128);
+          if (DstBits < 128) {
+            SetZeroAbove(CodeNode, DstBits);
+          }
+        }
+        continue;
+      }
+
+      if (Op == OP_VFSQRT && IROp->Size == IROp->ElementSize && (IROp->ElementSize == OpSize::i32Bit || IROp->ElementSize == OpSize::i64Bit)) {
+        // Under FEAT_AFP (FPCR.NEP == 1), 1-input scalar FSQRT merges [127:esize] from Vd, not Vn.
+        if (!AFP) {
+          const uint8_t ElemBits = static_cast<uint8_t>(IR::OpSizeAsBits(IROp->ElementSize));
+          SetZeroAbove(CodeNode, ElemBits);
+        }
+        continue;
+      }
+
+      if ((Op == OP_VFADD || Op == OP_VFSUB || Op == OP_VFMUL || Op == OP_VFDIV) &&
+          IROp->Size == IROp->ElementSize && (IROp->ElementSize == OpSize::i32Bit || IROp->ElementSize == OpSize::i64Bit)) {
+        // Under FEAT_AFP, 2-input scalar FP ops copy [127:esize] from Vn (Args[0]).
+        const uint8_t ElemBits = static_cast<uint8_t>(IR::OpSizeAsBits(IROp->ElementSize));
+        SetZeroAbove(CodeNode, AFP ? std::max<uint8_t>(ElemBits, GetZeroAbove(IROp->Args[0])) : ElemBits);
+        continue;
+      }
+
+      if (Op == OP_VAND && IROp->Size == OpSize::i128Bit) {
+        const uint8_t Bits = std::min(GetZeroAbove(IROp->Args[0]), GetZeroAbove(IROp->Args[1]));
+        if (Bits < 128) {
+          SetZeroAbove(CodeNode, Bits);
+        }
+        continue;
+      }
+
+      if ((Op == OP_VOR || Op == OP_VXOR) && IROp->Size == OpSize::i128Bit) {
+        const uint8_t Bits =
+          (Op == OP_VXOR && IROp->Args[0] == IROp->Args[1]) ? 0 : std::max(GetZeroAbove(IROp->Args[0]), GetZeroAbove(IROp->Args[1]));
+        if (Bits < 128) {
+          SetZeroAbove(CodeNode, Bits);
+        }
+        continue;
+      }
+
+      if (Op == OP_VINSELEMENT) {
+        const auto* InsOp = IROp->C<IROp_VInsElement>();
+        if (IROp->Size == OpSize::i128Bit && InsOp->DestIdx == 0 && InsOp->SrcIdx == 0 &&
+            (IROp->ElementSize == OpSize::i32Bit || IROp->ElementSize == OpSize::i64Bit)) {
+          const uint8_t ElemBits = static_cast<uint8_t>(IR::OpSizeAsBits(IROp->ElementSize));
+          const uint8_t DstZero = GetZeroAbove(InsOp->DestVector);
+          const uint8_t SrcZero = GetZeroAbove(InsOp->SrcVector);
+          if (DstZero <= ElemBits && SrcZero <= ElemBits) {
+            Ref DestNode = CurrentIR.GetNode(InsOp->DestVector);
+            Ref SrcNode = CurrentIR.GetNode(InsOp->SrcVector);
+            IREmit->ReplaceUsesWithAfter(CodeNode, SrcNode, CurrentIR.at(CodeNode));
+            IREmit->Remove(CodeNode);
+            CleanupDeadLoadOrZero(DestNode);
+            continue;
+          }
+          if (DstZero <= ElemBits) {
+            SetZeroAbove(CodeNode, ElemBits);
+          }
+        }
+        continue;
+      }
+
+      if (Op == OP_VSTOFGPRINSERT) {
+        const auto* CvtOp = IROp->C<IROp_VSToFGPRInsert>();
+        if (IROp->Size == OpSize::i128Bit && (IROp->ElementSize == OpSize::i32Bit || IROp->ElementSize == OpSize::i64Bit) &&
+            (CvtOp->SrcElementSize == OpSize::i32Bit || CvtOp->SrcElementSize == OpSize::i64Bit)) {
+          const uint8_t ElemBits = static_cast<uint8_t>(IR::OpSizeAsBits(IROp->ElementSize));
+          const uint8_t VecZero = GetZeroAbove(CvtOp->Vector);
+          if (!AFP && VecZero <= ElemBits) {
+            Ref VecNode = CurrentIR.GetNode(CvtOp->Vector);
+            Ref SrcNode = CurrentIR.GetNode(CvtOp->Src);
+            IREmit->SetWriteCursorBefore(CodeNode);
+            Ref NewNode = IREmit->_Float_FromGPR_S(IROp->ElementSize, CvtOp->SrcElementSize, SrcNode);
+            SetZeroAbove(NewNode, ElemBits);
+            IREmit->ReplaceUsesWithAfter(CodeNode, NewNode, CurrentIR.at(CodeNode));
+            IREmit->Remove(CodeNode);
+            CleanupDeadLoadOrZero(VecNode);
+            continue;
+          }
+          if (VecZero <= ElemBits) {
+            SetZeroAbove(CodeNode, ElemBits);
+          }
+        }
+        continue;
+      }
+
+      if (Op == OP_VSTOFVECTORINSERT) {
+        const auto* CvtOp = IROp->C<IROp_VSToFVectorInsert>();
+        if (IROp->Size == OpSize::i128Bit && !CvtOp->HasTwoElements && IROp->ElementSize == CvtOp->SrcElementSize &&
+            (IROp->ElementSize == OpSize::i32Bit || IROp->ElementSize == OpSize::i64Bit)) {
+          const uint8_t ElemBits = static_cast<uint8_t>(IR::OpSizeAsBits(IROp->ElementSize));
+          const uint8_t Vec1Zero = GetZeroAbove(CvtOp->Vector1);
+          if (!AFP && Vec1Zero <= ElemBits) {
+            Ref Vec1Node = CurrentIR.GetNode(CvtOp->Vector1);
+            Ref Vec2Node = CurrentIR.GetNode(CvtOp->Vector2);
+            IREmit->SetWriteCursorBefore(CodeNode);
+            Ref NewNode = IREmit->_Vector_SToF(IROp->ElementSize, IROp->ElementSize, Vec2Node);
+            SetZeroAbove(NewNode, ElemBits);
+            IREmit->ReplaceUsesWithAfter(CodeNode, NewNode, CurrentIR.at(CodeNode));
+            IREmit->Remove(CodeNode);
+            CleanupDeadLoadOrZero(Vec1Node);
+            continue;
+          }
+          if (Vec1Zero <= ElemBits) {
+            SetZeroAbove(CodeNode, ElemBits);
+          }
+        }
+        continue;
+      }
+
+      if (Op == OP_VFADDSCALARINSERT || Op == OP_VFSUBSCALARINSERT || Op == OP_VFMULSCALARINSERT || Op == OP_VFDIVSCALARINSERT ||
+          Op == OP_VFSQRTSCALARINSERT || Op == OP_VFTOFSCALARINSERT) {
+        if (IROp->Size == OpSize::i128Bit && (IROp->ElementSize == OpSize::i32Bit || IROp->ElementSize == OpSize::i64Bit)) {
+          const OpSize ElemSize = IROp->ElementSize;
+          const uint8_t ElemBits = static_cast<uint8_t>(IR::OpSizeAsBits(ElemSize));
+          const OrderedNodeWrapper Vec1Wrap = IROp->Args[0];
+          const OrderedNodeWrapper Vec2Wrap = IROp->Args[1];
+          const uint8_t Vec1Zero = GetZeroAbove(Vec1Wrap);
+
+          if (!AFP && Vec1Zero <= ElemBits) {
+            bool CanRewrite = true;
+            OpSize SrcElemSize = ElemSize;
+            if (Op == OP_VFTOFSCALARINSERT) {
+              SrcElemSize = IROp->C<IROp_VFToFScalarInsert>()->SrcElementSize;
+              CanRewrite = (SrcElemSize == OpSize::i32Bit || SrcElemSize == OpSize::i64Bit);
+            }
+            if (CanRewrite) {
+              Ref Vec1Node = CurrentIR.GetNode(Vec1Wrap);
+              Ref Vec2Node = CurrentIR.GetNode(Vec2Wrap);
+              IREmit->SetWriteCursorBefore(CodeNode);
+              Ref NewNode = nullptr;
+              switch (Op) {
+              case OP_VFADDSCALARINSERT: NewNode = IREmit->_VFAdd(ElemSize, ElemSize, Vec1Node, Vec2Node); break;
+              case OP_VFSUBSCALARINSERT: NewNode = IREmit->_VFSub(ElemSize, ElemSize, Vec1Node, Vec2Node); break;
+              case OP_VFMULSCALARINSERT: NewNode = IREmit->_VFMul(ElemSize, ElemSize, Vec1Node, Vec2Node); break;
+              case OP_VFDIVSCALARINSERT: NewNode = IREmit->_VFDiv(ElemSize, ElemSize, Vec1Node, Vec2Node); break;
+              case OP_VFSQRTSCALARINSERT: NewNode = IREmit->_VFSqrt(ElemSize, ElemSize, Vec2Node); break;
+              case OP_VFTOFSCALARINSERT: NewNode = IREmit->_Float_FToF(ElemSize, SrcElemSize, Vec2Node); break;
+              default: FEX_UNREACHABLE;
+              }
+              SetZeroAbove(NewNode, ElemBits);
+              IREmit->ReplaceUsesWithAfter(CodeNode, NewNode, CurrentIR.at(CodeNode));
+              IREmit->Remove(CodeNode);
+              if (Op == OP_VFSQRTSCALARINSERT || Op == OP_VFTOFSCALARINSERT) {
+                CleanupDeadLoadOrZero(Vec1Node);
+              }
+              continue;
+            }
+          }
+
+          if (Vec1Zero <= ElemBits) {
+            SetZeroAbove(CodeNode, ElemBits);
+          }
+        }
+        continue;
+      }
+
+      if (!PreservesFPRRegs(Op)) {
+        RegZeroAbove.fill(128);
+        RegZeroStore.fill(nullptr);
+        RegZeroStoreReads.fill(0);
+        RegZeroStoreNoFault.fill(false);
+      }
+    }
+  }
+}
+
 void DeadFlagCalculationEliminination::FoldShiftedALU(IREmitter* IREmit, IRListView& CurrentIR) {
+  const uint32_t OrigSSACount = CurrentIR.GetSSACount();
+  if (ShiftLoadScratch.Stamp.size() < OrigSSACount) {
+    ShiftLoadScratch.Stamp.resize(OrigSSACount, 0);
+    ShiftLoadScratch.RegVersion.resize(OrigSSACount, 0);
+  }
+
   auto IsGPRNode = [&](OrderedNodeWrapper Wrap) -> bool {
     const auto ArgOp = CurrentIR.GetOp<IR::IROp_Header>(Wrap)->Op;
     return ArgOp != OP_INLINECONSTANT && ArgOp != OP_INLINEENTRYPOINTOFFSET;
@@ -3321,8 +3815,11 @@ void DeadFlagCalculationEliminination::FoldShiftedALU(IREmitter* IREmit, IRListV
     return Class == RegClass::GPRFixed || Class == RegClass::GPR;
   };
 
+  uint32_t ShiftLoadGen = 0;
+
   auto MatchShiftOp = [&](OrderedNodeWrapper ShiftWrap, OpSize Size, bool AllowAsr, bool AllowRor, bool OnlyRor,
-                          Ref& OutShiftNode, Ref& OutShiftInput, ShiftType& OutType, uint8_t& OutAmount) -> bool {
+                          Ref& OutShiftNode, Ref& OutShiftInput, Ref& OutExtraDeadLoad, ShiftType& OutType, uint8_t& OutAmount) -> bool {
+    OutExtraDeadLoad = nullptr;
     Ref ShiftNode = CurrentIR.GetNode(ShiftWrap);
     if (ShiftNode->GetUses() != 1) {
       return false;
@@ -3330,6 +3827,42 @@ void DeadFlagCalculationEliminination::FoldShiftedALU(IREmitter* IREmit, IRListV
     const auto* ShiftHeader = CurrentIR.GetOp<IROp_Header>(ShiftWrap);
     if (ShiftHeader->Size != Size) {
       return false;
+    }
+
+    if (ShiftHeader->Op == OP_ADD) {
+      if (OnlyRor) {
+        return false;
+      }
+      const OrderedNodeWrapper ShiftSrc1 = ShiftHeader->Args[0];
+      const OrderedNodeWrapper ShiftSrc2 = ShiftHeader->Args[1];
+      if (!IsGPRNode(ShiftSrc1) || !IsGPRNode(ShiftSrc2)) {
+        return false;
+      }
+      if (ShiftSrc1 != ShiftSrc2) {
+        const auto* H1 = CurrentIR.GetOp<IROp_Header>(ShiftSrc1);
+        const auto* H2 = CurrentIR.GetOp<IROp_Header>(ShiftSrc2);
+        if (H1->Op != OP_LOADREGISTER || H2->Op != OP_LOADREGISTER || H1->Size != H2->Size) {
+          return false;
+        }
+        const auto* L1 = H1->C<IROp_LoadRegister>();
+        const auto* L2 = H2->C<IROp_LoadRegister>();
+        if (!IsGPRClass(L1->Class) || L1->Class != L2->Class || L1->Reg != L2->Reg) {
+          return false;
+        }
+        const uint32_t ID1 = ShiftSrc1.ID().Value;
+        const uint32_t ID2 = ShiftSrc2.ID().Value;
+        if (ID1 >= ShiftLoadScratch.Stamp.size() || ID2 >= ShiftLoadScratch.Stamp.size() ||
+            ShiftLoadScratch.Stamp[ID1] != ShiftLoadGen || ShiftLoadScratch.Stamp[ID2] != ShiftLoadGen ||
+            ShiftLoadScratch.RegVersion[ID1] != ShiftLoadScratch.RegVersion[ID2]) {
+          return false;
+        }
+        OutExtraDeadLoad = CurrentIR.GetNode(ShiftSrc2);
+      }
+      OutShiftNode = ShiftNode;
+      OutShiftInput = CurrentIR.GetNode(ShiftSrc1);
+      OutType = ShiftType::LSL;
+      OutAmount = 1;
+      return true;
     }
 
     ShiftType Type;
@@ -3383,11 +3916,24 @@ void DeadFlagCalculationEliminination::FoldShiftedALU(IREmitter* IREmit, IRListV
   };
 
   for (auto [Block, _] : CurrentIR.GetBlocks()) {
+    if (++ShiftLoadScratch.Gen == 0) {
+      std::fill(ShiftLoadScratch.Stamp.begin(), ShiftLoadScratch.Stamp.end(), 0);
+      ShiftLoadScratch.Gen = 1;
+    }
+    ShiftLoadGen = ShiftLoadScratch.Gen;
+
     std::array<Ref, 32> RegStore {};
     std::array<uint32_t, 32> RegStoreReads {};
     std::array<Ref, 32> RegStoreLoad {};
     std::array<uint8_t, 32> RegStoreSrcReg {};
     RegStoreSrcReg.fill(0xFF);
+    std::array<uint32_t, 32> CurRegVersion {};
+    uint32_t NextRegVersion = 1;
+
+    auto BumpAllRegVersions = [&]() {
+      const uint32_t V = NextRegVersion++;
+      CurRegVersion.fill(V);
+    };
 
     auto InvalidateAllRegStores = [&]() {
       RegStore.fill(nullptr);
@@ -3418,6 +3964,14 @@ void DeadFlagCalculationEliminination::FoldShiftedALU(IREmitter* IREmit, IRListV
       if (Op == OP_LOADREGISTER) {
         const auto* LoadOp = IROp->C<IROp_LoadRegister>();
         if (IsGPRClass(LoadOp->Class) && LoadOp->Reg < 32) {
+          const uint32_t ID = CurrentIR.GetID(CodeNode).Value;
+          if (ID >= ShiftLoadScratch.Stamp.size()) {
+            const size_t NewSize = std::max<size_t>(ShiftLoadScratch.Stamp.size() * 2, static_cast<size_t>(ID) + 16);
+            ShiftLoadScratch.Stamp.resize(NewSize, 0);
+            ShiftLoadScratch.RegVersion.resize(NewSize, 0);
+          }
+          ShiftLoadScratch.Stamp[ID] = ShiftLoadGen;
+          ShiftLoadScratch.RegVersion[ID] = CurRegVersion[LoadOp->Reg];
           if (RegStore[LoadOp->Reg] != nullptr) {
             if (++RegStoreReads[LoadOp->Reg] == 1) {
               RegStoreLoad[LoadOp->Reg] = CodeNode;
@@ -3433,6 +3987,7 @@ void DeadFlagCalculationEliminination::FoldShiftedALU(IREmitter* IREmit, IRListV
         const auto Phys = PhysicalRegister(CodeNode);
         if (IsGPRClass(Phys.AsRegClass()) && Phys.Reg < 32) {
           const uint8_t W = Phys.Reg;
+          CurRegVersion[W] = NextRegVersion++;
           // Invalidate any pending shift store whose input register is now
           // overwritten so folding cannot extend that input past this store
           // and introduce an extra SRA copy.
@@ -3451,7 +4006,8 @@ void DeadFlagCalculationEliminination::FoldShiftedALU(IREmitter* IREmit, IRListV
           RegStoreSrcReg[W] = 0xFF;
 
           const auto* ValHeader = CurrentIR.GetOp<IROp_Header>(IROp->Args[0]);
-          if (ValHeader->Op == OP_LSHL || ValHeader->Op == OP_LSHR || ValHeader->Op == OP_ASHR || ValHeader->Op == OP_ROR) {
+          if (ValHeader->Op == OP_LSHL || ValHeader->Op == OP_LSHR || ValHeader->Op == OP_ASHR || ValHeader->Op == OP_ROR ||
+              ValHeader->Op == OP_ADD) {
             const auto* SrcHeader = CurrentIR.GetOp<IROp_Header>(ValHeader->Args[0]);
             if (SrcHeader->Op == OP_LOADREGISTER) {
               const auto* SrcLoad = SrcHeader->C<IROp_LoadRegister>();
@@ -3483,14 +4039,14 @@ void DeadFlagCalculationEliminination::FoldShiftedALU(IREmitter* IREmit, IRListV
 
             auto TryMatchOperand = [&](OrderedNodeWrapper CandWrap, OrderedNodeWrapper OtherWrap,
                                        Ref& OutShiftNode, Ref& OutShiftInput, Ref& OutOther,
-                                       Ref& OutDeadLoad, Ref& OutDeadStore, uint8_t& OutDeadReg,
+                                       Ref& OutDeadLoad, Ref& OutDeadStore, Ref& OutExtraDeadLoad, uint8_t& OutDeadReg,
                                        ShiftType& OutType, uint8_t& OutAmount) -> bool {
               if (CandWrap == OtherWrap) {
                 return false;
               }
 
               // Case 1: Direct single-use SSA shift producer.
-              if (MatchShiftOp(CandWrap, Size, AllowAsr, AllowRor, OnlyRor, OutShiftNode, OutShiftInput, OutType, OutAmount)) {
+              if (MatchShiftOp(CandWrap, Size, AllowAsr, AllowRor, OnlyRor, OutShiftNode, OutShiftInput, OutExtraDeadLoad, OutType, OutAmount)) {
                 OutOther = CurrentIR.GetNode(OtherWrap);
                 OutDeadLoad = nullptr;
                 OutDeadStore = nullptr;
@@ -3546,7 +4102,7 @@ void DeadFlagCalculationEliminination::FoldShiftedALU(IREmitter* IREmit, IRListV
                 return false;
               }
 
-              if (!MatchShiftOp(St1Header->Args[0], Size, AllowAsr, AllowRor, OnlyRor, OutShiftNode, OutShiftInput, OutType, OutAmount)) {
+              if (!MatchShiftOp(St1Header->Args[0], Size, AllowAsr, AllowRor, OnlyRor, OutShiftNode, OutShiftInput, OutExtraDeadLoad, OutType, OutAmount)) {
                 return false;
               }
 
@@ -3562,15 +4118,16 @@ void DeadFlagCalculationEliminination::FoldShiftedALU(IREmitter* IREmit, IRListV
             Ref OtherNode = nullptr;
             Ref DeadLoad = nullptr;
             Ref DeadStore = nullptr;
+            Ref ExtraDeadLoad = nullptr;
             uint8_t DeadReg = 0;
             ShiftType Type = ShiftType::LSL;
             uint8_t Amount = 0;
 
             bool Matched = TryMatchOperand(Src2, Src1, ShiftNode, ShiftInput, OtherNode,
-                                           DeadLoad, DeadStore, DeadReg, Type, Amount);
+                                           DeadLoad, DeadStore, ExtraDeadLoad, DeadReg, Type, Amount);
             if (!Matched && Commutative) {
               Matched = TryMatchOperand(Src1, Src2, ShiftNode, ShiftInput, OtherNode,
-                                        DeadLoad, DeadStore, DeadReg, Type, Amount);
+                                        DeadLoad, DeadStore, ExtraDeadLoad, DeadReg, Type, Amount);
             }
 
             if (Matched) {
@@ -3603,6 +4160,9 @@ void DeadFlagCalculationEliminination::FoldShiftedALU(IREmitter* IREmit, IRListV
                 RegStoreSrcReg[DeadReg] = 0xFF;
               }
               IREmit->Remove(ShiftNode);
+              if (ExtraDeadLoad && ExtraDeadLoad->GetUses() == 0) {
+                IREmit->Remove(ExtraDeadLoad);
+              }
               continue;
             }
           }
@@ -3613,6 +4173,7 @@ void DeadFlagCalculationEliminination::FoldShiftedALU(IREmitter* IREmit, IRListV
       // potentially faulting or state-observing side effect.
       if (IR::HasSideEffects(Op) && Op != OP_LOADCONTEXT && Op != OP_STOREPF && Op != OP_STOREAF) {
         InvalidateAllRegStores();
+        BumpAllRegVersions();
       }
     }
   }
@@ -3910,6 +4471,9 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
   }
 
   FoldVectorBitwise(IREmit, CurrentIR);
+  if (!SVE256) {
+    FoldScalarZeroInsert(IREmit, CurrentIR);
+  }
   FoldBitwiseExtrAndBitfield(IREmit, CurrentIR);
   FoldShiftedALU(IREmit, CurrentIR);
   FoldSignExtendAndNarrowBfe(IREmit, CurrentIR);
@@ -3921,8 +4485,8 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
   }
 }
 
-fextl::unique_ptr<Pass> CreateDeadFlagCalculationEliminination(bool APFLG, bool CSSC, bool SHA3) {
-  return fextl::make_unique<DeadFlagCalculationEliminination>(APFLG, CSSC, SHA3);
+fextl::unique_ptr<Pass> CreateDeadFlagCalculationEliminination(bool APFLG, bool CSSC, bool SHA3, bool AFP, bool SVE256) {
+  return fextl::make_unique<DeadFlagCalculationEliminination>(APFLG, CSSC, SHA3, AFP, SVE256);
 }
 
 } // namespace FEXCore::IR
