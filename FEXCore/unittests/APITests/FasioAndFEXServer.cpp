@@ -235,3 +235,30 @@ TEST_CASE("fasio::tcp_acceptor bounds, move-assignment FD close, and CLOEXEC on 
   ::close(AcceptedFD);
   ::close(ClientFD);
 }
+
+TEST_CASE("fasio::poll_reactor stop_async is safe before enable_async_stop and idempotent", "[fasio]") {
+  fasio::poll_reactor Reactor;
+
+  // Calling stop_async before enable_async_stop must be a safe no-op (no abort).
+  Reactor.stop_async();
+  Reactor.stop_async();
+  CHECK_FALSE(Reactor.stopped());
+
+  REQUIRE(Reactor.enable_async_stop());
+
+  // First stop_async closes the write end; repeated calls must be idempotent no-ops
+  // and must not double-close an unrelated FD that might reuse the same descriptor number.
+  Reactor.stop_async();
+  int GuardPipe[2] {-1, -1};
+  REQUIRE(::pipe2(GuardPipe, O_CLOEXEC) == 0);
+  Reactor.stop_async();
+  Reactor.stop_async();
+  CHECK(::fcntl(GuardPipe[0], F_GETFD) != -1);
+  CHECK(::fcntl(GuardPipe[1], F_GETFD) != -1);
+
+  REQUIRE(Reactor.run_one(std::chrono::milliseconds {500}) == fasio::error::success);
+  CHECK(Reactor.stopped());
+
+  ::close(GuardPipe[0]);
+  ::close(GuardPipe[1]);
+}

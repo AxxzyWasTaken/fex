@@ -3,7 +3,9 @@
 
 #include <Common/Async.h>
 #include <Common/FEXServerClient.h>
+#include <FEXCore/Utils/FEXServerHelpers.h>
 
+#include <cerrno>
 #include <cstring>
 #include <fcntl.h>
 #include <string>
@@ -19,14 +21,18 @@ static int LogClientQueuePipe[2] {-1, -1};
 static std::thread LogThread;
 
 static void HandleLogData(int Socket) {
-  std::vector<uint8_t> Data(1500);
+  std::vector<uint8_t> Data(FEXCore::Utils::FEXServer::InitialLogReadBufferBytes);
   size_t CurrentRead {};
   while (true) {
-    int Read = read(Socket, &Data.at(CurrentRead), Data.size() - CurrentRead);
+    const ssize_t Read = read(Socket, &Data.at(CurrentRead), Data.size() - CurrentRead);
     if (Read > 0) {
-      CurrentRead += Read;
+      CurrentRead += static_cast<size_t>(Read);
       if (CurrentRead == Data.size()) {
-        Data.resize(Data.size() << 1);
+        const size_t NextSize = FEXCore::Utils::FEXServer::NextLogReadBufferSize(Data.size());
+        if (NextSize == 0) {
+          break;
+        }
+        Data.resize(NextSize);
       } else {
         // No more to read
         break;
@@ -35,7 +41,10 @@ static void HandleLogData(int Socket) {
       // Socket closed
       return;
     } else {
-      if (errno == EWOULDBLOCK) {
+      if (errno == EINTR) {
+        continue;
+      }
+      if (errno == EWOULDBLOCK || errno == EAGAIN) {
         // no error
       } else {
         perror("read");
@@ -137,5 +146,6 @@ void Shutdown() {
   if (LogThread.joinable()) {
     LogThread.join();
   }
+  LogClientQueuePipe[0] = -1;
 }
 } // namespace Logger
