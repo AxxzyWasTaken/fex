@@ -2539,14 +2539,13 @@
       ]
     },
     "db 0xc4, 0xe2, 0x7e, 0x72, 0xdc ; {vex} vcvtneps2bf16 xmm3, ymm4": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 2 0b01 0x72 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldr q2, [x28, #256]",
-        "bfcvtn v3.4h, v20.4s",
-        "mov v19.16b, v3.16b",
+        "bfcvtn v19.4h, v20.4s",
         "bfcvtn2 v19.8h, v2.4s",
         "stp xzr, xzr, [x28, #240]"
       ]
@@ -6199,20 +6198,19 @@
       ]
     },
     "vfmaddsub231ps xmm0, xmm1, xmm2": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 2 0b01 0xb6 128-bit"
       ],
       "ExpectedArm64ASM": [
         "ldr q2, [x28, #2992]",
-        "eor v2.16b, v16.16b, v2.16b",
-        "mov v16.16b, v2.16b",
+        "eor v16.16b, v16.16b, v2.16b",
         "fmla v16.4s, v17.4s, v18.4s",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
     "vfmaddsub231ps ymm0, ymm1, ymm2": {
-      "ExpectedInstructionCount": 9,
+      "ExpectedInstructionCount": 8,
       "Comment": [
         "Map 2 0b01 0xb6 256-bit"
       ],
@@ -6220,8 +6218,7 @@
         "ldp q2, q3, [x28, #192]",
         "ldr q4, [x28, #224]",
         "ldr q5, [x28, #2992]",
-        "eor v6.16b, v16.16b, v5.16b",
-        "mov v16.16b, v6.16b",
+        "eor v16.16b, v16.16b, v5.16b",
         "fmla v16.4s, v17.4s, v18.4s",
         "eor v2.16b, v2.16b, v5.16b",
         "fmla v2.4s, v3.4s, v4.4s",
@@ -6229,20 +6226,19 @@
       ]
     },
     "vfmaddsub231pd xmm0, xmm1, xmm2": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 2 0b01 0xb6 128-bit"
       ],
       "ExpectedArm64ASM": [
         "ldr q2, [x28, #3024]",
-        "eor v2.16b, v16.16b, v2.16b",
-        "mov v16.16b, v2.16b",
+        "eor v16.16b, v16.16b, v2.16b",
         "fmla v16.2d, v17.2d, v18.2d",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
     "vfmaddsub231pd ymm0, ymm1, ymm2": {
-      "ExpectedInstructionCount": 9,
+      "ExpectedInstructionCount": 8,
       "Comment": [
         "Map 2 0b01 0xb6 256-bit"
       ],
@@ -6250,8 +6246,7 @@
         "ldp q2, q3, [x28, #192]",
         "ldr q4, [x28, #224]",
         "ldr q5, [x28, #3024]",
-        "eor v6.16b, v16.16b, v5.16b",
-        "mov v16.16b, v6.16b",
+        "eor v16.16b, v16.16b, v5.16b",
         "fmla v16.2d, v17.2d, v18.2d",
         "eor v2.16b, v2.16b, v5.16b",
         "fmla v2.2d, v3.2d, v4.2d",
@@ -6259,20 +6254,19 @@
       ]
     },
     "vfmsubadd231ps xmm0, xmm1, xmm2": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 2 0b01 0xb7 128-bit"
       ],
       "ExpectedArm64ASM": [
         "ldr q2, [x28, #3056]",
-        "eor v2.16b, v16.16b, v2.16b",
-        "mov v16.16b, v2.16b",
+        "eor v16.16b, v16.16b, v2.16b",
         "fmla v16.4s, v17.4s, v18.4s",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
     "vfmsubadd231ps ymm0, ymm1, ymm2": {
-      "ExpectedInstructionCount": 9,
+      "ExpectedInstructionCount": 8,
       "Comment": [
         "Map 2 0b01 0xb7 256-bit"
       ],
@@ -6280,8 +6274,7 @@
         "ldp q2, q3, [x28, #192]",
         "ldr q4, [x28, #224]",
         "ldr q5, [x28, #3056]",
-        "eor v6.16b, v16.16b, v5.16b",
-        "mov v16.16b, v6.16b",
+        "eor v16.16b, v16.16b, v5.16b",
         "fmla v16.4s, v17.4s, v18.4s",
         "eor v2.16b, v2.16b, v5.16b",
         "fmla v2.4s, v3.4s, v4.4s",
@@ -6289,20 +6282,19 @@
       ]
     },
     "vfmsubadd231pd xmm0, xmm1, xmm2": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 2 0b01 0xb7 128-bit"
       ],
       "ExpectedArm64ASM": [
         "ldr q2, [x28, #3088]",
-        "eor v2.16b, v16.16b, v2.16b",
-        "mov v16.16b, v2.16b",
+        "eor v16.16b, v16.16b, v2.16b",
         "fmla v16.2d, v17.2d, v18.2d",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
     "vfmsubadd231pd ymm0, ymm1, ymm2": {
-      "ExpectedInstructionCount": 9,
+      "ExpectedInstructionCount": 8,
       "Comment": [
         "Map 2 0b01 0xb7 256-bit"
       ],
@@ -6310,8 +6302,7 @@
         "ldp q2, q3, [x28, #192]",
         "ldr q4, [x28, #224]",
         "ldr q5, [x28, #3088]",
-        "eor v6.16b, v16.16b, v5.16b",
-        "mov v16.16b, v6.16b",
+        "eor v16.16b, v16.16b, v5.16b",
         "fmla v16.2d, v17.2d, v18.2d",
         "eor v2.16b, v2.16b, v5.16b",
         "fmla v2.2d, v3.2d, v4.2d",

@@ -3426,7 +3426,7 @@
       ]
     },
     "shufps xmm0, xmm1, 11100111b": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 2,
       "Comment": [
         "odd elements inverted, Top 64-bits inserted",
         "SRA quirks with RA fail to understand that v16 is dead",
@@ -3434,21 +3434,18 @@
         "0x0f 0xc6"
       ],
       "ExpectedArm64ASM": [
-        "mov v2.16b, v16.16b",
-        "mov v2.s[0], v16.s[3]",
-        "mov v16.16b, v2.16b",
+        "mov v16.s[0], v16.s[3]",
         "mov v16.d[1], v17.d[1]"
       ]
     },
     "shufps xmm0, xmm1, 11100001b": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "Comment": [
         "Lower 32-bit elements inverted, Top 64-bits inserted",
         "0x0f 0xc6"
       ],
       "ExpectedArm64ASM": [
-        "rev64 v2.4s, v16.4s",
-        "mov v16.16b, v2.16b",
+        "rev64 v16.4s, v16.4s",
         "mov v16.d[1], v17.d[1]"
       ]
     },
