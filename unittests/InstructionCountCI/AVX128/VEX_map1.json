@@ -3015,16 +3015,15 @@
       ]
     },
     "vcvtpd2ps xmm0, yword [rax]": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "Comment": [
         "Map 1 0b01 0x5a 128-bit"
       ],
       "ExpectedArm64ASM": [
         "ldp q2, q3, [x4]",
-        "fcvtn v2.2s, v2.2d",
-        "fcvtn v3.2s, v3.2d",
-        "mov v16.16b, v2.16b",
-        "mov v16.d[1], v3.d[0]",
+        "fcvtn v16.2s, v2.2d",
+        "fcvtn v2.2s, v3.2d",
+        "mov v16.d[1], v2.d[0]",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
