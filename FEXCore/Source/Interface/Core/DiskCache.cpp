@@ -24,6 +24,7 @@
 #include <charconv>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <atomic>
 
 namespace FEXCore {
@@ -53,6 +54,18 @@ namespace DiskCache {
 
   static FileMapperFunc FileMapper = nullptr;
   static FileUnmapperFunc FileUnmapper = nullptr;
+  static thread_local bool SuppressFileMapper = false;
+
+  struct ScopedFileMapperControl {
+    bool Previous;
+    explicit ScopedFileMapperControl(bool Suppress)
+      : Previous(SuppressFileMapper) {
+      SuppressFileMapper = Suppress;
+    }
+    ~ScopedFileMapperControl() {
+      SuppressFileMapper = Previous;
+    }
+  };
 
   IndexedDB::~IndexedDB() {
     if (CacheFileMapping) {
@@ -186,7 +199,7 @@ namespace DiskCache {
     }
 
     File::File::FileHandleType CacheFileHandle = CacheFOZ.GetHandle();
-    if (FileMapper && FileUnmapper && CacheFileHandle != (File::File::FileHandleType)-1) {
+    if (!SuppressFileMapper && FileMapper && FileUnmapper && CacheFileHandle != (File::File::FileHandleType)-1) {
       const auto Size = CacheFOZ.Size();
       if (Size > 0) {
         MappingSize = ReadOnly ? static_cast<uint64_t>(Size) : BIG_MAPPING_SIZE;
@@ -298,35 +311,35 @@ namespace DiskCache {
           IndexBlobCommon->size > (uint64_t)CacheFOZSize - IndexBlobCommon->cache_db_file_offset) {
         continue;
       }
-      if (IndexBlobExtra->GuestSize + sizeof(BlobFixedHeader) > IndexBlobCommon->size) {
+      if (FOZKey->bytes[39] == 0xFF) {
+        FoundMetadata = true;
         continue;
       }
-      if (FOZKey->bytes[39] != 0xFF) {
-        IndexEntry NewEntry {this, IndexBlobCommon->cache_db_file_offset, IndexBlobCommon->size, IndexBlobExtra->GuestSize,
-                             IndexBlobExtra->GuestHash};
-        if (!SetGuestExtents(NewEntry, GuestExtents, IndexBlobExtra->GuestExtentsCount)) {
+      if (uint64_t {IndexBlobExtra->GuestSize} + sizeof(BlobFixedHeader) > IndexBlobCommon->size) {
+        continue;
+      }
+      IndexEntry NewEntry {this, IndexBlobCommon->cache_db_file_offset, IndexBlobCommon->size, IndexBlobExtra->GuestSize,
+                           IndexBlobExtra->GuestHash};
+      if (!SetGuestExtents(NewEntry, GuestExtents, IndexBlobExtra->GuestExtentsCount)) {
+        continue;
+      }
+      auto It = CacheIndex.find(IndexBlobCommon->hash);
+      if (It == CacheIndex.end()) {
+        CacheIndex.emplace(IndexBlobCommon->hash, IndexCacheHead {std::move(NewEntry), IndexBlobExtra->GuestFootprint, nullptr});
+      } else {
+        // Processes can compile the same block before either sees the other's write. Lookup tries a secondary
+        // entry first, but promotes a matching hash to the main entry. Keep one copy so the next hit can use it.
+        // Entries in different databases must still retire independently.
+        auto& Main = It->second.MainEntry;
+        if (!It->second.MoreEntries && Main.DB == this && It->second.MainEntryFootprint == IndexBlobExtra->GuestFootprint &&
+            SameBlock(Main, NewEntry)) {
+          Main.Offset = NewEntry.Offset;
           continue;
         }
-        auto It = CacheIndex.find(IndexBlobCommon->hash);
-        if (It == CacheIndex.end()) {
-          CacheIndex.emplace(IndexBlobCommon->hash, IndexCacheHead {std::move(NewEntry), IndexBlobExtra->GuestFootprint, nullptr});
-        } else {
-          // Processes can compile the same block before either sees the other's write. Lookup tries a secondary
-          // entry first, but promotes a matching hash to the main entry. Keep one copy so the next hit can use it.
-          // Entries in different databases must still retire independently.
-          auto& Main = It->second.MainEntry;
-          if (!It->second.MoreEntries && Main.DB == this && It->second.MainEntryFootprint == IndexBlobExtra->GuestFootprint &&
-              SameBlock(Main, NewEntry)) {
-            Main.Offset = NewEntry.Offset;
-            continue;
-          }
-          if (!It->second.MoreEntries.get()) {
-            It->second.MoreEntries = fextl::make_unique<fextl::multimap<uint64_t, IndexEntry>>();
-          }
-          It->second.MoreEntries->insert({IndexBlobExtra->GuestFootprint, std::move(NewEntry)});
+        if (!It->second.MoreEntries.get()) {
+          It->second.MoreEntries = fextl::make_unique<fextl::multimap<uint64_t, IndexEntry>>();
         }
-      } else {
-        FoundMetadata = true;
+        It->second.MoreEntries->insert({IndexBlobExtra->GuestFootprint, std::move(NewEntry)});
       }
     }
   }
@@ -409,6 +422,7 @@ namespace DiskCache {
   }
 
   bool DiskCache::OpenCacheDB(const fextl::string& CacheDBName, bool PreviousGeneration) {
+    ScopedFileMapperControl FileMapperGuard(!MapDiskCacheFiles);
     auto CurDB = fextl::make_unique<IndexedDB>();
     if (!CurDB->Open(CacheDBName, true)) {
       return false;
@@ -472,6 +486,51 @@ namespace DiskCache {
     }
   }
 
+  static void PruneOldRWGenerations(const fextl::string& RWDBBasePath, uint32_t KeepFromGeneration) {
+    if (KeepFromGeneration == 0) {
+      return;
+    }
+    const auto LastSep = RWDBBasePath.find_last_of("/\\");
+    const size_t DirEnd = LastSep == fextl::string::npos ? 0 : LastSep + 1;
+    const std::string_view Name = std::string_view(RWDBBasePath).substr(DirEnd);
+    struct Search {
+      std::string_view Name;
+      uint32_t KeepFromGeneration;
+      fextl::vector<uint32_t> ToRemove;
+    } Search {Name, KeepFromGeneration, {}};
+    FEXCore::FileUtils::WalkDirectory(
+      std::string_view(RWDBBasePath).substr(0, DirEnd),
+      [](std::string_view File, bool IsDir, const void* UserData) {
+        auto* S = const_cast<struct Search*>(static_cast<const struct Search*>(UserData));
+        if (IsDir || !File.starts_with(S->Name) || !File.ends_with(".foz")) {
+          return;
+        }
+        File = File.substr(S->Name.size(), File.size() - S->Name.size() - 4);
+        if (File.ends_with("_idx")) {
+          File.remove_suffix(4);
+        }
+        uint32_t Generation = 0;
+        if (!File.empty()) {
+          if (File.size() <= 1 || File[0] != '.') {
+            return;
+          }
+          const auto [End, Error] = std::from_chars(File.data() + 1, File.data() + File.size(), Generation);
+          if (Error != std::errc {} || End != File.data() + File.size()) {
+            return;
+          }
+        }
+        if (Generation < S->KeepFromGeneration) {
+          S->ToRemove.push_back(Generation);
+        }
+      },
+      &Search);
+    std::sort(Search.ToRemove.begin(), Search.ToRemove.end());
+    Search.ToRemove.erase(std::unique(Search.ToRemove.begin(), Search.ToRemove.end()), Search.ToRemove.end());
+    for (uint32_t Generation : Search.ToRemove) {
+      RemoveRWGeneration(RWDBBasePath, Generation);
+    }
+  }
+
   // The writer has exclusive access to the generations and holds IndexLock.
   // Remove only entries backed by this DB. Pending stores have no DB yet.
   void DiskCache::RetireGeneration(IndexedDB* Expired) {
@@ -506,6 +565,7 @@ namespace DiskCache {
   }
 
   bool DiskCache::OpenRWGeneration(uint32_t Generation) {
+    ScopedFileMapperControl FileMapperGuard(!MapDiskCacheFiles);
     auto DB = fextl::make_unique<IndexedDB>();
     if (!DB->Open(RWGenerationPath(RWDBBasePath, Generation), false)) {
       return false;
@@ -558,13 +618,28 @@ namespace DiskCache {
 
     // Another process may have started the next generation, or a later one, already.
     const auto Previous = RWGeneration;
-    if (!OpenRWGeneration(std::max(Previous + 1, NewestRWGeneration(RWDBBasePath)))) {
+    const uint32_t NextMin = Previous < std::numeric_limits<uint32_t>::max() ? Previous + 1 : Previous;
+    const uint32_t NextGeneration = std::max(NextMin, NewestRWGeneration(RWDBBasePath));
+    if (NextGeneration == Previous || !OpenRWGeneration(NextGeneration)) {
       return nullptr;
     }
-    for (uint32_t Generation = Previous ? Previous - 1 : 0; Generation + 1 < RWGeneration; ++Generation) {
-      RemoveRWGeneration(RWDBBasePath, Generation);
+    if (RWGeneration >= 2) {
+      PruneOldRWGenerations(RWDBBasePath, RWGeneration - 1);
     }
 
+    if (RWCacheDB->StoreCacheBlob(UniqueKey, LookupKey, Blob, IndexEntry, IndexBlob)) {
+      return RWCacheDB.get();
+    }
+    // The generation discovered above may already have been filled by another process.
+    if (!RWCacheDB->Full() || RWGeneration == std::numeric_limits<uint32_t>::max()) {
+      return nullptr;
+    }
+    if (!OpenRWGeneration(RWGeneration + 1)) {
+      return nullptr;
+    }
+    if (RWGeneration >= 2) {
+      PruneOldRWGenerations(RWDBBasePath, RWGeneration - 1);
+    }
     return RWCacheDB->StoreCacheBlob(UniqueKey, LookupKey, Blob, IndexEntry, IndexBlob) ? RWCacheDB.get() : nullptr;
   }
 
@@ -681,10 +756,6 @@ namespace DiskCache {
 
     BasePath += MachineBucketHashAsString + "/";
     FHU::Filesystem::CreateDirectories(BasePath);
-
-    if (!MapDiskCacheFiles) {
-      FileMapper = nullptr;
-    }
 
     RWDBBasePath = fextl::fmt::format("{}RWCacheDB_{:016x}", BasePath, ProcessBucketHash);
     MetadataBlob = std::move(BucketBytes);
@@ -1162,6 +1233,27 @@ namespace DiskCache {
       return std::nullopt;
     }
 
+    if (Header.HostSize == 0 || Header.EntryPointCount == 0) {
+      return std::nullopt;
+    }
+
+    const size_t EntryPointRIPsOffset = sizeof(Header) + Header.HostSize;
+    const size_t EntryPointHostOffsetsOffset = EntryPointRIPsOffset + Header.EntryPointCount * sizeof(uint64_t);
+    bool FoundPrimaryEntry = false;
+    for (uint32_t i = 0; i < Header.EntryPointCount; ++i) {
+      uint64_t RelativeRIP {};
+      uint32_t HostOffset {};
+      memcpy(&RelativeRIP, Record.data() + EntryPointRIPsOffset + i * sizeof(uint64_t), sizeof(RelativeRIP));
+      memcpy(&HostOffset, Record.data() + EntryPointHostOffsetsOffset + i * sizeof(uint32_t), sizeof(HostOffset));
+      if (HostOffset >= Header.HostSize) {
+        return std::nullopt;
+      }
+      FoundPrimaryEntry |= (RelativeRIP == 0);
+    }
+    if (!FoundPrimaryEntry) {
+      return std::nullopt;
+    }
+
     const bool StoreInMemory = !FoundInLRU && EntrySizeWithoutGuestCode <= MemoryLRUMaxSize;
     if (StoreInMemory) {
       // Save relative entry points and unpatched code. Each caller relocates its own copy below.
@@ -1255,7 +1347,7 @@ namespace DiskCache {
   IndexEntry* DiskCache::LookupLocked(const uint64_t LookupKey, const XXH128_hash_t& GuestHash, const uint64_t GuestFootprint) {
     auto It = Index.find(LookupKey);
     if (It != Index.end()) {
-      if (XXH128_isEqual(It->second.MainEntry.GuestHash, GuestHash)) {
+      if (It->second.MainEntryFootprint == GuestFootprint && XXH128_isEqual(It->second.MainEntry.GuestHash, GuestHash)) {
         return &It->second.MainEntry;
       }
       if (It->second.MoreEntries.get()) {
@@ -1591,16 +1683,17 @@ namespace DiskCache {
         Index.emplace(LookupKey, IndexCacheHead {std::move(NewEntry), GuestFootprint, nullptr});
       } else {
         IndexEntry* Existing = nullptr;
-        if (It->second.MoreEntries.get()) {
-          for (auto& [Key, Elem] : *It->second.MoreEntries) {
-            if (XXH128_isEqual(Elem.GuestHash, Header.GuestHash)) {
-              Existing = &Elem;
+        if (It->second.MainEntryFootprint == GuestFootprint && XXH128_isEqual(It->second.MainEntry.GuestHash, Header.GuestHash)) {
+          Existing = &It->second.MainEntry;
+        }
+        if (!Existing && It->second.MoreEntries.get()) {
+          auto Range = It->second.MoreEntries->equal_range(GuestFootprint);
+          for (auto MoreIt = Range.first; MoreIt != Range.second; ++MoreIt) {
+            if (XXH128_isEqual(MoreIt->second.GuestHash, Header.GuestHash)) {
+              Existing = &MoreIt->second;
               break;
             }
           }
-        }
-        if (!Existing && XXH128_isEqual(It->second.MainEntry.GuestHash, Header.GuestHash)) {
-          Existing = &It->second.MainEntry;
         }
         // could happen if it's seen again while in flight in the store queue
         if (Existing) {
