@@ -19,6 +19,8 @@ if (ENABLE_VIXL_DISASSEMBLER)
   target_compile_definitions(FEXCore_Tests_LoadConstant PRIVATE VIXL_DISASSEMBLER=1)
 endif()
 
+target_link_libraries(FEXCore_Tests_ConfigHelpers PRIVATE tiny-json::tiny-json)
+
 add_custom_target(fexcore_apitests
   WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/"
   USES_TERMINAL
