@@ -13,6 +13,14 @@
 #include <unistd.h>
 
 namespace {
+// glibc may implement select via pselect6 and copy the timeout back in userspace.
+// Exercise the guest select syscall itself, including a read-only timeout.
+#if defined(__i386__)
+constexpr long SelectSyscall = SYS__newselect;
+#else
+constexpr long SelectSyscall = SYS_select;
+#endif
+
 uint32_t RunCodePageFn(uint8_t* Page, uint32_t Imm) {
   // mov eax, imm32; ret
   Page[0] = 0xB8;
@@ -56,7 +64,7 @@ TEST_CASE("select and pselect6 write back fd_set and timeout on an SMC-tracked c
   auto Fn = reinterpret_cast<uint32_t (*)()>(Page);
   REQUIRE(Fn() == 0x11223344U);
 
-  const int SelectRes = ::select(PipeFDs[0] + 1, ReadSet, nullptr, nullptr, TV);
+  const long SelectRes = ::syscall(SelectSyscall, PipeFDs[0] + 1, ReadSet, nullptr, nullptr, TV);
   REQUIRE(SelectRes == 1);
   CHECK(FD_ISSET(PipeFDs[0], ReadSet));
 
@@ -113,7 +121,7 @@ TEST_CASE("select and pselect6 ignore read-only timeout and return EFAULT on inv
   fd_set ReadSet {};
   FD_ZERO(&ReadSet);
   FD_SET(PipeFDs[0], &ReadSet);
-  const int SelectRes = ::select(PipeFDs[0] + 1, &ReadSet, nullptr, nullptr, ROTV);
+  const long SelectRes = ::syscall(SelectSyscall, PipeFDs[0] + 1, &ReadSet, nullptr, nullptr, ROTV);
   REQUIRE(SelectRes == 1);
   CHECK(FD_ISSET(PipeFDs[0], &ReadSet));
   CHECK(ROTV->tv_sec == 1);
@@ -130,13 +138,13 @@ TEST_CASE("select and pselect6 ignore read-only timeout and return EFAULT on inv
   // Read-only fd_set must return -1/EFAULT without crashing FEX.
   errno = 0;
   struct timeval ZeroTV {0, 0};
-  CHECK(::select(PipeFDs[0] + 1, ROFDSet, nullptr, nullptr, &ZeroTV) == -1);
+  CHECK(::syscall(SelectSyscall, PipeFDs[0] + 1, ROFDSet, nullptr, nullptr, &ZeroTV) == -1);
   CHECK(errno == EFAULT);
 
   // PROT_NONE fd_set must return -1/EFAULT without crashing FEX.
   errno = 0;
   struct timeval ZeroTV2 {0, 0};
-  CHECK(::select(PipeFDs[0] + 1, reinterpret_cast<fd_set*>(NonePage), nullptr, nullptr, &ZeroTV2) == -1);
+  CHECK(::syscall(SelectSyscall, PipeFDs[0] + 1, reinterpret_cast<fd_set*>(NonePage), nullptr, nullptr, &ZeroTV2) == -1);
   CHECK(errno == EFAULT);
 
   ::close(PipeFDs[0]);
