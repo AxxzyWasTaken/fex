@@ -17,6 +17,7 @@ $end_info$
 #include <FEXCore/Utils/FDSelectCompat.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/MathUtils.h>
+#include <FEXCore/Utils/X32FDIOFSHelpers.h>
 #include <FEXCore/fextl/vector.h>
 
 #include <algorithm>
@@ -48,11 +49,29 @@ struct CpuStateFrame;
 }
 
 namespace FEX::HLE::x32 {
-// Used to ensure no bogus values are passed into readv/writev family syscalls.
-// This is mainly to sanitize vector sizing. It's fine for the bogus value
-// itself to pass into the syscall, since the kernel will handle it.
-static constexpr int SanitizeIOCount(int count) {
-  return std::max(0, count);
+// Validates an x86-32 iovec array count against Linux UIO_MAXIOV and safely copies
+// and converts the 32-bit iovec entries into host 64-bit iovec structs.
+static int32_t CopyGuestIovec32(const struct iovec32* GuestIov, uint64_t Count, fextl::vector<iovec>& HostOut) {
+  if (const int32_t Err = FEXCore::Utils::X32FDIOFS::ValidateIovCount(Count); Err != 0) {
+    return Err;
+  }
+  const size_t NumEntries = static_cast<size_t>(Count);
+  HostOut.clear();
+  if (NumEntries == 0) {
+    return 0;
+  }
+
+  static_assert(sizeof(FEXCore::Utils::X32FDIOFS::RawIovec32) == sizeof(struct iovec32));
+  fextl::vector<FEXCore::Utils::X32FDIOFS::RawIovec32> RawEntries(NumEntries);
+  if (!FaultSafeUserMemAccess::TryCopyFromUser(RawEntries.data(), GuestIov, NumEntries * sizeof(RawEntries[0]))) {
+    return -EFAULT;
+  }
+
+  HostOut.reserve(NumEntries);
+  for (const auto& Entry : RawEntries) {
+    HostOut.push_back(FEXCore::Utils::X32FDIOFS::ConvertRawIovec32(Entry));
+  }
+  return 0;
 }
 
 #ifdef ARCHITECTURE_x86_64
@@ -371,9 +390,11 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
       SYSCALL_ERRNO();
     });
 
-  REGISTER_SYSCALL_IMPL_X32(readv, [](FEXCore::Core::CpuStateFrame* Frame, int fd, const struct iovec32* iov, int iovcnt) -> uint64_t {
-    FaultSafeUserMemAccess::VerifyIsReadable(iov, sizeof(struct iovec32) * SanitizeIOCount(iovcnt));
-    fextl::vector<iovec> Host_iovec(iov, iov + SanitizeIOCount(iovcnt));
+  REGISTER_SYSCALL_IMPL_X32(readv, [](FEXCore::Core::CpuStateFrame* Frame, int fd, const struct iovec32* iov, int32_t iovcnt) -> uint64_t {
+    fextl::vector<iovec> Host_iovec;
+    if (const int32_t Err = CopyGuestIovec32(iov, static_cast<uint32_t>(iovcnt), Host_iovec); Err != 0) {
+      return static_cast<uint64_t>(Err);
+    }
     if (auto Res = FEX::HLE::_SyscallHandler->FM.GetEmulatedFDManager().ProcMapsReadv(fd, Host_iovec.data(), iovcnt)) {
       return static_cast<uint64_t>(*Res);
     }
@@ -381,9 +402,11 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
     SYSCALL_ERRNO();
   });
 
-  REGISTER_SYSCALL_IMPL_X32(writev, [](FEXCore::Core::CpuStateFrame* Frame, int fd, const struct iovec32* iov, int iovcnt) -> uint64_t {
-    FaultSafeUserMemAccess::VerifyIsReadable(iov, sizeof(struct iovec32) * SanitizeIOCount(iovcnt));
-    fextl::vector<iovec> Host_iovec(iov, iov + SanitizeIOCount(iovcnt));
+  REGISTER_SYSCALL_IMPL_X32(writev, [](FEXCore::Core::CpuStateFrame* Frame, int fd, const struct iovec32* iov, int32_t iovcnt) -> uint64_t {
+    fextl::vector<iovec> Host_iovec;
+    if (const int32_t Err = CopyGuestIovec32(iov, static_cast<uint32_t>(iovcnt), Host_iovec); Err != 0) {
+      return static_cast<uint64_t>(Err);
+    }
     uint64_t Result = ::writev(fd, Host_iovec.data(), iovcnt);
     SYSCALL_ERRNO();
   });
@@ -608,8 +631,10 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
 
   REGISTER_SYSCALL_IMPL_X32(
     preadv, [](FEXCore::Core::CpuStateFrame* Frame, int fd, const struct iovec32* iov, uint32_t iovcnt, uint32_t pos_low, uint32_t pos_high) -> uint64_t {
-      FaultSafeUserMemAccess::VerifyIsReadable(iov, sizeof(struct iovec32) * SanitizeIOCount(iovcnt));
-      fextl::vector<iovec> Host_iovec(iov, iov + SanitizeIOCount(iovcnt));
+      fextl::vector<iovec> Host_iovec;
+      if (const int32_t Err = CopyGuestIovec32(iov, iovcnt, Host_iovec); Err != 0) {
+        return static_cast<uint64_t>(Err);
+      }
       const unsigned long HostOffset = FEXCore::Utils::FDSelect::Pack64BitSyscallOffset(pos_low, pos_high);
       const off_t Offset = static_cast<off_t>(HostOffset);
       if (auto Res = FEX::HLE::_SyscallHandler->FM.GetEmulatedFDManager().ProcMapsPreadv(fd, Host_iovec.data(), iovcnt, Offset)) {
@@ -622,8 +647,10 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
 
   REGISTER_SYSCALL_IMPL_X32(
     pwritev, [](FEXCore::Core::CpuStateFrame* Frame, int fd, const struct iovec32* iov, uint32_t iovcnt, uint32_t pos_low, uint32_t pos_high) -> uint64_t {
-      FaultSafeUserMemAccess::VerifyIsReadable(iov, sizeof(struct iovec32) * SanitizeIOCount(iovcnt));
-      fextl::vector<iovec> Host_iovec(iov, iov + SanitizeIOCount(iovcnt));
+      fextl::vector<iovec> Host_iovec;
+      if (const int32_t Err = CopyGuestIovec32(iov, iovcnt, Host_iovec); Err != 0) {
+        return static_cast<uint64_t>(Err);
+      }
       const unsigned long HostOffset = FEXCore::Utils::FDSelect::Pack64BitSyscallOffset(pos_low, pos_high);
 
       uint64_t Result = ::syscall(SYSCALL_DEF(pwritev), fd, Host_iovec.data(), iovcnt, HostOffset, 0UL);
@@ -633,11 +660,14 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
   REGISTER_SYSCALL_IMPL_X32(process_vm_readv,
                             [](FEXCore::Core::CpuStateFrame* Frame, pid_t pid, const struct iovec32* local_iov, unsigned long liovcnt,
                                const struct iovec32* remote_iov, unsigned long riovcnt, unsigned long flags) -> uint64_t {
-                              FaultSafeUserMemAccess::VerifyIsReadable(local_iov, sizeof(struct iovec32) * SanitizeIOCount(liovcnt));
-                              FaultSafeUserMemAccess::VerifyIsReadable(remote_iov, sizeof(struct iovec32) * SanitizeIOCount(riovcnt));
-
-                              fextl::vector<iovec> Host_local_iovec(local_iov, local_iov + SanitizeIOCount(liovcnt));
-                              fextl::vector<iovec> Host_remote_iovec(remote_iov, remote_iov + SanitizeIOCount(riovcnt));
+                              fextl::vector<iovec> Host_local_iovec;
+                              if (const int32_t Err = CopyGuestIovec32(local_iov, liovcnt, Host_local_iovec); Err != 0) {
+                                return static_cast<uint64_t>(Err);
+                              }
+                              fextl::vector<iovec> Host_remote_iovec;
+                              if (const int32_t Err = CopyGuestIovec32(remote_iov, riovcnt, Host_remote_iovec); Err != 0) {
+                                return static_cast<uint64_t>(Err);
+                              }
 
                               uint64_t Result =
                                 ::process_vm_readv(pid, Host_local_iovec.data(), liovcnt, Host_remote_iovec.data(), riovcnt, flags);
@@ -647,11 +677,14 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
   REGISTER_SYSCALL_IMPL_X32(process_vm_writev,
                             [](FEXCore::Core::CpuStateFrame* Frame, pid_t pid, const struct iovec32* local_iov, unsigned long liovcnt,
                                const struct iovec32* remote_iov, unsigned long riovcnt, unsigned long flags) -> uint64_t {
-                              FaultSafeUserMemAccess::VerifyIsReadable(local_iov, sizeof(struct iovec32) * SanitizeIOCount(liovcnt));
-                              FaultSafeUserMemAccess::VerifyIsReadable(remote_iov, sizeof(struct iovec32) * SanitizeIOCount(riovcnt));
-
-                              fextl::vector<iovec> Host_local_iovec(local_iov, local_iov + SanitizeIOCount(liovcnt));
-                              fextl::vector<iovec> Host_remote_iovec(remote_iov, remote_iov + SanitizeIOCount(riovcnt));
+                              fextl::vector<iovec> Host_local_iovec;
+                              if (const int32_t Err = CopyGuestIovec32(local_iov, liovcnt, Host_local_iovec); Err != 0) {
+                                return static_cast<uint64_t>(Err);
+                              }
+                              fextl::vector<iovec> Host_remote_iovec;
+                              if (const int32_t Err = CopyGuestIovec32(remote_iov, riovcnt, Host_remote_iovec); Err != 0) {
+                                return static_cast<uint64_t>(Err);
+                              }
 
                               uint64_t Result =
                                 ::process_vm_writev(pid, Host_local_iovec.data(), liovcnt, Host_remote_iovec.data(), riovcnt, flags);
@@ -661,8 +694,10 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
   REGISTER_SYSCALL_IMPL_X32(preadv2,
                             [](FEXCore::Core::CpuStateFrame* Frame, int fd, const struct iovec32* iov, uint32_t iovcnt, uint32_t pos_low,
                                uint32_t pos_high, int flags) -> uint64_t {
-                              FaultSafeUserMemAccess::VerifyIsReadable(iov, sizeof(struct iovec32) * SanitizeIOCount(iovcnt));
-                              fextl::vector<iovec> Host_iovec(iov, iov + SanitizeIOCount(iovcnt));
+                              fextl::vector<iovec> Host_iovec;
+                              if (const int32_t Err = CopyGuestIovec32(iov, iovcnt, Host_iovec); Err != 0) {
+                                return static_cast<uint64_t>(Err);
+                              }
                               const unsigned long HostOffset = FEXCore::Utils::FDSelect::Pack64BitSyscallOffset(pos_low, pos_high);
                               const off_t Offset = static_cast<off_t>(HostOffset);
                               if (auto Res = FEX::HLE::_SyscallHandler->FM.GetEmulatedFDManager().ProcMapsPreadv2(
@@ -677,8 +712,10 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
   REGISTER_SYSCALL_IMPL_X32(pwritev2,
                             [](FEXCore::Core::CpuStateFrame* Frame, int fd, const struct iovec32* iov, uint32_t iovcnt, uint32_t pos_low,
                                uint32_t pos_high, int flags) -> uint64_t {
-                              FaultSafeUserMemAccess::VerifyIsReadable(iov, sizeof(struct iovec32) * SanitizeIOCount(iovcnt));
-                              fextl::vector<iovec> Host_iovec(iov, iov + SanitizeIOCount(iovcnt));
+                              fextl::vector<iovec> Host_iovec;
+                              if (const int32_t Err = CopyGuestIovec32(iov, iovcnt, Host_iovec); Err != 0) {
+                                return static_cast<uint64_t>(Err);
+                              }
                               const unsigned long HostOffset = FEXCore::Utils::FDSelect::Pack64BitSyscallOffset(pos_low, pos_high);
 
                               uint64_t Result = ::syscall(SYSCALL_DEF(pwritev2), fd, Host_iovec.data(), iovcnt, HostOffset, 0UL, flags);
@@ -841,15 +878,30 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
                             });
 
   REGISTER_SYSCALL_IMPL_X32(sendfile, [](FEXCore::Core::CpuStateFrame* Frame, int out_fd, int in_fd, compat_off_t* offset, size_t count) -> uint64_t {
+    static_assert(sizeof(compat_off_t) == sizeof(int32_t));
     off_t Local {};
     off_t* Local_p {};
+    size_t EffectiveCount = count;
     if (offset) {
+      int32_t GuestOffset {};
+      if (!FaultSafeCopyFromUser(&GuestOffset, offset, sizeof(GuestOffset))) {
+        return -EFAULT;
+      }
+      if (const int32_t Err = FEXCore::Utils::X32FDIOFS::ClampSendfile32Count(GuestOffset, count, EffectiveCount); Err != 0) {
+        return static_cast<uint64_t>(Err);
+      }
+      Local = GuestOffset;
       Local_p = &Local;
-      Local = *offset;
     }
-    uint64_t Result = ::sendfile(out_fd, in_fd, Local_p, count);
+    uint64_t Result = ::sendfile(out_fd, in_fd, Local_p, EffectiveCount);
     if (Result != -1 && offset) {
-      *offset = static_cast<compat_off_t>(Local);
+      int32_t UpdatedGuestOffset {};
+      if (const int32_t Err = FEXCore::Utils::X32FDIOFS::CheckSendfile32ResultOffset(Local, UpdatedGuestOffset); Err != 0) {
+        return static_cast<uint64_t>(Err);
+      }
+      if (!FaultSafeCopyToUser(offset, &UpdatedGuestOffset, sizeof(UpdatedGuestOffset))) {
+        return -EFAULT;
+      }
     }
     SYSCALL_ERRNO();
   });
@@ -901,14 +953,16 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
 
   REGISTER_SYSCALL_IMPL_X32(
     vmsplice, [](FEXCore::Core::CpuStateFrame* Frame, int fd, const struct iovec32* iov, unsigned long nr_segs, unsigned int flags) -> uint64_t {
-      FaultSafeUserMemAccess::VerifyIsReadable(iov, sizeof(struct iovec32) * SanitizeIOCount(nr_segs));
-      fextl::vector<iovec> Host_iovec(iov, iov + SanitizeIOCount(nr_segs));
+      fextl::vector<iovec> Host_iovec;
+      if (const int32_t Err = CopyGuestIovec32(iov, nr_segs, Host_iovec); Err != 0) {
+        return static_cast<uint64_t>(Err);
+      }
       uint64_t Result = ::vmsplice(fd, Host_iovec.data(), nr_segs, flags);
       SYSCALL_ERRNO();
     });
 
   REGISTER_SYSCALL_IMPL_X32(ftruncate, [](FEXCore::Core::CpuStateFrame* Frame, int fd, compat_off_t length) -> uint64_t {
-    uint64_t Result = ::syscall(SYSCALL_DEF(ftruncate), fd, static_cast<int64_t>(length));
+    uint64_t Result = ::syscall(SYSCALL_DEF(ftruncate), fd, static_cast<int64_t>(static_cast<int32_t>(length)));
     SYSCALL_ERRNO();
   });
 }
