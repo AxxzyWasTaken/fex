@@ -765,12 +765,28 @@ bool SignalDelegator::HandleFrontendSIGSEGV(FEXCore::Core::InternalThreadState* 
   }
 #endif
 
-  if (FaultSafeUserMemAccess::TryHandleSafeFault(Signal, SigInfo, UContext)) {
-    auto ThreadObject = FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread);
-    if (ThreadObject->SyscallUserDispatch.ReadingSelector) {
-      return true;
+  if (Signal == SIGSEGV && (SigInfo.si_code == SEGV_MAPERR || SigInfo.si_code == SEGV_ACCERR)) {
+    const auto Kind = FaultSafeUserMemAccess::ClassifyFaultLocation(ArchHelpers::Context::GetPc(UContext));
+    if (Kind != FaultSafeUserMemAccess::FaultKind::None) {
+      const auto FaultAddr = reinterpret_cast<uintptr_t>(SigInfo.si_addr);
+      if (SigInfo.si_code == SEGV_ACCERR) {
+        if (FEXCore::Allocator::TryGrowMainThreadStack(FaultAddr)) {
+          return true;
+        }
+        // Let SMC write-tracking unprotect writable guest pages holding translated code and
+        // retry the store before treating the fault as EFAULT or a verification failure.
+        if ((Kind == FaultSafeUserMemAccess::FaultKind::CopyToUser || Kind == FaultSafeUserMemAccess::FaultKind::VerifyWrite) &&
+            FEX::HLE::_SyscallHandler && FEX::HLE::_SyscallHandler->TryHandleSMCWriteFault(Thread, FaultAddr)) {
+          return true;
+        }
+      }
+
+      if (Kind == FaultSafeUserMemAccess::FaultKind::CopyFromUser || Kind == FaultSafeUserMemAccess::FaultKind::CopyToUser) {
+        return FaultSafeUserMemAccess::RedirectFaultToEFAULT(UContext, Kind);
+      }
+
+      ERROR_AND_DIE_FMT("Received invalid data to syscall. Crashing now!");
     }
-    ERROR_AND_DIE_FMT("Received invalid data to syscall. Crashing now!");
   }
 
 #ifdef ARCHITECTURE_arm64
