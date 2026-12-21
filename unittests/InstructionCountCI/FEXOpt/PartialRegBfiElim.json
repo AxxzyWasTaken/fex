@@ -21,7 +21,7 @@
   "Instructions": {
     "8-bit ALU chain (live-out)": {
       "x86InstructionCount": 4,
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 7,
       "x86Insts": [
         "mov r8b, 1",
         "shl r8b, cl",
@@ -32,8 +32,7 @@
         "mov w20, #0x1",
         "lsl w20, w20, w7",
         "add w20, w20, w13",
-        "bfxil x12, x20, #0, #8",
-        "eor w26, w12, w14",
+        "eor w26, w20, w14",
         "cmn wzr, w26, lsl #24",
         "bfxil x12, x26, #0, #8",
         "cfinv"
@@ -41,7 +40,7 @@
     },
     "8-bit ALU chain (dead upper, full overwrite)": {
       "x86InstructionCount": 5,
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 7,
       "x86Insts": [
         "mov r8b, 1",
         "shl r8b, cl",
@@ -52,8 +51,7 @@
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
         "lsl w20, w20, w7",
-        "bfxil x12, x20, #0, #8",
-        "orr w26, w12, w14",
+        "orr w26, w20, w14",
         "cmn wzr, w26, lsl #24",
         "uxtb w7, w26",
         "mov w12, w15",
@@ -85,7 +83,7 @@
     },
     "high-byte AH chain (live-out)": {
       "x86InstructionCount": 3,
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 6,
       "x86Insts": [
         "mov ah, 1",
         "add ah, bl",
@@ -94,8 +92,7 @@
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
         "add w20, w6, w20",
-        "bfi x4, x20, #8, #8",
-        "eor w26, w7, w4, lsr #8",
+        "eor w26, w7, w20",
         "cmn wzr, w26, lsl #24",
         "bfi x4, x26, #8, #8",
         "cfinv"

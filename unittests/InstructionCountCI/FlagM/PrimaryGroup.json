@@ -2303,7 +2303,7 @@
       ]
     },
     "imul ebx": {
-      "ExpectedInstructionCount": 10,
+      "ExpectedInstructionCount": 9,
       "Comment": "GROUP2 0xf7 /5",
       "ExpectedArm64ASM": [
         "sxtw x20, w6",
@@ -2312,7 +2312,6 @@
         "mov w4, w20",
         "lsr x5, x20, #32",
         "asr x21, x20, #32",
-        "sxtw x20, w20",
         "sbfx x20, x20, #31, #1",
         "cmp x21, x20",
         "ccmp xzr, #0, #nzcV, eq"

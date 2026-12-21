@@ -295,6 +295,22 @@ void SetShiftOpInfo(IROp_Header* Op, ShiftType NewShift, uint8_t NewAmt) {
   }
 }
 
+bool TryGetConstValue(const IRListView& CurrentIR, OrderedNodeWrapper Arg, uint64_t& OutVal) {
+  if (Arg.IsInvalid() || Arg.IsImmediate()) {
+    return false;
+  }
+  const auto* H = CurrentIR.GetOp<IROp_Header>(Arg);
+  if (H->Op == OP_INLINECONSTANT) {
+    OutVal = H->C<IROp_InlineConstant>()->Constant;
+    return true;
+  }
+  if (H->Op == OP_CONSTANT) {
+    OutVal = H->C<IROp_Constant>()->Constant;
+    return true;
+  }
+  return false;
+}
+
 bool TryGetInlineConst(const IRListView& CurrentIR, OrderedNodeWrapper Arg, uint64_t& OutVal) {
   if (Arg.IsInvalid() || Arg.IsImmediate()) {
     return false;
@@ -305,6 +321,18 @@ bool TryGetInlineConst(const IRListView& CurrentIR, OrderedNodeWrapper Arg, uint
     return true;
   }
   return false;
+}
+
+bool IsValidBfxil(const IROp_Header* Op) {
+  if (Op->Op != OP_BFXIL) {
+    return false;
+  }
+  if (Op->Size != OpSize::i32Bit && Op->Size != OpSize::i64Bit) {
+    return false;
+  }
+  const auto* Bfx = Op->C<IROp_Bfxil>();
+  const unsigned SizeBits = IR::OpSizeAsBits(Op->Size);
+  return Bfx->Width > 0 && static_cast<unsigned>(Bfx->lsb) + Bfx->Width <= SizeBits;
 }
 
 // Compute the exact bitmask of operand ArgIdx demanded by Op given OutMask
@@ -361,10 +389,66 @@ uint64_t ComputeArgDemand(const IRListView& CurrentIR, const IROp_Header* Op, ui
     return ~0ULL;
   }
 
-  case OP_AND:
-  case OP_OR:
+  case OP_BFXIL: {
+    if (!IsValidBfxil(Op)) {
+      return ~0ULL;
+    }
+    const auto* Bfx = Op->C<IROp_Bfxil>();
+    const uint64_t MaskedOut = OutMask & EmitMask;
+    const uint64_t LowMask = FieldMask(Bfx->Width, 0);
+    if (ArgIdx == IROp_Bfxil::Dest_Index) {
+      return MaskedOut & ~LowMask;
+    }
+    if (ArgIdx == IROp_Bfxil::Src_Index) {
+      return (MaskedOut & LowMask) << Bfx->lsb;
+    }
+    return ~0ULL;
+  }
+
+  case OP_AND: {
+    const uint64_t MaskedOut = OutMask & EmitMask;
+    if (ArgIdx == 0) {
+      uint64_t C = 0;
+      if (TryGetConstValue(CurrentIR, Op->Args[1], C)) {
+        return MaskedOut & C;
+      }
+    } else if (ArgIdx == 1) {
+      uint64_t C = 0;
+      if (TryGetConstValue(CurrentIR, Op->Args[0], C)) {
+        return MaskedOut & C;
+      }
+    }
+    return MaskedOut;
+  }
+
+  case OP_OR: {
+    const uint64_t MaskedOut = OutMask & EmitMask;
+    if (ArgIdx == 0) {
+      uint64_t C = 0;
+      if (TryGetConstValue(CurrentIR, Op->Args[1], C)) {
+        return MaskedOut & ~C;
+      }
+    } else if (ArgIdx == 1) {
+      uint64_t C = 0;
+      if (TryGetConstValue(CurrentIR, Op->Args[0], C)) {
+        return MaskedOut & ~C;
+      }
+    }
+    return MaskedOut;
+  }
+
+  case OP_ANDN: {
+    const uint64_t MaskedOut = OutMask & EmitMask;
+    if (ArgIdx == 0) {
+      uint64_t C = 0;
+      if (TryGetConstValue(CurrentIR, Op->Args[1], C)) {
+        return MaskedOut & ~C;
+      }
+    }
+    return MaskedOut;
+  }
+
   case OP_XOR:
-  case OP_ANDN:
   case OP_NOT: return OutMask & EmitMask;
 
   case OP_ADD:
@@ -484,6 +568,112 @@ uint64_t ComputeArgDemand(const IRListView& CurrentIR, const IROp_Header* Op, ui
     }
     if (ArgIdx == 1) {
       return (EmitOpSize == OpSize::i64Bit) ? 0x3FULL : 0x1FULL;
+    }
+    return ~0ULL;
+  }
+
+  case OP_ASHR: {
+    const auto* Ashr = Op->C<IROp_Ashr>();
+    const unsigned EmitBits = IR::OpSizeAsBits(EmitOpSize);
+    if (ArgIdx == 0) {
+      if (Op->Size < OpSize::i32Bit) {
+        return SizeMask(Op->Size);
+      }
+      uint64_t ShiftAmt = 0;
+      if (TryGetInlineConst(CurrentIR, Ashr->Src2, ShiftAmt) && ShiftAmt < EmitBits) {
+        const uint64_t MaskedOut = OutMask & EmitMask;
+        uint64_t Need = (MaskedOut << ShiftAmt) & EmitMask;
+        if (ShiftAmt > 0 && (MaskedOut >> (EmitBits - ShiftAmt)) != 0ULL) {
+          Need |= 1ULL << (EmitBits - 1);
+        }
+        return Need;
+      }
+      return EmitMask;
+    }
+    if (ArgIdx == 1) {
+      return (EmitOpSize == OpSize::i64Bit) ? 0x3FULL : 0x1FULL;
+    }
+    return ~0ULL;
+  }
+
+  case OP_ROR: {
+    const auto* Ror = Op->C<IROp_Ror>();
+    const unsigned EmitBits = IR::OpSizeAsBits(EmitOpSize);
+    if (ArgIdx == 0) {
+      uint64_t ShiftAmt = 0;
+      if (TryGetInlineConst(CurrentIR, Ror->Src2, ShiftAmt)) {
+        const unsigned Rot = static_cast<unsigned>(ShiftAmt & (EmitBits - 1));
+        const uint64_t MaskedOut = OutMask & EmitMask;
+        if (EmitBits == 64) {
+          return std::rotl(MaskedOut, static_cast<int>(Rot));
+        }
+        return static_cast<uint64_t>(std::rotl(static_cast<uint32_t>(MaskedOut), static_cast<int>(Rot)));
+      }
+      return EmitMask;
+    }
+    if (ArgIdx == 1) {
+      return (EmitOpSize == OpSize::i64Bit) ? 0x3FULL : 0x1FULL;
+    }
+    return ~0ULL;
+  }
+
+  case OP_EXTR: {
+    const auto* Extr = Op->C<IROp_Extr>();
+    const OpSize ExtrSize = (Op->Size == OpSize::i64Bit) ? OpSize::i64Bit : OpSize::i32Bit;
+    const unsigned EmitBits = IR::OpSizeAsBits(ExtrSize);
+    const uint64_t ExtrMask = SizeMask(ExtrSize);
+    if (Extr->LSB >= EmitBits) {
+      return ~0ULL;
+    }
+    const uint64_t MaskedOut = OutMask & ExtrMask;
+    if (ArgIdx == IROp_Extr::Lower_Index) {
+      return (MaskedOut << Extr->LSB) & ExtrMask;
+    }
+    if (ArgIdx == IROp_Extr::Upper_Index) {
+      return (Extr->LSB == 0) ? 0ULL : (MaskedOut >> (EmitBits - Extr->LSB));
+    }
+    return ~0ULL;
+  }
+
+  case OP_SHIFTFLAGS: {
+    if (ArgIdx == IROp_ShiftFlags::Src2_Index) {
+      return (Op->Size == OpSize::i64Bit) ? 0x3FULL : 0x1FULL;
+    }
+    return ~0ULL;
+  }
+
+  case OP_UMULL:
+  case OP_SMULL: return (ArgIdx == 0 || ArgIdx == 1) ? 0xFFFFFFFFULL : ~0ULL;
+
+  case OP_VCASTFROMGPR:
+    return (ArgIdx == 0) ? SizeMask(Op->ElementSize) : ~0ULL;
+
+  case OP_VINSGPR:
+    return (ArgIdx == IROp_VInsGPR::Src_Index) ? SizeMask(Op->ElementSize) : ~0ULL;
+
+  case OP_STOREPF: return (ArgIdx == 0) ? 0xFFULL : ~0ULL;
+  case OP_STOREAF: return (ArgIdx == 0) ? 0x10ULL : ~0ULL;
+
+  case OP_CONDJUMP: {
+    const auto* Jmp = Op->C<IROp_CondJump>();
+    if (!Jmp->FromNZCV && ArgIdx == IROp_CondJump::Cmp1_Index) {
+      if (Jmp->Cond == CondClass::EQ || Jmp->Cond == CondClass::NEQ) {
+        return SizeMask(Jmp->CompareSize == OpSize::i32Bit ? OpSize::i32Bit : OpSize::i64Bit);
+      }
+      if (Jmp->Cond == CondClass::TSTZ || Jmp->Cond == CondClass::TSTNZ) {
+        uint64_t Bit = 0;
+        if (TryGetInlineConst(CurrentIR, Jmp->Cmp2, Bit) && Bit < 64) {
+          return 1ULL << Bit;
+        }
+      }
+    }
+    return ~0ULL;
+  }
+
+  case OP_STORECONTEXT: {
+    const auto* Store = Op->C<IROp_StoreContext>();
+    if (Store->Class == RegClass::GPR && ArgIdx == 0) {
+      return SizeMask(Op->Size);
     }
     return ~0ULL;
   }
@@ -622,11 +812,24 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
 
   for (auto [BlockNode, BlockHeader] : CurrentIR.GetBlocks()) {
     Insts.clear();
-    bool HasBfi = false;
+    bool HasCandidate = false;
 
     for (auto [CodeNode, IROp] : CurrentIR.GetCode(BlockNode)) {
-      if (IROp->Op == OP_BFI) {
-        HasBfi = true;
+      switch (IROp->Op) {
+      case OP_BFI:
+      case OP_BFXIL:
+      case OP_AND: HasCandidate = true; break;
+      case OP_BFE:
+        if (IROp->C<IROp_Bfe>()->lsb == 0) {
+          HasCandidate = true;
+        }
+        break;
+      case OP_SBFE:
+        if (IROp->C<IROp_Sbfe>()->lsb == 0) {
+          HasCandidate = true;
+        }
+        break;
+      default: break;
       }
       Insts.push_back(BlockInst {
         .Node = CodeNode,
@@ -636,7 +839,7 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
       });
     }
 
-    if (!HasBfi) {
+    if (!HasCandidate) {
       continue;
     }
 
@@ -798,6 +1001,65 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
         return false;
       }
       return IR::GetHasDest(OpCode) && !IR::HasSideEffects(OpCode) && Insts[Idx].Node->GetUses() == 0;
+    };
+
+    // Eliminating a zero-offset Bfe/Sbfe/And extends SrcIdx's live range to the
+    // latest live user of NodeIdx. Avoid doing so when SrcIdx would otherwise die
+    // at an in-place destructive consumer (Bfi/Bfxil Dest or CAS Expected) before
+    // MaxUserIdx, which would prevent RA from coalescing that consumer in place.
+    auto WouldBreakCoalescing = [&](int32_t NodeIdx, int32_t SrcIdx, const fextl::vector<UseEntry>& NodeLiveUses) -> bool {
+      int32_t MaxUserIdx = -1;
+      for (const UseEntry& U : NodeLiveUses) {
+        MaxUserIdx = std::max(MaxUserIdx, U.UserIdx);
+      }
+      if (MaxUserIdx <= SrcIdx) {
+        return false;
+      }
+
+      const uint32_t SrcID = Insts[SrcIdx].ID;
+      int32_t EarliestDestructive = M;
+      int32_t MaxOtherSrcUse = -1;
+      for (const UseEntry& U : UsesOf[SrcIdx]) {
+        if (Insts[U.UserIdx].Removed) {
+          continue;
+        }
+        const IROp_Header* UserOp = Insts[U.UserIdx].Op;
+        const OrderedNodeWrapper ArgWrap = UserOp->Args[U.ArgIdx];
+        if (ArgWrap.IsInvalid() || ArgWrap.IsImmediate() || ArgWrap.ID().Value != SrcID) {
+          continue;
+        }
+        if (U.UserIdx != NodeIdx) {
+          MaxOtherSrcUse = std::max(MaxOtherSrcUse, U.UserIdx);
+        }
+        const bool IsDestructive =
+          ((UserOp->Op == OP_BFI || UserOp->Op == OP_BFXIL) && U.ArgIdx == 0) ||
+          (UserOp->Op == OP_CAS && U.ArgIdx == IROp_CAS::Expected_Index);
+        if (IsDestructive) {
+          EarliestDestructive = std::min(EarliestDestructive, U.UserIdx);
+        }
+      }
+
+      if (EarliestDestructive < MaxUserIdx && MaxOtherSrcUse <= EarliestDestructive) {
+        return true;
+      }
+
+      uint32_t SrcReg = 0;
+      if (IsSRAGPRLoad(Insts[SrcIdx].Op, SrcReg)) {
+        for (int32_t k = SrcIdx + 1; k < MaxUserIdx; ++k) {
+          if (Insts[k].Removed) {
+            continue;
+          }
+          uint32_t StoreReg = 0;
+          if (IsSRAGPRStore(Insts[k].Node, Insts[k].Op, StoreReg) && StoreReg == SrcReg) {
+            if (MaxOtherSrcUse <= k) {
+              return true;
+            }
+            break;
+          }
+        }
+      }
+
+      return false;
     };
 
     fextl::vector<UseEntry> LiveUses;
@@ -998,18 +1260,75 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
         continue;
       }
 
-      // Pattern 3: Redundant zero-offset Bfe whose upper cleared bits are never demanded.
-      if (Op->Op == OP_BFE) {
-        const auto* Bfe = Op->C<IROp_Bfe>();
-        if (Bfe->lsb == 0 && Bfe->Width > 0 && Bfe->Width <= 64 &&
-            (Demanded[i] & ~FieldMask(Bfe->Width, 0)) == 0ULL) {
-          const int32_t SrcIdx = LookupWrapIdx(Bfe->Src);
-          if (SrcIdx >= 0 && !Insts[SrcIdx].Removed && IsGPRNode(Insts[SrcIdx].Op) && CollectLiveUses(i, LiveUses)) {
+      // Pattern 2b: Redundant Bfxil simplification and elimination.
+      if (IsValidBfxil(Op)) {
+        if (Insts[i].Node->GetUses() == 0) {
+          RemoveInst(i);
+          ChangedAny = true;
+          continue;
+        }
+        const auto* Bfx = Op->C<IROp_Bfxil>();
+        const int32_t DestIdx = LookupWrapIdx(Bfx->Dest);
+        const int32_t SrcIdx = LookupWrapIdx(Bfx->Src);
+        if (DestIdx >= 0 && SrcIdx >= 0 && !Insts[DestIdx].Removed && !Insts[SrcIdx].Removed &&
+            IsGPRNode(Insts[DestIdx].Op) && IsGPRNode(Insts[SrcIdx].Op)) {
+          const uint64_t LowMask = FieldMask(Bfx->Width, 0);
+          const uint64_t ModMask = LowMask | ~SizeMask(Op->Size);
+          const uint64_t Need = Demanded[i];
+          if (Bfx->lsb == 0 && (Need & ~LowMask) == 0ULL) {
+            if (CollectLiveUses(i, LiveUses)) {
+              ReplaceAllTrackedUses(i, SrcIdx, LiveUses);
+              RemoveInst(i);
+              ChangedAny = true;
+              continue;
+            }
+          } else if ((Need & ModMask) == 0ULL) {
+            if (CollectLiveUses(i, LiveUses)) {
+              ReplaceAllTrackedUses(i, DestIdx, LiveUses);
+              RemoveInst(i);
+              ChangedAny = true;
+              continue;
+            }
+          }
+        }
+        continue;
+      }
+
+      // Pattern 3: Redundant zero-offset Bfe / Sbfe whose upper bits are never demanded.
+      if (Op->Op == OP_BFE || Op->Op == OP_SBFE) {
+        const uint8_t Lsb = (Op->Op == OP_BFE) ? Op->C<IROp_Bfe>()->lsb : Op->C<IROp_Sbfe>()->lsb;
+        const uint8_t Width = (Op->Op == OP_BFE) ? Op->C<IROp_Bfe>()->Width : Op->C<IROp_Sbfe>()->Width;
+        const OrderedNodeWrapper SrcWrap = (Op->Op == OP_BFE) ? Op->C<IROp_Bfe>()->Src : Op->C<IROp_Sbfe>()->Src;
+        if (Lsb == 0 && Width > 0 && Width <= 64 && (Demanded[i] & ~FieldMask(Width, 0)) == 0ULL) {
+          const int32_t SrcIdx = LookupWrapIdx(SrcWrap);
+          if (SrcIdx >= 0 && !Insts[SrcIdx].Removed && IsGPRNode(Insts[SrcIdx].Op) && CollectLiveUses(i, LiveUses) &&
+              !WouldBreakCoalescing(i, SrcIdx, LiveUses)) {
             ReplaceAllTrackedUses(i, SrcIdx, LiveUses);
             RemoveInst(i);
             ChangedAny = true;
             continue;
           }
+        }
+      }
+
+      // Pattern 4: Redundant constant-mask And whose cleared bits are never demanded.
+      if (Op->Op == OP_AND) {
+        const OpSize EmitOpSize = (Op->Size >= OpSize::i32Bit && Op->Size <= OpSize::i64Bit) ? Op->Size : OpSize::i32Bit;
+        const uint64_t EmitMask = SizeMask(EmitOpSize);
+        uint64_t ConstMask = 0;
+        int32_t SrcIdx = -1;
+        if (TryGetConstValue(CurrentIR, Op->Args[1], ConstMask)) {
+          SrcIdx = LookupWrapIdx(Op->Args[0]);
+        } else if (TryGetConstValue(CurrentIR, Op->Args[0], ConstMask)) {
+          SrcIdx = LookupWrapIdx(Op->Args[1]);
+        }
+        if (SrcIdx >= 0 && !Insts[SrcIdx].Removed && IsGPRNode(Insts[SrcIdx].Op) &&
+            (Demanded[i] & ~(ConstMask & EmitMask)) == 0ULL && CollectLiveUses(i, LiveUses) &&
+            !WouldBreakCoalescing(i, SrcIdx, LiveUses)) {
+          ReplaceAllTrackedUses(i, SrcIdx, LiveUses);
+          RemoveInst(i);
+          ChangedAny = true;
+          continue;
         }
       }
 
@@ -1019,7 +1338,7 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
       }
     }
 
-    // Phase 4: Final cleanup sweep for newly exposed lsb==0 Bfes (from shifted Bfe->Src
+    // Phase 4: Final cleanup sweep for newly exposed lsb==0 Bfes/Sbfes (from shifted Bfe->Src
     // rewrites in Phase 3) and newly dead pure producers (e.g. dead LoadRegister/Constant).
     if (ChangedAny) {
       for (int32_t i = M - 1; i >= 0; --i) {
@@ -1027,12 +1346,14 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
           continue;
         }
         IROp_Header* Op = Insts[i].Op;
-        if (Op->Op == OP_BFE) {
-          const auto* Bfe = Op->C<IROp_Bfe>();
-          if (Bfe->lsb == 0 && Bfe->Width > 0 && Bfe->Width <= 64 &&
-              (Demanded[i] & ~FieldMask(Bfe->Width, 0)) == 0ULL) {
-            const int32_t SrcIdx = LookupWrapIdx(Bfe->Src);
-            if (SrcIdx >= 0 && !Insts[SrcIdx].Removed && IsGPRNode(Insts[SrcIdx].Op) && CollectLiveUses(i, LiveUses)) {
+        if (Op->Op == OP_BFE || Op->Op == OP_SBFE) {
+          const uint8_t Lsb = (Op->Op == OP_BFE) ? Op->C<IROp_Bfe>()->lsb : Op->C<IROp_Sbfe>()->lsb;
+          const uint8_t Width = (Op->Op == OP_BFE) ? Op->C<IROp_Bfe>()->Width : Op->C<IROp_Sbfe>()->Width;
+          const OrderedNodeWrapper SrcWrap = (Op->Op == OP_BFE) ? Op->C<IROp_Bfe>()->Src : Op->C<IROp_Sbfe>()->Src;
+          if (Lsb == 0 && Width > 0 && Width <= 64 && (Demanded[i] & ~FieldMask(Width, 0)) == 0ULL) {
+            const int32_t SrcIdx = LookupWrapIdx(SrcWrap);
+            if (SrcIdx >= 0 && !Insts[SrcIdx].Removed && IsGPRNode(Insts[SrcIdx].Op) && CollectLiveUses(i, LiveUses) &&
+                !WouldBreakCoalescing(i, SrcIdx, LiveUses)) {
               ReplaceAllTrackedUses(i, SrcIdx, LiveUses);
               RemoveInst(i);
               continue;
