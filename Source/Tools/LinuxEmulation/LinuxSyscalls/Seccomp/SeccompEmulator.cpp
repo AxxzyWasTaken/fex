@@ -254,6 +254,18 @@ void SeccompEmulator::FreeSeccompFilters(FEX::HLE::ThreadStateObject* Thread) {
   }
 }
 
+bool SeccompEmulator::TryLockBeforeFork() {
+  return FilterMutex.try_lock();
+}
+
+void SeccompEmulator::UnlockAfterFork(bool Child) {
+  if (Child) {
+    FilterMutex.StealAndDropActiveLocks();
+  } else {
+    FilterMutex.unlock();
+  }
+}
+
 struct SerializedFilter {
   size_t CodeSize;
   uint32_t FilterInstructions;

@@ -210,15 +210,20 @@ uint64_t SyscallHandler::write_ldt(FEXCore::Core::CpuStateFrame* Frame, void* pt
   // Set new LDT.
   new_ldt_entries[ldt_info.entry_number] = ldt;
 
-  // Set new LDT pointer.
-  Thread->ldt_entries = new_ldt_entries;
-  Thread->ldt_entry_count = new_ldt_count;
+  // Serialize LDT table replacement against fork() so a child process never
+  // observes a torn (old_ldt, new_ldt_count) pair during dead-thread cleanup.
+  {
+    auto LDTLock = TM.LockLDT();
+    // Set new LDT pointer.
+    Thread->ldt_entries = new_ldt_entries;
+    Thread->ldt_entry_count = new_ldt_count;
 
-  // Give the new LDT to CPUState.
-  Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT] = new_ldt_entries;
+    // Give the new LDT to CPUState.
+    Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT] = new_ldt_entries;
 
-  if (old_ldt) {
-    FEXCore::Allocator::munmap(old_ldt, old_ldt_entries * LDT_ENTRY_SIZE);
+    if (old_ldt) {
+      FEXCore::Allocator::munmap(old_ldt, old_ldt_entries * LDT_ENTRY_SIZE);
+    }
   }
 
   return 0;
