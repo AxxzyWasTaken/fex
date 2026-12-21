@@ -845,16 +845,14 @@ void OpDispatchBuilder::AVX128_MOVMSK(OpcodeArgs, IR::OpSize ElementSize) {
   };
 
   auto Mask4Byte = [this](Ref Src) {
-    // Shift all the sign bits to the bottom of their respective elements.
-    Src = _VUShrI(OpSize::i128Bit, OpSize::i32Bit, Src, 31);
-    // Load the specific 128-bit movmskps shift elements operator.
-    auto ConstantUSHL = LoadAndCacheNamedVectorConstant(OpSize::i128Bit, NAMED_VECTOR_MOVMSKPS_SHIFT);
-    // Shift the sign bits in to specific locations.
-    Src = _VUShl(OpSize::i128Bit, OpSize::i32Bit, Src, ConstantUSHL, false);
-    // Add across the vector so the sign bits will end up in bits [3:0]
-    Src = _VAddV(OpSize::i128Bit, OpSize::i32Bit, Src);
-    // Extract to a GPR.
-    return _VExtractToGPR(OpSize::i128Bit, OpSize::i32Bit, Src, 0);
+    // UnZip2 the 4 upper 16-bit halves into the lower 64 bits so the 4 sign
+    // bits sit at positions 15, 31, 47, 63, then isolate and fold in a GPR.
+    Src = _VUnZip2(OpSize::i128Bit, OpSize::i16Bit, Src, Src);
+    Ref GPR = _VExtractToGPR(OpSize::i128Bit, OpSize::i64Bit, Src, 0);
+    GPR = _And(OpSize::i64Bit, GPR, Constant(0x8000'8000'8000'8000ULL));
+    GPR = _Orlshr(OpSize::i64Bit, GPR, GPR, 15);
+    GPR = _Orlshr(OpSize::i64Bit, GPR, GPR, 30);
+    return _Bfe(OpSize::i64Bit, 4, 15, GPR);
   };
 
   Ref GPR {};
@@ -865,12 +863,16 @@ void OpDispatchBuilder::AVX128_MOVMSK(OpcodeArgs, IR::OpSize ElementSize) {
       GPR = Mask4Byte(Src.Low);
     }
   } else if (ElementSize == OpSize::i32Bit) {
+    // UnZip2 all 8 upper 16-bit halves, then their 8 top bytes into the lower
+    // 64 bits so the 8 sign bits sit at positions 7, 15, ..., 63.
     Ref Fused = _VUnZip2(OpSize::i128Bit, OpSize::i16Bit, Src.Low, Src.High);
-    Fused = _VUShrI(OpSize::i128Bit, OpSize::i16Bit, Fused, 15);
-    auto ConstantUSHL = LoadAndCacheNamedVectorConstant(OpSize::i128Bit, NAMED_VECTOR_INCREMENTAL_U16_INDEX);
-    Fused = _VUShl(OpSize::i128Bit, OpSize::i16Bit, Fused, ConstantUSHL, false);
-    Fused = _VAddV(OpSize::i128Bit, OpSize::i16Bit, Fused);
-    GPR = _VExtractToGPR(OpSize::i128Bit, OpSize::i16Bit, Fused, 0);
+    Fused = _VUnZip2(OpSize::i128Bit, OpSize::i8Bit, Fused, Fused);
+    GPR = _VExtractToGPR(OpSize::i128Bit, OpSize::i64Bit, Fused, 0);
+    GPR = _And(OpSize::i64Bit, GPR, Constant(0x8080'8080'8080'8080ULL));
+    GPR = _Orlshr(OpSize::i64Bit, GPR, GPR, 7);
+    GPR = _Orlshr(OpSize::i64Bit, GPR, GPR, 14);
+    GPR = _Orlshr(OpSize::i64Bit, GPR, GPR, 28);
+    GPR = _Bfe(OpSize::i64Bit, 8, 7, GPR);
   } else {
     GPR = Mask4Byte(_VUnZip2(OpSize::i128Bit, OpSize::i32Bit, Src.Low, Src.High));
   }
