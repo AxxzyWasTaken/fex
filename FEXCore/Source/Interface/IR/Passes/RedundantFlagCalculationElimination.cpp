@@ -1079,8 +1079,141 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
     }
   };
 
-  Ref ExtraDeadNode = nullptr;
-  Ref PossibleDeadConst = nullptr;
+  auto TryMatchZeroCompareBitExtract = [&](Ref FirstNode, uint32_t CompareWidth, Ref& OutVal, Ref& OutConst, uint32_t& OutBit) -> bool {
+    if (FirstNode->GetUses() != 1) {
+      return false;
+    }
+    const auto* FirstOp = CurrentIR.GetOp<IR::IROp_Header>(FirstNode);
+    if (FirstOp->Size < OpSize::i32Bit || FirstOp->Size > OpSize::i64Bit) {
+      return false;
+    }
+    const uint32_t FirstWidth = IR::OpSizeAsBits(FirstOp->Size);
+    if (FirstOp->Op == OP_AND) {
+      return TryMatchSingleBitConst(FirstOp->Args[0], FirstOp->Args[1], std::min(FirstWidth, CompareWidth), OutVal, OutConst, OutBit);
+    }
+    if (FirstOp->Op == OP_BFE) {
+      const auto* Bfe = FirstOp->C<IR::IROp_Bfe>();
+      if (Bfe->Width == 1 && Bfe->lsb < FirstWidth && IsGPRNode(Bfe->Src)) {
+        OutVal = CurrentIR.GetNode(Bfe->Src);
+        OutConst = nullptr;
+        OutBit = Bfe->lsb;
+        return true;
+      }
+    }
+    if (FirstOp->Op == OP_LSHR) {
+      uint64_t ShiftAmt {};
+      if (TryGetConst(FirstOp->Args[1], ShiftAmt) && ShiftAmt == FirstWidth - 1 && IsGPRNode(FirstOp->Args[0])) {
+        OutVal = CurrentIR.GetNode(FirstOp->Args[0]);
+        OutConst = CurrentIR.GetNode(FirstOp->Args[1]);
+        OutBit = static_cast<uint32_t>(ShiftAmt);
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // Peel single-use bit-positioning ops (BFE, LSHR, LSHL) feeding a bit-test branch.
+  std::array<Ref, 4> DeadNodes {};
+  uint32_t DeadNodeCount = 0;
+  std::array<Ref, 4> PossibleDeadConsts {};
+  uint32_t DeadConstCount = 0;
+
+  auto PushDeadNode = [&](Ref Node) {
+    if (Node && DeadNodeCount < DeadNodes.size()) {
+      DeadNodes[DeadNodeCount++] = Node;
+    }
+  };
+  auto PushDeadConst = [&](Ref Node) {
+    if (!Node || DeadConstCount >= PossibleDeadConsts.size()) {
+      return;
+    }
+    for (uint32_t i = 0; i < DeadConstCount; ++i) {
+      if (PossibleDeadConsts[i] == Node) {
+        return;
+      }
+    }
+    PossibleDeadConsts[DeadConstCount++] = Node;
+  };
+
+  auto PeelBitTestSource = [&](Ref& ValNode, uint32_t& Bit) {
+    while (DeadNodeCount < DeadNodes.size() && ValNode && ValNode->GetUses() == 1) {
+      const auto* ValOp = CurrentIR.GetOp<IR::IROp_Header>(ValNode);
+      if (ValOp->Size < OpSize::i32Bit || ValOp->Size > OpSize::i64Bit) {
+        break;
+      }
+      const uint32_t ValWidth = IR::OpSizeAsBits(ValOp->Size);
+      if (ValOp->Op == OP_BFE) {
+        const auto* Bfe = ValOp->C<IR::IROp_Bfe>();
+        if (Bit < Bfe->Width && Bfe->lsb + Bit < ValWidth && IsGPRNode(Bfe->Src)) {
+          PushDeadNode(ValNode);
+          ValNode = CurrentIR.GetNode(Bfe->Src);
+          Bit += Bfe->lsb;
+          continue;
+        }
+      } else if (ValOp->Op == OP_LSHR) {
+        uint64_t ShiftAmt {};
+        if (TryGetConst(ValOp->Args[1], ShiftAmt) && ShiftAmt < ValWidth && Bit + ShiftAmt < ValWidth && IsGPRNode(ValOp->Args[0])) {
+          PushDeadNode(ValNode);
+          PushDeadConst(CurrentIR.GetNode(ValOp->Args[1]));
+          ValNode = CurrentIR.GetNode(ValOp->Args[0]);
+          Bit += static_cast<uint32_t>(ShiftAmt);
+          continue;
+        }
+      } else if (ValOp->Op == OP_LSHL) {
+        uint64_t ShiftAmt {};
+        if (TryGetConst(ValOp->Args[1], ShiftAmt) && ShiftAmt <= Bit && Bit < ValWidth && IsGPRNode(ValOp->Args[0])) {
+          PushDeadNode(ValNode);
+          PushDeadConst(CurrentIR.GetNode(ValOp->Args[1]));
+          ValNode = CurrentIR.GetNode(ValOp->Args[0]);
+          Bit -= static_cast<uint32_t>(ShiftAmt);
+          continue;
+        }
+      }
+      break;
+    }
+  };
+
+  if (!Op->FromNZCV) {
+    if ((Op->Cond == CondClass::EQ || Op->Cond == CondClass::NEQ) && Op->CompareSize >= OpSize::i32Bit && Op->CompareSize <= OpSize::i64Bit) {
+      uint64_t ZeroVal {};
+      if (IsGPRNode(Op->Cmp1) && TryGetConst(Op->Cmp2, ZeroVal) && ZeroVal == 0) {
+        Ref FirstNode = CurrentIR.GetNode(Op->Cmp1);
+        Ref ValNode {};
+        Ref ConstNode {};
+        uint32_t Bit {};
+        if (TryMatchZeroCompareBitExtract(FirstNode, IR::OpSizeAsBits(Op->CompareSize), ValNode, ConstNode, Bit)) {
+          PushDeadNode(FirstNode);
+          PushDeadConst(ConstNode);
+          PushDeadConst(CurrentIR.GetNode(Op->Cmp2));
+          PeelBitTestSource(ValNode, Bit);
+          FoldToBitTest(ValNode, Bit, Op->Cond == CondClass::NEQ);
+          for (uint32_t i = 0; i < DeadNodeCount; ++i) {
+            IREmit->Remove(DeadNodes[i]);
+          }
+          for (uint32_t i = 0; i < DeadConstCount; ++i) {
+            RemoveIfDeadConst(PossibleDeadConsts[i]);
+          }
+        }
+      }
+    } else if (Op->Cond == CondClass::TSTZ || Op->Cond == CondClass::TSTNZ) {
+      uint64_t BitVal {};
+      if (IsGPRNode(Op->Cmp1) && TryGetConst(Op->Cmp2, BitVal) && BitVal < 64) {
+        Ref ValNode = CurrentIR.GetNode(Op->Cmp1);
+        uint32_t Bit = static_cast<uint32_t>(BitVal);
+        PeelBitTestSource(ValNode, Bit);
+        if (DeadNodeCount > 0) {
+          FoldToBitTest(ValNode, Bit, Op->Cond == CondClass::TSTNZ);
+          for (uint32_t i = 0; i < DeadNodeCount; ++i) {
+            IREmit->Remove(DeadNodes[i]);
+          }
+          for (uint32_t i = 0; i < DeadConstCount; ++i) {
+            RemoveIfDeadConst(PossibleDeadConsts[i]);
+          }
+        }
+      }
+    }
+    return;
+  }
 
   auto Prev = CurrentIR.GetOp<IR::IROp_Header>(PrevWrap);
   if (Prev->Op == OP_AXFLAG) {
@@ -1105,8 +1238,9 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
         return;
       }
 
+      PushDeadConst(ConstNode);
+      PeelBitTestSource(ValNode, Bit);
       FoldToBitTest(ValNode, Bit, Op->Cond == CondClass::NEQ);
-      PossibleDeadConst = ConstNode;
     } else if (Prev->Op == OP_TESTNZ &&
                (Op->Cond == CondClass::MI || Op->Cond == CondClass::PL || Op->Cond == CondClass::SLT || Op->Cond == CondClass::SGE)) {
       // TestNZ sets N to bit (Width - 1) of (Src1 & Src2) and clears V.
@@ -1119,16 +1253,18 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
         ValNode = CurrentIR.GetNode(Prev->Args[0]);
       } else if (TryGetConst(Prev->Args[1], ConstVal) && (ConstVal & SignMask) != 0 && IsGPRNode(Prev->Args[0])) {
         ValNode = CurrentIR.GetNode(Prev->Args[0]);
-        PossibleDeadConst = CurrentIR.GetNode(Prev->Args[1]);
+        PushDeadConst(CurrentIR.GetNode(Prev->Args[1]));
       } else if (TryGetConst(Prev->Args[0], ConstVal) && (ConstVal & SignMask) != 0 && IsGPRNode(Prev->Args[1])) {
         ValNode = CurrentIR.GetNode(Prev->Args[1]);
-        PossibleDeadConst = CurrentIR.GetNode(Prev->Args[0]);
+        PushDeadConst(CurrentIR.GetNode(Prev->Args[0]));
       } else {
         return;
       }
 
+      uint32_t Bit = SignBit;
+      PeelBitTestSource(ValNode, Bit);
       const bool BranchIfSet = Op->Cond == CondClass::MI || Op->Cond == CondClass::SLT;
-      FoldToBitTest(ValNode, SignBit, BranchIfSet);
+      FoldToBitTest(ValNode, Bit, BranchIfSet);
     } else {
       return;
     }
@@ -1149,16 +1285,14 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
 
     if (Op->Cond == CondClass::NEQ || Op->Cond == CondClass::EQ) {
       Ref FirstNode = CurrentIR.GetNode(Prev->Args[0]);
-      auto FirstOp = CurrentIR.GetOp<IR::IROp_Header>(FirstNode);
       Ref ValNode {};
       Ref ConstNode {};
       uint32_t Bit {};
-      if (FirstOp->Op == OP_AND && FirstNode->GetUses() == 1 && FirstOp->Size >= OpSize::i32Bit && FirstOp->Size <= OpSize::i64Bit &&
-          TryMatchSingleBitConst(FirstOp->Args[0], FirstOp->Args[1],
-                                 std::min(IR::OpSizeAsBits(FirstOp->Size), IR::OpSizeAsBits(Prev->Size)), ValNode, ConstNode, Bit)) {
+      if (TryMatchZeroCompareBitExtract(FirstNode, IR::OpSizeAsBits(Prev->Size), ValNode, ConstNode, Bit)) {
+        PushDeadNode(FirstNode);
+        PushDeadConst(ConstNode);
+        PeelBitTestSource(ValNode, Bit);
         FoldToBitTest(ValNode, Bit, Op->Cond == CondClass::NEQ);
-        ExtraDeadNode = FirstNode;
-        PossibleDeadConst = ConstNode;
       } else {
         // We've matched. Fold the compare into branch.
         IREmit->ReplaceNodeArgument(CodeNode, 0, FirstNode);
@@ -1168,9 +1302,11 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
       }
     } else if (Op->Cond == CondClass::MI || Op->Cond == CondClass::PL || Op->Cond == CondClass::SLT || Op->Cond == CondClass::SGE) {
       // x - 0 sets N to bit (Width - 1) of x and clears V.
-      const uint32_t SignBit = IR::OpSizeAsBits(Prev->Size) - 1;
+      Ref ValNode = CurrentIR.GetNode(Prev->Args[0]);
+      uint32_t Bit = IR::OpSizeAsBits(Prev->Size) - 1;
+      PeelBitTestSource(ValNode, Bit);
       const bool BranchIfSet = Op->Cond == CondClass::MI || Op->Cond == CondClass::SLT;
-      FoldToBitTest(CurrentIR.GetNode(Prev->Args[0]), SignBit, BranchIfSet);
+      FoldToBitTest(ValNode, Bit, BranchIfSet);
     } else {
       return;
     }
@@ -1182,10 +1318,12 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
   // dead after the jump. The jump does not read flags anymore.  There is no
   // intervening instruction. Therefore the compare is dead.
   IREmit->Remove(CurrentIR.GetNode(PrevWrap));
-  if (ExtraDeadNode) {
-    IREmit->Remove(ExtraDeadNode);
+  for (uint32_t i = 0; i < DeadNodeCount; ++i) {
+    IREmit->Remove(DeadNodes[i]);
   }
-  RemoveIfDeadConst(PossibleDeadConst);
+  for (uint32_t i = 0; i < DeadConstCount; ++i) {
+    RemoveIfDeadConst(PossibleDeadConsts[i]);
+  }
 }
 
 template<bool kAPFLG>
@@ -3485,14 +3623,76 @@ void DeadFlagCalculationEliminination::FoldSignExtendAndNarrowBfe(IREmitter* IRE
     return !Arg.IsInvalid() && CurrentIR.GetOp<IROp_Header>(Arg)->Op == OP_INLINECONSTANT;
   };
 
+  auto AlreadyZeroExtends32Bit = [&](const IROp_Header* SrcOp) -> bool {
+    if (SrcOp->Op == OP_LOADMEM || SrcOp->Op == OP_LOADMEMTSO) {
+      const auto Class = SrcOp->Op == OP_LOADMEM ? SrcOp->C<IROp_LoadMem>()->Class : SrcOp->C<IROp_LoadMemTSO>()->Class;
+      return Class == RegClass::GPR && SrcOp->Size <= OpSize::i32Bit;
+    }
+    if (SrcOp->Size != OpSize::i32Bit) {
+      return false;
+    }
+    switch (SrcOp->Op) {
+    case OP_ADD:
+    case OP_ADDWITHFLAGS:
+    case OP_SUB:
+    case OP_SUBWITHFLAGS:
+    case OP_MUL:
+    case OP_UMUL:
+    case OP_NEG:
+    case OP_NOT:
+    case OP_AND:
+    case OP_ANDWITHFLAGS:
+    case OP_OR:
+    case OP_XOR:
+    case OP_ANDN:
+    case OP_ADDSHIFT:
+    case OP_SUBSHIFT:
+    case OP_ANDSHIFT:
+    case OP_XORSHIFT:
+    case OP_XORNSHIFT:
+    case OP_ORLSHL:
+    case OP_ORLSHR:
+    case OP_ORNROR:
+    case OP_LSHL:
+    case OP_LSHR:
+    case OP_ASHR:
+    case OP_ROR:
+    case OP_EXTR:
+    case OP_REV:
+    case OP_RBIT:
+    case OP_COUNTLEADINGZEROES:
+    case OP_FINDTRAILINGZEROES:
+    case OP_FINDLSB:
+    case OP_POPCOUNT:
+    case OP_SMIN:
+    case OP_SMAX:
+    case OP_UMIN:
+    case OP_UMAX:
+    case OP_ABS:
+    case OP_ADC:
+    case OP_ADCWITHFLAGS:
+    case OP_ADCZERO:
+    case OP_ADCZEROWITHFLAGS:
+    case OP_SBB:
+    case OP_SBBWITHFLAGS:
+    case OP_NZCVSELECT:
+    case OP_NZCVSELECTINCREMENT:
+    case OP_BFE:
+    case OP_SBFE: return true;
+    default: return false;
+    }
+  };
+
   auto CanNarrowTo32Bit = [&](const IROp_Header* SrcOp) -> bool {
     switch (SrcOp->Op) {
     case OP_ADD:
     case OP_SUB:
     case OP_MUL:
     case OP_UMUL:
-      // 12-bit add/sub immediates and register multiplies have identical encodings at 32-bit
-      // and architecturally zero-extend bits 63..32 on ARM64.
+    case OP_NEG:
+    case OP_NOT:
+      // 12-bit add/sub immediates, multiplies, and unary neg/not have identical encodings
+      // at 32-bit and architecturally zero-extend bits 63..32 on ARM64.
       return true;
     case OP_ADDSHIFT: {
       const auto* Op = SrcOp->C<IROp_AddShift>();
@@ -3508,6 +3708,10 @@ void DeadFlagCalculationEliminination::FoldSignExtendAndNarrowBfe(IREmitter* IRE
     }
     case OP_XORSHIFT: {
       const auto* Op = SrcOp->C<IROp_XorShift>();
+      return Op->Shift == ShiftType::LSL && Op->ShiftAmount < 32;
+    }
+    case OP_XORNSHIFT: {
+      const auto* Op = SrcOp->C<IROp_XornShift>();
       return Op->Shift == ShiftType::LSL && Op->ShiftAmount < 32;
     }
     case OP_ORLSHL: {
@@ -3585,17 +3789,12 @@ void DeadFlagCalculationEliminination::FoldSignExtendAndNarrowBfe(IREmitter* IRE
 
         Ref SrcNode = CurrentIR.GetNode(Bfe->Src);
         IROp_Header* SrcOp = CurrentIR.GetOp<IROp_Header>(Bfe->Src);
-        if (!CanNarrowTo32Bit(SrcOp)) {
-          continue;
-        }
-
-        if (SrcOp->Size == OpSize::i64Bit) {
-          if (SrcNode->GetUses() != 1) {
-            continue;
-          }
+        if (AlreadyZeroExtends32Bit(SrcOp)) {
+          // Producer already wrote a zero-extended 32-bit GPR result on ARM64.
+        } else if (SrcOp->Size == OpSize::i64Bit && SrcNode->GetUses() == 1 && CanNarrowTo32Bit(SrcOp)) {
           SrcOp->Size = OpSize::i32Bit;
           SrcOp->ElementSize = OpSize::i32Bit;
-        } else if (SrcOp->Size != OpSize::i32Bit) {
+        } else {
           continue;
         }
 
@@ -3699,7 +3898,7 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
         uint32_t FlagsOut = CFG.Get(CurrentIR, Op->TrueBlock)->Flags | CFG.Get(CurrentIR, Op->FalseBlock)->Flags;
 
         const unsigned LiveHostFlags = FLAG_NZCV | (APFLG ? (FLAG_P | FLAG_A) : 0);
-        if ((FlagsOut & LiveHostFlags) == 0 && Op->FromNZCV) {
+        if (!Op->FromNZCV || (FlagsOut & LiveHostFlags) == 0) {
           FoldBranch(IREmit, CurrentIR, Op, ExitNode);
         }
       }
