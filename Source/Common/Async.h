@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cassert>
 #include <chrono>
+#include <fcntl.h>
 #include <optional>
 #include <poll.h>
 #include <span>
@@ -81,7 +82,11 @@ public:
 
   // Adds an internal FD to wake up and exit the reactor when stop_async() is called from any thread.
   void enable_async_stop() {
-    ::pipe(AsyncStopRequest);
+    if (::pipe2(AsyncStopRequest, O_CLOEXEC) != 0) {
+      AsyncStopRequest[0] = -1;
+      AsyncStopRequest[1] = -1;
+      return;
+    }
     PollFDs.push_back(pollfd {.fd = AsyncStopRequest[0], .events = POLLHUP, .revents = 0});
     callbacks[AsyncStopRequest[0]] = [](error) {
       return post_callback::stop_reactor;
@@ -137,10 +142,12 @@ public:
             // NOTE: For sockets, this is triggered on close, too. Pipes only report POLLHUP, however.
             CurrentFD = ActiveFD.fd;
 
-            auto Callback = std::move(callbacks[ActiveFD.fd]);
-            if (!Callback) {
+            auto It = callbacks.find(ActiveFD.fd);
+            if (It == callbacks.end() || !It->second) {
               ERROR_AND_DIE_FMT("Data available for reading on FD {} but no read callback registered", ActiveFD.fd);
             }
+            auto Callback = std::move(It->second);
+            callbacks.erase(It);
             auto Ret = Callback(error::success);
             if (Ret == post_callback::repeat) {
               callbacks[ActiveFD.fd] = std::move(Callback);
@@ -156,9 +163,13 @@ public:
             CurrentFD.reset();
           }
           if (ActiveFD.revents & (POLLHUP | POLLERR | POLLNVAL | POLLRDHUP)) {
-            auto Callback = std::move(callbacks[ActiveFD.fd]);
-            if (Callback) {
-              is_stopped |= (Callback(error::eof) == post_callback::stop_reactor);
+            auto It = callbacks.find(ActiveFD.fd);
+            if (It != callbacks.end()) {
+              auto Callback = std::move(It->second);
+              callbacks.erase(It);
+              if (Callback) {
+                is_stopped |= (Callback(error::eof) == post_callback::stop_reactor);
+              }
             }
             // Error or hangup, erase the socket from our list
             QueuedEvents.push_back(Event {.FD = {.fd = ActiveFD.fd}, .Erase = true});
@@ -210,8 +221,10 @@ private:
   void update_fd_list() {
     for (auto& Event : QueuedEvents) {
       if (Event.Erase) {
-        std::iter_swap(std::find_if(PollFDs.begin(), PollFDs.end(), [&](auto& FD) { return FD.fd == Event.FD.fd; }), std::prev(PollFDs.end()));
-        PollFDs.pop_back();
+        if (auto It = std::find_if(PollFDs.begin(), PollFDs.end(), [&](auto& FD) { return FD.fd == Event.FD.fd; }); It != PollFDs.end()) {
+          std::iter_swap(It, std::prev(PollFDs.end()));
+          PollFDs.pop_back();
+        }
         callbacks.erase(Event.FD.fd);
       }
 
@@ -256,15 +269,15 @@ struct mutable_buffer {
   mutable_buffer& operator+=(size_t NumBytes) {
     mutable_buffer* Current = this;
     while (Current->Next && NumBytes >= Current->Data.size_bytes()) {
-      NumBytes -= Data.size_bytes();
+      NumBytes -= Current->Data.size_bytes();
       Current = Current->Next;
       assert(Current->FD == std::nullopt);
     }
-    auto FD = std::exchange(this->FD, std::nullopt);
+    auto SavedFD = std::exchange(this->FD, std::nullopt);
     *this = *Current;
     Data = Data.subspan(std::min(Data.size_bytes(), NumBytes));
-    this->FD = FD;
-    return *Current;
+    this->FD = SavedFD;
+    return *this;
   }
 
   size_t count_chunks() const {
@@ -339,17 +352,21 @@ void async_read_until(AsyncReadStream& Stream, dynamic_vector_buffer Buffers, Ma
         }
       }
 
-      // Fill the entire remaining capacity, or resize for a minimum of 512 bytes
-      auto BytesToRead = std::max<size_t>(std::min(Buffers.Data.capacity(), Buffers.max_size) - EndPos, 512);
-      if (Buffers.Data.size() + BytesToRead > Buffers.max_size) {
-        ERROR_AND_DIE_FMT("Out of buffer space");
+      if (EndPos >= Buffers.max_size) {
+        UserCallback(error::invalid, 0);
+        return;
       }
+
+      // Fill the remaining capacity (or at least 512 bytes), clamped to max_size.
+      const size_t RemainingMax = Buffers.max_size - EndPos;
+      const size_t RemainingCap = Buffers.Data.capacity() > EndPos ? (Buffers.Data.capacity() - EndPos) : 0;
+      const size_t BytesToRead = std::min(RemainingMax, std::max<size_t>(RemainingCap, 512));
 
       Buffers.Data.resize(EndPos + BytesToRead);
 
-      // Queue data read.
+      // Queue data read into the newly reserved tail rather than overwriting [0, EndPos).
       // On completion, Reader will check if enough data was received and will queue more reads if needed.
-      Stream.async_read_some(mutable_buffer {std::span {Buffers.Data}}, *this);
+      Stream.async_read_some(mutable_buffer {std::span {Buffers.Data}.subspan(EndPos, BytesToRead)}, *this);
     }
   };
 
@@ -372,14 +389,17 @@ std::size_t read(AsyncReadStream& Stream, mutable_buffer Buffers, error& ec) {
   while (Buffers.size() != 0 || Buffers.FD) {
     auto BytesRead = Stream.read_some(Buffers, ec);
     TotalBytesRead += BytesRead;
-    if (Buffers.FD) {
-      LOGMAN_THROW_A_FMT(**Buffers.FD != -1, "Receiver requested a file descriptor but none was sent");
-      (void)Buffers.consume_fd();
-    }
-    Buffers += BytesRead;
     if (ec != error::success) {
       return TotalBytesRead;
     }
+    if (Buffers.FD) {
+      if (**Buffers.FD == -1) {
+        ec = error::invalid;
+        return TotalBytesRead;
+      }
+      (void)Buffers.consume_fd();
+    }
+    Buffers += BytesRead;
   }
   ec = error::success;
   return TotalBytesRead;
@@ -398,13 +418,13 @@ std::size_t write(AsyncReadStream& Stream, mutable_buffer Buffers, error& ec) {
   while (Buffers.size() != 0 || Buffers.FD) {
     auto BytesWritten = Stream.write_some(Buffers, ec);
     TotalBytesWritten += BytesWritten;
+    if (ec != error::success) {
+      return TotalBytesWritten;
+    }
     if (Buffers.FD) {
       (void)Buffers.consume_fd();
     }
     Buffers += BytesWritten;
-    if (ec != error::success) {
-      return TotalBytesWritten;
-    }
   }
   ec = error::success;
   return TotalBytesWritten;
