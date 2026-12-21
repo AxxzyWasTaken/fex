@@ -952,6 +952,10 @@ bool SyscallHandler::HandleSyscallImpl(FEXCore::Core::CpuStateFrame* Frame, uint
     };
     const auto SeccompResult = SeccompEmulator.ExecuteFilter(Frame, JITPC, &Args);
 
+    if (SeccompResult.Trapped) {
+      return true;
+    }
+
     if (SeccompResult.EarlyReturn) {
       SetResult(Frame, SeccompResult.Result);
       return false;
