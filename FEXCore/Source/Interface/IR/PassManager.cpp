@@ -76,6 +76,7 @@ void PassManager::AddDefaultPasses(Context::ContextImpl* ctx) {
     InsertPass(CreateX87StackOptimizationPass(ctx->HostFeatures, ctx->Config.Is64BitMode ? IR::OpSize::i64Bit : IR::OpSize::i32Bit));
     InsertPass(CreateDeadFlagCalculationEliminination(ctx->HostFeatures.SupportsAPFLG, ctx->HostFeatures.SupportsCSSC,
                                                       ctx->HostFeatures.SupportsSHA3));
+    InsertPass(CreatePartialRegisterBfiEliminationPass());
   }
 
   InsertPass(IR::CreateRegisterAllocationPass(&ctx->CPUID), "RA");
