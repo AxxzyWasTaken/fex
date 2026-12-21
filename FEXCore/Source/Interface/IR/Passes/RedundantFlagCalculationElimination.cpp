@@ -298,6 +298,7 @@ private:
   void SinkCarryInvert(IREmitter* IREmit, IRListView& CurrentIR, ControlFlowGraph& CFG);
   void FoldCSSC(IREmitter* IREmit, IRListView& CurrentIR, ControlFlowGraph& CFG);
   void FoldVectorBitwise(IREmitter* IREmit, IRListView& CurrentIR);
+  void FoldBitwiseExtrAndBitfield(IREmitter* IREmit, IRListView& CurrentIR);
   void FoldShiftedALU(IREmitter* IREmit, IRListView& CurrentIR);
   void FoldSignExtendAndNarrowBfe(IREmitter* IREmit, IRListView& CurrentIR);
   CondClass X86ToArmFloatCond(CondClass X86);
@@ -2722,6 +2723,456 @@ void DeadFlagCalculationEliminination::SolveFromNothingLive(IREmitter* IREmit, I
   }
 }
 
+void DeadFlagCalculationEliminination::FoldBitwiseExtrAndBitfield(IREmitter* IREmit, IRListView& CurrentIR) {
+  auto IsGPRNode = [&](OrderedNodeWrapper Wrap) -> bool {
+    const auto ArgOp = CurrentIR.GetOp<IR::IROp_Header>(Wrap)->Op;
+    return ArgOp != OP_INLINECONSTANT && ArgOp != OP_INLINEENTRYPOINTOFFSET;
+  };
+
+  auto IsGPRClass = [](RegClass Class) -> bool {
+    return Class == RegClass::GPRFixed || Class == RegClass::GPR;
+  };
+
+  auto MaskForSize = [](OpSize Size, uint64_t Val) -> uint64_t {
+    return Size == OpSize::i32Bit ? (Val & 0xFFFFFFFFULL) : Val;
+  };
+
+  auto TryGetConst = [&](OrderedNodeWrapper Wrap, OpSize Size, uint64_t& OutVal, Ref& OutConstNode) -> bool {
+    const auto* H = CurrentIR.GetOp<IROp_Header>(Wrap);
+    if (H->Op == OP_INLINECONSTANT) {
+      OutVal = MaskForSize(Size, H->C<IROp_InlineConstant>()->Constant);
+      OutConstNode = nullptr;
+      return true;
+    }
+    if (H->Op == OP_CONSTANT) {
+      OutVal = MaskForSize(Size, H->C<IROp_Constant>()->Constant);
+      OutConstNode = CurrentIR.GetNode(Wrap);
+      return true;
+    }
+    return false;
+  };
+
+  auto TryGetInlineShiftAmt = [&](OrderedNodeWrapper Wrap, OpSize Size, uint8_t& OutAmt) -> bool {
+    const auto* H = CurrentIR.GetOp<IROp_Header>(Wrap);
+    if (H->Op != OP_INLINECONSTANT) {
+      return false;
+    }
+    const uint64_t Amt = H->C<IROp_InlineConstant>()->Constant;
+    if (Amt == 0 || Amt >= IR::OpSizeAsBits(Size)) {
+      return false;
+    }
+    OutAmt = static_cast<uint8_t>(Amt);
+    return true;
+  };
+
+  auto RemoveIfDeadConst = [&](Ref ConstNode) {
+    if (ConstNode && CurrentIR.GetOp<IROp_Header>(ConstNode)->Op == OP_CONSTANT && ConstNode->GetUses() == 0) {
+      IREmit->Remove(ConstNode);
+    }
+  };
+
+  auto IsPureNonFaultingSideEffect = [](IROps ScanOp) -> bool {
+    switch (ScanOp) {
+    case OP_LOADCONTEXT:
+    case OP_STOREPF:
+    case OP_STOREAF:
+    case OP_SUBWITHFLAGS:
+    case OP_ADDWITHFLAGS:
+    case OP_ANDWITHFLAGS:
+    case OP_SUBNZCV:
+    case OP_ADDNZCV:
+    case OP_TESTNZ:
+    case OP_TESTZ:
+    case OP_CARRYINVERT:
+    case OP_RMIFNZCV:
+    case OP_STORENZCV:
+    case OP_STOREAPFLG: return true;
+    default: return false;
+    }
+  };
+
+  auto IsRegKilledAfter = [&](Ref AfterNode, OrderedNodeWrapper BlockLast, uint8_t Reg, OpSize StoreSize) -> bool {
+    auto ScanWrap = AfterNode->Header.Next;
+    for (uint32_t Steps = 0; Steps < 24 && !ScanWrap.IsInvalid() && ScanWrap != BlockLast; ++Steps) {
+      Ref ScanNode = CurrentIR.GetNode(ScanWrap);
+      const auto* H = CurrentIR.GetOp<IROp_Header>(ScanNode);
+      ScanWrap = ScanNode->Header.Next;
+
+      const auto ScanOp = H->Op;
+      if (ScanOp == OP_INLINECONSTANT || ScanOp == OP_INVALIDATEFLAGS) {
+        continue;
+      }
+      if (ScanOp == OP_GUESTOPCODE || ScanOp == OP_VBROADCASTFROMMEM || ScanOp == OP_LOADMEMX87SVEOPTPREDICATE) {
+        return false;
+      }
+      if (ScanOp == OP_LOADREGISTER) {
+        const auto* LoadOp = H->C<IROp_LoadRegister>();
+        if (IsGPRClass(LoadOp->Class) && LoadOp->Reg == Reg) {
+          return false;
+        }
+        continue;
+      }
+      if (ScanOp == OP_STOREREGISTER) {
+        const auto Phys = PhysicalRegister(ScanNode);
+        if (IsGPRClass(Phys.AsRegClass()) && Phys.Reg == Reg) {
+          return H->Size == StoreSize;
+        }
+        continue;
+      }
+      if (IR::HasSideEffects(ScanOp) && !IsPureNonFaultingSideEffect(ScanOp)) {
+        return false;
+      }
+    }
+    return false;
+  };
+
+  for (auto [Block, BlockHeader] : CurrentIR.GetBlocks()) {
+    const OrderedNodeWrapper BlockLast = BlockHeader->C<IROp_CodeBlock>()->Last;
+    std::array<Ref, 32> RegStore {};
+    std::array<uint32_t, 32> RegStoreReads {};
+    std::array<Ref, 32> RegStoreLoad {};
+    std::array<uint8_t, 32> RegStoreSrcReg {};
+    RegStoreSrcReg.fill(0xFF);
+
+    auto ClearRegStore = [&](uint8_t R) {
+      RegStore[R] = nullptr;
+      RegStoreReads[R] = 0;
+      RegStoreLoad[R] = nullptr;
+      RegStoreSrcReg[R] = 0xFF;
+    };
+
+    auto InvalidateAllRegStores = [&]() {
+      RegStore.fill(nullptr);
+      RegStoreReads.fill(0);
+      RegStoreLoad.fill(nullptr);
+      RegStoreSrcReg.fill(0xFF);
+    };
+
+    struct ResolvedProducer {
+      Ref Producer {};
+      Ref DeadLoad {};
+      Ref DeadStore {};
+      uint8_t DeadReg {};
+    };
+
+    auto ResolveProducer = [&](OrderedNodeWrapper CandWrap, Ref CodeNode, ResolvedProducer& Out) -> bool {
+      Out = {};
+      Ref CandNode = CurrentIR.GetNode(CandWrap);
+      if (CandNode->GetUses() != 1) {
+        return false;
+      }
+      const auto* CandHeader = CurrentIR.GetOp<IROp_Header>(CandWrap);
+      if (CandHeader->Op != OP_LOADREGISTER) {
+        Out.Producer = CandNode;
+        return true;
+      }
+
+      const auto* LoadOp = CandHeader->C<IROp_LoadRegister>();
+      if (!IsGPRClass(LoadOp->Class) || LoadOp->Reg >= 32) {
+        return false;
+      }
+      const uint8_t R = LoadOp->Reg;
+      Ref St1 = RegStore[R];
+      if (!St1 || RegStoreReads[R] != 1 || RegStoreLoad[R] != CandNode) {
+        return false;
+      }
+      const auto* St1Header = CurrentIR.GetOp<IROp_Header>(St1);
+      if (!IsGPRClass(PhysicalRegister(St1).AsRegClass())) {
+        return false;
+      }
+      Ref ProdNode = CurrentIR.GetNode(St1Header->Args[0]);
+      if (ProdNode->GetUses() != 1) {
+        return false;
+      }
+      if (!IsRegKilledAfter(CodeNode, BlockLast, R, St1Header->Size)) {
+        return false;
+      }
+
+      Out.Producer = ProdNode;
+      Out.DeadLoad = CandNode;
+      Out.DeadStore = St1;
+      Out.DeadReg = R;
+      return true;
+    };
+
+    auto RemoveProducer = [&](const ResolvedProducer& P) {
+      if (P.DeadLoad) {
+        IREmit->Remove(P.DeadLoad);
+        IREmit->Remove(P.DeadStore);
+        ClearRegStore(P.DeadReg);
+      }
+      IREmit->Remove(P.Producer);
+    };
+
+    auto Code = CurrentIR.GetCode(Block);
+    for (auto It = Code.begin(); It != Code.end();) {
+      auto [CodeNode, IROp] = It();
+      ++It;
+
+      const auto Op = IROp->Op;
+      if (Op == OP_INLINECONSTANT || Op == OP_INVALIDATEFLAGS) {
+        continue;
+      }
+
+      if (Op == OP_GUESTOPCODE || Op == OP_VBROADCASTFROMMEM || Op == OP_LOADMEMX87SVEOPTPREDICATE) {
+        InvalidateAllRegStores();
+        continue;
+      }
+
+      if (Op == OP_LOADREGISTER) {
+        const auto* LoadOp = IROp->C<IROp_LoadRegister>();
+        if (IsGPRClass(LoadOp->Class) && LoadOp->Reg < 32) {
+          if (RegStore[LoadOp->Reg] != nullptr) {
+            if (++RegStoreReads[LoadOp->Reg] == 1) {
+              RegStoreLoad[LoadOp->Reg] = CodeNode;
+            } else {
+              RegStoreLoad[LoadOp->Reg] = nullptr;
+            }
+          }
+        }
+        continue;
+      }
+
+      if (Op == OP_STOREREGISTER) {
+        const auto Phys = PhysicalRegister(CodeNode);
+        if (IsGPRClass(Phys.AsRegClass()) && Phys.Reg < 32) {
+          const uint8_t W = Phys.Reg;
+          for (uint8_t r = 0; r < 32; ++r) {
+            if (r != W && RegStoreSrcReg[r] == W) {
+              ClearRegStore(r);
+            }
+          }
+
+          RegStore[W] = CodeNode;
+          RegStoreReads[W] = 0;
+          RegStoreLoad[W] = nullptr;
+          RegStoreSrcReg[W] = 0xFF;
+
+          const auto* ValHeader = CurrentIR.GetOp<IROp_Header>(IROp->Args[0]);
+          const auto ValOp = ValHeader->Op;
+          OrderedNodeWrapper TrackedSrc {};
+          if (ValOp == OP_LSHL || ValOp == OP_LSHR || ValOp == OP_ASHR || ValOp == OP_ROR || ValOp == OP_NOT) {
+            TrackedSrc = ValHeader->Args[0];
+          } else if (ValOp == OP_AND) {
+            uint64_t DummyMask {};
+            Ref DummyConst {};
+            if (TryGetConst(ValHeader->Args[1], ValHeader->Size, DummyMask, DummyConst)) {
+              TrackedSrc = ValHeader->Args[0];
+            } else if (TryGetConst(ValHeader->Args[0], ValHeader->Size, DummyMask, DummyConst)) {
+              TrackedSrc = ValHeader->Args[1];
+            }
+          }
+          if (!TrackedSrc.IsInvalid()) {
+            const auto* SrcHeader = CurrentIR.GetOp<IROp_Header>(TrackedSrc);
+            if (SrcHeader->Op == OP_LOADREGISTER) {
+              const auto* SrcLoad = SrcHeader->C<IROp_LoadRegister>();
+              if (IsGPRClass(SrcLoad->Class) && SrcLoad->Reg < 32) {
+                RegStoreSrcReg[W] = static_cast<uint8_t>(SrcLoad->Reg);
+              }
+            }
+          }
+        }
+        continue;
+      }
+
+      const OpSize Size = IROp->Size;
+      if (Size == OpSize::i32Bit || Size == OpSize::i64Bit) {
+        const uint32_t Bits = IR::OpSizeAsBits(Size);
+
+        // 1) Bitfield extract from shift-left + shift-right (ubfx/sbfx) or mask + shift-right (ubfx).
+        if (Op == OP_LSHR || Op == OP_ASHR) {
+          uint8_t ShiftAmt = 0;
+          if (TryGetInlineShiftAmt(IROp->Args[1], Size, ShiftAmt)) {
+            ResolvedProducer Prod;
+            if (ResolveProducer(IROp->Args[0], CodeNode, Prod)) {
+              const auto* ProdHeader = CurrentIR.GetOp<IROp_Header>(Prod.Producer);
+              if (ProdHeader->Size == Size && ProdHeader->Op == OP_LSHL) {
+                uint8_t LeftAmt = 0;
+                if (IsGPRNode(ProdHeader->Args[0]) && TryGetInlineShiftAmt(ProdHeader->Args[1], Size, LeftAmt) && LeftAmt <= ShiftAmt) {
+                  Ref SrcNode = CurrentIR.GetNode(ProdHeader->Args[0]);
+                  const uint8_t Width = static_cast<uint8_t>(Bits - ShiftAmt);
+                  const uint8_t Lsb = static_cast<uint8_t>(ShiftAmt - LeftAmt);
+                  IREmit->SetWriteCursorBefore(CodeNode);
+                  Ref NewOp = (Op == OP_LSHR) ? IREmit->_Bfe(Size, Width, Lsb, SrcNode) : IREmit->_Sbfe(Size, Width, Lsb, SrcNode);
+                  if (CodeNode->GetUses() != 0) {
+                    IREmit->ReplaceUsesWithAfter(CodeNode, NewOp, CurrentIR.at(CodeNode));
+                  }
+                  IREmit->Remove(CodeNode);
+                  RemoveProducer(Prod);
+                  continue;
+                }
+              } else if (Op == OP_LSHR && ProdHeader->Size == Size && ProdHeader->Op == OP_AND) {
+                uint64_t Mask = 0;
+                Ref AndConstNode = nullptr;
+                OrderedNodeWrapper AndSrc {};
+                if (IsGPRNode(ProdHeader->Args[0]) && TryGetConst(ProdHeader->Args[1], Size, Mask, AndConstNode)) {
+                  AndSrc = ProdHeader->Args[0];
+                } else if (IsGPRNode(ProdHeader->Args[1]) && TryGetConst(ProdHeader->Args[0], Size, Mask, AndConstNode)) {
+                  AndSrc = ProdHeader->Args[1];
+                }
+                if (!AndSrc.IsInvalid()) {
+                  const uint64_t ShiftedMask = Mask >> ShiftAmt;
+                  if (ShiftedMask != 0 && (ShiftedMask & (ShiftedMask + 1)) == 0) {
+                    const uint8_t Width = static_cast<uint8_t>(std::countr_one(ShiftedMask));
+                    Ref SrcNode = CurrentIR.GetNode(AndSrc);
+                    IREmit->SetWriteCursorBefore(CodeNode);
+                    Ref NewOp = IREmit->_Bfe(Size, Width, ShiftAmt, SrcNode);
+                    if (CodeNode->GetUses() != 0) {
+                      IREmit->ReplaceUsesWithAfter(CodeNode, NewOp, CurrentIR.at(CodeNode));
+                    }
+                    IREmit->Remove(CodeNode);
+                    RemoveProducer(Prod);
+                    RemoveIfDeadConst(AndConstNode);
+                    continue;
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        // 2) Bitfield extract from shift-right + contiguous low-bit mask (ubfx).
+        if (Op == OP_AND) {
+          const uint64_t SizeMask = (Size == OpSize::i32Bit) ? 0xFFFFFFFFULL : ~0ULL;
+          auto TryFoldShrAnd = [&](OrderedNodeWrapper ShiftWrap, OrderedNodeWrapper ConstWrap) -> bool {
+            uint64_t Mask = 0;
+            Ref ConstNode = nullptr;
+            if (!TryGetConst(ConstWrap, Size, Mask, ConstNode) || Mask == 0) {
+              return false;
+            }
+            uint32_t MaskWidth = 0;
+            if (Mask == SizeMask) {
+              MaskWidth = Bits;
+            } else if ((Mask & (Mask + 1)) == 0) {
+              MaskWidth = static_cast<uint32_t>(std::countr_one(Mask));
+            } else {
+              return false;
+            }
+
+            ResolvedProducer Prod;
+            if (!ResolveProducer(ShiftWrap, CodeNode, Prod) || !Prod.DeadStore) {
+              return false;
+            }
+            const auto* ProdHeader = CurrentIR.GetOp<IROp_Header>(Prod.Producer);
+            uint8_t Lsb = 0;
+            if (ProdHeader->Op != OP_LSHR || ProdHeader->Size != Size || !IsGPRNode(ProdHeader->Args[0]) ||
+                !TryGetInlineShiftAmt(ProdHeader->Args[1], Size, Lsb)) {
+              return false;
+            }
+
+            const uint8_t Width = static_cast<uint8_t>(std::min<uint32_t>(MaskWidth, Bits - Lsb));
+            Ref SrcNode = CurrentIR.GetNode(ProdHeader->Args[0]);
+            IREmit->SetWriteCursorBefore(CodeNode);
+            Ref NewOp = IREmit->_Bfe(Size, Width, Lsb, SrcNode);
+            if (CodeNode->GetUses() != 0) {
+              IREmit->ReplaceUsesWithAfter(CodeNode, NewOp, CurrentIR.at(CodeNode));
+            }
+            IREmit->Remove(CodeNode);
+            RemoveProducer(Prod);
+            RemoveIfDeadConst(ConstNode);
+            return true;
+          };
+
+          if (TryFoldShrAnd(IROp->Args[0], IROp->Args[1]) || TryFoldShrAnd(IROp->Args[1], IROp->Args[0])) {
+            continue;
+          }
+        }
+
+        // 3) Complement shift combine (Lshl(Upper, k) |/^/+ Lshr(Lower, N-k) -> Extr(Upper, Lower, N-k)).
+        if (Op == OP_OR || Op == OP_XOR || Op == OP_ADD) {
+          const OrderedNodeWrapper Src1 = IROp->Args[0];
+          const OrderedNodeWrapper Src2 = IROp->Args[1];
+          if (IsGPRNode(Src1) && IsGPRNode(Src2) && Src1 != Src2) {
+            ResolvedProducer P1, P2;
+            if (ResolveProducer(Src1, CodeNode, P1) && ResolveProducer(Src2, CodeNode, P2) && P1.Producer != P2.Producer &&
+                (!P1.DeadStore || !P2.DeadStore || P1.DeadReg != P2.DeadReg)) {
+              auto TryExtrOrder = [&](const ResolvedProducer& LeftP, const ResolvedProducer& RightP) -> bool {
+                const auto* LH = CurrentIR.GetOp<IROp_Header>(LeftP.Producer);
+                const auto* RH = CurrentIR.GetOp<IROp_Header>(RightP.Producer);
+                uint8_t LeftAmt = 0;
+                uint8_t RightAmt = 0;
+                if (LH->Op != OP_LSHL || RH->Op != OP_LSHR || LH->Size != Size || RH->Size != Size) {
+                  return false;
+                }
+                if (!IsGPRNode(LH->Args[0]) || !IsGPRNode(RH->Args[0])) {
+                  return false;
+                }
+                if (!TryGetInlineShiftAmt(LH->Args[1], Size, LeftAmt) || !TryGetInlineShiftAmt(RH->Args[1], Size, RightAmt)) {
+                  return false;
+                }
+                if (static_cast<uint32_t>(LeftAmt) + static_cast<uint32_t>(RightAmt) != Bits) {
+                  return false;
+                }
+
+                Ref UpperNode = CurrentIR.GetNode(LH->Args[0]);
+                Ref LowerNode = CurrentIR.GetNode(RH->Args[0]);
+                IREmit->SetWriteCursorBefore(CodeNode);
+                Ref NewOp = IREmit->_Extr(Size, UpperNode, LowerNode, RightAmt);
+                if (CodeNode->GetUses() != 0) {
+                  IREmit->ReplaceUsesWithAfter(CodeNode, NewOp, CurrentIR.at(CodeNode));
+                }
+                IREmit->Remove(CodeNode);
+                RemoveProducer(LeftP);
+                RemoveProducer(RightP);
+                return true;
+              };
+
+              if (TryExtrOrder(P1, P2) || TryExtrOrder(P2, P1)) {
+                continue;
+              }
+            }
+          }
+        }
+
+        // 4) Inverted-operand bitwise ops: AND(A, ~B) -> bic, OR(A, ~B) -> orn, XOR(A, ~B) -> eon.
+        if (Op == OP_AND || Op == OP_OR || Op == OP_XOR) {
+          const OrderedNodeWrapper Src1 = IROp->Args[0];
+          const OrderedNodeWrapper Src2 = IROp->Args[1];
+          if (IsGPRNode(Src1) && IsGPRNode(Src2) && Src1 != Src2) {
+            auto TryFoldNot = [&](OrderedNodeWrapper NotWrap, OrderedNodeWrapper OtherWrap) -> bool {
+              ResolvedProducer Prod;
+              if (!ResolveProducer(NotWrap, CodeNode, Prod)) {
+                return false;
+              }
+              const auto* ProdHeader = CurrentIR.GetOp<IROp_Header>(Prod.Producer);
+              if (ProdHeader->Op != OP_NOT || ProdHeader->Size != Size || !IsGPRNode(ProdHeader->Args[0])) {
+                return false;
+              }
+
+              Ref OtherNode = CurrentIR.GetNode(OtherWrap);
+              Ref NotSrcNode = CurrentIR.GetNode(ProdHeader->Args[0]);
+              IREmit->SetWriteCursorBefore(CodeNode);
+              Ref NewOp = nullptr;
+              if (Op == OP_AND) {
+                NewOp = IREmit->_Andn(Size, OtherNode, NotSrcNode);
+              } else if (Op == OP_OR) {
+                NewOp = IREmit->_Ornror(Size, OtherNode, NotSrcNode, 0);
+              } else {
+                NewOp = IREmit->_XornShift(Size, OtherNode, NotSrcNode, ShiftType::LSL, 0);
+              }
+
+              if (CodeNode->GetUses() != 0) {
+                IREmit->ReplaceUsesWithAfter(CodeNode, NewOp, CurrentIR.at(CodeNode));
+              }
+              IREmit->Remove(CodeNode);
+              RemoveProducer(Prod);
+              return true;
+            };
+
+            if (TryFoldNot(Src2, Src1) || TryFoldNot(Src1, Src2)) {
+              continue;
+            }
+          }
+        }
+      }
+
+      if (IR::HasSideEffects(Op) && Op != OP_LOADCONTEXT && Op != OP_STOREPF && Op != OP_STOREAF) {
+        InvalidateAllRegStores();
+      }
+    }
+  }
+}
+
 void DeadFlagCalculationEliminination::FoldShiftedALU(IREmitter* IREmit, IRListView& CurrentIR) {
   auto IsGPRNode = [&](OrderedNodeWrapper Wrap) -> bool {
     const auto ArgOp = CurrentIR.GetOp<IR::IROp_Header>(Wrap)->Op;
@@ -2732,7 +3183,7 @@ void DeadFlagCalculationEliminination::FoldShiftedALU(IREmitter* IREmit, IRListV
     return Class == RegClass::GPRFixed || Class == RegClass::GPR;
   };
 
-  auto MatchShiftOp = [&](OrderedNodeWrapper ShiftWrap, OpSize Size, bool IsAndXor, bool IsOr,
+  auto MatchShiftOp = [&](OrderedNodeWrapper ShiftWrap, OpSize Size, bool AllowAsr, bool AllowRor, bool OnlyRor,
                           Ref& OutShiftNode, Ref& OutShiftInput, ShiftType& OutType, uint8_t& OutAmount) -> bool {
     Ref ShiftNode = CurrentIR.GetNode(ShiftWrap);
     if (ShiftNode->GetUses() != 1) {
@@ -2745,16 +3196,26 @@ void DeadFlagCalculationEliminination::FoldShiftedALU(IREmitter* IREmit, IRListV
 
     ShiftType Type;
     switch (ShiftHeader->Op) {
-    case OP_LSHL: Type = ShiftType::LSL; break;
-    case OP_LSHR: Type = ShiftType::LSR; break;
+    case OP_LSHL:
+      if (OnlyRor) {
+        return false;
+      }
+      Type = ShiftType::LSL;
+      break;
+    case OP_LSHR:
+      if (OnlyRor) {
+        return false;
+      }
+      Type = ShiftType::LSR;
+      break;
     case OP_ASHR:
-      if (IsOr) {
+      if (!AllowAsr) {
         return false;
       }
       Type = ShiftType::ASR;
       break;
     case OP_ROR:
-      if (!IsAndXor) {
+      if (!AllowRor) {
         return false;
       }
       Type = ShiftType::ROR;
@@ -2868,14 +3329,19 @@ void DeadFlagCalculationEliminination::FoldShiftedALU(IREmitter* IREmit, IRListV
       const bool IsAddSub = (Op == OP_ADD || Op == OP_SUB);
       const bool IsAndXor = (Op == OP_AND || Op == OP_XOR);
       const bool IsOr = (Op == OP_OR);
+      const bool IsOrnZero = (Op == OP_ORNROR && IROp->C<IROp_Ornror>()->BitShift == 0);
+      const bool IsXornZero = (Op == OP_XORNSHIFT && IROp->C<IROp_XornShift>()->ShiftAmount == 0);
 
-      if (IsAddSub || IsAndXor || IsOr) {
+      if (IsAddSub || IsAndXor || IsOr || IsOrnZero || IsXornZero) {
         const OpSize Size = IROp->Size;
         if (Size == OpSize::i32Bit || Size == OpSize::i64Bit) {
           const OrderedNodeWrapper Src1 = IROp->Args[0];
           const OrderedNodeWrapper Src2 = IROp->Args[1];
           if (IsGPRNode(Src1) && IsGPRNode(Src2)) {
-            const bool Commutative = (Op != OP_SUB);
+            const bool Commutative = (Op != OP_SUB && !IsOrnZero && !IsXornZero);
+            const bool AllowAsr = !IsOr && !IsOrnZero;
+            const bool AllowRor = IsAndXor || IsOrnZero || IsXornZero;
+            const bool OnlyRor = IsOrnZero;
 
             auto TryMatchOperand = [&](OrderedNodeWrapper CandWrap, OrderedNodeWrapper OtherWrap,
                                        Ref& OutShiftNode, Ref& OutShiftInput, Ref& OutOther,
@@ -2886,7 +3352,7 @@ void DeadFlagCalculationEliminination::FoldShiftedALU(IREmitter* IREmit, IRListV
               }
 
               // Case 1: Direct single-use SSA shift producer.
-              if (MatchShiftOp(CandWrap, Size, IsAndXor, IsOr, OutShiftNode, OutShiftInput, OutType, OutAmount)) {
+              if (MatchShiftOp(CandWrap, Size, AllowAsr, AllowRor, OnlyRor, OutShiftNode, OutShiftInput, OutType, OutAmount)) {
                 OutOther = CurrentIR.GetNode(OtherWrap);
                 OutDeadLoad = nullptr;
                 OutDeadStore = nullptr;
@@ -2942,7 +3408,7 @@ void DeadFlagCalculationEliminination::FoldShiftedALU(IREmitter* IREmit, IRListV
                 return false;
               }
 
-              if (!MatchShiftOp(St1Header->Args[0], Size, IsAndXor, IsOr, OutShiftNode, OutShiftInput, OutType, OutAmount)) {
+              if (!MatchShiftOp(St1Header->Args[0], Size, AllowAsr, AllowRor, OnlyRor, OutShiftNode, OutShiftInput, OutType, OutAmount)) {
                 return false;
               }
 
@@ -2981,6 +3447,8 @@ void DeadFlagCalculationEliminination::FoldShiftedALU(IREmitter* IREmit, IRListV
                 NewOp = (Type == ShiftType::LSL) ? IREmit->_Orlshl(Size, OtherNode, ShiftInput, Amount) :
                                                    IREmit->_Orlshr(Size, OtherNode, ShiftInput, Amount);
                 break;
+              case OP_ORNROR: NewOp = IREmit->_Ornror(Size, OtherNode, ShiftInput, Amount); break;
+              case OP_XORNSHIFT: NewOp = IREmit->_XornShift(Size, OtherNode, ShiftInput, Type, Amount); break;
               default: FEX_UNREACHABLE;
               }
 
@@ -3243,6 +3711,7 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
   }
 
   FoldVectorBitwise(IREmit, CurrentIR);
+  FoldBitwiseExtrAndBitfield(IREmit, CurrentIR);
   FoldShiftedALU(IREmit, CurrentIR);
   FoldSignExtendAndNarrowBfe(IREmit, CurrentIR);
 
