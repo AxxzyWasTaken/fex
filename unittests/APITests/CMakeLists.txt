@@ -10,6 +10,7 @@ set(TESTS
   CodeBufferCarry
   CodeBufferMove
   CompactedEFLAGS
+  CompatTool
   DiskCache
   ExtendedVolatileMetadata
   FaultSafeGuestRead
@@ -64,6 +65,11 @@ target_link_libraries(ProcMaps PRIVATE ${LIBS} CommonTools LinuxEmulation Catch2
 catch_discover_tests(ProcMaps
   TEST_SUFFIX ".ProcMaps.APITest")
 
+add_executable(XkbCompat XkbCompat.cpp)
+target_link_libraries(XkbCompat PRIVATE ${LIBS} CommonTools Catch2::Catch2WithMain)
+catch_discover_tests(XkbCompat
+  TEST_SUFFIX ".XkbCompat.APITest")
+
 target_include_directories(AddrCacheAnchor PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(RegisterAllocationSpillSlots PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(Arm64ECFastLeaves PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
@@ -73,6 +79,7 @@ target_include_directories(CodeBufferAlignment PRIVATE "${CMAKE_SOURCE_DIR}/FEXC
 target_include_directories(CodeBufferCarry PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(CodeBufferMove PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(ColdBranchStubs PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(CompatTool PRIVATE "${CMAKE_SOURCE_DIR}/Source/Steam/")
 target_include_directories(DiskCache PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(HardwareTSO PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(LookupCacheL1 PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
@@ -105,4 +112,4 @@ add_custom_target(api_tests
 foreach(API_TEST ${TESTS})
   add_dependencies(api_tests ${API_TEST})
 endforeach()
-add_dependencies(api_tests DirectSyscallPassthrough ThunkDBPrefixes VMATracking ProcMaps)
+add_dependencies(api_tests DirectSyscallPassthrough ThunkDBPrefixes VMATracking ProcMaps XkbCompat)

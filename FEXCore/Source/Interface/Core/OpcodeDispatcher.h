@@ -631,6 +631,9 @@ public:
 
   void VADDSUBPOp(OpcodeArgs, IR::OpSize ElementSize);
 
+  void ClearRegCacheDefReferences(Ref Node);
+  Ref EmitFusedAESRound(IROps Kind, Ref State, Ref Key, int DestXMM, bool IsVEX);
+
   void VAESDecOp(OpcodeArgs);
   void VAESDecLastOp(OpcodeArgs);
   void VAESEncOp(OpcodeArgs);

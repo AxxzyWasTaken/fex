@@ -9,6 +9,7 @@
 #include "LinuxSyscalls/Syscalls.h"
 #include "VDSO_Emulation.h"
 #include "Linux/Utils/ELFParser.h"
+#include "Linux/Utils/XkbCompat.h"
 
 #include <cstring>
 
@@ -258,9 +259,12 @@ public:
 
   fextl::vector<LoadedSection> Sections;
 
+  enum class InterpreterMode { Load, Skip };
+
   ELFCodeLoader(const fextl::string& Filename, int ProgramFDFromEnv, const fextl::string& RootFS, const fextl::vector<fextl::string>& args,
                 const fextl::vector<fextl::string>& ParsedArgs, char** const envp = nullptr,
-                FEXCore::Config::Value<FEXCore::Config::StringArrayType>* AdditionalEnvp = nullptr, bool SkipInterpreter = false) {
+                FEXCore::Config::Value<FEXCore::Config::StringArrayType>* AdditionalEnvp = nullptr,
+                InterpreterMode Mode = InterpreterMode::Load, const FEX::XkbCompat::HostShimLocation& HostShim = {}) {
     ApplicationArgs = args;
 
     bool LoadedWithFD = false;
@@ -308,7 +312,7 @@ public:
     const auto& AdditionalArgs = AdditionalArguments.All();
     ApplicationArgs.insert(ApplicationArgs.end(), AdditionalArgs.begin(), AdditionalArgs.end());
 
-    if (!MainElf.InterpreterElf.empty() && !SkipInterpreter) {
+    if (!MainElf.InterpreterElf.empty() && Mode == InterpreterMode::Load) {
       if (!InterpElf.ReadElf(ResolveRootfsFile(MainElf.InterpreterElf, RootFS)) && !InterpElf.ReadElf(MainElf.InterpreterElf)) {
         return;
       }
@@ -339,9 +343,15 @@ public:
       EnvironmentVariables.insert(EnvironmentVariables.end(), EnvpList.begin(), EnvpList.end());
     }
 
-    if (InjectLibSegFault()) {
-      EnvironmentVariables.emplace_back("LD_PRELOAD=libSegFault.so");
-    }
+    InjectedXkbShim = FEX::XkbCompat::PrepareGuestXkbShim(MainElf, EnvironmentVariables,
+                                                          {
+                                                            .Enabled = XwaylandXkbCompat(),
+                                                            .IsSecureExecution = FEXCore::Config::GetSecureExecution(),
+                                                            .Is64Bit = Is64BitMode(),
+                                                            .HasInterpreter = !MainElf.InterpreterElf.empty(),
+                                                            .AppendLibSegFault = InjectLibSegFault(),
+                                                            .Host = HostShim,
+                                                          });
 
     // Calculate argument and envp backing sizes
     for (const auto& Arg : ApplicationArgs) {
@@ -382,6 +392,10 @@ public:
 
   int GetMainElfFD() const {
     return MainElf.fd;
+  }
+
+  const std::optional<FEX::XkbCompat::ShimMount>& GetInjectedXkbShim() const {
+    return InjectedXkbShim;
   }
 
   std::optional<uintptr_t> LoadMainElfFile(uintptr_t* BrkBase, FEX::HLE::SyscallMmapInterface* const Handler,
@@ -1051,6 +1065,7 @@ public:
 
   fextl::vector<fextl::string> EnvironmentVariables;
   fextl::vector<const char*> LoaderArgs;
+  std::optional<FEX::XkbCompat::ShimMount> InjectedXkbShim;
 
   fextl::list<auxv_t> AuxVariables;
   uint64_t AuxTabBase {}, AuxTabSize {};
@@ -1074,4 +1089,5 @@ public:
 
   FEX_CONFIG_OPT(AdditionalArguments, ADDITIONALARGUMENTS);
   FEX_CONFIG_OPT(InjectLibSegFault, INJECTLIBSEGFAULT);
+  FEX_CONFIG_OPT(XwaylandXkbCompat, XWAYLANDXKBCOMPAT);
 };

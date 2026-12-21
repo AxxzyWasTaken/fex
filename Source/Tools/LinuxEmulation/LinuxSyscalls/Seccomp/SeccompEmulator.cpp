@@ -121,6 +121,46 @@ $end_info$
 // - ptrace unsupported
 
 namespace FEX::HLE {
+namespace {
+bool WriteAll(int FD, const void* Buf, size_t Size) {
+  const auto* Bytes = static_cast<const uint8_t*>(Buf);
+  size_t Written = 0;
+  while (Written < Size) {
+    const ssize_t Res = ::write(FD, Bytes + Written, Size - Written);
+    if (Res < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return false;
+    }
+    if (Res == 0) {
+      return false;
+    }
+    Written += static_cast<size_t>(Res);
+  }
+  return true;
+}
+
+bool ReadAll(int FD, void* Buf, size_t Size) {
+  auto* Bytes = static_cast<uint8_t*>(Buf);
+  size_t TotalRead = 0;
+  while (TotalRead < Size) {
+    const ssize_t Res = ::read(FD, Bytes + TotalRead, Size - TotalRead);
+    if (Res < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return false;
+    }
+    if (Res == 0) {
+      return false;
+    }
+    TotalRead += static_cast<size_t>(Res);
+  }
+  return true;
+}
+} // namespace
+
 uint64_t SeccompEmulator::Handle(FEXCore::Core::CpuStateFrame* Frame, uint32_t Op, uint32_t flags, void* arg) {
   // If seccomp isn't enabled then say so.
   if (!NeedsSeccomp) {
@@ -228,8 +268,7 @@ std::optional<int> SeccompEmulator::SerializeFilters(FEXCore::Core::CpuStateFram
     .SeccompMode = Thread->SeccompMode,
   };
 
-  int Res = write(FD, &Header, sizeof(Header));
-  if (Res == -1) {
+  if (!WriteAll(FD, &Header, sizeof(Header))) {
     LogMan::Msg::EFmt("Couldn't write header!");
     close(FD);
     return -1;
@@ -242,15 +281,13 @@ std::optional<int> SeccompEmulator::SerializeFilters(FEXCore::Core::CpuStateFram
       .ShouldLog = Filter->ShouldLog,
     };
 
-    Res = write(FD, &SFilter, sizeof(SFilter));
-    if (Res == -1) {
+    if (!WriteAll(FD, &SFilter, sizeof(SFilter))) {
       LogMan::Msg::EFmt("Couldn't write filter header!");
       close(FD);
       return -1;
     }
 
-    Res = write(FD, (const void*)Filter->Func, Filter->MappedSize);
-    if (Res == -1) {
+    if (!WriteAll(FD, reinterpret_cast<const void*>(Filter->Func), Filter->MappedSize)) {
       LogMan::Msg::EFmt("Couldn't write filter!");
       close(FD);
       return -1;
@@ -271,38 +308,42 @@ std::optional<int> SeccompEmulator::SerializeFilters(FEXCore::Core::CpuStateFram
 void SeccompEmulator::DeserializeFilters(FEXCore::Core::CpuStateFrame* Frame, int FD) {
   auto Thread = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame);
 
-  SerializationHeader Header;
-  int Res = read(FD, &Header, sizeof(Header));
-  if (Res == -1 || Res != sizeof(Header)) {
+  SerializationHeader Header {};
+  if (!ReadAll(FD, &Header, sizeof(Header))) {
     LogMan::Msg::EFmt("Couldn't read Seccomp header!");
     close(FD);
     return;
   }
 
   for (size_t i = 0; i < Header.NumberOfFilters; ++i) {
-    SerializedFilter SFilter;
+    SerializedFilter SFilter {};
 
-    Res = read(FD, &SFilter, sizeof(SFilter));
-    if (Res == -1 || Res != sizeof(SFilter)) {
+    if (!ReadAll(FD, &SFilter, sizeof(SFilter)) || SFilter.CodeSize == 0) {
       LogMan::Msg::EFmt("Couldn't read Seccomp Filter header!");
       close(FD);
       return;
     }
     auto Ptr = FEXCore::Allocator::mmap(nullptr, SFilter.CodeSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (Ptr == (void*)~0ULL) {
+    if (!Ptr || Ptr == MAP_FAILED) {
       LogMan::Msg::EFmt("Couldn't allocate ptr for filter!");
       close(FD);
       return;
     }
 
-    Res = read(FD, Ptr, SFilter.CodeSize);
-    if (Res == -1 || Res != SFilter.CodeSize) {
+    if (!ReadAll(FD, Ptr, SFilter.CodeSize)) {
       LogMan::Msg::EFmt("Couldn't read Seccomp Filter code!");
+      FEXCore::Allocator::munmap(Ptr, SFilter.CodeSize);
       close(FD);
       return;
     }
 
-    ::mprotect(Ptr, SFilter.CodeSize, PROT_READ | PROT_EXEC);
+    ARMEmitter::Emitter::ClearICache(Ptr, SFilter.CodeSize);
+    if (::mprotect(Ptr, SFilter.CodeSize, PROT_READ | PROT_EXEC) != 0) {
+      LogMan::Msg::EFmt("Couldn't protect Seccomp Filter code!");
+      FEXCore::Allocator::munmap(Ptr, SFilter.CodeSize);
+      close(FD);
+      return;
+    }
 
     FEXCore::Allocator::VirtualName("FEXMem_Misc", reinterpret_cast<void*>(Ptr), SFilter.CodeSize);
 
@@ -421,12 +462,12 @@ SeccompEmulator::ExecuteFilter(FEXCore::Core::CpuStateFrame* Frame, uint64_t JIT
     uint64_t Mask = 1ULL << (KillSignal - 1);
     SignalDelegation->GuestSigProcMask(Thread, SIG_UNBLOCK, &Mask, nullptr);
     SignalDelegation->UninstallHostHandler(KillSignal);
-    kill(0, KillSignal);
+    ::kill(::getpid(), KillSignal);
     break;
   }
   case SECCOMP_RET_KILL_THREAD: {
     // Ignores signal handler and sigmask
-    uint64_t Mask = 1 << (SIGSYS - 1);
+    uint64_t Mask = 1ULL << (SIGSYS - 1);
     SignalDelegation->GuestSigProcMask(Thread, SIG_UNBLOCK, &Mask, nullptr);
     SignalDelegation->UninstallHostHandler(SIGSYS);
     FHU::Syscalls::tgkill(::getpid(), ::gettid(), SIGSYS);
@@ -529,9 +570,14 @@ uint64_t SeccompEmulator::SetModeStrict(FEXCore::Core::CpuStateFrame* Frame, uin
     .len = (unsigned short)(sizeof(strict_filter_x32) / sizeof(strict_filter_x32[0])),
     .filter = const_cast<struct sock_filter*>(strict_filter_x32),
   };
+  const int PrevKillSignal = CurrentKillSignal;
   CurrentKillSignal = SIGKILL;
   const sock_fprog* prog = Is64BitMode() ? &prog_x64 : &prog_x32;
-  SetModeFilter(Frame, 0, prog);
+  const uint64_t Res = SetModeFilter(Frame, 0, prog);
+  if (Res != 0) {
+    CurrentKillSignal = PrevKillSignal;
+    return Res;
+  }
   Thread->SeccompMode = SECCOMP_MODE_STRICT;
 
   return 0;
