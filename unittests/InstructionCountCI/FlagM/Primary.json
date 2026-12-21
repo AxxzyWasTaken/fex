@@ -1752,7 +1752,7 @@
       ]
     },
     "popf": {
-      "ExpectedInstructionCount": 36,
+      "ExpectedInstructionCount": 35,
       "Comment": "0x9d",
       "ExpectedArm64ASM": [
         "ldr x20, [x8], #8",
@@ -1761,8 +1761,7 @@
         "mvn w20, w27",
         "rmif x20, #63, #nzCv",
         "ubfx w26, w20, #2, #1",
-        "rmif x27, #4, #nZcv",
-        "rmif x27, #4, #Nzcv",
+        "rmif x27, #4, #NZcv",
         "ubfx w20, w27, #8, #1",
         "ldrb w21, [x28, #1016]",
         "bfxil w21, w20, #0, #1",
@@ -1794,18 +1793,14 @@
       ]
     },
     "sahf": {
-      "ExpectedInstructionCount": 9,
+      "ExpectedInstructionCount": 5,
       "Comment": "0x9e",
       "ExpectedArm64ASM": [
-        "ubfx w20, w4, #8, #8",
-        "mov w21, #0x28",
-        "bic x20, x20, x21",
-        "orr x27, x20, #0x2",
+        "ubfx w27, w4, #8, #8",
         "mvn w20, w27",
         "rmif x20, #63, #nzCv",
         "ubfx w26, w20, #2, #1",
-        "rmif x27, #4, #nZcv",
-        "rmif x27, #4, #Nzcv"
+        "rmif x27, #4, #NZcv"
       ]
     },
     "lahf": {

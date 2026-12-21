@@ -2356,7 +2356,7 @@
       ]
     },
     "btc [rax], bx": {
-      "ExpectedInstructionCount": 12,
+      "ExpectedInstructionCount": 11,
       "Comment": "0x0f 0xbb",
       "ExpectedArm64ASM": [
         "ubfx x20, x6, #0, #3",
@@ -2366,8 +2366,7 @@
         "ldrb w23, [x4, x21, sxtx]",
         "eor x22, x23, x22",
         "strb w22, [x4, x21, sxtx]",
-        "lsr w20, w23, w20",
-        "eor x20, x20, #0x1",
+        "lsr x20, x22, x20",
         "mrs x21, nzcv",
         "bfi w21, w20, #29, #1",
         "msr nzcv, x21"
@@ -2387,7 +2386,7 @@
       ]
     },
     "btc [rax], ebx": {
-      "ExpectedInstructionCount": 12,
+      "ExpectedInstructionCount": 11,
       "Comment": "0x0f 0xbb",
       "ExpectedArm64ASM": [
         "ubfx x20, x6, #0, #3",
@@ -2397,8 +2396,7 @@
         "ldrb w23, [x4, x21, sxtx]",
         "eor x22, x23, x22",
         "strb w22, [x4, x21, sxtx]",
-        "lsr w20, w23, w20",
-        "eor x20, x20, #0x1",
+        "lsr x20, x22, x20",
         "mrs x21, nzcv",
         "bfi w21, w20, #29, #1",
         "msr nzcv, x21"
@@ -2418,7 +2416,7 @@
       ]
     },
     "btc [rax], rbx": {
-      "ExpectedInstructionCount": 12,
+      "ExpectedInstructionCount": 11,
       "Comment": "0x0f 0xbb",
       "ExpectedArm64ASM": [
         "ubfx x20, x6, #0, #3",
@@ -2428,8 +2426,7 @@
         "ldrb w23, [x4, x21, sxtx]",
         "eor x22, x23, x22",
         "strb w22, [x4, x21, sxtx]",
-        "lsr w20, w23, w20",
-        "eor x20, x20, #0x1",
+        "lsr x20, x22, x20",
         "mrs x21, nzcv",
         "bfi w21, w20, #29, #1",
         "msr nzcv, x21"

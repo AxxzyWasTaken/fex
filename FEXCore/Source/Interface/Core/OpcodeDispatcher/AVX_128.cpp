@@ -1881,6 +1881,32 @@ void OpDispatchBuilder::AVX128_PTest(OpcodeArgs) {
 
   auto Src2 = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128Bit);
 
+  if (CTX->HostFeatures.SupportsFlagM) {
+    Ref Test1 = _VAnd(OpSize::i128Bit, Src1.Low, Src2.Low);
+    Ref Test2 = _VAndn(OpSize::i128Bit, Src2.Low, Src1.Low);
+    if (!Is128Bit) {
+      Test1 = _VOr(OpSize::i128Bit, Test1, _VAnd(OpSize::i128Bit, Src1.High, Src2.High));
+      Test2 = _VOr(OpSize::i128Bit, Test2, _VAndn(OpSize::i128Bit, Src2.High, Src1.High));
+    }
+
+    // Reduce both 128-bit vectors into lanes 0 and 1 of one 64-bit value via pairwise u32 max,
+    // convert each lane to all-1s (zero) / 0 (non-zero), and transfer both in a single fmov.
+    Ref Pair = _VUMaxP(OpSize::i128Bit, OpSize::i32Bit, Test1, Test2);
+    Ref Reduced = _VUMaxP(OpSize::i128Bit, OpSize::i32Bit, Pair, Pair);
+    Ref IsZero = _VCMPEQZ(OpSize::i128Bit, OpSize::i32Bit, Reduced);
+    Ref Both = _VExtractToGPR(OpSize::i128Bit, OpSize::i64Bit, IsZero, 0);
+
+    // Low 32 bits are 0xFFFFFFFF iff Test1 == 0, else 0. Adding 1 sets N=0 (SF=0),
+    // Z=(Test1 == 0), and V=0 (OF=0) in one instruction.
+    HandleNZCVWrite();
+    _AddWithFlags(OpSize::i32Bit, Both, Constant(1));
+    // Bit 63 is 1 iff Test2 == 0 (x86 CF = 1). Insert directly into C with CFInverted = false.
+    SetRFLAG<X86State::RFLAG_CF_RAW_LOC>(Both, 63, true);
+    CFInverted = false;
+    ZeroPF_AF();
+    return;
+  }
+
   // For 128-bit, use the common path.
   if (Is128Bit) {
     PTestOpImpl(OpSize::i128Bit, Src1.Low, Src2.Low);
