@@ -5822,44 +5822,38 @@
       ]
     },
     "mulx eax, ebx, ecx": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 3,
       "Comment": [
         "Map 2 0b11 0xf6 32-bit"
       ],
       "ExpectedArm64ASM": [
-        "mul w6, w7, w5",
-        "ubfx x0, x7, #0, #32",
-        "ubfx x1, x5, #0, #32",
-        "mul x4, x0, x1",
-        "lsr x4, x4, #32"
+        "umull x20, w7, w5",
+        "mov w6, w20",
+        "lsr x4, x20, #32"
       ]
     },
     "mulx eax, eax, ebx": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 2,
       "Comment": [
         "Same two destinations should only compute high part",
         "Map 2 0b11 0xf6 32-bit"
       ],
       "ExpectedArm64ASM": [
-        "ubfx x0, x6, #0, #32",
-        "ubfx x1, x5, #0, #32",
-        "mul x4, x0, x1",
+        "umull x4, w6, w5",
         "lsr x4, x4, #32"
       ]
     },
     "mulx eax, ebx, [ecx]": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 5,
       "Comment": [
         "Map 2 0b11 0xf6 32-bit"
       ],
       "ExpectedArm64ASM": [
         "mov w20, w7",
         "ldr w20, [x20]",
-        "mul w6, w20, w5",
-        "ubfx x0, x20, #0, #32",
-        "ubfx x1, x5, #0, #32",
-        "mul x4, x0, x1",
-        "lsr x4, x4, #32"
+        "umull x20, w20, w5",
+        "mov w6, w20",
+        "lsr x4, x20, #32"
       ]
     },
     "mulx rax, rbx, rcx": {
