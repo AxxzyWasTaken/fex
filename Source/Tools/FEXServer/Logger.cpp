@@ -4,6 +4,9 @@
 #include <Common/Async.h>
 #include <Common/FEXServerClient.h>
 
+#include <cstring>
+#include <fcntl.h>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -12,7 +15,7 @@ void ClientMsgHandler(int FD, FEXServerClient::Logging::PacketMsg* const Msg, co
 }
 
 namespace Logger {
-static int LogClientQueuePipe[2];
+static int LogClientQueuePipe[2] {-1, -1};
 static std::thread LogThread;
 
 static void HandleLogData(int Socket) {
@@ -42,12 +45,21 @@ static void HandleLogData(int Socket) {
   }
 
   size_t CurrentOffset {};
-  while (CurrentOffset < CurrentRead) {
+  while (CurrentOffset + sizeof(FEXServerClient::Logging::PacketHeader) <= CurrentRead) {
     FEXServerClient::Logging::PacketHeader* Header = reinterpret_cast<FEXServerClient::Logging::PacketHeader*>(&Data[CurrentOffset]);
     if (Header->PacketType == FEXServerClient::Logging::PacketTypes::TYPE_MSG) {
+      if (CurrentRead - CurrentOffset < sizeof(FEXServerClient::Logging::PacketMsg)) {
+        break;
+      }
       FEXServerClient::Logging::PacketMsg* Msg = reinterpret_cast<FEXServerClient::Logging::PacketMsg*>(&Data[CurrentOffset]);
+      const size_t PayloadAvail = CurrentRead - CurrentOffset - sizeof(FEXServerClient::Logging::PacketMsg);
+      if (Msg->MessageLength > PayloadAvail) {
+        break;
+      }
       const char* MsgText = reinterpret_cast<const char*>(&Data[CurrentOffset + sizeof(FEXServerClient::Logging::PacketMsg)]);
-      Logging::ClientMsgHandler(Socket, Msg, MsgText);
+      const size_t BoundedLen = strnlen(MsgText, Msg->MessageLength);
+      std::string SafeMsg(MsgText, BoundedLen);
+      Logging::ClientMsgHandler(Socket, Msg, SafeMsg.c_str());
 
       CurrentOffset += sizeof(FEXServerClient::Logging::PacketMsg) + Msg->MessageLength;
     } else {
@@ -69,15 +81,20 @@ static void LogThreadFunc() {
       return fasio::post_callback::stop_reactor;
     }
 
-    int ReceivedFD;
-    read(Pipe.FD, &ReceivedFD, sizeof(ReceivedFD));
+    int ReceivedFD {-1};
+    ssize_t BytesRead = read(Pipe.FD, &ReceivedFD, sizeof(ReceivedFD));
+    if (BytesRead != static_cast<ssize_t>(sizeof(ReceivedFD)) || ReceivedFD < 0) {
+      return fasio::post_callback::repeat;
+    }
 
     // Register client and set up read callback
     Clients.emplace_back(Reactor, ReceivedFD);
     Clients.back().async_wait([&Clients, ReceivedFD](fasio::error ec) {
       if (ec != fasio::error::success) {
-        std::iter_swap(std::find_if(Clients.begin(), Clients.end(), [=](auto& desc) { return desc.FD == ReceivedFD; }), std::prev(Clients.end()));
-        Clients.pop_back();
+        if (auto It = std::find_if(Clients.begin(), Clients.end(), [=](auto& desc) { return desc.FD == ReceivedFD; }); It != Clients.end()) {
+          std::iter_swap(It, std::prev(Clients.end()));
+          Clients.pop_back();
+        }
         return fasio::post_callback::drop;
       }
 
@@ -92,13 +109,19 @@ static void LogThreadFunc() {
 }
 
 void StartLogThread() {
-  pipe2(LogClientQueuePipe, 0);
+  if (pipe2(LogClientQueuePipe, O_CLOEXEC) != 0) {
+    LogClientQueuePipe[0] = -1;
+    LogClientQueuePipe[1] = -1;
+    return;
+  }
 
   LogThread = std::thread(LogThreadFunc);
 }
 
 void AppendLogFD(int FD) {
-  write(LogClientQueuePipe[1], &FD, sizeof(FD));
+  if (LogClientQueuePipe[1] != -1) {
+    write(LogClientQueuePipe[1], &FD, sizeof(FD));
+  }
 }
 
 bool LogThreadRunning() {
@@ -106,7 +129,10 @@ bool LogThreadRunning() {
 }
 
 void Shutdown() {
-  close(LogClientQueuePipe[1]);
+  if (LogClientQueuePipe[1] != -1) {
+    close(LogClientQueuePipe[1]);
+    LogClientQueuePipe[1] = -1;
+  }
 
   if (LogThread.joinable()) {
     LogThread.join();

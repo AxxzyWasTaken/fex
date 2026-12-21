@@ -91,12 +91,16 @@ static void GetMaxFDs() {
 }
 
 static void CheckRaiseFDLimit() {
-  if (NumFilesOpened < (MaxFDs.rlim_cur - MAX_FD_DISTANCE)) {
+  if (MaxFDs.rlim_cur == RLIM_INFINITY || MaxFDs.rlim_cur == 0) {
+    return;
+  }
+
+  if (MaxFDs.rlim_cur > MAX_FD_DISTANCE && NumFilesOpened < (MaxFDs.rlim_cur - MAX_FD_DISTANCE)) {
     // No need to raise the limit.
     return;
   }
 
-  if (MaxFDs.rlim_cur == MaxFDs.rlim_max) {
+  if (MaxFDs.rlim_cur >= MaxFDs.rlim_max) {
     fprintf(stderr, "[FEXMountDaemon] Our open FD limit is already set to max and we are wanting to increase it\n");
     fprintf(stderr, "[FEXMountDaemon] FEXMountDaemon will now no longer be able to track new instances of FEX\n");
     fprintf(stderr, "[FEXMountDaemon] Current limit is %" PRIuMAX "(hard %" PRIuMAX ") FDs and we are at %zu\n", (uintmax_t)MaxFDs.rlim_cur,
@@ -107,11 +111,12 @@ static void CheckRaiseFDLimit() {
 
   rlimit NewLimit = MaxFDs;
 
-  // Just multiply by two
-  NewLimit.rlim_cur <<= 1;
-
-  // Now limit to the hard max
-  NewLimit.rlim_cur = std::min(NewLimit.rlim_cur, NewLimit.rlim_max);
+  // Double without overflowing rlim_t, clamped to the hard max.
+  if (NewLimit.rlim_cur > (MaxFDs.rlim_max / 2)) {
+    NewLimit.rlim_cur = MaxFDs.rlim_max;
+  } else {
+    NewLimit.rlim_cur <<= 1;
+  }
 
   if (setrlimit(RLIMIT_NOFILE, &NewLimit) != 0) {
     fprintf(stderr, "[FEXMountDaemon] Couldn't raise FD limit to %" PRIu64 " even though our hard limit is %" PRIu64 "\n",
@@ -438,7 +443,10 @@ static std::map<FEXCore::ExecutableFileInfo, NeedsCacheRefresh> AggregateCodeMap
     Result.emplace(std::piecewise_construct, std::forward_as_tuple(nullptr, File.FileId, File.Filename),
                    std::forward_as_tuple(NeedsCacheRefresh::No));
   }
-  LOGMAN_THROW_A_FMT(ExecutableBitness, "New code maps did not contain executable marker");
+  if (!ExecutableBitness) {
+    // Pending code maps may all be in use or empty; nothing new to aggregate yet.
+    return Result;
+  }
 
   // For each referenced library, add referenced offsets to that library's reference code map
   for (auto& [File, Blocks] : IncomingCodeMap) {
@@ -447,14 +455,17 @@ static std::map<FEXCore::ExecutableFileInfo, NeedsCacheRefresh> AggregateCodeMap
 
     // Check if the new code maps add any new information to the previous code map
     if (auto ReferenceCodeMap = std::ifstream(OutputName, std::ios_base::binary)) {
-      auto PreviousBlocks = FEXCore::CodeMap::ParseCodeMap(ReferenceCodeMap).at(File.FileId).Blocks;
-      auto NumPreviousBlocks = PreviousBlocks.size();
-      Blocks.merge(std::move(PreviousBlocks));
-      if (Blocks.size() == NumPreviousBlocks) {
-        // No new blocks => no need to regenerate the corresponding cache
-        continue;
-      } else {
-        fmt::println("  Found {} new blocks ({} total) in code map {} for {}", Blocks.size(), NumPreviousBlocks, BinaryName, File.Filename);
+      auto Parsed = FEXCore::CodeMap::ParseCodeMap(ReferenceCodeMap);
+      if (auto It = Parsed.find(File.FileId); It != Parsed.end()) {
+        auto PreviousBlocks = std::move(It->second.Blocks);
+        auto NumPreviousBlocks = PreviousBlocks.size();
+        Blocks.merge(std::move(PreviousBlocks));
+        if (Blocks.size() == NumPreviousBlocks) {
+          // No new blocks => no need to regenerate the corresponding cache
+          continue;
+        } else {
+          fmt::println("  Found {} new blocks ({} total) in code map {} for {}", Blocks.size(), NumPreviousBlocks, BinaryName, File.Filename);
+        }
       }
     }
 
@@ -469,6 +480,9 @@ static std::map<FEXCore::ExecutableFileInfo, NeedsCacheRefresh> AggregateCodeMap
 
 static int32_t EmbedSubprocess(const char* path, char* const* args) {
   pid_t pid = fork();
+  if (pid < 0) {
+    return -1;
+  }
   if (pid == 0) {
     execvp(path, args);
     _exit(-1);
@@ -506,18 +520,23 @@ static void HandleSocketData(fasio::tcp_socket& Socket) {
 
     auto Read = Socket.read_some(buffer, ec);
     if (ec == fasio::error::success) {
-      assert(Read >= sizeof(FEXServerClient::FEXServerRequestPacket));
       buffer = {buffer.Data.subspan(0, Read)};
     } else if (ec == fasio::error::eof) {
+      if (inFD != -1) {
+        close(inFD);
+      }
       return;
     } else {
       perror("read");
+      if (inFD != -1) {
+        close(inFD);
+      }
       return;
     }
   }
 
-  while (buffer.size() > 0) {
-    FEXServerClient::FEXServerRequestPacket* Req = reinterpret_cast<FEXServerClient::FEXServerRequestPacket*>(Data.data());
+  while (buffer.size() >= sizeof(FEXServerClient::FEXServerRequestPacket::Header)) {
+    FEXServerClient::FEXServerRequestPacket* Req = reinterpret_cast<FEXServerClient::FEXServerRequestPacket*>(buffer.Data.data());
     switch (Req->Header.Type) {
     case FEXServerClient::PacketType::TYPE_KILL:
       Reactor.stop_async();
@@ -525,20 +544,23 @@ static void HandleSocketData(fasio::tcp_socket& Socket) {
       break;
     case FEXServerClient::PacketType::TYPE_GET_LOG_FD: {
       if (Logger::LogThreadRunning()) {
-        int fds[2] {};
-        pipe2(fds, 0);
-        // 0 = Read
-        // 1 = Write
-        Logger::AppendLogFD(fds[0]);
+        int fds[2] {-1, -1};
+        if (pipe2(fds, O_CLOEXEC) != 0) {
+          SendEmptyErrorPacket(Socket);
+        } else {
+          // 0 = Read
+          // 1 = Write
+          Logger::AppendLogFD(fds[0]);
 
-        SendFDSuccessPacket(Socket, fds[1]);
+          SendFDSuccessPacket(Socket, fds[1]);
 
-        // Close the write side now, doesn't matter to us
-        close(fds[1]);
+          // Close the write side now, doesn't matter to us
+          close(fds[1]);
 
-        // Check if we need to increase the FD limit.
-        ++NumFilesOpened;
-        CheckRaiseFDLimit();
+          // Check if we need to increase the FD limit.
+          ++NumFilesOpened;
+          CheckRaiseFDLimit();
+        }
       } else {
         // Log thread isn't running. Let FEX know it can't have one.
         SendEmptyErrorPacket(Socket);
@@ -579,16 +601,19 @@ static void HandleSocketData(fasio::tcp_socket& Socket) {
         // Couldn't get PIDFD due to too old of kernel.
         // Return a pipe to track the same information.
         //
-        int fds[2];
-        pipe2(fds, O_CLOEXEC);
-        SendFDSuccessPacket(Socket, fds[0]);
+        int fds[2] {-1, -1};
+        if (pipe2(fds, O_CLOEXEC) != 0) {
+          SendEmptyErrorPacket(Socket);
+        } else {
+          SendFDSuccessPacket(Socket, fds[0]);
 
-        // Close the read side now, doesn't matter to us
-        close(fds[0]);
+          // Close the read side now, doesn't matter to us
+          close(fds[0]);
 
-        // Check if we need to increase the FD limit.
-        ++NumFilesOpened;
-        CheckRaiseFDLimit();
+          // Check if we need to increase the FD limit.
+          ++NumFilesOpened;
+          CheckRaiseFDLimit();
+        }
 
         // Write side will naturally close on process exit, letting the other process know we have exited.
       } else {
@@ -605,8 +630,16 @@ static void HandleSocketData(fasio::tcp_socket& Socket) {
     case FEXServerClient::PacketType::TYPE_POPULATE_CODE_CACHE:
     case FEXServerClient::PacketType::TYPE_POPULATE_CODE_CACHE_NO_MULTIBLOCK: {
       char Tmp[PATH_MAX];
-      int TmpLen = FEX::get_fdpath(inFD, Tmp);
-      assert(TmpLen != -1);
+      int TmpLen = inFD >= 0 ? FEX::get_fdpath(inFD, Tmp) : -1;
+      if (TmpLen < 0) {
+        SendEmptyErrorPacket(Socket);
+        buffer += sizeof(FEXServerClient::FEXServerRequestPacket::Header);
+        if (inFD != -1) {
+          close(inFD);
+          inFD = -1;
+        }
+        break;
+      }
 
       std::filesystem::path Path {std::string_view(Tmp, TmpLen)};
       auto filename_hash = XXH3_64bits(Tmp, TmpLen);
@@ -673,8 +706,16 @@ static void HandleSocketData(fasio::tcp_socket& Socket) {
     case FEXServerClient::PacketType::TYPE_QUERY_CODE_MAP:
     case FEXServerClient::PacketType::TYPE_QUERY_CODE_MAP_NO_MULTIBLOCK: {
       char Tmp[PATH_MAX];
-      int TmpLen = FEX::get_fdpath(inFD, Tmp);
-      assert(TmpLen != -1);
+      int TmpLen = inFD >= 0 ? FEX::get_fdpath(inFD, Tmp) : -1;
+      if (TmpLen < 0) {
+        SendEmptyErrorPacket(Socket);
+        buffer += sizeof(FEXServerClient::FEXServerRequestPacket::Header);
+        if (inFD != -1) {
+          close(inFD);
+          inFD = -1;
+        }
+        break;
+      }
       std::filesystem::path BinaryPath = std::string_view(Tmp, TmpLen);
       // TODO: Move to common code
       const auto filename_hash = XXH3_64bits(Tmp, TmpLen);
@@ -707,7 +748,9 @@ static void HandleSocketData(fasio::tcp_socket& Socket) {
       buffer += sizeof(FEXServerClient::FEXServerRequestPacket::Header);
       close(inFD);
       inFD = -1;
-      close(CodeMapFD);
+      if (CodeMapFD != -1) {
+        close(CodeMapFD);
+      }
       break;
     }
 
@@ -716,9 +759,16 @@ static void HandleSocketData(fasio::tcp_socket& Socket) {
     default:
       // Something sent us an invalid packet. Drop this client and continue
       LogMan::Msg::EFmt("Invalid FEXServer packet received: {:02x}", fmt::join(buffer.Data, ""));
+      if (inFD != -1) {
+        close(inFD);
+      }
       close(Socket.FD);
       return;
     }
+  }
+
+  if (buffer.size() > 0) {
+    LogMan::Msg::EFmt("Truncated FEXServer packet received ({} bytes)", buffer.size());
   }
 
   if (inFD != -1) {
