@@ -77,6 +77,9 @@ void PassManager::AddDefaultPasses(Context::ContextImpl* ctx) {
     InsertPass(CreateDeadFlagCalculationEliminination(ctx->HostFeatures.SupportsAPFLG, ctx->HostFeatures.SupportsCSSC,
                                                       ctx->HostFeatures.SupportsSHA3));
     InsertPass(CreatePartialRegisterBfiEliminationPass());
+    if (ctx->HostFeatures.SupportsAtomics) {
+      InsertPass(CreateAtomicConstantFoldPass());
+    }
   }
 
   InsertPass(IR::CreateRegisterAllocationPass(&ctx->CPUID), "RA");
