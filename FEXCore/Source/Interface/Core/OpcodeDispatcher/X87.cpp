@@ -858,8 +858,6 @@ void OpDispatchBuilder::X87EMMS(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::X87FCMOV(OpcodeArgs) {
-  CalculateDeferredFlags();
-
   uint16_t Opcode = Op->OP & 0b1111'1111'1000;
   uint8_t CC = 0;
 
@@ -890,6 +888,9 @@ void OpDispatchBuilder::X87FCMOV(OpcodeArgs) {
     break;
   default: LOGMAN_MSG_A_FMT("Unhandled FCMOV op: 0x{:x}", Opcode); break;
   }
+
+  // Only JP/JNP inspect PF; the other FCMOV conditions only read CF/ZF.
+  CalculateDeferredFlags(CC != 0xA && CC != 0xB);
 
   Ref VecCond = _VDupFromGPR(OpSize::i128Bit, OpSize::i64Bit, SelectCC0All1(CC));
   _F80VBSLStack(OpSize::i128Bit, VecCond, Op->OP & 7, 0);

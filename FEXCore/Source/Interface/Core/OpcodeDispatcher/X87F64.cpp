@@ -89,7 +89,8 @@ void OpDispatchBuilder::FBSTPF64(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::FLDF64_Const(OpcodeArgs, uint64_t Num) {
-  auto Data = _VCastFromGPR(OpSize::i64Bit, OpSize::i64Bit, Constant(Num));
+  Ref Data = (Num == 0) ? _LoadNamedVectorConstant(OpSize::i64Bit, NamedVectorConstant::NAMED_VECTOR_ZERO) :
+                          _VCastFromGPR(OpSize::i64Bit, OpSize::i64Bit, Constant(Num));
   _PushStack(Data, Data, OpSize::i64Bit);
   StoreX87FIP(Op);
 }
