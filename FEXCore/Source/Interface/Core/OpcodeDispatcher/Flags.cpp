@@ -647,15 +647,20 @@ void OpDispatchBuilder::CalculateFlags_ShiftRightDoubleImmediate(IR::OpSize SrcS
 }
 
 void OpDispatchBuilder::CalculateFlags_ZCNT(IR::OpSize SrcSize, Ref Result) {
-  // OF, SF, AF, PF all undefined
-  // Test ZF of result, SF is undefined so this is ok.
-  SetNZ_ZeroCV(SrcSize, Result);
-
-  // Now set CF if the Result = SrcSize * 8. Since SrcSize is a power-of-two and
-  // Result is <= SrcSize * 8, we equivalently check if the log2(SrcSize * 8)
-  // bit is set. No masking is needed because no higher bits could be set.
-  unsigned CarryBit = FEXCore::ilog2(IR::OpSizeAsBits(SrcSize));
-  SetCFDirect(Result, CarryBit);
+  // OF, SF, AF, PF are undefined; ZF = (Result == 0), CF = (Result == Bits).
+  // Result is in [0, Bits] where Bits is 16, 32, or 64.
+  // SubNZCV(Result, Bits) sets Z=1 iff Result == Bits.
+  // CondSubNZCV(Result, 0, NEQ, 0) then sets:
+  //   Result == Bits:    NZCV = 0b0000 (N=0, Z=0, C=0 -> x86 CF=1, V=0)
+  //   Result == 0:       NZCV = 0b0110 (N=0, Z=1, C=1 -> x86 CF=0, V=0)
+  //   0 < Result < Bits: NZCV = 0b0010 (N=0, Z=0, C=1 -> x86 CF=0, V=0)
+  HandleNZCVWrite();
+  const auto OpSize = SrcSize == OpSize::i64Bit ? OpSize::i64Bit : OpSize::i32Bit;
+  const uint64_t Bits = IR::OpSizeAsBits(SrcSize);
+  _SubNZCV(OpSize, Result, _InlineConstant(Bits));
+  _CondSubNZCV(OpSize, Result, _InlineConstant(0), CondClass::NEQ, 0);
+  InvalidatePF_AF();
+  CFInverted = true;
 }
 
 } // namespace FEXCore::IR

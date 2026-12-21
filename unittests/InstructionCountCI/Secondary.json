@@ -2534,36 +2534,33 @@
       ]
     },
     "bsr ax, bx": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 6,
       "Comment": "0x0f 0xbd",
       "ExpectedArm64ASM": [
-        "mov x0, #0xf",
         "lsl w20, w6, #16",
         "clz w20, w20",
-        "sub x20, x0, x20",
+        "eor w20, w20, #0xf",
         "tst w6, #0xffff",
         "csel x20, x4, x20, eq",
         "bfxil x4, x20, #0, #16"
       ]
     },
     "bsr eax, ebx": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": "0x0f 0xbd",
       "ExpectedArm64ASM": [
-        "mov x0, #0x1f",
         "clz w20, w6",
-        "sub x20, x0, x20",
+        "eor w20, w20, #0x1f",
         "tst w6, w6",
         "csel x4, x4, x20, eq"
       ]
     },
     "bsr rax, rbx": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": "0x0f 0xbd",
       "ExpectedArm64ASM": [
-        "mov x0, #0x3f",
         "clz x20, x6",
-        "sub x20, x0, x20",
+        "eor x20, x20, #0x3f",
         "tst x6, x6",
         "csel x4, x4, x20, eq"
       ]
