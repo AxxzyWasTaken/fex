@@ -12,7 +12,7 @@
       "FLAGM",
       "FLAGM2"
     ],
-    "BinaryCacheVersion": 63
+    "BinaryCacheVersion": 66
   },
   "Instructions": {
     "fadd dword [rax]": {
@@ -2342,7 +2342,7 @@
       ]
     },
     "fxtract": {
-      "ExpectedInstructionCount": 40,
+      "ExpectedInstructionCount": 36,
       "Comment": [
         "0xd9 11b 0xf4 /6"
       ],
@@ -2351,31 +2351,27 @@
         "add x21, x28, x20, lsl #4",
         "ldr d2, [x21, #1056]",
         "mov x22, v2.d[0]",
-        "mov x23, #0xfff0000000000000",
-        "fmov d3, x23",
         "mov x23, #0x7ff0000000000000",
-        "fmov d4, x23",
+        "fmov d3, x23",
+        "fneg v4.2d, v3.2d",
         "ubfx x23, x22, #52, #11",
-        "sub x23, x23, #0x3ff (1023)",
-        "scvtf d5, x23",
-        "and x23, x22, #0x800fffffffffffff",
-        "orr x23, x23, #0x3ff0000000000000",
-        "fmov d6, x23",
-        "mrs x23, nzcv",
-        "and x24, x22, #0xfffffffffffff",
-        "mov x30, #0xffffffffffffffff",
-        "tst x24, x30",
-        "fcsel d4, d4, d2, eq",
-        "ubfx x24, x22, #52, #11",
-        "cmp x24, #0x7ff (2047)",
-        "fcsel d4, d4, d5, eq",
+        "sub x24, x23, #0x3ff (1023)",
+        "scvtf d5, x24",
+        "and x24, x22, #0x800fffffffffffff",
+        "orr x24, x24, #0x3ff0000000000000",
+        "fmov d6, x24",
+        "mrs x24, nzcv",
+        "tst x22, #0xfffffffffffff",
+        "fcsel d3, d3, d2, eq",
+        "cmp x23, #0x7ff (2047)",
+        "fcsel d3, d3, d5, eq",
         "fcsel d5, d2, d6, eq",
         "tst x22, #0x7fffffffffffffff",
         "fcsel d2, d2, d5, eq",
-        "fcsel d3, d3, d4, eq",
+        "fcsel d3, d4, d3, eq",
         "add w20, w20, #0x7 (7)",
         "and w20, w20, #0x7",
-        "msr nzcv, x23",
+        "msr nzcv, x24",
         "strb w20, [x28, #1051]",
         "add x22, x28, x20, lsl #4",
         "str d2, [x22, #1056]",

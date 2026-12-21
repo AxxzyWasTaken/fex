@@ -1465,6 +1465,37 @@ void OpDispatchBuilder::SHLImmediateOp(OpcodeArgs, bool SHL1Bit) {
   uint64_t Shift = GetConstantShift(Op, SHL1Bit);
   const auto Size = GetSrcBitSize(Op);
 
+  if (Shift == 1) {
+    // SHL r/m, 1 matches ADD r/m, r/m for result, SF, ZF, PF, CF (carry-out = old MSB),
+    // and OF (old MSB XOR new MSB); AF is architecturally undefined for SHL.
+    const auto SrcSize = OpSizeFromSrc(Op);
+    HandleNZCVWrite();
+
+    Ref Result;
+    if (SrcSize >= OpSize::i32Bit) {
+      Result = _AddWithFlags(SrcSize, Dest, Dest);
+      CalculatePFAFFromHost(Result);
+    } else {
+      _AddNZCV(SrcSize, Dest, Dest);
+      if (APFLG()) {
+        _APFLGFromCompare(Dest, Dest, true);
+      }
+      Result = Add(OpSize::i32Bit, Dest, Dest);
+      if (APFLG()) {
+        CalculatePFAFFromHost(Result);
+      } else {
+        CalculatePF(Result);
+      }
+    }
+
+    InvalidateAF();
+    CFInverted = false;
+    CalculateDeferredFlags();
+    StoreResultGPR(Op, Result);
+    AcidTestFlags(X86State::RFLAG_AF_RAW_LOC);
+    return;
+  }
+
   Ref Result = _Lshl(Size == 64 ? OpSize::i64Bit : OpSize::i32Bit, Dest, Constant(Shift));
 
   CalculateFlags_ShiftLeftImmediate(OpSizeFromSrc(Op), Result, Dest, Shift);
@@ -1504,39 +1535,36 @@ void OpDispatchBuilder::SHLDOp(OpcodeArgs) {
 
   const auto Size = GetSrcBitSize(Op);
 
-  // Allow garbage on the Src if it will be ignored by the Lshr below
+  // Allow garbage on Src/Dest for 32/64-bit since native shifts mask/truncate to OpSize.
   Ref Src = LoadSourceGPR(Op, Op->Src[0], Op->Flags, {.AllowUpperGarbage = Size >= 32});
-  Ref Dest = LoadSourceGPR(Op, Op->Dest, Op->Flags);
+  Ref Dest = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.AllowUpperGarbage = Size >= 32});
 
-  // Allow garbage on the shift, we're masking it anyway.
+  // Allow garbage on the shift, native shifts and HandleShift mask it.
   Ref Shift = LoadGPRRegister(X86State::REG_RCX, OpSize::iInvalid, 0, true);
 
-  // x86 masks the shift by 0x3F or 0x1F depending on size of op.
-  if (Size == 64) {
-    Shift = _And(OpSize::i64Bit, Shift, _InlineConstant(0x3F));
+  Ref Res {};
+  if (Size >= 32) {
+    // Branchless, NZCV-preserving double-precision left shift for 32/64-bit:
+    //   Res = (Dest << s) | ((Src >> 1) >> (~s))
+    // When s == 0: Dest << 0 == Dest (zero-extended for 32-bit), (~0) & (Size-1) == Size-1,
+    // and (Src >> 1) >> (Size-1) == 0 because the top bit of (Src >> 1) is 0.
+    // When 1 <= s < Size: (~s) & (Size-1) == Size-1-s, so (Src >> 1) >> (Size-1-s) == Src >> (Size-s).
+    const auto OpSize = Size == 64 ? OpSize::i64Bit : OpSize::i32Bit;
+    auto Tmp1 = _Lshl(OpSize, Dest, Shift);
+    auto InvShift = _Not(OpSize, Shift);
+    auto SrcShifted1 = _Lshr(OpSize, Src, _InlineConstant(1));
+    auto Tmp2 = _Lshr(OpSize, SrcShifted1, InvShift);
+    Res = _Or(OpSize, Tmp1, Tmp2);
   } else {
     Shift = _And(OpSize::i64Bit, Shift, _InlineConstant(0x1F));
+    auto ShiftRight = Sub(OpSize::i64Bit, Constant(Size), Shift);
+
+    auto Tmp1 = _Lshl(OpSize::i64Bit, Dest, Shift);
+    auto Tmp2 = _Lshr(OpSize::i32Bit, Src, ShiftRight);
+
+    Res = _Or(OpSize::i64Bit, Tmp1, Tmp2);
+    Res = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::EQ, Shift, Constant(0), Dest, Res);
   }
-
-  // a64 masks the bottom bits, so if we're using a native 32/64-bit shift, we
-  // can negate to do the subtract (it's congruent), which saves a constant.
-  auto ShiftRight = Size >= 32 ? _Neg(OpSize::i64Bit, Shift) : Sub(OpSize::i64Bit, Constant(Size), Shift);
-
-  auto Tmp1 = _Lshl(OpSize::i64Bit, Dest, Shift);
-  auto Tmp2 = _Lshr(Size == 64 ? OpSize::i64Bit : OpSize::i32Bit, Src, ShiftRight);
-
-  Ref Res = _Or(OpSize::i64Bit, Tmp1, Tmp2);
-
-  // If shift count was zero then output doesn't change
-  // Needs to be checked for the 32bit operand case
-  // where shift = 0 and the source register still gets Zext
-  //
-  // TODO: With a backwards pass ahead-of-time, we could stick this in the
-  // if(shift) used for flags.
-  //
-  // TODO: This whole function wants to be wrapped in the if. Maybe b/w pass is
-  // a good idea after all.
-  Res = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::EQ, Shift, Constant(0), Dest, Res);
 
   HandleShift(Op, Res, Dest, ShiftType::LSL, Shift);
 
@@ -1581,31 +1609,37 @@ void OpDispatchBuilder::SHRDOp(OpcodeArgs) {
   // This instruction conditionally generates flags so we need to insure sane state going in.
   CalculateDeferredFlags();
 
-  Ref Src = LoadSourceGPR(Op, Op->Src[0], Op->Flags);
-  Ref Dest = LoadSourceGPR(Op, Op->Dest, Op->Flags);
+  const auto Size = GetDstBitSize(Op);
+
+  // Allow garbage on Src/Dest for 32/64-bit since native shifts mask/truncate to OpSize.
+  Ref Src = LoadSourceGPR(Op, Op->Src[0], Op->Flags, {.AllowUpperGarbage = Size >= 32});
+  Ref Dest = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.AllowUpperGarbage = Size >= 32});
 
   Ref Shift = LoadGPRRegister(X86State::REG_RCX, OpSize::iInvalid, 0, true);
 
-  const auto Size = GetDstBitSize(Op);
-
-  // x86 masks the shift by 0x3F or 0x1F depending on size of op
-  if (Size == 64) {
-    Shift = _And(OpSize::i64Bit, Shift, _InlineConstant(0x3F));
+  Ref Res {};
+  if (Size >= 32) {
+    // Branchless, NZCV-preserving double-precision right shift for 32/64-bit:
+    //   Res = (Dest >> s) | ((Src << 1) << (~s))
+    // When s == 0: Dest >> 0 == Dest (zero-extended for 32-bit), (~0) & (Size-1) == Size-1,
+    // and (Src << 1) << (Size-1) == 0 because bit 0 of (Src << 1) is 0.
+    // When 1 <= s < Size: (~s) & (Size-1) == Size-1-s, so (Src << 1) << (Size-1-s) == Src << (Size-s).
+    const auto OpSize = Size == 64 ? OpSize::i64Bit : OpSize::i32Bit;
+    auto Tmp1 = _Lshr(OpSize, Dest, Shift);
+    auto InvShift = _Not(OpSize, Shift);
+    auto SrcShifted1 = _Lshl(OpSize, Src, _InlineConstant(1));
+    auto Tmp2 = _Lshl(OpSize, SrcShifted1, InvShift);
+    Res = _Or(OpSize, Tmp1, Tmp2);
   } else {
     Shift = _And(OpSize::i64Bit, Shift, _InlineConstant(0x1F));
+    auto ShiftLeft = Sub(OpSize::i64Bit, Constant(Size), Shift);
+
+    auto Tmp1 = _Lshr(OpSize::i32Bit, Dest, Shift);
+    auto Tmp2 = _Lshl(OpSize::i64Bit, Src, ShiftLeft);
+
+    Res = _Or(OpSize::i64Bit, Tmp1, Tmp2);
+    Res = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::EQ, Shift, Constant(0), Dest, Res);
   }
-
-  auto ShiftLeft = Sub(OpSize::i64Bit, Constant(Size), Shift);
-
-  auto Tmp1 = _Lshr(Size == 64 ? OpSize::i64Bit : OpSize::i32Bit, Dest, Shift);
-  auto Tmp2 = _Lshl(OpSize::i64Bit, Src, ShiftLeft);
-
-  Ref Res = _Or(OpSize::i64Bit, Tmp1, Tmp2);
-
-  // If shift count was zero then output doesn't change
-  // Needs to be checked for the 32bit operand case
-  // where shift = 0 and the source register still gets Zext
-  Res = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::EQ, Shift, Constant(0), Dest, Res);
 
   HandleShift(Op, Res, Dest, ShiftType::LSR, Shift);
 
@@ -1613,22 +1647,24 @@ void OpDispatchBuilder::SHRDOp(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::SHRDImmediateOp(OpcodeArgs) {
-  Ref Src = LoadSourceGPR(Op, Op->Src[0], Op->Flags);
-  Ref Dest = LoadSourceGPR(Op, Op->Dest, Op->Flags);
-
   uint64_t Shift = GetConstantShift(Op, false);
   const auto Size = GetSrcBitSize(Op);
+
+  Ref Src = LoadSourceGPR(Op, Op->Src[0], Op->Flags, {.AllowUpperGarbage = Size >= 32});
+  Ref Dest = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.AllowUpperGarbage = Size >= 32});
 
   if (Shift != 0) {
     Ref Res {};
     if (Size < 32) {
       Ref ShiftRight = Constant(Shift);
-      auto ShiftLeft = Constant(Size - Shift);
-
       auto Tmp1 = _Lshr(OpSize::i32Bit, Dest, ShiftRight);
-      auto Tmp2 = _Lshl(OpSize::i64Bit, Src, ShiftLeft);
-
-      Res = _Or(OpSize::i64Bit, Tmp1, Tmp2);
+      if (Shift < Size) {
+        Res = _Orlshl(OpSize::i32Bit, Tmp1, Src, Size - Shift);
+      } else {
+        auto ShiftLeft = Constant(Size - Shift);
+        auto Tmp2 = _Lshl(OpSize::i64Bit, Src, ShiftLeft);
+        Res = _Or(OpSize::i64Bit, Tmp1, Tmp2);
+      }
     } else {
       // 32-bit and 64-bit SHRD behaves like an EXTR where the upper bits are filled from the source.
       Res = _Extr(OpSizeFromSrc(Op), Src, Dest, Shift);
@@ -2106,7 +2142,7 @@ void OpDispatchBuilder::RCROp8x1Bit(OpcodeArgs) {
   // Calculate flags early.
   CalculateDeferredFlags();
 
-  Ref Dest = LoadSourceGPR(Op, Op->Dest, Op->Flags);
+  Ref Dest = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.AllowUpperGarbage = true});
   const auto SizeBit = GetSrcBitSize(Op);
   auto CF = GetRFLAG(FEXCore::X86State::RFLAG_CF_RAW_LOC);
 
@@ -2246,8 +2282,32 @@ void OpDispatchBuilder::RCRSmallerOp(OpcodeArgs, bool UseRCX) {
 
     auto CF = GetRFLAG(FEXCore::X86State::RFLAG_CF_RAW_LOC);
 
+    // Load zero-extended Dest into a fresh temp register so the BFI cascade modifies it in place.
     Ref Dest = LoadSourceGPR(Op, Op->Dest, Op->Flags);
     Ref Tmp {};
+
+    if (Src.IsConstant) {
+      const uint64_t EffShift = (Src.C & 0x1F) % (Size + 1);
+      if (EffShift == 0) {
+        // Rotating a (Size + 1)-bit ring by a multiple of (Size + 1) preserves both Dest and CF;
+        // OF is architecturally undefined for count > 1.
+        return;
+      }
+
+      // Constant counts modulo (Size + 1) only need 2 copies of [CF, Dest].
+      Tmp = _Bfi(OpSize::i64Bit, 1, Size, Dest, CF);
+      Tmp = _Bfi(OpSize::i64Bit, Size + 1, Size + 1, Tmp, Tmp);
+
+      Ref Res = _Lshr(OpSize::i64Bit, Tmp, Constant(EffShift));
+      StoreResultGPR(Op, Res);
+      SetCFDirect(Tmp, EffShift - 1, true);
+
+      if (Src.C == 1) {
+        auto NewOF = _XorShift(OpSize::i32Bit, Res, Res, ShiftType::LSR, 1);
+        SetRFLAG<FEXCore::X86State::RFLAG_OF_RAW_LOC>(NewOF, Size - 2, true);
+      }
+      return;
+    }
 
     // Insert the incoming value across the temporary 64bit source
     // Make sure to insert at <BitSize> + 1 offsets
@@ -2311,21 +2371,14 @@ void OpDispatchBuilder::RCRSmallerOp(OpcodeArgs, bool UseRCX) {
 
     StoreResultGPR(Op, Res);
 
-    // Our new CF will be bit (Shift - 1) of the source. 32-bit Lshr masks the
-    // same as x86, but if we constant fold we must mask ourselves.
-    if (Src.IsConstant) {
-      SetCFDirect(Tmp, (Src.C & 0x1f) - 1, true);
-    } else {
-      auto NewCF = _Lshr(OpSize::i32Bit, Tmp, Sub(OpSize::i32Bit, Src.Ref(), 1));
-      SetCFDirect(NewCF, 0, true);
-    }
+    // Our new CF will be bit (Shift - 1) of the source.
+    auto NewCF = _Lshr(OpSize::i32Bit, Tmp, Sub(OpSize::i32Bit, Src.Ref(), 1));
+    SetCFDirect(NewCF, 0, true);
 
     // OF is the top two MSBs XOR'd together
     // Only when Shift == 1, it is undefined otherwise
-    if (!Src.IsConstant || Src.C == 1) {
-      auto NewOF = _XorShift(OpSize::i32Bit, Res, Res, ShiftType::LSR, 1);
-      SetRFLAG<FEXCore::X86State::RFLAG_OF_RAW_LOC>(NewOF, Size - 2, true);
-    }
+    auto NewOF = _XorShift(OpSize::i32Bit, Res, Res, ShiftType::LSR, 1);
+    SetRFLAG<FEXCore::X86State::RFLAG_OF_RAW_LOC>(NewOF, Size - 2, true);
   });
 }
 
@@ -2333,7 +2386,7 @@ void OpDispatchBuilder::RCLOp1Bit(OpcodeArgs) {
   // Calculate flags early.
   CalculateDeferredFlags();
 
-  Ref Dest = LoadSourceGPR(Op, Op->Dest, Op->Flags);
+  Ref Dest = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.AllowUpperGarbage = true});
   const auto Size = GetSrcBitSize(Op);
   const auto OpSize = Size == 64 ? OpSize::i64Bit : OpSize::i32Bit;
   auto CF = GetRFLAG(FEXCore::X86State::RFLAG_CF_RAW_LOC);
@@ -2422,12 +2475,12 @@ void OpDispatchBuilder::RCLOp(OpcodeArgs, bool UseRCX) {
 
       // Res |= (Dest >> (Size - Shift + 1)), expressed as
       // Res | ((Dest >> (-Shift)) >> 1), since Size - Shift = -Shift mod
-      // Size. The shift aborbs the masking.
+      // Size. The shift aborbs the masking. Reuse (Dest >> (-Shift)) for CF.
       auto NegSrc = _Neg(OpSize, Src);
-      Res = _Orlshr(OpSize, Res, _Lshr(OpSize, Dest, NegSrc), 1);
+      auto NewCF = _Lshr(OpSize, Dest, NegSrc);
+      Res = _Orlshr(OpSize, Res, NewCF, 1);
 
       // Our new CF will be bit (Shift - 1) of the source
-      auto NewCF = _Lshr(OpSize, Dest, NegSrc);
       SetCFDirect(NewCF, 0, true);
 
       // Since Shift != 0 we can inject the CF. Shift absorbs the masking.
@@ -2475,40 +2528,61 @@ void OpDispatchBuilder::RCLSmallerOp(OpcodeArgs, bool UseRCX) {
 
     auto CF = GetRFLAG(FEXCore::X86State::RFLAG_CF_RAW_LOC);
 
-    Ref Tmp = Constant(0);
+    if (Src.IsConstant) {
+      const uint64_t EffShift = (Src.C & 0x1F) % (Size + 1);
+      if (EffShift == 0) {
+        // Rotating a (Size + 1)-bit ring by a multiple of (Size + 1) preserves both Dest and CF;
+        // OF is architecturally undefined for count > 1.
+        return;
+      }
 
-    for (size_t i = 0; i < (32 + Size + 1); i += (Size + 1)) {
-      // Insert incoming value
-      Tmp = _Bfi(OpSize::i64Bit, Size, 63 - i - Size, Tmp, Dest);
+      // Build 2 bottom-up copies of [CF, Dest] in [2*Size+1 : 0].
+      // Shifting right by (Size + 1 - EffShift) places the rotated result in [Size-1 : 0]
+      // and the new CF at bit Size (equivalent to Tmp[2*Size + 1 - EffShift]).
+      Ref Tmp = _Bfi(OpSize::i64Bit, 1, Size, Dest, CF);
+      Tmp = _Bfi(OpSize::i64Bit, Size + 1, Size + 1, Tmp, Tmp);
 
-      // Insert CF
-      Tmp = _Bfi(OpSize::i64Bit, 1, 63 - i, Tmp, CF);
+      const uint64_t ShiftRight = (Size + 1) - EffShift;
+      Ref Res = _Lshr(OpSize::i64Bit, Tmp, Constant(ShiftRight));
+      StoreResultGPR(Op, Res);
+      SetCFDirect(Tmp, ShiftRight + Size, true);
+
+      // OF is the XOR of the NewCF and the MSB of the result. Only defined for 1-bit rotates.
+      if (Src.C == 1) {
+        auto NewOF = _XorShift(OpSize::i32Bit, Res, Res, ShiftType::LSR, 1);
+        SetRFLAG<FEXCore::X86State::RFLAG_OF_RAW_LOC>(NewOF, Size - 1, true);
+      }
+      return;
     }
 
-    // Insert incoming value
-    Tmp = _Bfi(OpSize::i64Bit, Size, 0, Tmp, Dest);
+    // Build bottom-up doubling cascade of [CF, Dest] copies:
+    //   8-bit:  5 copies in [44:0], shift right by (36 - count) for count in [1..31]
+    //   16-bit: 3 copies in [50:0], shift right by (34 - count) for count in [1..31]
+    // After shifting right, [Size-1:0] is the rotated result and bit Size is the new CF.
+    Ref Tmp {};
+    uint64_t BaseOffset {};
+    if (Size == 8) {
+      Tmp = _Bfi(OpSize::i64Bit, 1, 8, Dest, CF);
+      Tmp = _Bfi(OpSize::i64Bit, 9, 9, Tmp, Tmp);
+      Tmp = _Bfi(OpSize::i64Bit, 18, 18, Tmp, Tmp);
+      Tmp = _Bfi(OpSize::i64Bit, 9, 36, Tmp, Tmp);
+      BaseOffset = 36;
+    } else {
+      Tmp = _Bfi(OpSize::i64Bit, 1, 16, Dest, CF);
+      Tmp = _Bfi(OpSize::i64Bit, 17, 17, Tmp, Tmp);
+      Tmp = _Bfi(OpSize::i64Bit, 17, 34, Tmp, Tmp);
+      BaseOffset = 34;
+    }
 
-    // The data is now set up like this
-    // [Data][CF]:[Data][CF]:[Data][CF]:[Data][CF]
-    // Shift 1 more bit that expected to get our result
-    // Shifting to the right will now behave like a rotate to the left
-    // Which we emulate with a _Ror
-    Ref Res = _Ror(OpSize::i64Bit, Tmp, Src.Neg().Ref());
-
+    Ref Res = _Lshr(OpSize::i64Bit, Tmp, Src.Presub(BaseOffset).Ref());
     StoreResultGPR(Op, Res);
 
-    // Our new CF is now at the bit position that we are shifting
-    // Either 0 if CF hasn't changed (CF is living in bit 0)
-    // or higher
-    auto NewCF = _Ror(OpSize::i64Bit, Tmp, Src.Presub(63).Ref());
-    SetCFDirect(NewCF, 0, true);
+    // NewCF lives directly at bit Size of Res.
+    SetCFDirect(Res, Size, true);
 
-    // OF is the XOR of the NewCF and the MSB of the result
-    // Only defined for 1-bit rotates.
-    if (!Src.IsConstant || Src.C == 1) {
-      auto NewOF = _XorShift(OpSize::i64Bit, NewCF, Res, ShiftType::LSR, Size - 1);
-      SetRFLAG<FEXCore::X86State::RFLAG_OF_RAW_LOC>(NewOF, 0, true);
-    }
+    // OF is NewCF (Res[Size]) XOR MSB(Res) (Res[Size-1]), only defined for 1-bit rotates.
+    auto NewOF = _XorShift(OpSize::i32Bit, Res, Res, ShiftType::LSR, 1);
+    SetRFLAG<FEXCore::X86State::RFLAG_OF_RAW_LOC>(NewOF, Size - 1, true);
   });
 }
 
@@ -2941,7 +3015,8 @@ void OpDispatchBuilder::XADDOp(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::PopcountOp(OpcodeArgs) {
-  Ref Src = LoadSourceGPR(Op, Op->Src[0], Op->Flags, {.AllowUpperGarbage = CTX->HostFeatures.SupportsCSSC || GetSrcSize(Op) >= 4});
+  // DEF_OP(Popcount) masks <32-bit inputs on CSSC and ignores upper bytes on AdvSIMD (addp over low 2 bytes).
+  Ref Src = LoadSourceGPR(Op, Op->Src[0], Op->Flags, {.AllowUpperGarbage = true});
   Src = _Popcount(OpSizeFromSrc(Op), Src);
   StoreResultGPR(Op, Src);
 

@@ -12,7 +12,7 @@
       "AFP",
       "MOPS"
     ],
-    "BinaryCacheVersion": 63
+    "BinaryCacheVersion": 66
   },
   "Comment": [
     "Verify PartialRegisterBfiElimination eliminates redundant partial-register",
@@ -60,7 +60,7 @@
     },
     "16-bit ALU chain (live-out)": {
       "x86InstructionCount": 4,
-      "ExpectedInstructionCount": 11,
+      "ExpectedInstructionCount": 8,
       "x86Insts": [
         "mov ax, 0x1234",
         "add ax, bx",
@@ -71,14 +71,11 @@
         "mov w20, #0x1234",
         "add w20, w20, w6",
         "eor w20, w20, w7",
-        "bfxil x4, x20, #0, #16",
-        "lsl w26, w4, #1",
-        "cmn wzr, w26, lsl #16",
-        "eor x20, x4, #0x8000",
-        "rmif x20, #14, #nzCv",
-        "eor w20, w26, w4",
-        "rmif x20, #15, #nzcV",
-        "bfxil x4, x26, #0, #16"
+        "lsl w0, w20, #16",
+        "cmn w0, w20, lsl #16",
+        "add w26, w20, w20",
+        "bfxil x4, x26, #0, #16",
+        "cfinv"
       ]
     },
     "high-byte AH chain (live-out)": {

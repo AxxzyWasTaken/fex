@@ -13,7 +13,7 @@
       "FLAGM2",
       "CSSC"
     ],
-    "BinaryCacheVersion": 63
+    "BinaryCacheVersion": 66
   },
   "Comment": [
     "MMX instructions are defined as optimal without SRA being used for these instructions.",
@@ -1773,60 +1773,51 @@
       ]
     },
     "shld eax, ebx, cl": {
-      "ExpectedInstructionCount": 23,
+      "ExpectedInstructionCount": 18,
       "Comment": "0x0f 0xad",
       "ExpectedArm64ASM": [
-        "mov w20, w4",
-        "and x21, x7, #0x1f",
-        "neg x22, x21",
-        "lsl x23, x20, x21",
-        "lsr w22, w6, w22",
-        "orr x22, x23, x22",
-        "mrs x23, nzcv",
-        "cmp x21, #0x0 (0)",
-        "csel x22, x20, x22, eq",
-        "msr nzcv, x23",
-        "and w0, w21, #0x1f",
+        "lsl w20, w4, w7",
+        "mvn w21, w7",
+        "lsr w22, w6, #1",
+        "lsr w21, w22, w21",
+        "orr w20, w20, w21",
+        "and w0, w7, #0x1f",
         "cbz w0, #+0x2c",
-        "ands w26, w22, w22",
-        "neg w0, w21",
-        "lsr w0, w20, w0",
+        "ands w26, w20, w20",
+        "neg w0, w7",
+        "lsr w0, w4, w0",
         "mvn x0, x0",
-        "eor w2, w20, w22",
+        "eor w2, w4, w20",
         "mrs x1, nzcv",
         "bfi w1, w0, #29, #1",
         "lsr w2, w2, #31",
         "bfi w1, w2, #28, #1",
         "msr nzcv, x1",
-        "mov w4, w22"
+        "mov x4, x20"
       ]
     },
     "shld rax, rbx, cl": {
-      "ExpectedInstructionCount": 22,
+      "ExpectedInstructionCount": 18,
       "Comment": "0x0f 0xad",
       "ExpectedArm64ASM": [
-        "and x20, x7, #0x3f",
-        "neg x21, x20",
-        "lsl x22, x4, x20",
-        "lsr x21, x6, x21",
-        "orr x21, x22, x21",
-        "mrs x22, nzcv",
-        "cmp x20, #0x0 (0)",
-        "csel x21, x4, x21, eq",
-        "msr nzcv, x22",
-        "and w0, w20, #0x3f",
+        "lsl x20, x4, x7",
+        "mvn x21, x7",
+        "lsr x22, x6, #1",
+        "lsr x21, x22, x21",
+        "orr x20, x20, x21",
+        "and w0, w7, #0x3f",
         "cbz x0, #+0x2c",
-        "ands x26, x21, x21",
-        "neg x0, x20",
+        "ands x26, x20, x20",
+        "neg x0, x7",
         "lsr x0, x4, x0",
         "mvn x0, x0",
-        "eor x2, x4, x21",
+        "eor x2, x4, x20",
         "mrs x1, nzcv",
         "bfi w1, w0, #29, #1",
         "lsr x2, x2, #63",
         "bfi w1, w2, #28, #1",
         "msr nzcv, x1",
-        "mov x4, x21"
+        "mov x4, x20"
       ]
     },
     "push gs": {
@@ -2527,36 +2518,33 @@
       ]
     },
     "bsr ax, bx": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 6,
       "Comment": "0x0f 0xbd",
       "ExpectedArm64ASM": [
-        "mov x0, #0xf",
         "lsl w20, w6, #16",
         "clz w20, w20",
-        "sub x20, x0, x20",
+        "eor w20, w20, #0xf",
         "tst w6, #0xffff",
         "csel x20, x4, x20, eq",
         "bfxil x4, x20, #0, #16"
       ]
     },
     "bsr eax, ebx": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": "0x0f 0xbd",
       "ExpectedArm64ASM": [
-        "mov x0, #0x1f",
         "clz w20, w6",
-        "sub x20, x0, x20",
+        "eor w20, w20, #0x1f",
         "tst w6, w6",
         "csel x4, x4, x20, eq"
       ]
     },
     "bsr rax, rbx": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": "0x0f 0xbd",
       "ExpectedArm64ASM": [
-        "mov x0, #0x3f",
         "clz x20, x6",
-        "sub x20, x0, x20",
+        "eor x20, x20, #0x3f",
         "tst x6, x6",
         "csel x4, x4, x20, eq"
       ]
@@ -3426,7 +3414,7 @@
       ]
     },
     "shufps xmm0, xmm1, 11100111b": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 2,
       "Comment": [
         "odd elements inverted, Top 64-bits inserted",
         "SRA quirks with RA fail to understand that v16 is dead",
@@ -3434,21 +3422,18 @@
         "0x0f 0xc6"
       ],
       "ExpectedArm64ASM": [
-        "mov v2.16b, v16.16b",
-        "mov v2.s[0], v16.s[3]",
-        "mov v16.16b, v2.16b",
+        "mov v16.s[0], v16.s[3]",
         "mov v16.d[1], v17.d[1]"
       ]
     },
     "shufps xmm0, xmm1, 11100001b": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "Comment": [
         "Lower 32-bit elements inverted, Top 64-bits inserted",
         "0x0f 0xc6"
       ],
       "ExpectedArm64ASM": [
-        "rev64 v2.4s, v16.4s",
-        "mov v16.16b, v2.16b",
+        "rev64 v16.4s, v16.4s",
         "mov v16.d[1], v17.d[1]"
       ]
     },

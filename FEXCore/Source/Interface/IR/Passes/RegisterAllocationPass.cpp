@@ -522,6 +522,31 @@ private:
     Node->Reg = Reg.Raw;
   }
 
+  static int GetTiedSourceForCoalesce(const IROp_Header* IROp) {
+    if (int TiedIdx = IR::TiedSource(IROp->Op); TiedIdx >= 0) {
+      return TiedIdx;
+    }
+    switch (IROp->Op) {
+    case OP_VAESENC:
+    case OP_VAESENCLAST:
+    case OP_VAESDEC:
+    case OP_VAESDECLAST:
+    case OP_VAESKEYGENASSIST:
+    case OP_VSHA256U1: return 0;
+    default: return -1;
+    }
+  }
+
+  // Returns the tied source index for destructive <=128-bit read-modify-write ops
+  // where propagating an SRA preference backward within the same guest instruction
+  // eliminates a register-to-register move before the destructive ARM64 instruction.
+  static int GetPropagatableTiedSource(const IROp_Header* IROp) {
+    if (IROp->Size == OpSize::i256Bit || IROp->Op == OP_VBSL) {
+      return -1;
+    }
+    return GetTiedSourceForCoalesce(IROp);
+  }
+
   // Assign a register for a given Node, spilling if necessary.
   // Returns true if a spill instruction was inserted before CodeNode.
   bool AssignReg(IROp_Header* IROp, IROp_CodeBlock* Block, Ref CodeNode, IROp_Header* Pivot) {
@@ -541,7 +566,7 @@ private:
     }
 
     // Try to handle tied registers. This can fail, the JIT will insert moves.
-    if (int TiedIdx = IR::TiedSource(IROp->Op); TiedIdx >= 0) {
+    if (int TiedIdx = GetTiedSourceForCoalesce(IROp); TiedIdx >= 0) {
       auto Reg = PhysicalRegister(IROp->Args[TiedIdx]);
       RegisterClassData* Class = GetClass(Reg);
       uint32_t RegBits = GetRegBits(Reg);
@@ -948,35 +973,55 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
       auto CodeBegin = IR->at(BlockIROp->Begin);
       auto CodeLast = IR->at(BlockIROp->Last);
 
+      // Track chained TiedSource-propagated SRA preferences separately so they are
+      // never hoisted across GuestOpcode or potentially faulting / side-effecting ops.
+      std::array<uint32_t, IR::NumClasses> ChainedPreferredMask {};
+      auto ClearChainedPreferences = [&]() {
+        for (size_t c = 0; c < ChainedPreferredMask.size(); ++c) {
+          uint32_t Mask = ChainedPreferredMask[c];
+          if (!Mask) {
+            continue;
+          }
+          foreach_bit(r, Mask) {
+            Classes[c].RegToSSA[r] = nullptr;
+          }
+          ChainedPreferredMask[c] = 0;
+        }
+      };
+
       while (1) {
         auto [CodeNode, IROp] = CodeLast();
         // End of iteration gunk
 
-        // Record preferred registers for SRA. We also record the Node accessing
-        // each register, used below. Since we initialized Class->Available,
+        // Record preferred registers for SRA. We also record the expected SSA Node
+        // owning each register, used below. Since we initialized Class->Available,
         // RegToSSA is otherwise undefined so we can stash our temps there.
-        if (auto Node = DecodeSRANode(IROp, CodeNode); Node != nullptr) {
+        const Ref SRANode = DecodeSRANode(IROp, CodeNode);
+        if (SRANode != nullptr) {
           auto Reg = DecodeSRAReg(IROp, CodeNode);
 
-          PreferredReg[IR->GetID(Node).Value] = Reg;
-          GetClass(Reg)->RegToSSA[Reg.Reg] = CodeNode;
+          PreferredReg[IR->GetID(SRANode).Value] = Reg;
+          GetClass(Reg)->RegToSSA[Reg.Reg] = SRANode;
+          ChainedPreferredMask[Reg.Class] &= ~(1u << Reg.Reg);
+        } else if (IROp->Op == OP_GUESTOPCODE || IROp->Op == OP_LOADMEM || IROp->Op == OP_LOADMEMTSO || IROp->Op == OP_STOREMEM ||
+                   IROp->Op == OP_STOREMEMTSO || IROp->Op == OP_VBROADCASTFROMMEM || IROp->Op == OP_LOADMEMX87SVEOPTPREDICATE ||
+                   IR::HasSideEffects(IROp->Op)) {
+          ClearChainedPreferences();
         }
 
         // Coalescing an SRA store is equivalent to hoisting the store,
         // implying write-after-write and read-after-write hazards. We can only
-        // coalesce if there is no intervening load/store.
-        //
-        // Since we're walking backwards, RegToSSA tracks
-        // the first load/store after CodeNode. That first instruction is the
-        // store in question iff there is no intervening load/store.
+        // coalesce if there is no intervening load/store (and for chained
+        // TiedSource preferences, no intervening GuestOpcode or faulting op).
         //
         // Reset PreferredReg if that is not the case, ensuring SRA correctness.
+        PhysicalRegister ValidPref = PhysicalRegister::Invalid();
         if (auto Reg = PreferredReg[IR->GetID(CodeNode).Value]; !Reg.IsInvalid()) {
-          auto Node = GetClass(Reg)->RegToSSA[Reg.Reg];
-          IROp_Header* Header = IR->GetOp<IROp_Header>(Node);
-
-          if (CodeNode != DecodeSRANode(Header, Node)) {
+          if (GetClass(Reg)->RegToSSA[Reg.Reg] != CodeNode) {
             PreferredReg[IR->GetID(CodeNode).Value] = PhysicalRegister::Invalid();
+          } else {
+            ValidPref = Reg;
+            ChainedPreferredMask[Reg.Class] &= ~(1u << Reg.Reg);
           }
         }
 
@@ -988,6 +1033,49 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
             if (SeenGen[Index] != CurrentSeenGen) {
               SeenGen[Index] = CurrentSeenGen;
               IROp->Args[i].SetKill();
+            }
+          }
+        }
+
+        // Propagate a valid SRA preference backward through a killed TiedSource
+        // operand within the same guest instruction so destructive ARM64 ops
+        // (e.g. VFCVTN2, VBFCVTN2, VInsElement, VAES*, VSha*) execute in place
+        // without an extra register-to-register move.
+        if (!ValidPref.IsInvalid() && !IR::HasSideEffects(IROp->Op)) {
+          if (const int TiedIdx = GetPropagatableTiedSource(IROp); TiedIdx >= 0 && TiedIdx < NumArgs) {
+            const auto TiedArg = IROp->Args[TiedIdx];
+            if (!TiedArg.IsInvalid() && !TiedArg.IsImmediate() && TiedArg.HasKill()) {
+              auto TiedArgUnmarked = TiedArg;
+              TiedArgUnmarked.ClearKill();
+              if (IsValidArg(TiedArgUnmarked)) {
+                const uint32_t TiedID = TiedArgUnmarked.ID().Value;
+                bool AliasesOtherArg = false;
+                for (int i = 0; i < NumArgs; ++i) {
+                  if (i == TiedIdx || IROp->Args[i].IsInvalid() || IROp->Args[i].IsImmediate()) {
+                    continue;
+                  }
+                  if (IROp->Args[i].ID().Value == TiedID) {
+                    AliasesOtherArg = true;
+                    break;
+                  }
+                }
+                if (!AliasesOtherArg && PreferredReg[TiedID].IsInvalid()) {
+                  Ref TiedNode = IR->GetNode(TiedArgUnmarked);
+                  const IROp_Header* TiedOp = IR->GetOp<IROp_Header>(TiedNode);
+                  const auto TiedClass = GetRegClassFromNode(TiedOp);
+                  const bool ClassMatches =
+                    (ValidPref.AsRegClass() == RegClass::GPRFixed && TiedClass == RegClass::GPR) ||
+                    (ValidPref.AsRegClass() == RegClass::FPRFixed && TiedClass == RegClass::FPR);
+                  const bool IsSRAOp = TiedOp->Op == OP_LOADREGISTER || TiedOp->Op == OP_LOADPF || TiedOp->Op == OP_LOADAF ||
+                                       TiedOp->Op == OP_ALLOCATEGPR || TiedOp->Op == OP_ALLOCATEGPRAFTER ||
+                                       TiedOp->Op == OP_ALLOCATEFPR;
+                  if (ClassMatches && !IsSRAOp) {
+                    PreferredReg[TiedID] = ValidPref;
+                    GetClass(ValidPref)->RegToSSA[ValidPref.Reg] = TiedNode;
+                    ChainedPreferredMask[ValidPref.Class] |= (1u << ValidPref.Reg);
+                  }
+                }
+              }
             }
           }
         }

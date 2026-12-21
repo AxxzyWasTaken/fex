@@ -4,7 +4,7 @@
  */
 #pragma once
 
-#include <Common/Async.h>
+#include "Async.h"
 
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -71,7 +71,7 @@ struct tcp_socket {
    * Blocks until at least one byte of data was sent
    */
   size_t write_some(const mutable_buffer& Buffers, error& ec) {
-    auto iov = (iovec*)alloca(sizeof(mutable_buffer) * Buffers.count_chunks());
+    auto iov = (iovec*)alloca(sizeof(iovec) * Buffers.count_chunks());
     decltype(msghdr::msg_iovlen) NumIovs = 0;
     for (auto Buffer = &Buffers; Buffer; Buffer = Buffer->Next) {
       iov[NumIovs].iov_base = Buffer->Data.data();
@@ -88,7 +88,7 @@ struct tcp_socket {
     // Setup the ancillary buffer. This is where we will be getting pipe FDs
     // We only need 4 bytes for the FD
     constexpr size_t CMSG_SIZE = CMSG_SPACE(sizeof(int));
-    alignas(cmsghdr) uint8_t AncBuf[CMSG_SIZE];
+    alignas(cmsghdr) uint8_t AncBuf[CMSG_SIZE] {};
 
     if (Buffers.FD) {
       // Enable ancillary buffer
@@ -119,7 +119,7 @@ struct tcp_socket {
 
 private:
   static size_t read_some_from_fd(const mutable_buffer& Buffers, error& ec, int FD) {
-    auto iov = (iovec*)alloca(sizeof(mutable_buffer) * Buffers.count_chunks());
+    auto iov = (iovec*)alloca(sizeof(iovec) * Buffers.count_chunks());
     decltype(msghdr::msg_iovlen) NumIovs = 0;
     for (auto Buffer = &Buffers; Buffer; Buffer = Buffer->Next) {
       iov[NumIovs].iov_base = Buffer->Data.data();
@@ -135,7 +135,7 @@ private:
 
     // If requested, set up a 4-byte ancillary buffer for receiving a file descriptor
     constexpr size_t CMSG_SIZE = CMSG_SPACE(sizeof(int));
-    alignas(cmsghdr) uint8_t AncBuf[CMSG_SIZE];
+    alignas(cmsghdr) uint8_t AncBuf[CMSG_SIZE] {};
 
     if (Buffers.FD) {
       // Enable ancillary buffer
@@ -145,13 +145,11 @@ private:
 
     ssize_t BytesRead;
     do {
-      BytesRead = ::recvmsg(FD, &msg, 0);
+      BytesRead = ::recvmsg(FD, &msg, MSG_CMSG_CLOEXEC);
     } while (BytesRead < 0 && (errno == EINTR || errno == EAGAIN));
     if (BytesRead < 0) {
-      if (errno != 0) {
-        ec = error::generic_errno;
-        return 0;
-      }
+      ec = error::generic_errno;
+      return 0;
     } else if (BytesRead == 0) {
       ec = error::eof;
       return 0;
@@ -198,7 +196,12 @@ struct tcp_acceptor {
   }
 
   tcp_acceptor& operator=(tcp_acceptor&& other) {
-    FD = std::exchange(other.FD, -1);
+    if (this != &other) {
+      if (FD != -1) {
+        ::close(FD);
+      }
+      FD = std::exchange(other.FD, -1);
+    }
     return *this;
   }
 
@@ -213,7 +216,9 @@ struct tcp_acceptor {
     addr.sun_family = AF_UNIX;
 
     if (Name.size() > sizeof(addr.sun_path) - 1) {
-      ERROR_AND_DIE_FMT("Invalid FEXServer socket name: {}", Name);
+      ::close(FD);
+      errno = ENAMETOOLONG;
+      return {};
     }
 
     auto NameEnd = addr.sun_path;
@@ -256,10 +261,10 @@ struct tcp_acceptor {
         }
 
         sockaddr_storage Addr {};
-        socklen_t AddrSize {};
+        socklen_t AddrSize = sizeof(Addr);
         int NewFD;
         do {
-          NewFD = ::accept(ServerFD, reinterpret_cast<sockaddr*>(&Addr), &AddrSize);
+          NewFD = ::accept4(ServerFD, reinterpret_cast<sockaddr*>(&Addr), &AddrSize, SOCK_CLOEXEC);
         } while (NewFD < 0 && (errno == EINTR || errno == EAGAIN));
         if (NewFD < 0) {
           return OnAccept(error::generic_errno, std::nullopt);
