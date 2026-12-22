@@ -394,6 +394,10 @@ private:
   };
   ZeroAboveSolverData ZeroAboveSolver;
 
+  // Found by FindFoldCandidates. Most code has neither.
+  bool HasScalarInsert {};
+  bool HasContextStore {};
+
   /// Bit N is the upper half of YMM register N.
   struct ZeroHighBlock {
     uint16_t Zeroed;       ///< Zero at the end of the block, whatever it was before
@@ -2159,8 +2163,8 @@ void DeadFlagCalculationEliminination::FoldCSSC(IREmitter* IREmit, IRListView& C
 // Each bit stands for ops that its fold can't do anything without. All values are local to a block, so an op in another block
 // never counts. A fold that learns a new pattern has to add the ops that the pattern needs here.
 enum FoldCandidate : uint8_t {
-  // FoldVectorBitwise: an or/xor, a broadcast element to multiply by, a multiply to accumulate, an interleave, an inversion, or
-  // a compare that may be with zero.
+  // FoldVectorBitwise: an or/xor, a broadcast element to multiply by, a multiply to accumulate, an interleave, an inversion,
+  // or a compare that may be with zero.
   FOLD_VECTOR_BITWISE = 1U << 0,
   // FoldScalarZeroInsert: an insert into a vector, or a zero vector whose store can die.
   FOLD_SCALAR_ZERO_INSERT = 1U << 1,
@@ -2170,19 +2174,28 @@ enum FoldCandidate : uint8_t {
   FOLD_SHIFTED_ALU = 1U << 3,
   // FoldSignExtendAndNarrowBfe: a bitfield extract.
   FOLD_BFE = 1U << 4,
+  // SolveZeroAboveAcrossBlocks: an insert into a vector. Only the whole function's answer counts.
+  HAS_SCALAR_INSERT = 1U << 5,
+  // RemoveKnownZeroHighStores: a store that may set the upper half of a YMM register. Again for the whole function.
+  HAS_CONTEXT_STORE = 1U << 6,
 };
 
 constexpr auto FoldCandidates = [] {
   std::array<uint8_t, OP_LAST + 1> Ret {};
-  for (auto Op : {OP_VOR, OP_VXOR, OP_VDUPELEMENT, OP_VMUL, OP_VMULELEMENT, OP_VNOT, OP_VCMPEQ, OP_VCMPGT, OP_VZIP}) {
+  for (auto Op : {OP_VOR, OP_VXOR, OP_VDUPELEMENT, OP_VMUL, OP_VMULELEMENT, OP_VZIP, OP_VNOT, OP_VCMPEQ, OP_VCMPGT}) {
     Ret[Op] |= FOLD_VECTOR_BITWISE;
   }
-  for (auto Op : {OP_LOADNAMEDVECTORCONSTANT, OP_VECTORIMM,         OP_VINSELEMENT,        OP_VSTOFGPRINSERT,     OP_VSTOFVECTORINSERT,
-                  OP_VFADDSCALARINSERT,       OP_VFSUBSCALARINSERT, OP_VFMULSCALARINSERT,  OP_VFDIVSCALARINSERT,  OP_VFSQRTSCALARINSERT,
-                  OP_VFTOFSCALARINSERT,       OP_VFMINSCALARINSERT, OP_VFMAXSCALARINSERT,  OP_VFRECPSCALARINSERT, OP_VFRSQRTSCALARINSERT,
-                  OP_VFTOISCALARINSERT,       OP_VFCMPSCALARINSERT, OP_VFMLASCALARINSERT,  OP_VFMLSSCALARINSERT,  OP_VFNMLASCALARINSERT,
-                  OP_VFNMLSSCALARINSERT}) {
+  for (auto Op : {OP_VINSELEMENT, OP_VSTOFGPRINSERT, OP_VSTOFVECTORINSERT, OP_VFADDSCALARINSERT, OP_VFSUBSCALARINSERT, OP_VFMULSCALARINSERT,
+                  OP_VFDIVSCALARINSERT, OP_VFSQRTSCALARINSERT, OP_VFTOFSCALARINSERT, OP_VFMINSCALARINSERT, OP_VFMAXSCALARINSERT,
+                  OP_VFRECPSCALARINSERT, OP_VFRSQRTSCALARINSERT, OP_VFTOISCALARINSERT, OP_VFCMPSCALARINSERT, OP_VFMLASCALARINSERT,
+                  OP_VFMLSSCALARINSERT, OP_VFNMLASCALARINSERT, OP_VFNMLSSCALARINSERT}) {
+    Ret[Op] |= FOLD_SCALAR_ZERO_INSERT | HAS_SCALAR_INSERT;
+  }
+  for (auto Op : {OP_LOADNAMEDVECTORCONSTANT, OP_VECTORIMM}) {
     Ret[Op] |= FOLD_SCALAR_ZERO_INSERT;
+  }
+  for (auto Op : {OP_CONTEXTCLEAR, OP_STORECONTEXT, OP_STORECONTEXTPAIR}) {
+    Ret[Op] |= HAS_CONTEXT_STORE;
   }
   for (auto Op : {OP_LSHL, OP_LSHR, OP_NOT}) {
     // FoldBitwiseExtrAndBitfield makes bitfield extracts, which FoldSignExtendAndNarrowBfe then looks at.
@@ -2199,6 +2212,7 @@ constexpr auto FoldCandidates = [] {
 
 void DeadFlagCalculationEliminination::FindFoldCandidates(IRListView& CurrentIR) {
   BlockCandidates.assign(CurrentIR.GetHeader()->BlockCount, 0);
+  uint8_t FoundAnywhere = 0;
 
   for (auto [Block, BlockHeader] : CurrentIR.GetBlocks()) {
     uint8_t Found = 0;
@@ -2216,7 +2230,11 @@ void DeadFlagCalculationEliminination::FindFoldCandidates(IRListView& CurrentIR)
       }
     }
     BlockCandidates[BlockHeader->C<IROp_CodeBlock>()->ID] = Found;
+    FoundAnywhere |= Found;
   }
+
+  HasScalarInsert = FoundAnywhere & HAS_SCALAR_INSERT;
+  HasContextStore = FoundAnywhere & HAS_CONTEXT_STORE;
 }
 
 void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRListView& CurrentIR) {
@@ -4589,7 +4607,7 @@ void DeadFlagCalculationEliminination::RemoveKnownZeroHighStores(IREmitter* IREm
 // Returns true if there are scalar inserts left that ForwardScalarInserts can improve.
 bool DeadFlagCalculationEliminination::FoldScalarZeroInsert(IREmitter* IREmit, IRListView& CurrentIR, const ControlFlowGraph* CFG) {
   bool HasInsertLeft = false;
-  const bool HasBlockEntryState = CFG && SolveZeroAboveAcrossBlocks(CurrentIR, *CFG);
+  const bool HasBlockEntryState = CFG && HasScalarInsert && SolveZeroAboveAcrossBlocks(CurrentIR, *CFG);
 
   const uint32_t OrigSSACount = CurrentIR.GetSSACount();
   if (ScalarZeroScratch.Stamp.size() < OrigSSACount) {
@@ -5944,7 +5962,7 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
     OptimizeParity(IREmit, CurrentIR, CFG);
   }
 
-  if (!SVE256 && !SingleBlockNoSelfEdge) {
+  if (!SVE256 && !SingleBlockNoSelfEdge && HasContextStore) {
     RemoveKnownZeroHighStores(IREmit, CFG);
   }
 }
