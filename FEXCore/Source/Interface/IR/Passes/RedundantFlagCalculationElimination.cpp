@@ -647,12 +647,105 @@ constexpr auto FlagInfos = [] {
 enum OpTrait : uint8_t {
   // FoldNegImmAddSub: an addition or subtraction.
   TRAIT_ADD_SUB = 1U << 0,
+  // SolveZeroAboveAcrossBlocks: may write an XMM register, or a value whose upper bits can be known.
+  TRAIT_ZERO_ABOVE = 1U << 1,
+  // RemoveKnownZeroHighStores: may change the upper half of a YMM register.
+  TRAIT_YMM_HIGH = 1U << 2,
 };
+
+// Safe ops that do not implicitly clobber guest FPRs outside explicit StoreRegister.
+static constexpr bool PreservesFPRRegs(IROps Op) {
+  if (!IR::HasSideEffects_[Op]) {
+    return true;
+  }
+  switch (Op) {
+  case OP_BEGINBLOCK:
+  case OP_ENDBLOCK:
+  case OP_GUESTOPCODE:
+  case OP_INLINECONSTANT:
+  case OP_INLINEENTRYPOINTOFFSET:
+  case OP_LOADREGISTER:
+  case OP_STOREREGISTER:
+  case OP_LOADMEM:
+  case OP_LOADMEMSIGNED:
+  case OP_LOADMEMPAIR:
+  case OP_LOADMEMTSO:
+  case OP_STOREMEM:
+  case OP_STOREMEMPAIR:
+  case OP_STOREMEMTSO:
+  case OP_VLOADNONTEMPORAL:
+  case OP_VSTORENONTEMPORAL:
+  case OP_VSTORENONTEMPORALPAIR:
+  case OP_PUSH:
+  case OP_PUSHTWO:
+  case OP_POP:
+  case OP_POPTWO:
+  case OP_PREFETCH:
+  case OP_FENCE:
+  case OP_LOADCONTEXT:
+  case OP_LOADCONTEXTINDEXED:
+  case OP_LOADCONTEXTPAIR:
+  case OP_STOREPF:
+  case OP_STOREAF:
+  case OP_STORENZCV:
+  case OP_STOREAPFLG:
+  case OP_APFLGFROMCOMPARE:
+  case OP_INVALIDATEFLAGS:
+  case OP_ADDWITHFLAGS:
+  case OP_SUBWITHFLAGS:
+  case OP_ANDWITHFLAGS:
+  case OP_ADCWITHFLAGS:
+  case OP_ADCZEROWITHFLAGS:
+  case OP_SBBWITHFLAGS:
+  case OP_SHIFTFLAGS:
+  case OP_ROTATEFLAGS:
+  case OP_ADDNZCV:
+  case OP_SUBNZCV:
+  case OP_ADCNZCV:
+  case OP_SBBNZCV:
+  case OP_CONDADDNZCV:
+  case OP_CONDSUBNZCV:
+  case OP_SETSMALLNZV:
+  case OP_AXFLAG:
+  case OP_CMPPAIRZ:
+  case OP_TESTNZ:
+  case OP_TESTZ:
+  case OP_CARRYINVERT:
+  case OP_RMIFNZCV:
+  case OP_FCMP:
+  case OP_JUMP:
+  case OP_CONDJUMP:
+  case OP_STORECONTEXT:
+  case OP_STORECONTEXTINDEXED:
+  case OP_STORECONTEXTPAIR:
+    // Context stores write CPUState fields (e.g. AVX high-128), not architectural XMM/V registers.
+    return true;
+  default: return false;
+  }
+}
 
 constexpr auto OpTraits = [] {
   std::array<uint8_t, OP_LAST + 1> Ret {};
   for (auto Op : {OP_ADD, OP_SUB, OP_ADDWITHFLAGS, OP_SUBWITHFLAGS, OP_ADDNZCV, OP_SUBNZCV}) {
     Ret[Op] |= TRAIT_ADD_SUB;
+  }
+  for (size_t Op = 0; Op < Ret.size(); ++Op) {
+    if (!PreservesFPRRegs(IROps(Op))) {
+      Ret[Op] |= TRAIT_ZERO_ABOVE | TRAIT_YMM_HIGH;
+    }
+  }
+  for (auto Op : {OP_LOADREGISTER, OP_STOREREGISTER, OP_LOADNAMEDVECTORCONSTANT, OP_VECTORIMM, OP_LOADMEM, OP_LOADMEMTSO, OP_VCASTFROMGPR,
+                  OP_VMOV, OP_VAND, OP_VANDN, OP_VOR, OP_VXOR, OP_VINSELEMENT}) {
+    Ret[Op] |= TRAIT_ZERO_ABOVE;
+  }
+  for (auto Op : {OP_VSTOFVECTORINSERT, OP_VSTOFGPRINSERT, OP_VFADDSCALARINSERT, OP_VFSUBSCALARINSERT, OP_VFMULSCALARINSERT,
+                  OP_VFDIVSCALARINSERT, OP_VFMINSCALARINSERT, OP_VFMAXSCALARINSERT, OP_VFSQRTSCALARINSERT, OP_VFRSQRTSCALARINSERT,
+                  OP_VFRECPSCALARINSERT, OP_VFTOFSCALARINSERT, OP_VFTOISCALARINSERT, OP_VFCMPSCALARINSERT, OP_VFMLASCALARINSERT,
+                  OP_VFMLSSCALARINSERT, OP_VFNMLASCALARINSERT, OP_VFNMLSSCALARINSERT}) {
+    Ret[Op] |= TRAIT_ZERO_ABOVE;
+  }
+  for (auto Op : {OP_STORECONTEXT, OP_STORECONTEXTPAIR, OP_CONTEXTCLEAR, OP_STORECONTEXTINDEXED}) {
+    Ret[Op] |= TRAIT_YMM_HIGH;
   }
   return Ret;
 }();
@@ -4154,77 +4247,6 @@ static bool IsFPRClass(RegClass Class) {
   return Class == RegClass::FPRFixed || Class == RegClass::FPR;
 }
 
-// Safe ops that do not implicitly clobber guest FPRs outside explicit StoreRegister.
-static bool PreservesFPRRegs(IROps Op) {
-  if (!IR::HasSideEffects(Op)) {
-    return true;
-  }
-  switch (Op) {
-  case OP_BEGINBLOCK:
-  case OP_ENDBLOCK:
-  case OP_GUESTOPCODE:
-  case OP_INLINECONSTANT:
-  case OP_INLINEENTRYPOINTOFFSET:
-  case OP_LOADREGISTER:
-  case OP_STOREREGISTER:
-  case OP_LOADMEM:
-  case OP_LOADMEMSIGNED:
-  case OP_LOADMEMPAIR:
-  case OP_LOADMEMTSO:
-  case OP_STOREMEM:
-  case OP_STOREMEMPAIR:
-  case OP_STOREMEMTSO:
-  case OP_VLOADNONTEMPORAL:
-  case OP_VSTORENONTEMPORAL:
-  case OP_VSTORENONTEMPORALPAIR:
-  case OP_PUSH:
-  case OP_PUSHTWO:
-  case OP_POP:
-  case OP_POPTWO:
-  case OP_PREFETCH:
-  case OP_FENCE:
-  case OP_LOADCONTEXT:
-  case OP_LOADCONTEXTINDEXED:
-  case OP_LOADCONTEXTPAIR:
-  case OP_STOREPF:
-  case OP_STOREAF:
-  case OP_STORENZCV:
-  case OP_STOREAPFLG:
-  case OP_APFLGFROMCOMPARE:
-  case OP_INVALIDATEFLAGS:
-  case OP_ADDWITHFLAGS:
-  case OP_SUBWITHFLAGS:
-  case OP_ANDWITHFLAGS:
-  case OP_ADCWITHFLAGS:
-  case OP_ADCZEROWITHFLAGS:
-  case OP_SBBWITHFLAGS:
-  case OP_SHIFTFLAGS:
-  case OP_ROTATEFLAGS:
-  case OP_ADDNZCV:
-  case OP_SUBNZCV:
-  case OP_ADCNZCV:
-  case OP_SBBNZCV:
-  case OP_CONDADDNZCV:
-  case OP_CONDSUBNZCV:
-  case OP_SETSMALLNZV:
-  case OP_AXFLAG:
-  case OP_CMPPAIRZ:
-  case OP_TESTNZ:
-  case OP_TESTZ:
-  case OP_CARRYINVERT:
-  case OP_RMIFNZCV:
-  case OP_FCMP:
-  case OP_JUMP:
-  case OP_CONDJUMP:
-  case OP_STORECONTEXT:
-  case OP_STORECONTEXTINDEXED:
-  case OP_STORECONTEXTPAIR:
-    // Context stores write CPUState fields (e.g. AVX high-128), not architectural XMM/V registers.
-    return true;
-  default: return false;
-  }
-}
-
 // Finds which upper bits of the XMM registers are zero at the start of each block, for FoldScalarZeroInsert.
 //
 // A loop that sums in a register clears it, or loads it with MOVSS, before the first iteration, and scalar instructions keep
@@ -4251,6 +4273,9 @@ bool DeadFlagCalculationEliminination::SolveZeroAboveAcrossBlocks(IRListView& Cu
   for (auto [Block, BlockHeader] : CurrentIR.GetBlocks()) {
     for (auto [CodeNode, IROp] : CurrentIR.GetCode(Block)) {
       const IROps Op = IROp->Op;
+      if (!(OpTraits[Op] & TRAIT_ZERO_ABOVE)) {
+        continue;
+      }
       const uint32_t ID = CurrentIR.GetID(CodeNode).Value;
       auto Add = [&](Kind Op, uint8_t Reg, uint8_t Bits, uint32_t A = 0, uint32_t B = 0) {
         Facts.push_back({.Op = Op, .Reg = Reg, .Bits = Bits, .Dst = ID, .A = A, .B = B});
@@ -4356,11 +4381,8 @@ bool DeadFlagCalculationEliminination::SolveZeroAboveAcrossBlocks(IRListView& Cu
           Add(Kind::Max, 0, IR::OpSizeAsBits(IROp->ElementSize), Upper, Upper);
         }
         break;
-      default:
-        if (!PreservesFPRRegs(Op)) {
-          Add(Kind::UnknownAll, 0, 0);
-        }
-        break;
+      // Doesn't preserve the registers.
+      default: Add(Kind::UnknownAll, 0, 0); break;
       }
     }
 
@@ -4474,6 +4496,9 @@ void DeadFlagCalculationEliminination::RemoveKnownZeroHighStores(IREmitter* IREm
     Changed |= Regs;
   };
   auto Apply = [&](const IROp_Header* IROp, uint16_t& Zeroed, uint16_t& Changed) {
+    if (!(OpTraits[IROp->Op] & TRAIT_YMM_HIGH)) {
+      return;
+    }
     switch (IROp->Op) {
     case OP_STORECONTEXT: {
       const auto* Op = IROp->C<IROp_StoreContext>();
@@ -4499,10 +4524,8 @@ void DeadFlagCalculationEliminination::RemoveKnownZeroHighStores(IREmitter* IREm
       break;
     }
     default:
-      if (IROp->Op == OP_STORECONTEXTINDEXED || !PreservesFPRRegs(IROp->Op)) {
-        Zeroed = 0;
-        Changed = AllRegs;
-      }
+      Zeroed = 0;
+      Changed = AllRegs;
       break;
     }
   };
