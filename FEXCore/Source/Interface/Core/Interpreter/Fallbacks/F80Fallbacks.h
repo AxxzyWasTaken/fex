@@ -520,8 +520,18 @@ template<>
 struct OpHandlers<IR::OP_F80SCALE> {
   FEXCORE_PRESERVE_ALL_ATTR static VectorRegType handle(uint16_t FCW, VectorRegType Src1, VectorRegType Src2, FEXCore::Core::CpuStateFrame* Frame) {
     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
+    X80SoftFloat Result;
+    if (X87Math::FSCALE(&Result, FCW, Src1, Src2)) [[likely]] {
+      return Result;
+    }
+    return Slow(FCW, Src1, Src2, Frame);
+  }
+
+private:
+  [[gnu::noinline]]
+  FEXCORE_PRESERVE_ALL_ATTR static VectorRegType Slow(uint16_t FCW, VectorRegType Src1, VectorRegType Src2, FEXCore::Core::CpuStateFrame* Frame) {
     ScopedSoftFloatState State {FCW, Frame, true};
-    return X80SoftFloat::FSCALE(&State.State, Src1, Src2);
+    return X87Math::SpecialFSCALE(&State.State, Src1, Src2);
   }
 };
 

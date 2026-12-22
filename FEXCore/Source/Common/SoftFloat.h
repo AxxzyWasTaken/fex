@@ -317,43 +317,6 @@ struct FEX_PACKED X80SoftFloat {
     *nan = !(*eq) && !(*lt) && !gt;
   }
 
-  FEXCORE_PRESERVE_ALL_ATTR static X80SoftFloat FSCALE(softfloat_state* state, const X80SoftFloat& lhs, const X80SoftFloat& rhs) {
-#ifdef DEBUG_X86_FLOAT
-    BIGFLOAT Result;
-    asm(R"(
-    fninit;
-    fldt %[rhs]; # st1
-    fldt %[lhs]; # st0
-    fscale; # st0 = st0 * 2^(rdint(st1))
-    fstpt %[result];
-    ffreep %%st(0);
-    )"
-        : [result] "=m"(Result)
-        : [lhs] "m"(lhs), [rhs] "m"(rhs)
-        : "st", "st(1)");
-
-    return Result;
-#else
-    extFloat80_t Zero {0, 0};
-    if (extF80_eq(state, lhs, Zero)) {
-      // FSCALE(0, +Inf) is 0 * Inf, which is invalid. FSCALE(0, anything
-      // else) is still 0.
-      if (rhs.Top.Exponent == 0x7FFF && rhs.Top.Sign == 0 && (rhs.Significand & 0x7FFFFFFFFFFFFFFFULL) == 0) {
-        state->exceptionFlags |= softfloat_flag_invalid;
-        X80SoftFloat QNaN(0, 0x7FFFUL, 0xC000000000000000ULL);
-        return QNaN;
-      }
-      return lhs;
-    }
-    X80SoftFloat Int = FRNDINT(state, rhs, softfloat_round_minMag);
-    BIGFLOAT Src2_d = Int.ToFMax(state);
-    Src2_d = FEXCore::cephes_128bit::exp2l(Src2_d);
-    X80SoftFloat Src2_X80(state, Src2_d);
-    X80SoftFloat Result = extF80_mul(state, lhs, Src2_X80);
-    return Result;
-#endif
-  }
-
   FEXCORE_PRESERVE_ALL_ATTR static X80SoftFloat F2XM1(softfloat_state* state, const X80SoftFloat& lhs) {
 #ifdef DEBUG_X86_FLOAT
     BIGFLOAT Result;

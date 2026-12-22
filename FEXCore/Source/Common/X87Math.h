@@ -802,6 +802,20 @@ inline bool FSQRT(X80SoftFloat* Result, uint16_t FCW, const X80SoftFloat& ST0) {
   return true;
 }
 
+// x * 2^y with the integer part of y
+[[gnu::always_inline]]
+inline bool FSCALE(X80SoftFloat* Result, uint16_t FCW, const X80SoftFloat& ST0, const X80SoftFloat& ST1) {
+  Operand x, y;
+  // A zero in ST1 has the exponent of a small number, that's enough.
+  if (!Decode(&x, ST0) || (!Decode(&y, ST1) && (ST1.Significand != 0 || ST1.Top.Exponent != 0))) [[unlikely]] {
+    return false;
+  }
+  // Any number with more than 16 bits is too large.
+  const int32_t Shift = y.Exponent < 0 ? 0 : static_cast<int32_t>(y.Significand >> (63 - std::min(y.Exponent, 16)));
+  return Round(Result, FCW,
+               {.Mantissa = Uint128 {x.Significand} << 64, .Exponent = x.Exponent + (y.Sign ? -Shift : Shift), .Sign = x.Sign, .Error = 0});
+}
+
 // Results for operands that aren't numbers other than zero, as the CPU has them. These functions return false for other operands.
 enum class OperandClass {
   Zero,
@@ -935,6 +949,22 @@ inline bool SpecialFPATAN(X80SoftFloat* Result, softfloat_state* State, uint16_t
   }
   Round(Result, FCW, Angle);
   return true;
+}
+
+inline X80SoftFloat SpecialFSCALE(softfloat_state* State, const X80SoftFloat& x, const X80SoftFloat& y) {
+  X80SoftFloat Result;
+  if (SpecialNaN(&Result, State, x, y)) {
+    return Result;
+  }
+  const auto X = Classify(x);
+  if (Classify(y) == OperandClass::Infinity) {
+    if (X == (y.Top.Sign ? OperandClass::Infinity : OperandClass::Zero)) {
+      return Invalid(State);
+    }
+    return y.Top.Sign ? Zero(x.Top.Sign) : Infinity(x.Top.Sign);
+  }
+  // Zero or infinity
+  return x;
 }
 
 // Sine and tangent
