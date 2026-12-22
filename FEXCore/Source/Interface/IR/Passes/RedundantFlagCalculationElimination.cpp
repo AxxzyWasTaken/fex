@@ -1407,6 +1407,24 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
     return;
   }
 
+  // Compilers schedule register copies and arithmetic between a floating-point compare and its branch. AXFLAG can go if they leave
+  // the flags alone. They must not fault either, because the guest would see the flags as they are without AXFLAG.
+  constexpr uint32_t MaxAXFlagDistance = 16;
+  auto Candidate = PrevWrap;
+  for (uint32_t i = 0; i < MaxAXFlagDistance; ++i) {
+    const auto CandidateOp = CurrentIR.GetOp<IR::IROp_Header>(Candidate)->Op;
+    if (CandidateOp == OP_AXFLAG) {
+      PrevWrap = Candidate;
+      break;
+    }
+    const bool WritesOnlyPFAF = CandidateOp == OP_STOREPF || CandidateOp == OP_STOREAF || CandidateOp == OP_INVALIDATEFLAGS;
+    if (CandidateOp == OP_BEGINBLOCK || !IsNonFaultingForDeadStore(CandidateOp) || IR::ImplicitFlagClobber(CandidateOp) ||
+        (!FlagInfos[CandidateOp].Trivial() && !WritesOnlyPFAF)) {
+      break;
+    }
+    Candidate = CurrentIR.GetNode(Candidate)->Header.Previous;
+  }
+
   auto Prev = CurrentIR.GetOp<IR::IROp_Header>(PrevWrap);
   if (Prev->Op == OP_AXFLAG) {
     // Pattern match a branch fed by AXFLAG.
