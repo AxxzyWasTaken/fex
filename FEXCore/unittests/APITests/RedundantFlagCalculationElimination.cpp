@@ -838,3 +838,292 @@ TEST_CASE("RFCE - narrow compare with zero keeps all live flags") {
     }
   }
 }
+
+TEST_CASE("RFCE FoldVectorBitwise - deferred dead-load cleanup preserves canonical LoadRegister for later VBSL") {
+  FEXCore::Utils::PooledAllocatorMalloc Allocator;
+  IREmitter IREmit(Allocator, false);
+  auto Pass = CreateDeadFlagCalculationEliminination(/*APFLG=*/false);
+
+  IREmit.ReownOrClaimBuffer();
+  auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x63000, 0, 0, 0, 0);
+  auto Block = IREmit.CreateCodeNode();
+  IREmit.SetCurrentCodeBlock(Block);
+  Header.first->Blocks = IREmit.WrapNode(Block);
+
+  // Mirrors:
+  //   vpcmpeqd xmm2, xmm1, xmm1  (%L1 canonical for xmm1)
+  //   vpxor    xmm0, xmm0, xmm2  (Pattern 2c removes VCMPEQ; %L1 temporarily hits 0 uses)
+  //   vpand    xmm3, xmm3, xmm1  (%L4 -> CanonOf[%L4] == %L1)
+  //   vpandn   xmm4, xmm1, xmm4  (%L5 -> CanonOf[%L5] == %L1)
+  //   vpor     xmm3, xmm3, xmm4  (Pattern 1 emits VBSL(%L1, ...), reviving %L1)
+  Ref L1 = IREmit._LoadRegister(1, RegClass::FPR, OpSize::i128Bit);
+  Ref Eq = IREmit._VCMPEQ(OpSize::i128Bit, OpSize::i32Bit, L1, L1);
+  Ref X0 = IREmit._LoadRegister(0, RegClass::FPR, OpSize::i128Bit);
+  Ref Xor = IREmit._VXor(OpSize::i128Bit, X0, Eq);
+  Ref S0 = IREmit._StoreRegister(Xor, OpSize::i128Bit);
+  S0->Reg = PhysicalRegister(RegClass::FPRFixed, 0).Raw;
+
+  Ref X3 = IREmit._LoadRegister(3, RegClass::FPR, OpSize::i128Bit);
+  Ref L4 = IREmit._LoadRegister(1, RegClass::FPR, OpSize::i128Bit);
+  Ref And = IREmit._VAnd(OpSize::i128Bit, X3, L4);
+  Ref L5 = IREmit._LoadRegister(1, RegClass::FPR, OpSize::i128Bit);
+  Ref X4 = IREmit._LoadRegister(4, RegClass::FPR, OpSize::i128Bit);
+  Ref Andn = IREmit._VAndn(OpSize::i128Bit, X4, L5);
+  Ref Or = IREmit._VOr(OpSize::i128Bit, And, Andn);
+  Ref S3 = IREmit._StoreRegister(Or, OpSize::i128Bit);
+  S3->Reg = PhysicalRegister(RegClass::FPRFixed, 3).Raw;
+
+  IREmit._InvalidateFlags(~0U);
+  IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                       IREmit.Invalid());
+
+  Pass->Run(&IREmit);
+
+  auto IR = IREmit.ViewIR();
+  bool SawL1InBlock = false;
+  bool SawVNot = false;
+  Ref BSLMask = nullptr;
+  for (auto [CodeNode, IROp] : IR.GetCode(Block)) {
+    if (CodeNode == L1) {
+      SawL1InBlock = true;
+    }
+    if (IROp->Op == OP_VNOT) {
+      SawVNot = true;
+    }
+    if (IROp->Op == OP_VBSL) {
+      BSLMask = IR.GetNode(IROp->Args[0]);
+    }
+  }
+  CHECK(SawVNot);
+  CHECK(BSLMask == L1);
+  CHECK(SawL1InBlock);
+  CHECK(L1->GetUses() >= 1);
+}
+
+TEST_CASE("RFCE FoldVectorBitwise - VNot(VNot(Orig)) preserves 128-bit upper-lane zeroing when Orig is 256-bit") {
+  FEXCore::Utils::PooledAllocatorMalloc Allocator;
+  IREmitter IREmit(Allocator, false);
+  auto Pass = CreateDeadFlagCalculationEliminination(/*APFLG=*/false);
+
+  // 1. Direct VNot(i128Bit, VNot(i128Bit, LoadRegister(i256Bit))) must NOT elide to the 256-bit load.
+  {
+    IREmit.ReownOrClaimBuffer();
+    auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x63100, 0, 0, 0, 0);
+    auto Block = IREmit.CreateCodeNode();
+    IREmit.SetCurrentCodeBlock(Block);
+    Header.first->Blocks = IREmit.WrapNode(Block);
+
+    Ref Orig256 = IREmit._LoadRegister(1, RegClass::FPR, OpSize::i256Bit);
+    Ref N1 = IREmit._VNot(OpSize::i128Bit, Orig256);
+    Ref N2 = IREmit._VNot(OpSize::i128Bit, N1);
+    Ref S0 = IREmit._StoreRegister(N2, OpSize::i256Bit);
+    S0->Reg = PhysicalRegister(RegClass::FPRFixed, 0).Raw;
+    IREmit._InvalidateFlags(~0U);
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                         IREmit.Invalid());
+
+    Pass->Run(&IREmit);
+
+    auto IR = IREmit.ViewIR();
+    Ref StoredVal = IR.GetNode(IR.GetOp<IROp_Header>(S0)->Args[0]);
+    CHECK(StoredVal != Orig256);
+    CHECK(IR.GetOp<IROp_Header>(StoredVal)->Op == OP_VNOT);
+    CHECK(IR.GetOp<IROp_Header>(StoredVal)->Size == OpSize::i128Bit);
+  }
+
+  // 2. Pattern 2c VXor(i128Bit, VNot(i128Bit, LoadRegister(i256Bit)), VCMPEQ(X, X)) must NOT elide to Orig256.
+  {
+    IREmit.ReownOrClaimBuffer();
+    auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x63200, 0, 0, 0, 0);
+    auto Block = IREmit.CreateCodeNode();
+    IREmit.SetCurrentCodeBlock(Block);
+    Header.first->Blocks = IREmit.WrapNode(Block);
+
+    Ref Orig256 = IREmit._LoadRegister(1, RegClass::FPR, OpSize::i256Bit);
+    Ref N1 = IREmit._VNot(OpSize::i128Bit, Orig256);
+    Ref X2 = IREmit._LoadRegister(2, RegClass::FPR, OpSize::i128Bit);
+    Ref Eq = IREmit._VCMPEQ(OpSize::i128Bit, OpSize::i32Bit, X2, X2);
+    Ref Xor = IREmit._VXor(OpSize::i128Bit, N1, Eq);
+    Ref S0 = IREmit._StoreRegister(Xor, OpSize::i256Bit);
+    S0->Reg = PhysicalRegister(RegClass::FPRFixed, 0).Raw;
+    IREmit._InvalidateFlags(~0U);
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                         IREmit.Invalid());
+
+    Pass->Run(&IREmit);
+
+    auto IR = IREmit.ViewIR();
+    Ref StoredVal = IR.GetNode(IR.GetOp<IROp_Header>(S0)->Args[0]);
+    CHECK(StoredVal != Orig256);
+    CHECK(IR.GetOp<IROp_Header>(StoredVal)->Op == OP_VNOT);
+    CHECK(IR.GetOp<IROp_Header>(StoredVal)->Size == OpSize::i128Bit);
+  }
+
+  // 3. Positive control: matching 128-bit Orig still elides VNot(i128Bit, VNot(i128Bit, Orig128)) -> Orig128.
+  {
+    IREmit.ReownOrClaimBuffer();
+    auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x63300, 0, 0, 0, 0);
+    auto Block = IREmit.CreateCodeNode();
+    IREmit.SetCurrentCodeBlock(Block);
+    Header.first->Blocks = IREmit.WrapNode(Block);
+
+    Ref Orig128 = IREmit._LoadRegister(1, RegClass::FPR, OpSize::i128Bit);
+    Ref N1 = IREmit._VNot(OpSize::i128Bit, Orig128);
+    Ref N2 = IREmit._VNot(OpSize::i128Bit, N1);
+    Ref S0 = IREmit._StoreRegister(N2, OpSize::i128Bit);
+    S0->Reg = PhysicalRegister(RegClass::FPRFixed, 0).Raw;
+    IREmit._InvalidateFlags(~0U);
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                         IREmit.Invalid());
+
+    Pass->Run(&IREmit);
+
+    auto IR = IREmit.ViewIR();
+    Ref StoredVal = IR.GetNode(IR.GetOp<IROp_Header>(S0)->Args[0]);
+    CHECK(StoredVal == Orig128);
+  }
+}
+
+TEST_CASE("RFCE FoldVectorBitwise - DeferredDeadLoads does not double-unlink load already removed by RemoveInner") {
+  FEXCore::Utils::PooledAllocatorMalloc Allocator;
+  IREmitter IREmit(Allocator, false);
+  auto Pass = CreateDeadFlagCalculationEliminination(/*APFLG=*/false);
+
+  IREmit.ReownOrClaimBuffer();
+  auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x63400, 0, 0, 0, 0);
+  auto Block = IREmit.CreateCodeNode();
+  IREmit.SetCurrentCodeBlock(Block);
+  Header.first->Blocks = IREmit.WrapNode(Block);
+
+  // Produce a zero vector stored into FPR 1 (killed below with StoreReads == 1) and loaded by L1.
+  Ref Zero = IREmit._VectorImm(OpSize::i128Bit, OpSize::i8Bit, 0);
+  Ref S1 = IREmit._StoreRegister(Zero, OpSize::i128Bit);
+  S1->Reg = PhysicalRegister(RegClass::FPRFixed, 1).Raw;
+  Ref L1 = IREmit._LoadRegister(1, RegClass::FPR, OpSize::i128Bit);
+
+  // Pattern 2c folds VXor(X0, VCMPEQ(L1, L1)) -> VNot(X0), dropping L1's uses from 3 to 1 and
+  // queuing L1 in DeferredDeadLoads.
+  Ref Eq = IREmit._VCMPEQ(OpSize::i128Bit, OpSize::i32Bit, L1, L1);
+  Ref X0 = IREmit._LoadRegister(0, RegClass::FPR, OpSize::i128Bit);
+  Ref Xor = IREmit._VXor(OpSize::i128Bit, X0, Eq);
+  Ref S0 = IREmit._StoreRegister(Xor, OpSize::i128Bit);
+  S0->Reg = PhysicalRegister(RegClass::FPRFixed, 0).Raw;
+
+  // Zero-compare fold VCMPEQ(X2, L1) -> VCMPEQZ(X2) then sees L1 with 1 use, Zero with 1 use,
+  // and killed S1 with 1 read, so RemoveInner unlinks L1, S1, and Zero mid-block.
+  // DeferredDeadLoads at block end must not unlink L1 a second time.
+  Ref X2 = IREmit._LoadRegister(2, RegClass::FPR, OpSize::i128Bit);
+  Ref Cmp = IREmit._VCMPEQ(OpSize::i128Bit, OpSize::i32Bit, X2, L1);
+  Ref S1Kill = IREmit._StoreRegister(Cmp, OpSize::i128Bit);
+  S1Kill->Reg = PhysicalRegister(RegClass::FPRFixed, 1).Raw;
+
+  IREmit._InvalidateFlags(~0U);
+  IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                       IREmit.Invalid());
+
+  Pass->Run(&IREmit);
+
+  auto IR = IREmit.ViewIR();
+  const auto* BlockOp = IR.GetOp<IROp_CodeBlock>(Block);
+
+  fextl::vector<Ref> ForwardNodes;
+  bool SawVNot = false;
+  bool SawVCMPEQZ = false;
+  for (auto It = IR.at(BlockOp->Begin), End = IR.at(BlockOp->Last); It != End; ++It) {
+    auto [CodeNode, IROp] = It();
+    ForwardNodes.push_back(CodeNode);
+    SawVNot |= (IROp->Op == OP_VNOT);
+    SawVCMPEQZ |= (IROp->Op == OP_VCMPEQZ);
+  }
+
+  fextl::vector<Ref> BackwardNodes;
+  auto BackIt = IR.at(BlockOp->Last);
+  const auto BeginIt = IR.at(BlockOp->Begin);
+  while (BackIt != BeginIt && BackwardNodes.size() <= ForwardNodes.size() + 16) {
+    --BackIt;
+    auto [CodeNode, IROp] = BackIt();
+    BackwardNodes.push_back(CodeNode);
+  }
+
+  CHECK(SawVNot);
+  CHECK(SawVCMPEQZ);
+  REQUIRE(BackIt == BeginIt);
+  REQUIRE(ForwardNodes.size() == BackwardNodes.size());
+  for (size_t i = 0; i < ForwardNodes.size(); ++i) {
+    CHECK(ForwardNodes[i] == BackwardNodes[ForwardNodes.size() - 1 - i]);
+  }
+  for (Ref Removed : {Zero, S1, L1, Eq, Xor, Cmp}) {
+    for (Ref N : ForwardNodes) {
+      CHECK(N != Removed);
+    }
+    for (Ref N : BackwardNodes) {
+      CHECK(N != Removed);
+    }
+  }
+}
+
+TEST_CASE("RFCE FoldVectorBitwise - a deferred dead load that is also a dead select mask is removed once") {
+  FEXCore::Utils::PooledAllocatorMalloc Allocator;
+  IREmitter IREmit(Allocator, false);
+  auto Pass = CreateDeadFlagCalculationEliminination(/*APFLG=*/false);
+
+  IREmit.ReownOrClaimBuffer();
+  auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x63400, 0, 0, 0, 0);
+  auto Block = IREmit.CreateCodeNode();
+  IREmit.SetCurrentCodeBlock(Block);
+  Header.first->Blocks = IREmit.WrapNode(Block);
+
+  auto Store = [&](Ref Value, uint8_t Reg) {
+    Ref S = IREmit._StoreRegister(Value, OpSize::i128Bit);
+    S->Reg = PhysicalRegister(RegClass::FPRFixed, Reg).Raw;
+  };
+
+  Ref A = IREmit._LoadRegister(5, RegClass::FPR, OpSize::i128Bit);
+  Ref Canonical = IREmit._LoadRegister(1, RegClass::FPR, OpSize::i128Bit);
+  Store(Canonical, 6);
+  // Mask loses its last use in the compare fold, and again as the mask of the select. Not is its neighbour in the list.
+  Ref Mask = IREmit._LoadRegister(1, RegClass::FPR, OpSize::i128Bit);
+  Ref Not = IREmit._VNot(OpSize::i128Bit, A);
+  Ref Ones = IREmit._VCMPEQ(OpSize::i128Bit, OpSize::i32Bit, Mask, Mask);
+  Store(IREmit._VXor(OpSize::i128Bit, IREmit._LoadRegister(0, RegClass::FPR, OpSize::i128Bit), Ones), 0);
+  Ref And = IREmit._VAnd(OpSize::i128Bit, IREmit._LoadRegister(3, RegClass::FPR, OpSize::i128Bit), Mask);
+  Ref Andn = IREmit._VAndn(OpSize::i128Bit, IREmit._LoadRegister(4, RegClass::FPR, OpSize::i128Bit), Mask);
+  Store(IREmit._VOr(OpSize::i128Bit, And, Andn), 3);
+  // Removes Not after Mask is gone. A second removal of Mask would link Not back in.
+  Store(IREmit._VNot(OpSize::i128Bit, Not), 7);
+  IREmit._InvalidateFlags(~0U);
+  IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                       IREmit.Invalid());
+
+  Pass->Run(&IREmit);
+
+  auto IR = IREmit.ViewIR();
+  fextl::vector<Ref> Forward, Backward;
+  bool HasSelect = false;
+  for (auto [CodeNode, IROp] : IR.GetCode(Block)) {
+    Forward.push_back(CodeNode);
+    HasSelect |= IROp->Op == OP_VBSL;
+    CHECK(CodeNode != Mask);
+    CHECK(CodeNode != Not);
+  }
+  CHECK(HasSelect);
+
+  auto BlockOp = IR.GetOp<IROp_CodeBlock>(Block);
+  const auto Begin = IR.at(BlockOp->Begin);
+  for (auto It = IR.at(BlockOp->Last);; --It) {
+    auto [CodeNode, IROp] = It();
+    // GetCode doesn't return the markers at both ends of the block.
+    if (IROp->Op != OP_BEGINBLOCK && IROp->Op != OP_ENDBLOCK) {
+      Backward.push_back(CodeNode);
+    }
+    if (It == Begin || Backward.size() > 100) {
+      break;
+    }
+  }
+  std::reverse(Backward.begin(), Backward.end());
+  std::erase_if(Forward, [&](Ref Node) {
+    const auto Op = IR.GetOp<IROp_Header>(Node)->Op;
+    return Op == OP_BEGINBLOCK || Op == OP_ENDBLOCK;
+  });
+  CHECK(Forward == Backward);
+}

@@ -1,0 +1,212 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "EnabledHostFeatures": [],
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "RPRES",
+      "AFP",
+      "MOPS"
+    ],
+    "BinaryCacheVersion": 69
+  },
+  "Comment": [
+    "Verify AdvSIMD 128-bit zero-compare and VNot/AllOnes folding in",
+    "DeadFlagCalculationEliminination::FoldVectorBitwise:",
+    "- VCMPEQ(A, 0) -> VCMPEQZ (cmeq #0), VCMPGT(A, 0) -> VCMPGTZ (cmgt #0),",
+    "  VCMPGT(0, A) -> VCMPLTZ (cmlt #0)",
+    "- VXor(A, VCMPEQ(X, X)) -> VNot (mvn)",
+    "- VNot(VNot(A)) -> A, VAnd(B, VNot(A)) -> VAndn (bic),",
+    "  VOr(B, VNot(A)) -> VOrn (orn), VBSL(VNot(M), A, B) -> VBSL(M, B, A)",
+    "- Live-out zero/all-ones temporaries are preserved."
+  ],
+  "Instructions": {
+    "zero-cmp pcmpeqb (killed zero -> cmeq #0)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "pxor xmm1, xmm1",
+        "pcmpeqb xmm0, xmm1",
+        "movdqa xmm1, xmm2"
+      ],
+      "ExpectedArm64ASM": [
+        "cmeq v16.16b, v16.16b, #0",
+        "mov v17.16b, v18.16b"
+      ]
+    },
+    "zero-cmp pcmpeqd (zero overwritten in-place -> cmeq #0)": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "pxor xmm0, xmm0",
+        "pcmpeqd xmm0, xmm1"
+      ],
+      "ExpectedArm64ASM": [
+        "cmeq v16.4s, v17.4s, #0"
+      ]
+    },
+    "zero-cmp pcmpeqq (killed zero -> cmeq #0)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "pxor xmm1, xmm1",
+        "pcmpeqq xmm0, xmm1",
+        "movdqa xmm1, xmm2"
+      ],
+      "ExpectedArm64ASM": [
+        "cmeq v16.2d, v16.2d, #0",
+        "mov v17.16b, v18.16b"
+      ]
+    },
+    "zero-cmp pcmpgtb (killed zero -> cmgt #0)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "pxor xmm1, xmm1",
+        "pcmpgtb xmm0, xmm1",
+        "movdqa xmm1, xmm2"
+      ],
+      "ExpectedArm64ASM": [
+        "cmgt v16.16b, v16.16b, #0",
+        "mov v17.16b, v18.16b"
+      ]
+    },
+    "zero-cmp pcmpgtd A > 0 (killed zero -> cmgt #0)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "pxor xmm1, xmm1",
+        "pcmpgtd xmm0, xmm1",
+        "movdqa xmm1, xmm2"
+      ],
+      "ExpectedArm64ASM": [
+        "cmgt v16.4s, v16.4s, #0",
+        "mov v17.16b, v18.16b"
+      ]
+    },
+    "zero-cmp pcmpgtd 0 > A (zero overwritten in-place -> cmlt #0)": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "pxor xmm0, xmm0",
+        "pcmpgtd xmm0, xmm1"
+      ],
+      "ExpectedArm64ASM": [
+        "cmlt v16.4s, v17.4s, #0"
+      ]
+    },
+    "zero-cmp avx vpcmpeqd (killed zero -> cmeq #0)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "vpxor xmm1, xmm1, xmm1",
+        "vpcmpeqd xmm0, xmm2, xmm1",
+        "vmovdqa xmm1, xmm3"
+      ],
+      "ExpectedArm64ASM": [
+        "movi v17.2d, #0x0",
+        "cmeq v16.4s, v18.4s, #0",
+        "stp q17, q17, [x28, #192]",
+        "mov v17.16b, v19.16b"
+      ]
+    },
+    "zero-cmp live-out zero keeps movi": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "pxor xmm1, xmm1",
+        "pcmpeqd xmm0, xmm1"
+      ],
+      "ExpectedArm64ASM": [
+        "movi v17.2d, #0x0",
+        "cmeq v16.4s, v16.4s, #0"
+      ]
+    },
+    "all-ones xor -> mvn (killed mask)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "pcmpeqd xmm1, xmm1",
+        "pxor xmm0, xmm1",
+        "movdqa xmm1, xmm2"
+      ],
+      "ExpectedArm64ASM": [
+        "mvn v16.16b, v16.16b",
+        "mov v17.16b, v18.16b"
+      ]
+    },
+    "all-ones xor + por -> orn (killed mask and temp)": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "pcmpeqd xmm1, xmm1",
+        "pxor xmm1, xmm0",
+        "por xmm2, xmm1",
+        "movdqa xmm1, xmm3"
+      ],
+      "ExpectedArm64ASM": [
+        "orn v18.16b, v18.16b, v16.16b",
+        "mov v17.16b, v19.16b"
+      ]
+    },
+    "all-ones xor + pand -> bic (killed mask and temp)": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "pcmpeqd xmm1, xmm1",
+        "pxor xmm1, xmm0",
+        "pand xmm2, xmm1",
+        "movdqa xmm1, xmm3"
+      ],
+      "ExpectedArm64ASM": [
+        "bic v18.16b, v18.16b, v16.16b",
+        "mov v17.16b, v19.16b"
+      ]
+    },
+    "double VNot -> elided (killed masks)": {
+      "x86InstructionCount": 6,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "pcmpeqd xmm1, xmm1",
+        "pxor xmm0, xmm1",
+        "pcmpeqd xmm3, xmm3",
+        "pxor xmm0, xmm3",
+        "movdqa xmm1, xmm2",
+        "movdqa xmm3, xmm2"
+      ],
+      "ExpectedArm64ASM": [
+        "mov v17.16b, v18.16b",
+        "mov v19.16b, v18.16b"
+      ]
+    },
+    "VBSL with inverted mask -> swapped VBSL (no mvn)": {
+      "x86InstructionCount": 6,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "pcmpeqd xmm3, xmm3",
+        "pxor xmm3, xmm2",
+        "pxor xmm0, xmm1",
+        "pand xmm0, xmm3",
+        "pxor xmm0, xmm1",
+        "movdqa xmm3, xmm4"
+      ],
+      "ExpectedArm64ASM": [
+        "bit v16.16b, v17.16b, v18.16b",
+        "mov v19.16b, v20.16b"
+      ]
+    },
+    "all-ones xor live-out mask preserved": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "pcmpeqd xmm1, xmm1",
+        "pxor xmm0, xmm1"
+      ],
+      "ExpectedArm64ASM": [
+        "cmeq v17.4s, v17.4s, v17.4s",
+        "eor v16.16b, v16.16b, v17.16b"
+      ]
+    }
+  }
+}

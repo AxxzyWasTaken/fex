@@ -34,7 +34,7 @@
       "      - 1b: ECX = MSB",
       "[7]   - Reserved"
     ],
-    "BinaryCacheVersion": 68
+    "BinaryCacheVersion": 69
   },
   "Instructions": {
     "pcmpestrm xmm0, xmm1, 0_0_00_00_00b": {
@@ -1430,7 +1430,7 @@
       ]
     },
     "pcmpestrm xmm0, xmm1, 0_0_01_00_00b": {
-      "ExpectedInstructionCount": 88,
+      "ExpectedInstructionCount": 87,
       "Comment": [
         "Equal Any, Negative polarity, Unsigned bytes, Bit mask",
         "0x66 0x0f 0x3A 0x60"
@@ -1507,10 +1507,9 @@
         "dup v3.16b, v3.b[0]",
         "and v3.16b, v4.16b, v3.16b",
         "and v2.16b, v3.16b, v2.16b",
-        "mvn v2.16b, v2.16b",
         "ldr q3, [x28, #3248]",
         "movi v4.2d, #0x0",
-        "and v2.16b, v2.16b, v3.16b",
+        "bic v2.16b, v3.16b, v2.16b",
         "addp v2.16b, v2.16b, v4.16b",
         "addp v2.16b, v2.16b, v4.16b",
         "addp v16.16b, v2.16b, v4.16b",
@@ -1601,7 +1600,7 @@
       ]
     },
     "pcmpestrm xmm0, xmm1, 0_0_01_00_10b": {
-      "ExpectedInstructionCount": 88,
+      "ExpectedInstructionCount": 87,
       "Comment": [
         "Equal Any, Negative polarity, Signed bytes, Bit mask",
         "0x66 0x0f 0x3A 0x60"
@@ -1678,10 +1677,9 @@
         "dup v3.16b, v3.b[0]",
         "and v3.16b, v4.16b, v3.16b",
         "and v2.16b, v3.16b, v2.16b",
-        "mvn v2.16b, v2.16b",
         "ldr q3, [x28, #3248]",
         "movi v4.2d, #0x0",
-        "and v2.16b, v2.16b, v3.16b",
+        "bic v2.16b, v3.16b, v2.16b",
         "addp v2.16b, v2.16b, v4.16b",
         "addp v2.16b, v2.16b, v4.16b",
         "addp v16.16b, v2.16b, v4.16b",
@@ -1772,7 +1770,7 @@
       ]
     },
     "pcmpestrm xmm0, xmm1, 0_0_01_01_00b": {
-      "ExpectedInstructionCount": 100,
+      "ExpectedInstructionCount": 99,
       "Comment": [
         "Ranges, Negative polarity, Unsigned bytes, Bit mask",
         "0x66 0x0f 0x3A 0x60"
@@ -1861,10 +1859,9 @@
         "bic v3.16b, v3.16b, v6.16b",
         "orr v3.16b, v4.16b, v3.16b",
         "and v2.16b, v3.16b, v2.16b",
-        "mvn v2.16b, v2.16b",
         "ldr q3, [x28, #3248]",
         "movi v4.2d, #0x0",
-        "and v2.16b, v2.16b, v3.16b",
+        "bic v2.16b, v3.16b, v2.16b",
         "addp v2.16b, v2.16b, v4.16b",
         "addp v2.16b, v2.16b, v4.16b",
         "addp v16.16b, v2.16b, v4.16b",
@@ -1959,7 +1956,7 @@
       ]
     },
     "pcmpestrm xmm0, xmm1, 0_0_01_01_10b": {
-      "ExpectedInstructionCount": 100,
+      "ExpectedInstructionCount": 99,
       "Comment": [
         "Ranges, Negative polarity, Signed bytes, Bit mask",
         "0x66 0x0f 0x3A 0x60"
@@ -2048,10 +2045,9 @@
         "bic v3.16b, v3.16b, v6.16b",
         "orr v3.16b, v4.16b, v3.16b",
         "and v2.16b, v3.16b, v2.16b",
-        "mvn v2.16b, v2.16b",
         "ldr q3, [x28, #3248]",
         "movi v4.2d, #0x0",
-        "and v2.16b, v2.16b, v3.16b",
+        "bic v2.16b, v3.16b, v2.16b",
         "addp v2.16b, v2.16b, v4.16b",
         "addp v2.16b, v2.16b, v4.16b",
         "addp v16.16b, v2.16b, v4.16b",
@@ -2146,7 +2142,7 @@
       ]
     },
     "pcmpestrm xmm0, xmm1, 0_0_01_10_00b": {
-      "ExpectedInstructionCount": 41,
+      "ExpectedInstructionCount": 40,
       "Comment": [
         "Equal Each, Negative polarity, Unsigned bytes, Bit mask",
         "0x66 0x0f 0x3A 0x60"
@@ -2176,10 +2172,9 @@
         "orr v2.16b, v3.16b, v2.16b",
         "and v3.16b, v4.16b, v5.16b",
         "orn v2.16b, v3.16b, v2.16b",
-        "mvn v2.16b, v2.16b",
         "ldr q3, [x28, #3248]",
         "movi v4.2d, #0x0",
-        "and v2.16b, v2.16b, v3.16b",
+        "bic v2.16b, v3.16b, v2.16b",
         "addp v2.16b, v2.16b, v4.16b",
         "addp v2.16b, v2.16b, v4.16b",
         "addp v16.16b, v2.16b, v4.16b",
@@ -2247,7 +2242,7 @@
       ]
     },
     "pcmpestrm xmm0, xmm1, 0_0_01_10_10b": {
-      "ExpectedInstructionCount": 41,
+      "ExpectedInstructionCount": 40,
       "Comment": [
         "Equal Each, Negative polarity, Signed bytes, Bit mask",
         "0x66 0x0f 0x3A 0x60"
@@ -2277,10 +2272,9 @@
         "orr v2.16b, v3.16b, v2.16b",
         "and v3.16b, v4.16b, v5.16b",
         "orn v2.16b, v3.16b, v2.16b",
-        "mvn v2.16b, v2.16b",
         "ldr q3, [x28, #3248]",
         "movi v4.2d, #0x0",
-        "and v2.16b, v2.16b, v3.16b",
+        "bic v2.16b, v3.16b, v2.16b",
         "addp v2.16b, v2.16b, v4.16b",
         "addp v2.16b, v2.16b, v4.16b",
         "addp v16.16b, v2.16b, v4.16b",
@@ -2348,7 +2342,7 @@
       ]
     },
     "pcmpestrm xmm0, xmm1, 0_0_01_11_00b": {
-      "ExpectedInstructionCount": 137,
+      "ExpectedInstructionCount": 136,
       "Comment": [
         "Equal Ordered, Negative polarity, Unsigned bytes, Bit mask",
         "0x66 0x0f 0x3A 0x60"
@@ -2475,10 +2469,9 @@
         "dup v4.16b, w20",
         "cmgt v2.16b, v4.16b, v2.16b",
         "and v2.16b, v3.16b, v2.16b",
-        "mvn v2.16b, v2.16b",
         "ldr q3, [x28, #3248]",
         "movi v4.2d, #0x0",
-        "and v2.16b, v2.16b, v3.16b",
+        "bic v2.16b, v3.16b, v2.16b",
         "addp v2.16b, v2.16b, v4.16b",
         "addp v2.16b, v2.16b, v4.16b",
         "addp v16.16b, v2.16b, v4.16b",
@@ -2593,7 +2586,7 @@
       ]
     },
     "pcmpestrm xmm0, xmm1, 0_0_01_11_10b": {
-      "ExpectedInstructionCount": 137,
+      "ExpectedInstructionCount": 136,
       "Comment": [
         "Equal Ordered, Negative polarity, Signed bytes, Bit mask",
         "0x66 0x0f 0x3A 0x60"
@@ -2720,10 +2713,9 @@
         "dup v4.16b, w20",
         "cmgt v2.16b, v4.16b, v2.16b",
         "and v2.16b, v3.16b, v2.16b",
-        "mvn v2.16b, v2.16b",
         "ldr q3, [x28, #3248]",
         "movi v4.2d, #0x0",
-        "and v2.16b, v2.16b, v3.16b",
+        "bic v2.16b, v3.16b, v2.16b",
         "addp v2.16b, v2.16b, v4.16b",
         "addp v2.16b, v2.16b, v4.16b",
         "addp v16.16b, v2.16b, v4.16b",
@@ -12318,7 +12310,7 @@
       ]
     },
     "pcmpestri xmm0, xmm1, 0_0_01_00_00b": {
-      "ExpectedInstructionCount": 86,
+      "ExpectedInstructionCount": 85,
       "Comment": [
         "Equal Any, Negative polarity, Unsigned bytes, LSB index",
         "0x66 0x0f 0x3A 0x61"
@@ -12395,9 +12387,8 @@
         "dup v3.16b, v3.b[0]",
         "and v3.16b, v5.16b, v3.16b",
         "and v3.16b, v3.16b, v4.16b",
-        "mvn v3.16b, v3.16b",
         "movi v4.16b, #0x10",
-        "bsl v3.16b, v2.16b, v4.16b",
+        "bsl v3.16b, v4.16b, v2.16b",
         "uminv b2, v3.16b",
         "umov w7, v2.b[0]",
         "cmp w7, #0x10 (16)",
@@ -12413,7 +12404,7 @@
       ]
     },
     "pcmpestri xmm0, xmm1, 0_0_01_00_01b": {
-      "ExpectedInstructionCount": 62,
+      "ExpectedInstructionCount": 61,
       "Comment": [
         "Equal Any, Negative polarity, Unsigned words, LSB index",
         "0x66 0x0f 0x3A 0x61"
@@ -12466,9 +12457,8 @@
         "dup v3.8h, v3.h[0]",
         "and v3.16b, v5.16b, v3.16b",
         "and v3.16b, v3.16b, v4.16b",
-        "mvn v3.16b, v3.16b",
         "movi v4.8h, #0x8",
-        "bsl v3.16b, v2.16b, v4.16b",
+        "bsl v3.16b, v4.16b, v2.16b",
         "uminv h2, v3.8h",
         "umov w7, v2.h[0]",
         "cmp w7, #0x8 (8)",
@@ -12484,7 +12474,7 @@
       ]
     },
     "pcmpestri xmm0, xmm1, 0_0_01_00_10b": {
-      "ExpectedInstructionCount": 86,
+      "ExpectedInstructionCount": 85,
       "Comment": [
         "Equal Any, Negative polarity, Signed bytes, LSB index",
         "0x66 0x0f 0x3A 0x61"
@@ -12561,9 +12551,8 @@
         "dup v3.16b, v3.b[0]",
         "and v3.16b, v5.16b, v3.16b",
         "and v3.16b, v3.16b, v4.16b",
-        "mvn v3.16b, v3.16b",
         "movi v4.16b, #0x10",
-        "bsl v3.16b, v2.16b, v4.16b",
+        "bsl v3.16b, v4.16b, v2.16b",
         "uminv b2, v3.16b",
         "umov w7, v2.b[0]",
         "cmp w7, #0x10 (16)",
@@ -12579,7 +12568,7 @@
       ]
     },
     "pcmpestri xmm0, xmm1, 0_0_01_00_11b": {
-      "ExpectedInstructionCount": 62,
+      "ExpectedInstructionCount": 61,
       "Comment": [
         "Equal Any, Negative polarity, Signed words, LSB index",
         "0x66 0x0f 0x3A 0x61"
@@ -12632,9 +12621,8 @@
         "dup v3.8h, v3.h[0]",
         "and v3.16b, v5.16b, v3.16b",
         "and v3.16b, v3.16b, v4.16b",
-        "mvn v3.16b, v3.16b",
         "movi v4.8h, #0x8",
-        "bsl v3.16b, v2.16b, v4.16b",
+        "bsl v3.16b, v4.16b, v2.16b",
         "uminv h2, v3.8h",
         "umov w7, v2.h[0]",
         "cmp w7, #0x8 (8)",
@@ -12650,7 +12638,7 @@
       ]
     },
     "pcmpestri xmm0, xmm1, 0_0_01_01_00b": {
-      "ExpectedInstructionCount": 98,
+      "ExpectedInstructionCount": 97,
       "Comment": [
         "Ranges, Negative polarity, Unsigned bytes, LSB index",
         "0x66 0x0f 0x3A 0x61"
@@ -12739,9 +12727,8 @@
         "bic v3.16b, v3.16b, v7.16b",
         "orr v3.16b, v5.16b, v3.16b",
         "and v3.16b, v3.16b, v4.16b",
-        "mvn v3.16b, v3.16b",
         "movi v4.16b, #0x10",
-        "bsl v3.16b, v2.16b, v4.16b",
+        "bsl v3.16b, v4.16b, v2.16b",
         "uminv b2, v3.16b",
         "umov w7, v2.b[0]",
         "cmp w7, #0x10 (16)",
@@ -12757,7 +12744,7 @@
       ]
     },
     "pcmpestri xmm0, xmm1, 0_0_01_01_01b": {
-      "ExpectedInstructionCount": 66,
+      "ExpectedInstructionCount": 65,
       "Comment": [
         "Ranges, Negative polarity, Unsigned words, LSB index",
         "0x66 0x0f 0x3A 0x61"
@@ -12814,9 +12801,8 @@
         "bic v3.16b, v3.16b, v7.16b",
         "orr v3.16b, v5.16b, v3.16b",
         "and v3.16b, v3.16b, v4.16b",
-        "mvn v3.16b, v3.16b",
         "movi v4.8h, #0x8",
-        "bsl v3.16b, v2.16b, v4.16b",
+        "bsl v3.16b, v4.16b, v2.16b",
         "uminv h2, v3.8h",
         "umov w7, v2.h[0]",
         "cmp w7, #0x8 (8)",
@@ -12832,7 +12818,7 @@
       ]
     },
     "pcmpestri xmm0, xmm1, 0_0_01_01_10b": {
-      "ExpectedInstructionCount": 98,
+      "ExpectedInstructionCount": 97,
       "Comment": [
         "Ranges, Negative polarity, Signed bytes, LSB index",
         "0x66 0x0f 0x3A 0x61"
@@ -12921,9 +12907,8 @@
         "bic v3.16b, v3.16b, v7.16b",
         "orr v3.16b, v5.16b, v3.16b",
         "and v3.16b, v3.16b, v4.16b",
-        "mvn v3.16b, v3.16b",
         "movi v4.16b, #0x10",
-        "bsl v3.16b, v2.16b, v4.16b",
+        "bsl v3.16b, v4.16b, v2.16b",
         "uminv b2, v3.16b",
         "umov w7, v2.b[0]",
         "cmp w7, #0x10 (16)",
@@ -12939,7 +12924,7 @@
       ]
     },
     "pcmpestri xmm0, xmm1, 0_0_01_01_11b": {
-      "ExpectedInstructionCount": 66,
+      "ExpectedInstructionCount": 65,
       "Comment": [
         "Ranges, Negative polarity, Signed words, LSB index",
         "0x66 0x0f 0x3A 0x61"
@@ -12996,9 +12981,8 @@
         "bic v3.16b, v3.16b, v7.16b",
         "orr v3.16b, v5.16b, v3.16b",
         "and v3.16b, v3.16b, v4.16b",
-        "mvn v3.16b, v3.16b",
         "movi v4.8h, #0x8",
-        "bsl v3.16b, v2.16b, v4.16b",
+        "bsl v3.16b, v4.16b, v2.16b",
         "uminv h2, v3.8h",
         "umov w7, v2.h[0]",
         "cmp w7, #0x8 (8)",
@@ -13014,7 +12998,7 @@
       ]
     },
     "pcmpestri xmm0, xmm1, 0_0_01_10_00b": {
-      "ExpectedInstructionCount": 39,
+      "ExpectedInstructionCount": 38,
       "Comment": [
         "Equal Each, Negative polarity, Unsigned bytes, LSB index",
         "0x66 0x0f 0x3A 0x61"
@@ -13044,9 +13028,8 @@
         "orr v3.16b, v3.16b, v4.16b",
         "and v4.16b, v5.16b, v6.16b",
         "orn v3.16b, v4.16b, v3.16b",
-        "mvn v3.16b, v3.16b",
         "movi v4.16b, #0x10",
-        "bsl v3.16b, v2.16b, v4.16b",
+        "bsl v3.16b, v4.16b, v2.16b",
         "uminv b2, v3.16b",
         "umov w7, v2.b[0]",
         "cmp w7, #0x10 (16)",
@@ -13062,7 +13045,7 @@
       ]
     },
     "pcmpestri xmm0, xmm1, 0_0_01_10_01b": {
-      "ExpectedInstructionCount": 39,
+      "ExpectedInstructionCount": 38,
       "Comment": [
         "Equal Each, Negative polarity, Unsigned words, LSB index",
         "0x66 0x0f 0x3A 0x61"
@@ -13092,9 +13075,8 @@
         "orr v3.16b, v3.16b, v4.16b",
         "and v4.16b, v5.16b, v6.16b",
         "orn v3.16b, v4.16b, v3.16b",
-        "mvn v3.16b, v3.16b",
         "movi v4.8h, #0x8",
-        "bsl v3.16b, v2.16b, v4.16b",
+        "bsl v3.16b, v4.16b, v2.16b",
         "uminv h2, v3.8h",
         "umov w7, v2.h[0]",
         "cmp w7, #0x8 (8)",
@@ -13110,7 +13092,7 @@
       ]
     },
     "pcmpestri xmm0, xmm1, 0_0_01_10_10b": {
-      "ExpectedInstructionCount": 39,
+      "ExpectedInstructionCount": 38,
       "Comment": [
         "Equal Each, Negative polarity, Signed bytes, LSB index",
         "0x66 0x0f 0x3A 0x61"
@@ -13140,9 +13122,8 @@
         "orr v3.16b, v3.16b, v4.16b",
         "and v4.16b, v5.16b, v6.16b",
         "orn v3.16b, v4.16b, v3.16b",
-        "mvn v3.16b, v3.16b",
         "movi v4.16b, #0x10",
-        "bsl v3.16b, v2.16b, v4.16b",
+        "bsl v3.16b, v4.16b, v2.16b",
         "uminv b2, v3.16b",
         "umov w7, v2.b[0]",
         "cmp w7, #0x10 (16)",
@@ -13158,7 +13139,7 @@
       ]
     },
     "pcmpestri xmm0, xmm1, 0_0_01_10_11b": {
-      "ExpectedInstructionCount": 39,
+      "ExpectedInstructionCount": 38,
       "Comment": [
         "Equal Each, Negative polarity, Signed words, LSB index",
         "0x66 0x0f 0x3A 0x61"
@@ -13188,9 +13169,8 @@
         "orr v3.16b, v3.16b, v4.16b",
         "and v4.16b, v5.16b, v6.16b",
         "orn v3.16b, v4.16b, v3.16b",
-        "mvn v3.16b, v3.16b",
         "movi v4.8h, #0x8",
-        "bsl v3.16b, v2.16b, v4.16b",
+        "bsl v3.16b, v4.16b, v2.16b",
         "uminv h2, v3.8h",
         "umov w7, v2.h[0]",
         "cmp w7, #0x8 (8)",
@@ -13206,7 +13186,7 @@
       ]
     },
     "pcmpestri xmm0, xmm1, 0_0_01_11_00b": {
-      "ExpectedInstructionCount": 135,
+      "ExpectedInstructionCount": 134,
       "Comment": [
         "Equal Ordered, Negative polarity, Unsigned bytes, LSB index",
         "0x66 0x0f 0x3A 0x61"
@@ -13333,9 +13313,8 @@
         "dup v4.16b, w20",
         "cmgt v4.16b, v4.16b, v2.16b",
         "and v3.16b, v3.16b, v4.16b",
-        "mvn v3.16b, v3.16b",
         "movi v4.16b, #0x10",
-        "bsl v3.16b, v2.16b, v4.16b",
+        "bsl v3.16b, v4.16b, v2.16b",
         "uminv b2, v3.16b",
         "umov w7, v2.b[0]",
         "cmp w7, #0x10 (16)",
@@ -13350,7 +13329,7 @@
       ]
     },
     "pcmpestri xmm0, xmm1, 0_0_01_11_01b": {
-      "ExpectedInstructionCount": 87,
+      "ExpectedInstructionCount": 86,
       "Comment": [
         "Equal Ordered, Negative polarity, Unsigned words, LSB index",
         "0x66 0x0f 0x3A 0x61"
@@ -13429,9 +13408,8 @@
         "dup v4.8h, w20",
         "cmgt v4.8h, v4.8h, v2.8h",
         "and v3.16b, v3.16b, v4.16b",
-        "mvn v3.16b, v3.16b",
         "movi v4.8h, #0x8",
-        "bsl v3.16b, v2.16b, v4.16b",
+        "bsl v3.16b, v4.16b, v2.16b",
         "uminv h2, v3.8h",
         "umov w7, v2.h[0]",
         "cmp w7, #0x8 (8)",
@@ -13446,7 +13424,7 @@
       ]
     },
     "pcmpestri xmm0, xmm1, 0_0_01_11_10b": {
-      "ExpectedInstructionCount": 135,
+      "ExpectedInstructionCount": 134,
       "Comment": [
         "Equal Ordered, Negative polarity, Signed bytes, LSB index",
         "0x66 0x0f 0x3A 0x61"
@@ -13573,9 +13551,8 @@
         "dup v4.16b, w20",
         "cmgt v4.16b, v4.16b, v2.16b",
         "and v3.16b, v3.16b, v4.16b",
-        "mvn v3.16b, v3.16b",
         "movi v4.16b, #0x10",
-        "bsl v3.16b, v2.16b, v4.16b",
+        "bsl v3.16b, v4.16b, v2.16b",
         "uminv b2, v3.16b",
         "umov w7, v2.b[0]",
         "cmp w7, #0x10 (16)",
@@ -13590,7 +13567,7 @@
       ]
     },
     "pcmpestri xmm0, xmm1, 0_0_01_11_11b": {
-      "ExpectedInstructionCount": 87,
+      "ExpectedInstructionCount": 86,
       "Comment": [
         "Equal Ordered, Negative polarity, Signed words, LSB index",
         "0x66 0x0f 0x3A 0x61"
@@ -13669,9 +13646,8 @@
         "dup v4.8h, w20",
         "cmgt v4.8h, v4.8h, v2.8h",
         "and v3.16b, v3.16b, v4.16b",
-        "mvn v3.16b, v3.16b",
         "movi v4.8h, #0x8",
-        "bsl v3.16b, v2.16b, v4.16b",
+        "bsl v3.16b, v4.16b, v2.16b",
         "uminv h2, v3.8h",
         "umov w7, v2.h[0]",
         "cmp w7, #0x8 (8)",
@@ -23578,7 +23554,7 @@
       ]
     },
     "pcmpistrm xmm0, xmm1, 0_0_01_00_00b": {
-      "ExpectedInstructionCount": 88,
+      "ExpectedInstructionCount": 87,
       "Comment": [
         "Equal Any, Negative polarity, Unsigned bytes, Bit mask",
         "0x66 0x0f 0x3A 0x62"
@@ -23654,10 +23630,9 @@
         "dup v3.16b, v3.b[0]",
         "and v3.16b, v4.16b, v3.16b",
         "and v2.16b, v3.16b, v2.16b",
-        "mvn v2.16b, v2.16b",
         "ldr q3, [x28, #3248]",
         "movi v4.2d, #0x0",
-        "and v2.16b, v2.16b, v3.16b",
+        "bic v2.16b, v3.16b, v2.16b",
         "addp v2.16b, v2.16b, v4.16b",
         "addp v2.16b, v2.16b, v4.16b",
         "addp v16.16b, v2.16b, v4.16b",
@@ -23749,7 +23724,7 @@
       ]
     },
     "pcmpistrm xmm0, xmm1, 0_0_01_00_10b": {
-      "ExpectedInstructionCount": 88,
+      "ExpectedInstructionCount": 87,
       "Comment": [
         "Equal Any, Negative polarity, Signed bytes, Bit mask",
         "0x66 0x0f 0x3A 0x62"
@@ -23825,10 +23800,9 @@
         "dup v3.16b, v3.b[0]",
         "and v3.16b, v4.16b, v3.16b",
         "and v2.16b, v3.16b, v2.16b",
-        "mvn v2.16b, v2.16b",
         "ldr q3, [x28, #3248]",
         "movi v4.2d, #0x0",
-        "and v2.16b, v2.16b, v3.16b",
+        "bic v2.16b, v3.16b, v2.16b",
         "addp v2.16b, v2.16b, v4.16b",
         "addp v2.16b, v2.16b, v4.16b",
         "addp v16.16b, v2.16b, v4.16b",
@@ -23920,7 +23894,7 @@
       ]
     },
     "pcmpistrm xmm0, xmm1, 0_0_01_01_00b": {
-      "ExpectedInstructionCount": 100,
+      "ExpectedInstructionCount": 99,
       "Comment": [
         "Ranges, Negative polarity, Unsigned bytes, Bit mask",
         "0x66 0x0f 0x3A 0x62"
@@ -24008,10 +23982,9 @@
         "bic v3.16b, v3.16b, v6.16b",
         "orr v3.16b, v4.16b, v3.16b",
         "and v2.16b, v3.16b, v2.16b",
-        "mvn v2.16b, v2.16b",
         "ldr q3, [x28, #3248]",
         "movi v4.2d, #0x0",
-        "and v2.16b, v2.16b, v3.16b",
+        "bic v2.16b, v3.16b, v2.16b",
         "addp v2.16b, v2.16b, v4.16b",
         "addp v2.16b, v2.16b, v4.16b",
         "addp v16.16b, v2.16b, v4.16b",
@@ -24107,7 +24080,7 @@
       ]
     },
     "pcmpistrm xmm0, xmm1, 0_0_01_01_10b": {
-      "ExpectedInstructionCount": 100,
+      "ExpectedInstructionCount": 99,
       "Comment": [
         "Ranges, Negative polarity, Signed bytes, Bit mask",
         "0x66 0x0f 0x3A 0x62"
@@ -24195,10 +24168,9 @@
         "bic v3.16b, v3.16b, v6.16b",
         "orr v3.16b, v4.16b, v3.16b",
         "and v2.16b, v3.16b, v2.16b",
-        "mvn v2.16b, v2.16b",
         "ldr q3, [x28, #3248]",
         "movi v4.2d, #0x0",
-        "and v2.16b, v2.16b, v3.16b",
+        "bic v2.16b, v3.16b, v2.16b",
         "addp v2.16b, v2.16b, v4.16b",
         "addp v2.16b, v2.16b, v4.16b",
         "addp v16.16b, v2.16b, v4.16b",
@@ -24294,7 +24266,7 @@
       ]
     },
     "pcmpistrm xmm0, xmm1, 0_0_01_10_00b": {
-      "ExpectedInstructionCount": 41,
+      "ExpectedInstructionCount": 40,
       "Comment": [
         "Equal Each, Negative polarity, Unsigned bytes, Bit mask",
         "0x66 0x0f 0x3A 0x62"
@@ -24323,10 +24295,9 @@
         "orr v2.16b, v3.16b, v2.16b",
         "and v3.16b, v4.16b, v5.16b",
         "orn v2.16b, v3.16b, v2.16b",
-        "mvn v2.16b, v2.16b",
         "ldr q3, [x28, #3248]",
         "movi v4.2d, #0x0",
-        "and v2.16b, v2.16b, v3.16b",
+        "bic v2.16b, v3.16b, v2.16b",
         "addp v2.16b, v2.16b, v4.16b",
         "addp v2.16b, v2.16b, v4.16b",
         "addp v16.16b, v2.16b, v4.16b",
@@ -24395,7 +24366,7 @@
       ]
     },
     "pcmpistrm xmm0, xmm1, 0_0_01_10_10b": {
-      "ExpectedInstructionCount": 41,
+      "ExpectedInstructionCount": 40,
       "Comment": [
         "Equal Each, Negative polarity, Signed bytes, Bit mask",
         "0x66 0x0f 0x3A 0x62"
@@ -24424,10 +24395,9 @@
         "orr v2.16b, v3.16b, v2.16b",
         "and v3.16b, v4.16b, v5.16b",
         "orn v2.16b, v3.16b, v2.16b",
-        "mvn v2.16b, v2.16b",
         "ldr q3, [x28, #3248]",
         "movi v4.2d, #0x0",
-        "and v2.16b, v2.16b, v3.16b",
+        "bic v2.16b, v3.16b, v2.16b",
         "addp v2.16b, v2.16b, v4.16b",
         "addp v2.16b, v2.16b, v4.16b",
         "addp v16.16b, v2.16b, v4.16b",
@@ -24496,7 +24466,7 @@
       ]
     },
     "pcmpistrm xmm0, xmm1, 0_0_01_11_00b": {
-      "ExpectedInstructionCount": 138,
+      "ExpectedInstructionCount": 137,
       "Comment": [
         "Equal Ordered, Negative polarity, Unsigned bytes, Bit mask",
         "0x66 0x0f 0x3A 0x62"
@@ -24624,10 +24594,9 @@
         "dup v4.16b, w20",
         "cmgt v2.16b, v4.16b, v2.16b",
         "and v2.16b, v3.16b, v2.16b",
-        "mvn v2.16b, v2.16b",
         "ldr q3, [x28, #3248]",
         "movi v4.2d, #0x0",
-        "and v2.16b, v2.16b, v3.16b",
+        "bic v2.16b, v3.16b, v2.16b",
         "addp v2.16b, v2.16b, v4.16b",
         "addp v2.16b, v2.16b, v4.16b",
         "addp v16.16b, v2.16b, v4.16b",
@@ -24743,7 +24712,7 @@
       ]
     },
     "pcmpistrm xmm0, xmm1, 0_0_01_11_10b": {
-      "ExpectedInstructionCount": 138,
+      "ExpectedInstructionCount": 137,
       "Comment": [
         "Equal Ordered, Negative polarity, Signed bytes, Bit mask",
         "0x66 0x0f 0x3A 0x62"
@@ -24871,10 +24840,9 @@
         "dup v4.16b, w20",
         "cmgt v2.16b, v4.16b, v2.16b",
         "and v2.16b, v3.16b, v2.16b",
-        "mvn v2.16b, v2.16b",
         "ldr q3, [x28, #3248]",
         "movi v4.2d, #0x0",
-        "and v2.16b, v2.16b, v3.16b",
+        "bic v2.16b, v3.16b, v2.16b",
         "addp v2.16b, v2.16b, v4.16b",
         "addp v2.16b, v2.16b, v4.16b",
         "addp v16.16b, v2.16b, v4.16b",
@@ -34482,7 +34450,7 @@
       ]
     },
     "pcmpistri xmm0, xmm1, 0_0_01_00_00b": {
-      "ExpectedInstructionCount": 85,
+      "ExpectedInstructionCount": 84,
       "Comment": [
         "Equal Any, Negative polarity, Unsigned bytes, LSB index",
         "0x66 0x0f 0x3A 0x63"
@@ -34558,8 +34526,7 @@
         "dup v3.16b, v3.b[0]",
         "and v3.16b, v6.16b, v3.16b",
         "and v3.16b, v3.16b, v5.16b",
-        "mvn v3.16b, v3.16b",
-        "bsl v3.16b, v2.16b, v4.16b",
+        "bsl v3.16b, v4.16b, v2.16b",
         "uminv b2, v3.16b",
         "umov w7, v2.b[0]",
         "cmp w7, #0x10 (16)",
@@ -34576,7 +34543,7 @@
       ]
     },
     "pcmpistri xmm0, xmm1, 0_0_01_00_01b": {
-      "ExpectedInstructionCount": 61,
+      "ExpectedInstructionCount": 60,
       "Comment": [
         "Equal Any, Negative polarity, Unsigned words, LSB index",
         "0x66 0x0f 0x3A 0x63"
@@ -34628,8 +34595,7 @@
         "dup v3.8h, v3.h[0]",
         "and v3.16b, v6.16b, v3.16b",
         "and v3.16b, v3.16b, v5.16b",
-        "mvn v3.16b, v3.16b",
-        "bsl v3.16b, v2.16b, v4.16b",
+        "bsl v3.16b, v4.16b, v2.16b",
         "uminv h2, v3.8h",
         "umov w7, v2.h[0]",
         "cmp w7, #0x8 (8)",
@@ -34646,7 +34612,7 @@
       ]
     },
     "pcmpistri xmm0, xmm1, 0_0_01_00_10b": {
-      "ExpectedInstructionCount": 85,
+      "ExpectedInstructionCount": 84,
       "Comment": [
         "Equal Any, Negative polarity, Signed bytes, LSB index",
         "0x66 0x0f 0x3A 0x63"
@@ -34722,8 +34688,7 @@
         "dup v3.16b, v3.b[0]",
         "and v3.16b, v6.16b, v3.16b",
         "and v3.16b, v3.16b, v5.16b",
-        "mvn v3.16b, v3.16b",
-        "bsl v3.16b, v2.16b, v4.16b",
+        "bsl v3.16b, v4.16b, v2.16b",
         "uminv b2, v3.16b",
         "umov w7, v2.b[0]",
         "cmp w7, #0x10 (16)",
@@ -34740,7 +34705,7 @@
       ]
     },
     "pcmpistri xmm0, xmm1, 0_0_01_00_11b": {
-      "ExpectedInstructionCount": 61,
+      "ExpectedInstructionCount": 60,
       "Comment": [
         "Equal Any, Negative polarity, Signed words, LSB index",
         "0x66 0x0f 0x3A 0x63"
@@ -34792,8 +34757,7 @@
         "dup v3.8h, v3.h[0]",
         "and v3.16b, v6.16b, v3.16b",
         "and v3.16b, v3.16b, v5.16b",
-        "mvn v3.16b, v3.16b",
-        "bsl v3.16b, v2.16b, v4.16b",
+        "bsl v3.16b, v4.16b, v2.16b",
         "uminv h2, v3.8h",
         "umov w7, v2.h[0]",
         "cmp w7, #0x8 (8)",
@@ -34810,7 +34774,7 @@
       ]
     },
     "pcmpistri xmm0, xmm1, 0_0_01_01_00b": {
-      "ExpectedInstructionCount": 97,
+      "ExpectedInstructionCount": 96,
       "Comment": [
         "Ranges, Negative polarity, Unsigned bytes, LSB index",
         "0x66 0x0f 0x3A 0x63"
@@ -34898,8 +34862,7 @@
         "bic v3.16b, v3.16b, v8.16b",
         "orr v3.16b, v6.16b, v3.16b",
         "and v3.16b, v3.16b, v5.16b",
-        "mvn v3.16b, v3.16b",
-        "bsl v3.16b, v2.16b, v4.16b",
+        "bsl v3.16b, v4.16b, v2.16b",
         "uminv b2, v3.16b",
         "umov w7, v2.b[0]",
         "cmp w7, #0x10 (16)",
@@ -34916,7 +34879,7 @@
       ]
     },
     "pcmpistri xmm0, xmm1, 0_0_01_01_01b": {
-      "ExpectedInstructionCount": 65,
+      "ExpectedInstructionCount": 64,
       "Comment": [
         "Ranges, Negative polarity, Unsigned words, LSB index",
         "0x66 0x0f 0x3A 0x63"
@@ -34972,8 +34935,7 @@
         "bic v3.16b, v3.16b, v8.16b",
         "orr v3.16b, v6.16b, v3.16b",
         "and v3.16b, v3.16b, v5.16b",
-        "mvn v3.16b, v3.16b",
-        "bsl v3.16b, v2.16b, v4.16b",
+        "bsl v3.16b, v4.16b, v2.16b",
         "uminv h2, v3.8h",
         "umov w7, v2.h[0]",
         "cmp w7, #0x8 (8)",
@@ -34990,7 +34952,7 @@
       ]
     },
     "pcmpistri xmm0, xmm1, 0_0_01_01_10b": {
-      "ExpectedInstructionCount": 97,
+      "ExpectedInstructionCount": 96,
       "Comment": [
         "Ranges, Negative polarity, Signed bytes, LSB index",
         "0x66 0x0f 0x3A 0x63"
@@ -35078,8 +35040,7 @@
         "bic v3.16b, v3.16b, v8.16b",
         "orr v3.16b, v6.16b, v3.16b",
         "and v3.16b, v3.16b, v5.16b",
-        "mvn v3.16b, v3.16b",
-        "bsl v3.16b, v2.16b, v4.16b",
+        "bsl v3.16b, v4.16b, v2.16b",
         "uminv b2, v3.16b",
         "umov w7, v2.b[0]",
         "cmp w7, #0x10 (16)",
@@ -35096,7 +35057,7 @@
       ]
     },
     "pcmpistri xmm0, xmm1, 0_0_01_01_11b": {
-      "ExpectedInstructionCount": 65,
+      "ExpectedInstructionCount": 64,
       "Comment": [
         "Ranges, Negative polarity, Signed words, LSB index",
         "0x66 0x0f 0x3A 0x63"
@@ -35152,8 +35113,7 @@
         "bic v3.16b, v3.16b, v8.16b",
         "orr v3.16b, v6.16b, v3.16b",
         "and v3.16b, v3.16b, v5.16b",
-        "mvn v3.16b, v3.16b",
-        "bsl v3.16b, v2.16b, v4.16b",
+        "bsl v3.16b, v4.16b, v2.16b",
         "uminv h2, v3.8h",
         "umov w7, v2.h[0]",
         "cmp w7, #0x8 (8)",
@@ -35170,7 +35130,7 @@
       ]
     },
     "pcmpistri xmm0, xmm1, 0_0_01_10_00b": {
-      "ExpectedInstructionCount": 38,
+      "ExpectedInstructionCount": 37,
       "Comment": [
         "Equal Each, Negative polarity, Unsigned bytes, LSB index",
         "0x66 0x0f 0x3A 0x63"
@@ -35199,8 +35159,7 @@
         "orr v3.16b, v3.16b, v5.16b",
         "and v5.16b, v6.16b, v7.16b",
         "orn v3.16b, v5.16b, v3.16b",
-        "mvn v3.16b, v3.16b",
-        "bsl v3.16b, v2.16b, v4.16b",
+        "bsl v3.16b, v4.16b, v2.16b",
         "uminv b2, v3.16b",
         "umov w7, v2.b[0]",
         "cmp w7, #0x10 (16)",
@@ -35217,7 +35176,7 @@
       ]
     },
     "pcmpistri xmm0, xmm1, 0_0_01_10_01b": {
-      "ExpectedInstructionCount": 38,
+      "ExpectedInstructionCount": 37,
       "Comment": [
         "Equal Each, Negative polarity, Unsigned words, LSB index",
         "0x66 0x0f 0x3A 0x63"
@@ -35246,8 +35205,7 @@
         "orr v3.16b, v3.16b, v5.16b",
         "and v5.16b, v6.16b, v7.16b",
         "orn v3.16b, v5.16b, v3.16b",
-        "mvn v3.16b, v3.16b",
-        "bsl v3.16b, v2.16b, v4.16b",
+        "bsl v3.16b, v4.16b, v2.16b",
         "uminv h2, v3.8h",
         "umov w7, v2.h[0]",
         "cmp w7, #0x8 (8)",
@@ -35264,7 +35222,7 @@
       ]
     },
     "pcmpistri xmm0, xmm1, 0_0_01_10_10b": {
-      "ExpectedInstructionCount": 38,
+      "ExpectedInstructionCount": 37,
       "Comment": [
         "Equal Each, Negative polarity, Signed bytes, LSB index",
         "0x66 0x0f 0x3A 0x63"
@@ -35293,8 +35251,7 @@
         "orr v3.16b, v3.16b, v5.16b",
         "and v5.16b, v6.16b, v7.16b",
         "orn v3.16b, v5.16b, v3.16b",
-        "mvn v3.16b, v3.16b",
-        "bsl v3.16b, v2.16b, v4.16b",
+        "bsl v3.16b, v4.16b, v2.16b",
         "uminv b2, v3.16b",
         "umov w7, v2.b[0]",
         "cmp w7, #0x10 (16)",
@@ -35311,7 +35268,7 @@
       ]
     },
     "pcmpistri xmm0, xmm1, 0_0_01_10_11b": {
-      "ExpectedInstructionCount": 38,
+      "ExpectedInstructionCount": 37,
       "Comment": [
         "Equal Each, Negative polarity, Signed words, LSB index",
         "0x66 0x0f 0x3A 0x63"
@@ -35340,8 +35297,7 @@
         "orr v3.16b, v3.16b, v5.16b",
         "and v5.16b, v6.16b, v7.16b",
         "orn v3.16b, v5.16b, v3.16b",
-        "mvn v3.16b, v3.16b",
-        "bsl v3.16b, v2.16b, v4.16b",
+        "bsl v3.16b, v4.16b, v2.16b",
         "uminv h2, v3.8h",
         "umov w7, v2.h[0]",
         "cmp w7, #0x8 (8)",
@@ -35358,7 +35314,7 @@
       ]
     },
     "pcmpistri xmm0, xmm1, 0_0_01_11_00b": {
-      "ExpectedInstructionCount": 135,
+      "ExpectedInstructionCount": 134,
       "Comment": [
         "Equal Ordered, Negative polarity, Unsigned bytes, LSB index",
         "0x66 0x0f 0x3A 0x63"
@@ -35486,8 +35442,7 @@
         "dup v5.16b, w20",
         "cmgt v5.16b, v5.16b, v2.16b",
         "and v3.16b, v3.16b, v5.16b",
-        "mvn v3.16b, v3.16b",
-        "bsl v3.16b, v2.16b, v4.16b",
+        "bsl v3.16b, v4.16b, v2.16b",
         "uminv b2, v3.16b",
         "umov w7, v2.b[0]",
         "cmp w7, #0x10 (16)",
@@ -35502,7 +35457,7 @@
       ]
     },
     "pcmpistri xmm0, xmm1, 0_0_01_11_01b": {
-      "ExpectedInstructionCount": 87,
+      "ExpectedInstructionCount": 86,
       "Comment": [
         "Equal Ordered, Negative polarity, Unsigned words, LSB index",
         "0x66 0x0f 0x3A 0x63"
@@ -35582,8 +35537,7 @@
         "dup v5.8h, w20",
         "cmgt v5.8h, v5.8h, v2.8h",
         "and v3.16b, v3.16b, v5.16b",
-        "mvn v3.16b, v3.16b",
-        "bsl v3.16b, v2.16b, v4.16b",
+        "bsl v3.16b, v4.16b, v2.16b",
         "uminv h2, v3.8h",
         "umov w7, v2.h[0]",
         "cmp w7, #0x8 (8)",
@@ -35598,7 +35552,7 @@
       ]
     },
     "pcmpistri xmm0, xmm1, 0_0_01_11_10b": {
-      "ExpectedInstructionCount": 135,
+      "ExpectedInstructionCount": 134,
       "Comment": [
         "Equal Ordered, Negative polarity, Signed bytes, LSB index",
         "0x66 0x0f 0x3A 0x63"
@@ -35726,8 +35680,7 @@
         "dup v5.16b, w20",
         "cmgt v5.16b, v5.16b, v2.16b",
         "and v3.16b, v3.16b, v5.16b",
-        "mvn v3.16b, v3.16b",
-        "bsl v3.16b, v2.16b, v4.16b",
+        "bsl v3.16b, v4.16b, v2.16b",
         "uminv b2, v3.16b",
         "umov w7, v2.b[0]",
         "cmp w7, #0x10 (16)",
@@ -35742,7 +35695,7 @@
       ]
     },
     "pcmpistri xmm0, xmm1, 0_0_01_11_11b": {
-      "ExpectedInstructionCount": 87,
+      "ExpectedInstructionCount": 86,
       "Comment": [
         "Equal Ordered, Negative polarity, Signed words, LSB index",
         "0x66 0x0f 0x3A 0x63"
@@ -35822,8 +35775,7 @@
         "dup v5.8h, w20",
         "cmgt v5.8h, v5.8h, v2.8h",
         "and v3.16b, v3.16b, v5.16b",
-        "mvn v3.16b, v3.16b",
-        "bsl v3.16b, v2.16b, v4.16b",
+        "bsl v3.16b, v4.16b, v2.16b",
         "uminv h2, v3.8h",
         "umov w7, v2.h[0]",
         "cmp w7, #0x8 (8)",
