@@ -119,11 +119,13 @@ target_include_directories(VectorMemPair PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/So
 target_include_directories(WritePriorityMutex PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 if (ENABLE_VIXL_DISASSEMBLER OR ENABLE_VIXL_SIMULATOR)
   target_link_libraries(Arm64ECFastLeaves PRIVATE vixl::vixl)
+  target_link_libraries(ColdBranchStubs PRIVATE vixl::vixl)
   target_link_libraries(PatchableDataMasks PRIVATE vixl::vixl)
   target_link_libraries(VectorMemPair PRIVATE vixl::vixl)
 endif()
 if (ENABLE_VIXL_SIMULATOR)
   target_compile_definitions(Arm64ECFastLeaves PRIVATE VIXL_SIMULATOR=1)
+  target_compile_definitions(ColdBranchStubs PRIVATE VIXL_SIMULATOR=1)
 endif()
 
 add_custom_target(api_tests

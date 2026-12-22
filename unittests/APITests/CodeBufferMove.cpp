@@ -197,21 +197,29 @@ TEST_CASE("CodeBufferMove - a fast lookup needs L2 backing and refills L1 on a h
   Cache.InvalidateCache(Guest, Map.AcquireWriteLock());
   REQUIRE(Cache.TryFindBlockNoFP(Env.Thread, Guest) == 0x1000);
 
-  // Evict just L1. The next hit must come from the L2 slot refilled above.
-  auto* L1 = reinterpret_cast<FEXCore::LookupCache::LookupCacheEntry*>(Cache.GetL1Pointer());
-  const auto Mask = Cache.GetScaledL1PointerMask() / sizeof(*L1);
-  auto& Slot = L1[FEXCore::LookupCache::HashL1Index(Guest) & Mask];
-  REQUIRE(Slot.GuestCode == Guest);
+  // Leave a colliding block in L1. Only the refilled L2 slot can supply Guest.
+  using L1Set = FEXCore::LookupCache::L1Set;
+  const auto Mask = Cache.GetScaledL1PointerMask() / sizeof(L1Set);
+  auto& Set = reinterpret_cast<L1Set*>(Cache.GetL1Pointer())[FEXCore::LookupCache::HashL1Index(Guest) & Mask];
+  REQUIRE(Set.Ways[0].GuestCode == Guest);
+  const auto Other = Guest + ((Mask + 1) << FEXCore::LookupCache::L1_HASH_SHIFT);
+  const std::array<uint64_t, 1> OtherPages {Other & ~0xFFFULL};
   {
     auto Lock = Map.AcquireWriteLock();
-    Slot = {};
+    Set = {};
+    Cache.AddBlockMapping(Other, OtherPages, reinterpret_cast<void*>(0x2000), Lock);
     Map.BlockList.clear();
   }
+  REQUIRE(Set.Ways[0].GuestCode == Other);
+  REQUIRE(Set.Ways[1].GuestCode == 0);
   WakeShared = true;
   CHECK(Cache.TryFindBlockNoFP(Env.Thread, Guest, &WakeShared) == 0x1000);
   CHECK_FALSE(WakeShared);
-  CHECK(Slot.GuestCode == Guest);
-  CHECK(Slot.HostCode == 0x1000);
+  CHECK(Set.Ways[0].GuestCode == Guest);
+  CHECK(Set.Ways[0].HostCode == 0x1000);
+  CHECK(Set.Ways[1].GuestCode == Other);
+  CHECK(Set.Ways[1].HostCode == 0x2000);
+  CHECK(Cache.TryFindBlockNoFP(Env.Thread, Other) == 0x2000);
   Cache.InvalidateCache(Guest, Map.AcquireWriteLock());
   CHECK(Cache.TryFindBlockNoFP(Env.Thread, Guest) == 0);
 }

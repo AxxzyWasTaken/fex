@@ -63,10 +63,10 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
 
   if (DynamicL1Cache()) {
     // Start at minimum size when dynamic.
-    L1PointerMask = MIN_L1_ENTRIES - 1;
+    L1PointerMask = MIN_L1_SETS - 1;
   } else {
     // Start at maximum instead.
-    L1PointerMask = MAX_L1_ENTRIES - 1;
+    L1PointerMask = MAX_L1_SETS - 1;
   }
 
 #ifdef ARCHITECTURE_arm64
@@ -97,19 +97,34 @@ void LookupCache::ClearL2Cache(const FEXCore::LookupCacheBaseLockToken&) {
   ClearL2CacheNoLock();
 }
 
-void LookupCache::GrowL1Table(LookupCacheEntry* Entries, size_t Size) {
-  for (size_t i = 0; i < Size; ++i) {
-    if (HashL1Index(Entries[i].GuestCode) & Size) {
-      Entries[i + Size] = Entries[i];
-      Entries[i] = {};
+void LookupCache::GrowL1Table(L1Set* Sets, size_t NumSets) {
+  for (size_t i = 0; i < NumSets; ++i) {
+    size_t UpperIdx = 0;
+    for (auto& Way : Sets[i].Ways) {
+      if (Way.GuestCode && (HashL1Index(Way.GuestCode) & NumSets)) {
+        Sets[i + NumSets].Ways[UpperIdx++] = Way;
+        Way = {};
+      }
+    }
+    if (!Sets[i].Ways[0].GuestCode && Sets[i].Ways[1].GuestCode) {
+      Sets[i].Ways[0] = Sets[i].Ways[1];
+      Sets[i].Ways[1] = {};
     }
   }
 }
 
-void LookupCache::ShrinkL1Table(LookupCacheEntry* Entries, size_t Size) {
-  for (size_t i = 0; i < Size; ++i) {
-    if (Entries[i + Size].GuestCode && !Entries[i].GuestCode) {
-      Entries[i] = Entries[i + Size];
+void LookupCache::ShrinkL1Table(L1Set* Sets, size_t NumSets) {
+  for (size_t i = 0; i < NumSets; ++i) {
+    for (const auto& SrcWay : Sets[i + NumSets].Ways) {
+      if (!SrcWay.GuestCode) {
+        continue;
+      }
+      for (auto& DstWay : Sets[i].Ways) {
+        if (!DstWay.GuestCode) {
+          DstWay = SrcWay;
+          break;
+        }
+      }
     }
   }
 }
@@ -159,10 +174,10 @@ void LookupCache::UpdateDynamicL1Stats(FEXCore::Core::InternalThreadState* Threa
     if (CurrentL1Entries < MAX_L1_ENTRIES) {
       // Dropping the entries instead would send this thread back for its whole working set, through the lookup locks that every
       // other thread takes too. The upper half is empty: shrinking clears it.
-      GrowL1Table(reinterpret_cast<LookupCacheEntry*>(L1Pointer), CurrentL1Entries);
+      GrowL1Table(reinterpret_cast<L1Set*>(L1Pointer), CurrentL1Entries / L1_WAYS);
 
       CurrentL1Entries <<= 1;
-      L1PointerMask = CurrentL1Entries - 1;
+      L1PointerMask = (CurrentL1Entries / L1_WAYS) - 1;
 
       // Update the thread's L1 pointer mask to increase how much cache it uses.
       // Since we're in C-code, this is safe to update here.
@@ -171,9 +186,9 @@ void LookupCache::UpdateDynamicL1Stats(FEXCore::Core::InternalThreadState* Threa
   } else if (AveragePerSecond < DynamicL1CacheDecreaseCountHeuristic()) {
     if (CurrentL1Entries > MIN_L1_ENTRIES) {
       CurrentL1Entries >>= 1;
-      L1PointerMask = CurrentL1Entries - 1;
+      L1PointerMask = (CurrentL1Entries / L1_WAYS) - 1;
 
-      ShrinkL1Table(reinterpret_cast<LookupCacheEntry*>(L1Pointer), CurrentL1Entries);
+      ShrinkL1Table(reinterpret_cast<L1Set*>(L1Pointer), CurrentL1Entries / L1_WAYS);
 
       // Madvise the entries that we are dropping. Gives the memory back to the OS.
       LookupCacheEntry* FirstZeroL1Entry = &reinterpret_cast<LookupCacheEntry*>(L1Pointer)[CurrentL1Entries];

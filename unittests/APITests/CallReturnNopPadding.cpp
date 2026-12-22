@@ -206,7 +206,7 @@ TEST_CASE("CallReturnNopPadding - lone unaligned 0x90 after CALL keeps CallRetur
 
 #ifdef VIXL_DISASSEMBLER
     // Must emit CallRetStack push + blr x1 (NOT zeroed stp xzr, xzr + br x1).
-    const auto L1Idx = Env.FindDisasm("ldp x1, x0, [x0]");
+    const auto L1Idx = Env.FindDisasm("ldp x1, x2, [x0]");
     REQUIRE(L1Idx.has_value());
     REQUIRE(*L1Idx + 5 < Env.Capture.Lines.size());
     CHECK(Env.Capture.Lines[*L1Idx + 3].find("adr x0, #+0xc") != fextl::string::npos);
