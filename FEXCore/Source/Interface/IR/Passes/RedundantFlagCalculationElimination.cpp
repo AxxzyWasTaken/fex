@@ -2167,7 +2167,7 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
     bool HasIntAddSub = false;
     bool HasNotConsumer = false;
     bool HasZeroCmpConsumer = false;
-    bool HasHalfZip = false;
+    uint32_t NumHalfZips = 0;
     uint32_t KilledMask = 0;
     std::array<OpSize, 32> KilledSize {};
     std::array<uint32_t, 32> ReadsAfter {};
@@ -2193,8 +2193,9 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
           (HasZeroCmpConsumer && IsZeroVectorProducer(IROp))) {
         HasCandidate = true;
       }
-      HasCandidate |= HasHalfZip && (OpCode == OP_VSMULH || OpCode == OP_VUMULH);
-      HasHalfZip |= (OpCode == OP_VZIP || OpCode == OP_VZIP2) && IROp->Size == OpSize::i128Bit && IROp->ElementSize == OpSize::i16Bit;
+      NumHalfZips += (OpCode == OP_VZIP || OpCode == OP_VZIP2) && IROp->Size == OpSize::i128Bit && IROp->ElementSize == OpSize::i16Bit;
+      HasCandidate |= NumHalfZips != 0 && (OpCode == OP_VSMULH || OpCode == OP_VUMULH);
+      HasCandidate |= NumHalfZips >= 5;
       HasMultiply |=
         OpCode == OP_VFMUL || OpCode == OP_VFMLA || OpCode == OP_VFNMLA || OpCode == OP_VFMLS || OpCode == OP_VFNMLS || OpCode == OP_VMUL;
       HasIntAddSub |= (OpCode == OP_VADD || OpCode == OP_VSUB) && IROp->Size == OpSize::i128Bit &&
@@ -2448,7 +2449,9 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
       case OP_VMUL:
       case OP_VSMULH:
       case OP_VUMULH:
-      case OP_VUQSUB: {
+      case OP_VUQSUB:
+      case OP_VZIP:
+      case OP_VZIP2: {
         Ref Vector1 = CurrentIR.GetNode(Header->Args[0]);
         Ref Vector2 = CurrentIR.GetNode(Header->Args[1]);
         if (RemoveOnce(Node)) {
@@ -2567,7 +2570,38 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
                                IREmit->_VUMull2(OpSize::i128Bit, OpSize::i16Bit, Vector1, Vector2);
           }
           ReplaceJoin(CodeNode, Product, LowNode, HighNode);
+          It = Next;
+          continue;
         }
+
+        // Without SSSE3, compilers narrow eight 32-bit elements to 16 bits with three rounds of PUNPCKLWD and PUNPCKHWD.
+        // Rounds one and two turn a0-a7 and b0-b7 into a0 a4 b0 b4 a1 a5 b1 b5 and a2 a6 b2 b6 a3 a7 b3 b7,
+        // so the last round returns the even elements of both sources (VZip) or the odd ones (VZip2).
+        const auto IsHalfZipPair = [](const IROp_Header* First, const IROp_Header* Second) {
+          return First->Op == OP_VZIP && Second->Op == OP_VZIP2 && First->Size == OpSize::i128Bit && Second->Size == OpSize::i128Bit &&
+                 First->ElementSize == OpSize::i16Bit && Second->ElementSize == OpSize::i16Bit;
+        };
+        if (IsHalfZipPair(Low, High) && SameVal(Low->Args[0], High->Args[0]) && SameVal(Low->Args[1], High->Args[1]) &&
+            (DiesWithReader(LowNode) || DiesWithReader(HighNode))) {
+          const auto* First = CurrentIR.GetOp<IROp_Header>(LookupCanon(CurrentIR.GetNode(Low->Args[0])));
+          const auto* Second = CurrentIR.GetOp<IROp_Header>(LookupCanon(CurrentIR.GetNode(Low->Args[1])));
+          if (IsHalfZipPair(First, Second) && SameVal(First->Args[0], Second->Args[0]) && SameVal(First->Args[1], Second->Args[1])) {
+            Ref Vector1 = LookupCanon(CurrentIR.GetNode(First->Args[0]));
+            Ref Vector2 = LookupCanon(CurrentIR.GetNode(First->Args[1]));
+            IREmit->SetWriteCursorBefore(CodeNode);
+            Ref Narrow;
+            if (OpCode == OP_VZIP) {
+              Narrow = IREmit->_VUnZip(OpSize::i128Bit, OpSize::i16Bit, Vector1, Vector2);
+            } else {
+              Narrow = IREmit->_VUnZip2(OpSize::i128Bit, OpSize::i16Bit, Vector1, Vector2);
+            }
+            ReplaceJoin(CodeNode, Narrow, LowNode, HighNode);
+            It = Next;
+            continue;
+          }
+        }
+
+        MarkLocal(CodeNode);
         It = Next;
         continue;
       }
