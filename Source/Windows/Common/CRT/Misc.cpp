@@ -8,6 +8,7 @@
 #include <windef.h>
 #include <winternl.h>
 #include <winbase.h>
+#include <FEXCore/Utils/WinRuntimeHelpers.h>
 #include "../Priv.h"
 
 namespace {
@@ -18,32 +19,51 @@ char** EnvArray;
 namespace {
 void InitEnv() {
   RtlAcquirePebLock();
-  auto ProcessParams = reinterpret_cast<RTL_USER_PROCESS_PARAMETERS64*>(NtCurrentTeb()->ProcessEnvironmentBlock->ProcessParameters);
-  wchar_t* EnvW = reinterpret_cast<wchar_t*>(ProcessParams->Environment);
-  DWORD SizeW = 4;
-  // The PEB environment is terminated by two null wchars.
-  for (wchar_t* It = EnvW; It[0] != 0 || It[1] != 0; It++, SizeW += 2)
-    ;
-  DWORD Size;
-  RtlUnicodeToMultiByteSize(&Size, EnvW, SizeW);
-  Env = reinterpret_cast<char*>(RtlAllocateHeap(GetProcessHeap(), 0, Size + 1));
-  RtlUnicodeToMultiByteN(Env, Size + 1, nullptr, EnvW, SizeW);
+  auto* Peb = NtCurrentTeb()->ProcessEnvironmentBlock;
+  auto* ProcessParams = Peb ? reinterpret_cast<RTL_USER_PROCESS_PARAMETERS64*>(Peb->ProcessParameters) : nullptr;
+  const wchar_t* EnvW = ProcessParams ? reinterpret_cast<const wchar_t*>(ProcessParams->Environment) : nullptr;
+
+  uint32_t SizeW = 0;
+  DWORD Size = 0;
+  if (FEXCore::WinRuntime::MeasureUtf16EnvironmentBytes(EnvW, SizeW) && SizeW > 0) {
+    if (!NT_SUCCESS(RtlUnicodeToMultiByteSize(&Size, const_cast<wchar_t*>(EnvW), SizeW))) {
+      Size = 0;
+    }
+  }
+
+  // Always allocate at least 2 NUL bytes so Env is safely double-NUL terminated.
+  Env = reinterpret_cast<char*>(RtlAllocateHeap(GetProcessHeap(), 0, static_cast<size_t>(Size) + 2));
+  if (Env) {
+    ULONG Written = 0;
+    if (Size > 0 && NT_SUCCESS(RtlUnicodeToMultiByteN(Env, Size, &Written, EnvW, SizeW))) {
+      Env[Written] = '\0';
+      Env[Written + 1] = '\0';
+    } else {
+      Env[0] = '\0';
+      Env[1] = '\0';
+    }
+  }
 
   size_t EnvCount = 0;
-  char* It = Env;
-  while (*It) {
-    EnvCount++;
-    It += strlen(It) + 1;
+  if (Env) {
+    char* It = Env;
+    while (*It) {
+      EnvCount++;
+      It += strlen(It) + 1;
+    }
   }
 
   EnvArray = reinterpret_cast<char**>(RtlAllocateHeap(GetProcessHeap(), 0, (EnvCount + 1) * sizeof(char*)));
-
-  It = Env;
-  for (size_t i = 0; i < EnvCount; i++) {
-    EnvArray[i] = It;
-    It += strlen(It) + 1;
+  if (EnvArray) {
+    if (Env) {
+      char* It = Env;
+      for (size_t i = 0; i < EnvCount; i++) {
+        EnvArray[i] = It;
+        It += strlen(It) + 1;
+      }
+    }
+    EnvArray[EnvCount] = nullptr;
   }
-  EnvArray[EnvCount] = nullptr;
 
   RtlReleasePebLock();
 }
@@ -56,21 +76,7 @@ DLLEXPORT_FUNC(char***, __p__environ, ()) {
 }
 
 char* getenv(const char* VarName) {
-  size_t VarNameLen = strlen(VarName);
-  char* It = Env;
-  char* Ret = nullptr;
-
-  while (*It) {
-    char* Eq = strchr(It, '=');
-    if (Eq && Eq - It == VarNameLen && !strncmp(It, VarName, VarNameLen)) {
-      Ret = Eq + 1;
-      break;
-    }
-
-    It += strlen(It) + 1;
-  }
-
-  return Ret;
+  return const_cast<char*>(FEXCore::WinRuntime::LookupEnvValue(Env, VarName));
 }
 
 int atexit(void (*)(void)) {

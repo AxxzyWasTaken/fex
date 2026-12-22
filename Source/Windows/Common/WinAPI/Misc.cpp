@@ -7,9 +7,11 @@
 #include <cstdio>
 #include <cstdint>
 #include <cerrno>
+#include <ntstatus.h>
 #include <winternl.h>
 #include <windows.h>
 #include <processenv.h>
+#include <FEXCore/Utils/WinRuntimeHelpers.h>
 #include "../Priv.h"
 
 DLLEXPORT_FUNC(HMODULE, GetModuleHandleA, (LPCSTR lpModuleName)) {
@@ -79,12 +81,33 @@ DLLEXPORT_FUNC(void, GetSystemInfo, (LPSYSTEM_INFO lpSystemInfo)) {
 
 DLLEXPORT_FUNC(int, MultiByteToWideChar,
                (UINT CodePage, DWORD dwFlags, LPCCH lpMultiByteStr, int cbMultiByte, LPWSTR lpWideCharStr, int cchWideChar)) {
-  DWORD Size = (cbMultiByte == -1) ? (strlen(lpMultiByteStr) + 1) : cbMultiByte;
-  DWORD Res;
+  uint32_t Size = 0;
+  if (!FEXCore::WinRuntime::ValidateMultiByteToWideCharArgs(lpMultiByteStr, cbMultiByte, lpWideCharStr, cchWideChar, Size)) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return 0;
+  }
+
+  ULONG NeededBytes = 0;
+  NTSTATUS Status = RtlMultiByteToUnicodeSize(&NeededBytes, lpMultiByteStr, Size);
+  if (!NT_SUCCESS(Status)) {
+    SetLastError(RtlNtStatusToDosError(Status));
+    return 0;
+  }
   if (!cchWideChar) {
-    RtlMultiByteToUnicodeSize(&Res, lpMultiByteStr, Size);
-  } else {
-    RtlMultiByteToUnicodeN(lpWideCharStr, cchWideChar * sizeof(wchar_t), &Res, lpMultiByteStr, Size);
+    return static_cast<int>(NeededBytes / sizeof(wchar_t));
+  }
+
+  const uint64_t DstBytes = static_cast<uint64_t>(cchWideChar) * sizeof(wchar_t);
+  if (DstBytes < NeededBytes) {
+    SetLastError(ERROR_INSUFFICIENT_BUFFER);
+    return 0;
+  }
+
+  ULONG Res = 0;
+  Status = RtlMultiByteToUnicodeN(lpWideCharStr, static_cast<ULONG>(std::min<uint64_t>(DstBytes, UINT32_MAX)), &Res, lpMultiByteStr, Size);
+  if (!NT_SUCCESS(Status)) {
+    SetLastError(RtlNtStatusToDosError(Status));
+    return 0;
   }
   return static_cast<int>(Res / sizeof(wchar_t));
 }
@@ -92,15 +115,38 @@ DLLEXPORT_FUNC(int, MultiByteToWideChar,
 DLLEXPORT_FUNC(int, WideCharToMultiByte,
                (UINT CodePage, DWORD dwFlags, LPCWCH lpWideCharStr, int cchWideChar, LPSTR lpMultiByteStr, int cbMultiByte,
                 LPCCH lpDefaultChar, LPBOOL lpUsedDefaultChar)) {
-  DWORD SizeW = ((cchWideChar == -1) ? (wcslen(lpWideCharStr) + 1) : cchWideChar) * sizeof(wchar_t);
-  DWORD Res;
+  uint32_t SizeW = 0;
+  if (!FEXCore::WinRuntime::ValidateWideCharToMultiByteArgs(lpWideCharStr, cchWideChar, lpMultiByteStr, cbMultiByte, SizeW)) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return 0;
+  }
+
+  ULONG NeededBytes = 0;
+  NTSTATUS Status = RtlUnicodeToMultiByteSize(&NeededBytes, const_cast<wchar_t*>(lpWideCharStr), SizeW);
+  if (!NT_SUCCESS(Status)) {
+    SetLastError(RtlNtStatusToDosError(Status));
+    return 0;
+  }
   if (!cbMultiByte) {
-    RtlUnicodeToMultiByteSize(&Res, const_cast<wchar_t*>(lpWideCharStr), SizeW);
-  } else {
-    RtlUnicodeToMultiByteN(lpMultiByteStr, cbMultiByte, &Res, lpWideCharStr, SizeW);
+    if (lpUsedDefaultChar) {
+      *lpUsedDefaultChar = FALSE;
+    }
+    return static_cast<int>(NeededBytes);
+  }
+
+  if (static_cast<ULONG>(cbMultiByte) < NeededBytes) {
+    SetLastError(ERROR_INSUFFICIENT_BUFFER);
+    return 0;
+  }
+
+  ULONG Res = 0;
+  Status = RtlUnicodeToMultiByteN(lpMultiByteStr, static_cast<ULONG>(cbMultiByte), &Res, lpWideCharStr, SizeW);
+  if (!NT_SUCCESS(Status)) {
+    SetLastError(RtlNtStatusToDosError(Status));
+    return 0;
   }
   if (lpUsedDefaultChar) {
-    *lpUsedDefaultChar = false;
+    *lpUsedDefaultChar = FALSE;
   }
   return static_cast<int>(Res);
 }
@@ -148,36 +194,60 @@ DLLEXPORT_FUNC(LONG, RegGetValueA, (HKEY hKey, LPCSTR lpSubKey, LPCSTR lpValue, 
   if (lpSubKey || dwFlags) {
     UNIMPLEMENTED();
   }
+  if (pvData && !pcbData) {
+    return ERROR_INVALID_PARAMETER;
+  }
 
   ScopedUnicodeString ValueName {lpValue};
 
   union {
     KEY_VALUE_PARTIAL_INFORMATION Info;
     uint8_t Buf[512];
-  } Data;
-  ULONG OutSize;
-  NTSTATUS Status = NtQueryValueKey(hKey, &*ValueName, KeyValuePartialInformation, &Data.Info, sizeof(Data), &OutSize);
+  } StackData;
+  KEY_VALUE_PARTIAL_INFORMATION* Info = &StackData.Info;
+  void* HeapBuf = nullptr;
+  ULONG OutSize = 0;
+
+  NTSTATUS Status = NtQueryValueKey(hKey, &*ValueName, KeyValuePartialInformation, Info, sizeof(StackData), &OutSize);
+  if ((Status == STATUS_BUFFER_OVERFLOW || Status == STATUS_BUFFER_TOO_SMALL) && OutSize > sizeof(StackData)) {
+    HeapBuf = RtlAllocateHeap(GetProcessHeap(), 0, OutSize);
+    if (!HeapBuf) {
+      return ERROR_NOT_ENOUGH_MEMORY;
+    }
+    Info = reinterpret_cast<KEY_VALUE_PARTIAL_INFORMATION*>(HeapBuf);
+    Status = NtQueryValueKey(hKey, &*ValueName, KeyValuePartialInformation, Info, OutSize, &OutSize);
+  }
+
+  auto Cleanup = [&]() {
+    if (HeapBuf) {
+      RtlFreeHeap(GetProcessHeap(), 0, HeapBuf);
+    }
+  };
+
   if (Status) {
+    Cleanup();
     return RtlNtStatusToDosError(Status);
   }
 
   if (pdwType) {
-    *pdwType = Data.Info.Type;
+    *pdwType = Info->Type;
   }
 
   if (pvData) {
-    if (*pcbData < Data.Info.DataLength) {
-      *pcbData = Data.Info.DataLength;
+    if (*pcbData < Info->DataLength) {
+      *pcbData = Info->DataLength;
+      Cleanup();
       return ERROR_MORE_DATA;
     }
 
-    memcpy(pvData, &Data.Info.Data, Data.Info.DataLength);
+    memcpy(pvData, Info->Data, Info->DataLength);
   }
 
   if (pcbData) {
-    *pcbData = Data.Info.DataLength;
+    *pcbData = Info->DataLength;
   }
 
+  Cleanup();
   return ERROR_SUCCESS;
 }
 

@@ -10,6 +10,7 @@
 #include <winternl.h>
 #include <windows.h>
 #include <processenv.h>
+#include <FEXCore/Utils/WinRuntimeHelpers.h>
 #include "../Priv.h"
 
 #ifndef _M_ARM64EC
@@ -76,9 +77,15 @@ DLLEXPORT_FUNC(void*, VirtualAlloc2,
   NTSTATUS Status;
 #ifndef _M_ARM64EC
   if (!BaseAddress) {
-    // Add address requirements for WOW64 to limit allocations to outside the 32-bit user address space
-    auto* NewExtParams = reinterpret_cast<MEM_EXTENDED_PARAMETER*>(alloca((ParameterCount + 1) * sizeof(MEM_EXTENDED_PARAMETER)));
-    if (ExtendedParameters && ParameterCount > 0) {
+    if (!FEXCore::WinRuntime::ValidateVirtualAlloc2Params(ExtendedParameters, ParameterCount)) {
+      SetLastError(ERROR_INVALID_PARAMETER);
+      return nullptr;
+    }
+
+    // Add address requirements for WOW64 to limit allocations to outside the 32-bit user address space.
+    // Zero-initialize the array so unused Reserved bits in appended MEM_EXTENDED_PARAMETER entries stay 0.
+    MEM_EXTENDED_PARAMETER NewExtParams[FEXCore::WinRuntime::MAX_EXTENDED_PARAMETERS + 1] {};
+    if (ParameterCount > 0) {
       memcpy(NewExtParams, ExtendedParameters, ParameterCount * sizeof(MEM_EXTENDED_PARAMETER));
     }
 
@@ -100,6 +107,7 @@ DLLEXPORT_FUNC(void*, VirtualAlloc2,
       }
     }
     if (!Merged) {
+      NewExtParams[NewParamCount] = {};
       NewExtParams[NewParamCount].Type = MemExtendedParameterAddressRequirements;
       NewExtParams[NewParamCount].Pointer = &AddrReq;
       ++NewParamCount;
@@ -154,23 +162,42 @@ DLLEXPORT_FUNC(DWORD, TlsAlloc, ()) {
 
   // Cannot use expansion slots or FLS here, as they would be freed before FEX can cleanup.
   DWORD Slot = RtlFindClearBitsAndSet(GetCurrentPEB()->TlsBitmap, 1, 1);
-  if (Slot != -1) {
+  if (FEXCore::WinRuntime::IsValidTlsSlot(Slot)) {
     GetCurrentTEB()->TlsSlots[Slot] = nullptr;
+  } else {
+    Slot = TLS_OUT_OF_INDEXES;
   }
   RtlReleasePebLock();
+  if (Slot == TLS_OUT_OF_INDEXES) {
+    SetLastError(ERROR_NO_MORE_ITEMS);
+  }
   return Slot;
 }
 
 DLLEXPORT_FUNC(void*, TlsGetValue, (DWORD dwTlsIndex)) {
+  if (!FEXCore::WinRuntime::IsValidTlsSlot(dwTlsIndex)) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return nullptr;
+  }
+  // Unlike the Windows function, this leaves the last error alone. FEX calls it while it handles guest exceptions, and on ARM64EC
+  // the guest reads the same TEB field.
   return GetCurrentTEB()->TlsSlots[dwTlsIndex];
 }
 
 DLLEXPORT_FUNC(WINBOOL, TlsSetValue, (DWORD dwTlsIndex, void* lpTlsValue)) {
+  if (!FEXCore::WinRuntime::IsValidTlsSlot(dwTlsIndex)) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
   GetCurrentTEB()->TlsSlots[dwTlsIndex] = lpTlsValue;
-  return true;
+  return TRUE;
 }
 
 DLLEXPORT_FUNC(WINBOOL, TlsFree, (DWORD dwTlsIndex)) {
+  if (!FEXCore::WinRuntime::IsValidTlsSlot(dwTlsIndex)) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
   RtlAcquirePebLock();
 
   RtlClearBits(GetCurrentPEB()->TlsBitmap, dwTlsIndex, 1);

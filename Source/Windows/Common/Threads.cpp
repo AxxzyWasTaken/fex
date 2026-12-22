@@ -6,6 +6,7 @@
 #include <FEXCore/Utils/Threads.h>
 #include <FEXCore/fextl/memory.h>
 
+#include <atomic>
 #include <winternl.h>
 #include <windows.h>
 
@@ -29,7 +30,7 @@ namespace WinThreadImpl {
         Handle = nullptr;
       }
 
-      if (ThreadName) {
+      if (Handle && ThreadName) {
         UNICODE_STRING ThreadNameW;
         if (RtlCreateUnicodeStringFromAsciiz(&ThreadNameW, ThreadName)) {
           THREAD_NAME_INFORMATION info {
@@ -66,7 +67,7 @@ namespace WinThreadImpl {
     }
 
     bool IsSelf() override {
-      return TID == GetCurrentThreadId();
+      return TID.load(std::memory_order_relaxed) == GetCurrentThreadId();
     }
 
     ~Thread() override {
@@ -81,7 +82,7 @@ namespace WinThreadImpl {
 
   private:
     static void RunThread(Thread* This) {
-      This->TID = GetCurrentThreadId();
+      This->TID.store(GetCurrentThreadId(), std::memory_order_relaxed);
       if (This->GetFlags().LowPriority) {
         LONG Priority = THREAD_BASE_PRIORITY_IDLE;
         NtSetInformationThread(NtCurrentThread(), ThreadBasePriority, &Priority, sizeof(Priority));
@@ -97,7 +98,7 @@ namespace WinThreadImpl {
     void* UserArg;
     FEXCore::Threads::Flags Flags {};
     HANDLE Handle {};
-    DWORD TID {};
+    std::atomic<DWORD> TID {};
     void* ReturnValue {};
   };
 

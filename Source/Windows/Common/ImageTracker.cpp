@@ -12,6 +12,7 @@
 #include <FEXCore/HLE/SourcecodeResolver.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/SignalScopeGuards.h>
+#include <FEXCore/Utils/WinRuntimeHelpers.h>
 #include <FEXCore/fextl/fmt.h>
 #include <FEXCore/fextl/string.h>
 #include <FEXCore/fextl/vector.h>
@@ -42,21 +43,28 @@ FEXCore::CodeMapFileId ComputeCodeMapId(std::string_view FileName, uint32_t Time
 
 static void LoadImageVolatileMetadata(fextl::set<uint64_t>& VolatileInstructions, FEXCore::IntervalList<uint64_t>& VolatileValidRanges,
                                       HMODULE Module, ArchImageNtHeaders* Nt, uint64_t Address, uint64_t EndAddress) {
-  ULONG Size;
+  ULONG Size = 0;
 
   const auto* LoadConfig =
     reinterpret_cast<ArchImageLoadConfigDirectory*>(RtlImageDirectoryEntryToData(Module, true, IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG, &Size));
-  if (!LoadConfig || LoadConfig->Size <= offsetof(ArchImageLoadConfigDirectory, VolatileMetadataPointer)) {
+  if (!LoadConfig || Size < sizeof(uint32_t) ||
+      !FEXCore::WinRuntime::IsLoadConfigFieldPresent(Size, LoadConfig->Size, offsetof(ArchImageLoadConfigDirectory, VolatileMetadataPointer),
+                                                     sizeof(LoadConfig->VolatileMetadataPointer))) {
     return;
   }
 
-  if (LoadConfig->VolatileMetadataPointer < Address || LoadConfig->VolatileMetadataPointer + sizeof(IMAGE_VOLATILE_METADATA) >= EndAddress) {
+  if (!FEXCore::WinRuntime::IsAddressRangeWithinImage(Address, EndAddress, LoadConfig->VolatileMetadataPointer,
+                                                      sizeof(IMAGE_VOLATILE_METADATA))) {
     return;
   }
 
+  const uint64_t ImageSize = EndAddress - Address;
   const auto* VolatileMetadata = reinterpret_cast<IMAGE_VOLATILE_METADATA*>(LoadConfig->VolatileMetadataPointer);
-  if (!VolatileMetadata || Address + VolatileMetadata->VolatileAccessTable + VolatileMetadata->VolatileAccessTableSize >= EndAddress ||
-      Address + VolatileMetadata->VolatileInfoRangeTable + VolatileMetadata->VolatileInfoRangeTableSize >= EndAddress) {
+  if (!VolatileMetadata ||
+      !FEXCore::WinRuntime::IsRvaRangeWithinImage(ImageSize, VolatileMetadata->VolatileAccessTable,
+                                                  VolatileMetadata->VolatileAccessTableSize) ||
+      !FEXCore::WinRuntime::IsRvaRangeWithinImage(ImageSize, VolatileMetadata->VolatileInfoRangeTable,
+                                                  VolatileMetadata->VolatileInfoRangeTableSize)) {
     return;
   }
 
@@ -64,41 +72,46 @@ static void LoadImageVolatileMetadata(fextl::set<uint64_t>& VolatileInstructions
   const auto* VolatileAccessTableEnd =
     VolatileAccessTableBegin + (VolatileMetadata->VolatileAccessTableSize / sizeof(IMAGE_VOLATILE_RVA_METADATA));
   for (auto It = VolatileAccessTableBegin; It != VolatileAccessTableEnd; It++) {
-    VolatileInstructions.emplace(Address + It->Rva);
+    if (It->Rva < ImageSize) {
+      VolatileInstructions.emplace(Address + It->Rva);
+    }
   }
 
   const auto* VolatileInfoRangeTableBegin = reinterpret_cast<IMAGE_VOLATILE_RANGE_METADATA*>(Address + VolatileMetadata->VolatileInfoRangeTable);
   const auto* VolatileInfoRangeTableEnd =
     VolatileInfoRangeTableBegin + (VolatileMetadata->VolatileInfoRangeTableSize / sizeof(IMAGE_VOLATILE_RANGE_METADATA));
   for (auto It = VolatileInfoRangeTableBegin; It != VolatileInfoRangeTableEnd; It++) {
-    VolatileValidRanges.Insert({Address + It->Rva, Address + It->Rva + It->Size});
+    if (It->Size != 0 && FEXCore::WinRuntime::IsRvaRangeWithinImage(ImageSize, It->Rva, It->Size)) {
+      VolatileValidRanges.Insert({Address + It->Rva, Address + It->Rva + It->Size});
+    }
   }
 }
 
 static fextl::robin_map<uint32_t, FEXCore::GuestRelocationType> LoadImageRelocations(ArchImageNtHeaders* Nt, uint64_t Address) {
   const auto Module = reinterpret_cast<HMODULE>(Address);
-  ULONG Size;
+  ULONG Size = 0;
 
   const auto RelocationBlocksBegin =
     reinterpret_cast<uint64_t>(RtlImageDirectoryEntryToData(Module, true, IMAGE_DIRECTORY_ENTRY_BASERELOC, &Size));
-  if (!RelocationBlocksBegin) {
+  if (!RelocationBlocksBegin || Size < sizeof(IMAGE_BASE_RELOCATION)) {
     return {};
   }
 
   fextl::robin_map<uint32_t, FEXCore::GuestRelocationType> Result;
-  const uint64_t RelocationBlocksEnd = RelocationBlocksBegin + Size - sizeof(IMAGE_BASE_RELOCATION);
-  for (uint64_t CurrentRelocation = RelocationBlocksBegin; CurrentRelocation < RelocationBlocksEnd;) {
-    const auto* Block = reinterpret_cast<IMAGE_BASE_RELOCATION*>(CurrentRelocation);
-    if (!Block->SizeOfBlock) {
+  uint64_t Offset = 0;
+  while (Offset + sizeof(IMAGE_BASE_RELOCATION) <= Size) {
+    const auto* Block = reinterpret_cast<const IMAGE_BASE_RELOCATION*>(RelocationBlocksBegin + Offset);
+    uint32_t EntryCount = 0;
+    uint64_t NextOffset = 0;
+    if (!FEXCore::WinRuntime::ParseRelocationBlockHeader(Offset, Size, Block->SizeOfBlock, EntryCount, NextOffset)) {
       break;
     }
-    const uint64_t BlockEnd = CurrentRelocation + Block->SizeOfBlock; // Includes the size of IMAGE_BASE_RELOCATION
-    CurrentRelocation += sizeof(IMAGE_BASE_RELOCATION);
 
-    for (; CurrentRelocation < BlockEnd; CurrentRelocation += 2) {
-      auto PackedRelocation = *reinterpret_cast<uint16_t*>(CurrentRelocation);
-      uint32_t RelocatedRVA = Block->VirtualAddress + (PackedRelocation & 0xfff);
-      uint8_t Type = PackedRelocation >> 12;
+    const auto* Entries = reinterpret_cast<const uint16_t*>(RelocationBlocksBegin + Offset + sizeof(IMAGE_BASE_RELOCATION));
+    for (uint32_t i = 0; i < EntryCount; ++i) {
+      const uint16_t PackedRelocation = Entries[i];
+      const uint32_t RelocatedRVA = Block->VirtualAddress + (PackedRelocation & 0xfff);
+      const uint8_t Type = PackedRelocation >> 12;
 
       switch (Type) {
       case IMAGE_REL_BASED_ABSOLUTE: break;
@@ -107,6 +120,8 @@ static fextl::robin_map<uint32_t, FEXCore::GuestRelocationType> LoadImageRelocat
       default: ERROR_AND_DIE_FMT("Unhandled relocation");
       }
     }
+
+    Offset = NextOffset;
   }
 
   return Result;
@@ -124,11 +139,15 @@ ImageTracker::MappedImageInfo::MappedImageInfo(std::string_view Path, uint64_t A
           .Relocations = std::move(Relocations)}
   , SectionInfo {.FileInfo = Info, .FileStartVA = Address, .BeginVA = Address, .EndVA = Address + Nt->OptionalHeader.SizeOfImage} {}
 
-FEXCore::ExecutableFileSectionInfo ImageTracker::HandleImageMap(std::string_view Path, uint64_t Address, bool MainImage) {
+std::optional<FEXCore::ExecutableFileSectionInfo> ImageTracker::HandleImageMap(std::string_view Path, uint64_t Address, bool MainImage) {
   std::scoped_lock Lock(CTX.GetCodeInvalidationMutex());
   const fextl::string ModuleName {BaseName(Path)};
   const auto Module = reinterpret_cast<HMODULE>(Address);
   auto* Nt = reinterpret_cast<ArchImageNtHeaders*>(RtlImageNtHeader(Module));
+  if (!Nt) {
+    LogMan::Msg::EFmt("Ignoring image map without valid PE headers: {} ({:X})", ModuleName, Address);
+    return std::nullopt;
+  }
   MappedImageInfo* ImageInfo = nullptr;
   {
     auto Relocations = [&]() {
@@ -205,9 +224,12 @@ FEXCore::ExecutableFileSectionInfo ImageTracker::HandleImageMap(std::string_view
 }
 
 void ImageTracker::HandleImageUnmap(uint64_t Address, uint64_t Size) {
+  fextl::vector<uint64_t> OverlappingKeys;
   {
     std::shared_lock Lk {ImagesLock};
-    if (!MappedImages.contains(Address) && CTX.IsHardwareTSOSupported()) {
+    FEXCore::WinRuntime::CollectOverlappingImageKeys(
+      MappedImages, Address, Size, [](const MappedImageInfo& Entry) { return Entry.SectionInfo.EndVA; }, OverlappingKeys);
+    if (OverlappingKeys.empty() && CTX.IsHardwareTSOSupported()) {
       return;
     }
   }
@@ -215,7 +237,11 @@ void ImageTracker::HandleImageUnmap(uint64_t Address, uint64_t Size) {
   CTX.RemoveForceTSOInformation(Address, Size);
 
   std::unique_lock Lk {ImagesLock};
-  MappedImages.erase(Address);
+  FEXCore::WinRuntime::CollectOverlappingImageKeys(
+    MappedImages, Address, Size, [](const MappedImageInfo& Entry) { return Entry.SectionInfo.EndVA; }, OverlappingKeys);
+  for (uint64_t Key : OverlappingKeys) {
+    MappedImages.erase(Key);
+  }
 }
 
 std::optional<FEXCore::ExecutableFileSectionInfo> ImageTracker::LookupExecutableFileSection(uint64_t Address) {
