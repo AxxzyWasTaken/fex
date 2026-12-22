@@ -758,6 +758,87 @@ TEST_CASE("RFCE - FoldScalarZeroInsert respects FEAT_AFP (FPCR.NEP) for 1-input 
   }
 }
 
+TEST_CASE("RFCE - narrow compare with zero keeps all live flags") {
+  FEXCore::Utils::PooledAllocatorMalloc Allocator;
+  IREmitter IREmit(Allocator, false);
+
+  struct Result {
+    OpSize CmpSize = OpSize::iInvalid;
+    bool InlineZero = false;
+    bool HasAPFLGFromCompare = false;
+    bool HasBfe = false;
+    uint32_t NumRmif = 0;
+    uint8_t Rotate = 0;
+    uint8_t Mask = 0;
+  };
+
+  auto Run = [&](bool APFLG, OpSize Size, bool FromMemory, uint64_t Imm) {
+    IREmit.ReownOrClaimBuffer();
+    auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x70000, 0, 1, 0, 0);
+    auto Block = IREmit.CreateCodeNode();
+    IREmit.SetCurrentCodeBlock(Block);
+    Header.first->Blocks = IREmit.WrapNode(Block);
+
+    Ref Src = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+    if (FromMemory) {
+      Src = IREmit._LoadMem(RegClass::GPR, Size, Src, OpSize::i8Bit);
+    }
+    Ref Const = IREmit._Constant(Imm);
+    IREmit._SubNZCV(Size, Src, Const);
+    if (APFLG) {
+      IREmit._APFLGFromCompare(Src, Const, false);
+    }
+    // Every flag is live out of the block.
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(), IREmit.Invalid());
+
+    CreateDeadFlagCalculationEliminination(APFLG)->Run(&IREmit);
+
+    Result Out {};
+    auto IR = IREmit.ViewIR();
+    for (auto [CodeNode, IROp] : IR.GetCode(Block)) {
+      if (IROp->Op == OP_SUBNZCV) {
+        const auto* Src2 = IR.GetOp<IROp_Header>(IROp->Args[1]);
+        Out.CmpSize = IROp->Size;
+        Out.InlineZero = Src2->Op == OP_INLINECONSTANT && Src2->C<IROp_InlineConstant>()->Constant == 0;
+      } else if (IROp->Op == OP_RMIFNZCV) {
+        const auto* Rmif = IROp->C<IROp_RmifNZCV>();
+        ++Out.NumRmif;
+        Out.Rotate = Rmif->Rotate;
+        Out.Mask = Rmif->Mask;
+      }
+      Out.HasAPFLGFromCompare |= IROp->Op == OP_APFLGFROMCOMPARE;
+      Out.HasBfe |= IROp->Op == OP_BFE;
+    }
+    return Out;
+  };
+
+  for (OpSize Size : {OpSize::i8Bit, OpSize::i16Bit}) {
+    for (bool FromMemory : {false, true}) {
+      // One 32-bit compare for Z, C, V, PF and AF, and N from the top bit of the narrow value.
+      const auto Host = Run(true, Size, FromMemory, 0);
+      CHECK(Host.CmpSize == OpSize::i32Bit);
+      CHECK(Host.InlineZero);
+      CHECK_FALSE(Host.HasAPFLGFromCompare);
+      CHECK(Host.HasBfe == !FromMemory);
+      CHECK(Host.NumRmif == 1);
+      CHECK(Host.Rotate == OpSizeAsBits(Size) - 4);
+      CHECK(Host.Mask == 0x8);
+
+      // Without PF/AF in NZCV the shifted compare has every flag.
+      const auto NoAPFLG = Run(false, Size, FromMemory, 0);
+      CHECK(NoAPFLG.CmpSize == Size);
+      CHECK(NoAPFLG.InlineZero);
+      CHECK(NoAPFLG.NumRmif == 0);
+
+      // N and V of a compare with anything else need the narrow compare.
+      const auto NonZero = Run(true, Size, FromMemory, 1);
+      CHECK(NonZero.CmpSize == Size);
+      CHECK(NonZero.HasAPFLGFromCompare);
+      CHECK(NonZero.NumRmif == 0);
+    }
+  }
+}
+
 TEST_CASE("RFCE FoldVectorBitwise - deferred dead-load cleanup preserves canonical LoadRegister for later VBSL") {
   FEXCore::Utils::PooledAllocatorMalloc Allocator;
   IREmitter IREmit(Allocator, false);
@@ -979,4 +1060,70 @@ TEST_CASE("RFCE FoldVectorBitwise - DeferredDeadLoads does not double-unlink loa
       CHECK(N != Removed);
     }
   }
+}
+
+TEST_CASE("RFCE FoldVectorBitwise - a deferred dead load that is also a dead select mask is removed once") {
+  FEXCore::Utils::PooledAllocatorMalloc Allocator;
+  IREmitter IREmit(Allocator, false);
+  auto Pass = CreateDeadFlagCalculationEliminination(/*APFLG=*/false);
+
+  IREmit.ReownOrClaimBuffer();
+  auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x63400, 0, 0, 0, 0);
+  auto Block = IREmit.CreateCodeNode();
+  IREmit.SetCurrentCodeBlock(Block);
+  Header.first->Blocks = IREmit.WrapNode(Block);
+
+  auto Store = [&](Ref Value, uint8_t Reg) {
+    Ref S = IREmit._StoreRegister(Value, OpSize::i128Bit);
+    S->Reg = PhysicalRegister(RegClass::FPRFixed, Reg).Raw;
+  };
+
+  Ref A = IREmit._LoadRegister(5, RegClass::FPR, OpSize::i128Bit);
+  Ref Canonical = IREmit._LoadRegister(1, RegClass::FPR, OpSize::i128Bit);
+  Store(Canonical, 6);
+  // Mask loses its last use in the compare fold, and again as the mask of the select. Not is its neighbour in the list.
+  Ref Mask = IREmit._LoadRegister(1, RegClass::FPR, OpSize::i128Bit);
+  Ref Not = IREmit._VNot(OpSize::i128Bit, A);
+  Ref Ones = IREmit._VCMPEQ(OpSize::i128Bit, OpSize::i32Bit, Mask, Mask);
+  Store(IREmit._VXor(OpSize::i128Bit, IREmit._LoadRegister(0, RegClass::FPR, OpSize::i128Bit), Ones), 0);
+  Ref And = IREmit._VAnd(OpSize::i128Bit, IREmit._LoadRegister(3, RegClass::FPR, OpSize::i128Bit), Mask);
+  Ref Andn = IREmit._VAndn(OpSize::i128Bit, IREmit._LoadRegister(4, RegClass::FPR, OpSize::i128Bit), Mask);
+  Store(IREmit._VOr(OpSize::i128Bit, And, Andn), 3);
+  // Removes Not after Mask is gone. A second removal of Mask would link Not back in.
+  Store(IREmit._VNot(OpSize::i128Bit, Not), 7);
+  IREmit._InvalidateFlags(~0U);
+  IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                       IREmit.Invalid());
+
+  Pass->Run(&IREmit);
+
+  auto IR = IREmit.ViewIR();
+  fextl::vector<Ref> Forward, Backward;
+  bool HasSelect = false;
+  for (auto [CodeNode, IROp] : IR.GetCode(Block)) {
+    Forward.push_back(CodeNode);
+    HasSelect |= IROp->Op == OP_VBSL;
+    CHECK(CodeNode != Mask);
+    CHECK(CodeNode != Not);
+  }
+  CHECK(HasSelect);
+
+  auto BlockOp = IR.GetOp<IROp_CodeBlock>(Block);
+  const auto Begin = IR.at(BlockOp->Begin);
+  for (auto It = IR.at(BlockOp->Last);; --It) {
+    auto [CodeNode, IROp] = It();
+    // GetCode doesn't return the markers at both ends of the block.
+    if (IROp->Op != OP_BEGINBLOCK && IROp->Op != OP_ENDBLOCK) {
+      Backward.push_back(CodeNode);
+    }
+    if (It == Begin || Backward.size() > 100) {
+      break;
+    }
+  }
+  std::reverse(Backward.begin(), Backward.end());
+  std::erase_if(Forward, [&](Ref Node) {
+    const auto Op = IR.GetOp<IROp_Header>(Node)->Op;
+    return Op == OP_BEGINBLOCK || Op == OP_ENDBLOCK;
+  });
+  CHECK(Forward == Backward);
 }

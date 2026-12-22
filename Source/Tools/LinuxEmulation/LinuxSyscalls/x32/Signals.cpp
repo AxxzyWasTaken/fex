@@ -13,6 +13,7 @@ $end_info$
 #include "LinuxSyscalls/x32/Types.h"
 
 #include <FEXCore/Core/SignalDelegator.h>
+#include <FEXCore/Utils/X32ThreadSignalTimeHelpers.h>
 #include <errno.h>
 #include <signal.h>
 #include <stdint.h>
@@ -99,6 +100,9 @@ void RegisterSignals(FEX::HLE::SyscallHandler* Handler) {
   });
 
   REGISTER_SYSCALL_IMPL_X32(sigpending, [](FEXCore::Core::CpuStateFrame* Frame, compat_old_sigset_t* set) -> uint64_t {
+    if (!set) {
+      return -EFAULT;
+    }
     uint64_t HostSet {};
     uint64_t Result =
       FEX::HLE::_SyscallHandler->GetSignalDelegator()->GuestSigPending(FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame), &HostSet, 8);
@@ -114,7 +118,10 @@ void RegisterSignals(FEX::HLE::SyscallHandler* Handler) {
     GuestSigAction newact {};
     GuestSigAction oldact {};
     newact.sigaction_handler.handler = reinterpret_cast<decltype(newact.sigaction_handler.handler)>(handler);
-    FEX::HLE::_SyscallHandler->GetSignalDelegator()->RegisterGuestSignalHandler(signum, &newact, &oldact);
+    uint64_t Result = FEX::HLE::_SyscallHandler->GetSignalDelegator()->RegisterGuestSignalHandler(signum, &newact, &oldact);
+    if (Result != 0) {
+      return Result;
+    }
     return static_cast<uint32_t>(reinterpret_cast<uint64_t>(oldact.sigaction_handler.handler));
   });
 
@@ -187,9 +194,9 @@ void RegisterSignals(FEX::HLE::SyscallHandler* Handler) {
                               }
 
                               siginfo_t HostInfo {};
-                              uint64_t Result =
-                                FEX::HLE::_SyscallHandler->GetSignalDelegator()->GuestSigTimedWait(set, &HostInfo, timeout_ptr, sigsetsize);
-                              if (Result != -1) {
+                              uint64_t Result = FEX::HLE::_SyscallHandler->GetSignalDelegator()->GuestSigTimedWait(
+                                set, info ? &HostInfo : nullptr, timeout_ptr, sigsetsize);
+                              if (FEXCore::Utils::X32Compat::ShouldWriteSigTimedWaitInfo(Result, static_cast<bool>(info))) {
                                 FaultSafeUserMemAccess::VerifyIsWritable(info, sizeof(*info));
                                 // We need to translate the 64-bit siginfo_t to 32-bit siginfo_t
                                 CopySigInfo(info, HostInfo);
@@ -202,9 +209,9 @@ void RegisterSignals(FEX::HLE::SyscallHandler* Handler) {
                             [](FEXCore::Core::CpuStateFrame* Frame, uint64_t* set, compat_ptr<FEXCore::x86::siginfo_t> info,
                                const struct timespec* timeout, size_t sigsetsize) -> uint64_t {
                               siginfo_t HostInfo {};
-                              uint64_t Result =
-                                FEX::HLE::_SyscallHandler->GetSignalDelegator()->GuestSigTimedWait(set, &HostInfo, timeout, sigsetsize);
-                              if (Result != -1) {
+                              uint64_t Result = FEX::HLE::_SyscallHandler->GetSignalDelegator()->GuestSigTimedWait(
+                                set, info ? &HostInfo : nullptr, timeout, sigsetsize);
+                              if (FEXCore::Utils::X32Compat::ShouldWriteSigTimedWaitInfo(Result, static_cast<bool>(info))) {
                                 FaultSafeUserMemAccess::VerifyIsWritable(info, sizeof(*info));
                                 // We need to translate the 64-bit siginfo_t to 32-bit siginfo_t
                                 CopySigInfo(info, HostInfo);

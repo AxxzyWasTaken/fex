@@ -13,7 +13,7 @@
       "I8MM",
       "DOTPROD"
     ],
-    "BinaryCacheVersion": 64
+    "BinaryCacheVersion": 69
   },
   "Instructions": {
     "vpshufb xmm0, xmm1, xmm2": {
@@ -740,14 +740,13 @@
       ]
     },
     "vpmovsxbw ymm0, xmm1": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "Comment": [
         "Map 2 0b01 0x20 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "dup v2.2d, v17.d[1]",
         "sxtl v16.8h, v17.8b",
-        "sxtl v2.8h, v2.8b",
+        "sxtl2 v2.8h, v17.16b",
         "str q2, [x28, #192]"
       ]
     },
@@ -763,16 +762,14 @@
       ]
     },
     "vpmovsxbd ymm0, xmm1": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 2 0b01 0x21 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "dup v2.4s, v17.s[1]",
-        "sxtl v3.8h, v17.8b",
-        "sxtl v16.4s, v3.4h",
-        "sxtl v2.8h, v2.8b",
-        "sxtl v2.4s, v2.4h",
+        "sxtl v2.8h, v17.8b",
+        "sxtl v16.4s, v2.4h",
+        "sxtl2 v2.4s, v2.8h",
         "str q2, [x28, #192]"
       ]
     },
@@ -789,18 +786,15 @@
       ]
     },
     "vpmovsxbq ymm0, xmm1": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 5,
       "Comment": [
         "Map 2 0b01 0x22 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "dup v2.8h, v17.h[1]",
-        "sxtl v3.8h, v17.8b",
-        "sxtl v3.4s, v3.4h",
-        "sxtl v16.2d, v3.2s",
-        "sxtl v2.8h, v2.8b",
+        "sxtl v2.8h, v17.8b",
         "sxtl v2.4s, v2.4h",
-        "sxtl v2.2d, v2.2s",
+        "sxtl v16.2d, v2.2s",
+        "sxtl2 v2.2d, v2.4s",
         "str q2, [x28, #192]"
       ]
     },
@@ -815,14 +809,13 @@
       ]
     },
     "vpmovsxwd ymm0, xmm1": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "Comment": [
         "Map 2 0b01 0x23 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "dup v2.2d, v17.d[1]",
         "sxtl v16.4s, v17.4h",
-        "sxtl v2.4s, v2.4h",
+        "sxtl2 v2.4s, v17.8h",
         "str q2, [x28, #192]"
       ]
     },
@@ -838,16 +831,14 @@
       ]
     },
     "vpmovsxwq ymm0, xmm1": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 2 0b01 0x24 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "dup v2.4s, v17.s[1]",
-        "sxtl v3.4s, v17.4h",
-        "sxtl v16.2d, v3.2s",
-        "sxtl v2.4s, v2.4h",
-        "sxtl v2.2d, v2.2s",
+        "sxtl v2.4s, v17.4h",
+        "sxtl v16.2d, v2.2s",
+        "sxtl2 v2.2d, v2.4s",
         "str q2, [x28, #192]"
       ]
     },
@@ -862,14 +853,13 @@
       ]
     },
     "vpmovsxdq ymm0, xmm1": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "Comment": [
         "Map 2 0b01 0x25 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "dup v2.2d, v17.d[1]",
         "sxtl v16.2d, v17.2s",
-        "sxtl v2.2d, v2.2s",
+        "sxtl2 v2.2d, v17.4s",
         "str q2, [x28, #192]"
       ]
     },
@@ -886,18 +876,16 @@
       ]
     },
     "vpmuldq ymm0, ymm1, ymm2": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 6,
       "Comment": [
         "Map 2 0b01 0x28 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldp q2, q3, [x28, #208]",
-        "uzp1 v4.4s, v17.4s, v17.4s",
-        "uzp1 v5.4s, v18.4s, v18.4s",
-        "smull v16.2d, v4.2s, v5.2s",
-        "uzp1 v2.4s, v2.4s, v2.4s",
-        "uzp1 v3.4s, v3.4s, v3.4s",
-        "smull v2.2d, v2.2s, v3.2s",
+        "uzp1 v2.4s, v17.4s, v2.4s",
+        "uzp1 v3.4s, v18.4s, v3.4s",
+        "smull v16.2d, v2.2s, v3.2s",
+        "smull2 v2.2d, v2.4s, v3.4s",
         "str q2, [x28, #192]"
       ]
     },
@@ -1200,14 +1188,13 @@
       ]
     },
     "vpmovzxbw ymm0, xmm1": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "Comment": [
         "Map 2 0b01 0x30 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "dup v2.2d, v17.d[1]",
         "uxtl v16.8h, v17.8b",
-        "uxtl v2.8h, v2.8b",
+        "uxtl2 v2.8h, v17.16b",
         "str q2, [x28, #192]"
       ]
     },
@@ -1223,16 +1210,14 @@
       ]
     },
     "vpmovzxbd ymm0, xmm1": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 2 0b01 0x31 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "dup v2.4s, v17.s[1]",
-        "uxtl v3.8h, v17.8b",
-        "uxtl v16.4s, v3.4h",
-        "uxtl v2.8h, v2.8b",
-        "uxtl v2.4s, v2.4h",
+        "uxtl v2.8h, v17.8b",
+        "uxtl v16.4s, v2.4h",
+        "uxtl2 v2.4s, v2.8h",
         "str q2, [x28, #192]"
       ]
     },
@@ -1249,18 +1234,15 @@
       ]
     },
     "vpmovzxbq ymm0, xmm1": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 5,
       "Comment": [
         "Map 2 0b01 0x32 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "dup v2.8h, v17.h[1]",
-        "uxtl v3.8h, v17.8b",
-        "uxtl v3.4s, v3.4h",
-        "uxtl v16.2d, v3.2s",
-        "uxtl v2.8h, v2.8b",
+        "uxtl v2.8h, v17.8b",
         "uxtl v2.4s, v2.4h",
-        "uxtl v2.2d, v2.2s",
+        "uxtl v16.2d, v2.2s",
+        "uxtl2 v2.2d, v2.4s",
         "str q2, [x28, #192]"
       ]
     },
@@ -1275,14 +1257,13 @@
       ]
     },
     "vpmovzxwd ymm0, xmm1": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "Comment": [
         "Map 2 0b01 0x33 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "dup v2.2d, v17.d[1]",
         "uxtl v16.4s, v17.4h",
-        "uxtl v2.4s, v2.4h",
+        "uxtl2 v2.4s, v17.8h",
         "str q2, [x28, #192]"
       ]
     },
@@ -1298,16 +1279,14 @@
       ]
     },
     "vpmovzxwq ymm0, xmm1": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 2 0b01 0x34 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "dup v2.4s, v17.s[1]",
-        "uxtl v3.4s, v17.4h",
-        "uxtl v16.2d, v3.2s",
-        "uxtl v2.4s, v2.4h",
-        "uxtl v2.2d, v2.2s",
+        "uxtl v2.4s, v17.4h",
+        "uxtl v16.2d, v2.2s",
+        "uxtl2 v2.2d, v2.4s",
         "str q2, [x28, #192]"
       ]
     },
@@ -1322,14 +1301,13 @@
       ]
     },
     "vpmovzxdq ymm0, xmm1": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "Comment": [
         "Map 2 0b01 0x35 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "dup v2.2d, v17.d[1]",
         "uxtl v16.2d, v17.2s",
-        "uxtl v2.2d, v2.2s",
+        "uxtl2 v2.2d, v17.4s",
         "str q2, [x28, #192]"
       ]
     },

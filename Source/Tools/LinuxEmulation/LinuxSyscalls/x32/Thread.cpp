@@ -16,6 +16,7 @@ $end_info$
 
 #include <FEXCore/Core/CoreState.h>
 #include <FEXCore/Debug/InternalThreadState.h>
+#include <FEXCore/Utils/X32ThreadSignalTimeHelpers.h>
 #include <FEXCore/fextl/vector.h>
 
 #include <errno.h>
@@ -44,31 +45,40 @@ namespace FEX::HLE::x32 {
 // 6/12 = glibc
 // 7/13 = wine fs
 // 8/14 = etc
-constexpr uint32_t TLS_NextEntry = 12;
-constexpr uint32_t TLS_MaxEntry = TLS_NextEntry + 3;
+constexpr uint32_t TLS_NextEntry = FEXCore::Utils::X32Compat::X32TLSEntryMin;
+constexpr uint32_t TLS_MaxEntry = FEXCore::Utils::X32Compat::X32TLSEntryMax;
 
 uint64_t SetThreadArea(FEXCore::Core::CpuStateFrame* Frame, void* tls) {
   struct x32::user_desc* u_info = reinterpret_cast<struct x32::user_desc*>(tls);
+  if (!u_info) {
+    return -EFAULT;
+  }
   FaultSafeUserMemAccess::VerifyIsReadable(u_info, sizeof(*u_info));
 
-  if (u_info->entry_number == -1) {
+  uint32_t Entry = u_info->entry_number;
+  if (FEXCore::Utils::X32Compat::IsAllocateX32TLSEntry(Entry)) {
     for (uint32_t i = TLS_NextEntry; i < TLS_MaxEntry; ++i) {
       auto GDT = &Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_GDT][i];
       if (Frame->State.CalculateGDTLimit(*GDT) == 0) {
         // If the limit is zero then it isn't present with our setup
-        u_info->entry_number = i;
+        Entry = i;
         break;
       }
     }
 
-    if (u_info->entry_number == -1) {
+    if (FEXCore::Utils::X32Compat::IsAllocateX32TLSEntry(Entry)) {
       // Couldn't find a slot. Return empty handed
       return -ESRCH;
     }
+
+    FaultSafeUserMemAccess::VerifyIsWritable(u_info, sizeof(*u_info));
+    u_info->entry_number = Entry;
+  } else if (!FEXCore::Utils::X32Compat::IsValidX32TLSEntry(Entry)) {
+    return -EINVAL;
   }
 
   // Now we need to update the thread's GDT to handle this change
-  auto GDT = &Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_GDT][u_info->entry_number];
+  auto GDT = &Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_GDT][Entry];
   Frame->State.SetGDTBase(GDT, u_info->base_addr);
   Frame->State.SetGDTLimit(GDT, 0xF'FFFFU);
 
@@ -76,22 +86,22 @@ uint64_t SetThreadArea(FEXCore::Core::CpuStateFrame* Frame, void* tls) {
   const auto GetEntry = [](auto value) {
     return value >> 3;
   };
-  if (GetEntry(Frame->State.cs_idx) == u_info->entry_number) {
+  if (GetEntry(Frame->State.cs_idx) == Entry) {
     Frame->State.cs_cached = Frame->State.CalculateGDTBase(*GDT);
   }
-  if (GetEntry(Frame->State.ds_idx) == u_info->entry_number) {
+  if (GetEntry(Frame->State.ds_idx) == Entry) {
     Frame->State.ds_cached = Frame->State.CalculateGDTBase(*GDT);
   }
-  if (GetEntry(Frame->State.es_idx) == u_info->entry_number) {
+  if (GetEntry(Frame->State.es_idx) == Entry) {
     Frame->State.es_cached = Frame->State.CalculateGDTBase(*GDT);
   }
-  if (GetEntry(Frame->State.fs_idx) == u_info->entry_number) {
+  if (GetEntry(Frame->State.fs_idx) == Entry) {
     Frame->State.fs_cached = Frame->State.CalculateGDTBase(*GDT);
   }
-  if (GetEntry(Frame->State.gs_idx) == u_info->entry_number) {
+  if (GetEntry(Frame->State.gs_idx) == Entry) {
     Frame->State.gs_cached = Frame->State.CalculateGDTBase(*GDT);
   }
-  if (GetEntry(Frame->State.ss_idx) == u_info->entry_number) {
+  if (GetEntry(Frame->State.ss_idx) == Entry) {
     Frame->State.ss_cached = Frame->State.CalculateGDTBase(*GDT);
   }
   return 0;
@@ -152,9 +162,13 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
     set_thread_area, [](FEXCore::Core::CpuStateFrame* Frame, struct user_desc* u_info) -> uint64_t { return SetThreadArea(Frame, u_info); });
 
   REGISTER_SYSCALL_IMPL_X32(get_thread_area, [](FEXCore::Core::CpuStateFrame* Frame, struct user_desc* u_info) -> uint64_t {
+    if (!u_info) {
+      return -EFAULT;
+    }
+    FaultSafeUserMemAccess::VerifyIsReadable(u_info, sizeof(*u_info));
     // Index to fetch comes from the user_desc
     uint32_t Entry = u_info->entry_number;
-    if (Entry < TLS_NextEntry || Entry >= TLS_MaxEntry) {
+    if (!FEXCore::Utils::X32Compat::IsValidX32TLSEntry(Entry)) {
       return -EINVAL;
     }
 
@@ -163,6 +177,7 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
     const auto& GDT = &Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_GDT][Entry];
 
     memset(u_info, 0, sizeof(*u_info));
+    u_info->entry_number = Entry;
 
     // FEX only stores base instead of the full GDT
     u_info->base_addr = Frame->State.CalculateGDTBase(*GDT);
@@ -210,8 +225,7 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
     futex, [](FEXCore::Core::CpuStateFrame* Frame, int* uaddr, int futex_op, int val, const timespec32* timeout, int* uaddr2, uint32_t val3) -> uint64_t {
       const void* timeout_ptr = (const void*)timeout;
       struct timespec tp64 {};
-      int cmd = futex_op & FUTEX_CMD_MASK;
-      if (timeout && (cmd == FUTEX_WAIT || cmd == FUTEX_LOCK_PI || cmd == FUTEX_WAIT_BITSET || cmd == FUTEX_WAIT_REQUEUE_PI)) {
+      if (timeout && FEXCore::Utils::X32Compat::FutexOpTakesTimespec(futex_op)) {
         FaultSafeUserMemAccess::VerifyIsReadable(timeout, sizeof(*timeout));
         // timeout argument is only handled as timespec in these cases
         // Otherwise just an integer
@@ -238,8 +252,6 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
       }
 
       if (old_ss) {
-        FaultSafeUserMemAccess::VerifyIsReadable(old_ss, sizeof(*old_ss));
-        old64 = *old_ss;
         old64_ptr = &old64;
       }
       uint64_t Result = FEX::HLE::_SyscallHandler->GetSignalDelegator()->RegisterGuestSigAltStack(
@@ -259,7 +271,15 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
     fextl::vector<const char*> Envp;
 
     if (argv) {
-      for (int i = 0; argv[i]; i++) {
+      const uint64_t ArgvBase = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(argv));
+      for (size_t i = 0;; ++i) {
+        if (!FEXCore::Utils::X32Compat::IsX32PtrArrayElemInBounds(ArgvBase, i)) {
+          return -EFAULT;
+        }
+        FaultSafeUserMemAccess::VerifyIsReadable(&argv[i], sizeof(argv[i]));
+        if (!argv[i]) {
+          break;
+        }
         Args.push_back(reinterpret_cast<const char*>(static_cast<uintptr_t>(argv[i])));
       }
 
@@ -267,7 +287,15 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
     }
 
     if (envp) {
-      for (int i = 0; envp[i]; i++) {
+      const uint64_t EnvpBase = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(envp));
+      for (size_t i = 0;; ++i) {
+        if (!FEXCore::Utils::X32Compat::IsX32PtrArrayElemInBounds(EnvpBase, i)) {
+          return -EFAULT;
+        }
+        FaultSafeUserMemAccess::VerifyIsReadable(&envp[i], sizeof(envp[i]));
+        if (!envp[i]) {
+          break;
+        }
         Envp.push_back(reinterpret_cast<const char*>(static_cast<uintptr_t>(envp[i])));
       }
       Envp.push_back(nullptr);
@@ -287,7 +315,15 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
       fextl::vector<const char*> Envp;
 
       if (argv) {
-        for (int i = 0; argv[i]; i++) {
+        const uint64_t ArgvBase = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(argv));
+        for (size_t i = 0;; ++i) {
+          if (!FEXCore::Utils::X32Compat::IsX32PtrArrayElemInBounds(ArgvBase, i)) {
+            return -EFAULT;
+          }
+          FaultSafeUserMemAccess::VerifyIsReadable(&argv[i], sizeof(argv[i]));
+          if (!argv[i]) {
+            break;
+          }
           Args.push_back(reinterpret_cast<const char*>(static_cast<uintptr_t>(argv[i])));
         }
 
@@ -295,7 +331,15 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
       }
 
       if (envp) {
-        for (int i = 0; envp[i]; i++) {
+        const uint64_t EnvpBase = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(envp));
+        for (size_t i = 0;; ++i) {
+          if (!FEXCore::Utils::X32Compat::IsX32PtrArrayElemInBounds(EnvpBase, i)) {
+            return -EFAULT;
+          }
+          FaultSafeUserMemAccess::VerifyIsReadable(&envp[i], sizeof(envp[i]));
+          if (!envp[i]) {
+            break;
+          }
           Envp.push_back(reinterpret_cast<const char*>(static_cast<uintptr_t>(envp[i])));
         }
         Envp.push_back(nullptr);
@@ -316,12 +360,10 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
     struct rusage* usage64_p {};
 
     if (rusage) {
-      FaultSafeUserMemAccess::VerifyIsReadable(rusage, sizeof(*rusage));
-      usage64 = *rusage;
       usage64_p = &usage64;
     }
     uint64_t Result = ::wait4(pid, wstatus, options, usage64_p);
-    if (rusage) {
+    if (rusage && FEXCore::Utils::X32Compat::ShouldWriteWait4Rusage(Result)) {
       FaultSafeUserMemAccess::VerifyIsWritable(rusage, sizeof(*rusage));
       *rusage = usage64;
     }
@@ -332,25 +374,13 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
                             [](FEXCore::Core::CpuStateFrame* Frame, int which, pid_t upid, compat_ptr<FEXCore::x86::siginfo_t> info,
                                int options, struct rusage_32* rusage) -> uint64_t {
                               struct rusage usage64 {};
-                              struct rusage* usage64_p {};
+                              struct rusage* usage64_p = rusage ? &usage64 : nullptr;
 
                               siginfo_t info64 {};
-                              siginfo_t* info64_p {};
+                              uint64_t Result = ::syscall(SYSCALL_DEF(waitid), which, upid, &info64, options, usage64_p);
 
-                              if (rusage) {
-                                FaultSafeUserMemAccess::VerifyIsReadable(rusage, sizeof(*rusage));
-                                usage64 = *rusage;
-                                usage64_p = &usage64;
-                              }
-
-                              if (info) {
-                                info64_p = &info64;
-                              }
-
-                              uint64_t Result = ::syscall(SYSCALL_DEF(waitid), which, upid, info64_p, options, usage64_p);
-
-                              if (Result != -1) {
-                                if (rusage) {
+                              if (Result == 0) {
+                                if (FEXCore::Utils::X32Compat::ShouldWriteWaitidRusage(Result, info64.si_pid, rusage != nullptr)) {
                                   FaultSafeUserMemAccess::VerifyIsWritable(rusage, sizeof(*rusage));
                                   *rusage = usage64;
                                 }
