@@ -1428,7 +1428,6 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     blr(TMP1);
 
     // This is a ExitFunctionLinkData struct
-    BindOrRestart(&l_ExitLink);
     dc64(0); // HostCode
     if (PendingJumpThunk.PatchSiteAddress) {
       // GuestRIP with an extra step
