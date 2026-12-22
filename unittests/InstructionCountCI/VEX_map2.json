@@ -121,20 +121,19 @@
       ]
     },
     "vpmaddubsw xmm0, xmm1, xmm2": {
-      "ExpectedInstructionCount": 9,
+      "ExpectedInstructionCount": 8,
       "Comment": [
         "Map 2 0b01 0x04 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "uxtl v2.8h, v17.8b",
-        "sxtl v3.8h, v18.8b",
+        "ushr v2.8h, v17.8h, #8",
+        "sshr v3.8h, v18.8h, #8",
         "mul v2.8h, v2.8h, v3.8h",
-        "uxtl2 v3.8h, v17.16b",
-        "sxtl2 v4.8h, v18.16b",
-        "mul v3.8h, v3.8h, v4.8h",
-        "uzp1 v4.8h, v2.8h, v3.8h",
-        "uzp2 v2.8h, v2.8h, v3.8h",
-        "sqadd v16.8h, v4.8h, v2.8h"
+        "shl v3.8h, v17.8h, #8",
+        "ushr v3.8h, v3.8h, #1",
+        "shl v4.8h, v18.8h, #8",
+        "sqdmulh v3.8h, v3.8h, v4.8h",
+        "sqadd v16.8h, v3.8h, v2.8h"
       ]
     },
     "vpmaddubsw ymm0, ymm1, ymm2": {
