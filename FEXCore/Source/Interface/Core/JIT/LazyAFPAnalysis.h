@@ -6,6 +6,7 @@
 #include <FEXCore/IR/IR.h>
 #include <FEXCore/fextl/vector.h>
 
+#include <array>
 #include <cstdint>
 
 namespace FEXCore::CPU {
@@ -39,7 +40,7 @@ struct LazyAFPAnalysis {
   fextl::vector<BlockInfo> Blocks;
 };
 
-inline LazyAFPAnalysis::Effect ClassifyLazyAFP(IR::IROps Op) {
+constexpr LazyAFPAnalysis::Effect ClassifyLazyAFP(IR::IROps Op) {
   using namespace FEXCore::IR;
   switch (Op) {
   case OP_FCMP:
@@ -126,6 +127,20 @@ inline LazyAFPAnalysis::Effect ClassifyLazyAFP(IR::IROps Op) {
   }
 }
 
+// The effects of all ops, and whether an op ends a block with a jump.
+struct LazyAFPOp {
+  LazyAFPAnalysis::Effect Effect;
+  bool IsJump;
+};
+
+inline constexpr auto LazyAFPOps = [] {
+  std::array<LazyAFPOp, IR::OP_LAST + 1> Ret {};
+  for (size_t Op = 0; Op < Ret.size(); ++Op) {
+    Ret[Op] = {.Effect = ClassifyLazyAFP(IR::IROps(Op)), .IsJump = Op == IR::OP_JUMP || Op == IR::OP_CONDJUMP};
+  }
+  return Ret;
+}();
+
 // CanAssume(ID) is false for blocks that can be entered, or resumed, with AFP disabled.
 template<typename F>
 inline void AnalyzeLazyAFP(const IR::IRListView& IR, F&& CanAssume, LazyAFPAnalysis& Out) {
@@ -144,17 +159,20 @@ inline void AnalyzeLazyAFP(const IR::IRListView& IR, F&& CanAssume, LazyAFPAnaly
     Block.CanAssume = !BlockOp->EntryPoint && BlockOp->ID != 0 && CanAssume(BlockOp->ID);
     Block.NeededAtEntry = true;
     for (auto [CodeNode, IROp] : IR.GetCode(BlockNode)) {
-      if (IROp->Op == IR::OP_JUMP) {
+      const auto Op = LazyAFPOps[IROp->Op];
+      if (Op.Effect != Effect::None) {
+        Block.First = Block.First == Effect::None ? Op.Effect : Block.First;
+        Block.Last = Op.Effect;
+      } else if (!Op.IsJump) {
+        continue;
+      } else if (IROp->Op == IR::OP_JUMP) {
         Block.Succs[0] = BlockID(IROp->template C<IR::IROp_Jump>()->TargetBlock);
         Block.NumSuccs = 1;
-      } else if (IROp->Op == IR::OP_CONDJUMP) {
+      } else {
         const auto* Jump = IROp->template C<IR::IROp_CondJump>();
         Block.Succs[0] = BlockID(Jump->TrueBlock);
         Block.Succs[1] = BlockID(Jump->FalseBlock);
         Block.NumSuccs = 2;
-      } else if (const auto Effect = ClassifyLazyAFP(IROp->Op); Effect != Effect::None) {
-        Block.First = Block.First == Effect::None ? Effect : Block.First;
-        Block.Last = Effect;
       }
     }
   }
