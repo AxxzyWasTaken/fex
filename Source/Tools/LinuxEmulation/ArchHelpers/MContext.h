@@ -23,6 +23,8 @@ enum ContextFlags : uint32_t {
   CONTEXT_FLAG_INDISPATCHER = (1U << 1),
   CONTEXT_FLAG_FPR_IN_UCONTEXT = (1U << 2),
   CONTEXT_FLAG_SYSCALL_TRAP = (1U << 3),
+  // Interrupted by an asynchronous signal, which JIT code only takes where all guest state is in its registers and the context.
+  CONTEXT_FLAG_EXACT_STATE = (1U << 4),
 };
 
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
@@ -51,6 +53,9 @@ struct X86ContextBackup {
   uint32_t Flags;
   uint64_t OriginalRIP;
   uint32_t OriginalEFLAGS;
+
+  // How far the interrupted JIT code had lowered the stack pointer.
+  uint32_t BlockStackSize;
   uint64_t FPStateLocation;
   uint64_t UContextLocation;
   uint64_t SigInfoLocation;
@@ -80,6 +85,9 @@ struct ArmContextBackup {
   uint32_t Flags;
   uint64_t OriginalRIP;
   uint32_t OriginalEFLAGS;
+
+  // How far the interrupted JIT code had lowered the stack pointer.
+  uint32_t BlockStackSize;
   uint64_t FPStateLocation;
   uint64_t UContextLocation;
   uint64_t SigInfoLocation;

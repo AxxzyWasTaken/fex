@@ -2711,7 +2711,8 @@ void OpDispatchBuilder::VPSRAIOp(OpcodeArgs, IR::OpSize ElementSize) {
 
 void OpDispatchBuilder::AVXVariableShiftImpl(OpcodeArgs, IROps IROp) {
   const auto DstSize = OpSizeFromDst(Op);
-  const auto SrcSize = OpSizeFromSrc(Op);
+  // VEX.W selects the element size, also in 32-bit mode where the decoded source size ignores it.
+  const auto SrcSize = Op->Flags & X86Tables::DecodeFlags::FLAG_OPTION_AVX_W ? OpSize::i64Bit : OpSize::i32Bit;
 
   Ref Vector = LoadSourceFPR_WithOpSize(Op, Op->Src[0], DstSize, Op->Flags);
   Ref ShiftVector = LoadSourceFPR_WithOpSize(Op, Op->Src[1], DstSize, Op->Flags);
@@ -3042,7 +3043,9 @@ void OpDispatchBuilder::VMASKMOVOp(OpcodeArgs, IR::OpSize ElementSize, bool IsSt
 }
 
 void OpDispatchBuilder::VPMASKMOVOp(OpcodeArgs, bool IsStore) {
-  VMASKMOVOpImpl(Op, OpSizeFromSrc(Op), OpSizeFromDst(Op), IsStore, Op->Src[0], Op->Src[1]);
+  // VEX.W selects the element size, also in 32-bit mode where the decoded source size ignores it.
+  const auto ElementSize = Op->Flags & X86Tables::DecodeFlags::FLAG_OPTION_AVX_W ? OpSize::i64Bit : OpSize::i32Bit;
+  VMASKMOVOpImpl(Op, ElementSize, OpSizeFromDst(Op), IsStore, Op->Src[0], Op->Src[1]);
 }
 
 void OpDispatchBuilder::MOVBetweenGPR_FPR(OpcodeArgs, VectorOpType VectorType) {
@@ -3769,7 +3772,8 @@ void OpDispatchBuilder::MOVQ2DQ(OpcodeArgs, bool ToXMM) {
 
   // This instruction is a bit special in that if the source is MMX then it zexts to 128bit
   if (ToXMM) {
-    Src = VZeroExtendOperand(OpSize::i128Bit, Op->Src[0], Src);
+    // The value of an MMX register written earlier in the block can have anything in its upper 64 bits, so clear them here.
+    Src = _VMov(OpSize::i64Bit, Src);
     StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, Src);
   } else {
     // This is simple, just store the result
