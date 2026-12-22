@@ -25,6 +25,7 @@ set(TESTS
   LazyAFP
   LookupCacheL1
   MemoryNotifyLock
+  PageSizeExec
   PatchableDataMasks
   RegisterAllocationSpillSlots
   RIPAnchorAndCfinv
