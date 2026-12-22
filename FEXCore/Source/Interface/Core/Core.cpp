@@ -539,6 +539,14 @@ void ContextImpl::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThread
   }
 }
 
+void ContextImpl::PauseBeforeFork() {
+  DiskCache.PauseBeforeFork();
+}
+
+void ContextImpl::ResumeAfterFork(bool Child) {
+  DiskCache.ResumeAfterFork(Child);
+}
+
 void ContextImpl::LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) {
   CodeInvalidationMutex.lock();
   ThreadListLock.lock();

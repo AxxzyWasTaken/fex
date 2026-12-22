@@ -205,6 +205,8 @@ public:
   void DestroyThread(FEXCore::Core::InternalThreadState* Thread) override;
 
 #ifndef _WIN32
+  void PauseBeforeFork() override;
+  void ResumeAfterFork(bool Child) override;
   void LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) override;
   void UnlockAfterFork(FEXCore::Core::InternalThreadState* Thread, bool Child) override;
 #endif

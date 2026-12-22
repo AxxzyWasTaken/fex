@@ -135,6 +135,11 @@ public:
 
   FEX_DEFAULT_VISIBILITY virtual void DestroyThread(FEXCore::Core::InternalThreadState* Thread) = 0;
 #ifndef _WIN32
+  // Waits for the running disk cache store and holds back the next one until ResumeAfterFork. Call it once per fork, before the first
+  // LockBeforeFork: the store may need those locks, and retrying them must not let another store start. Several threads can pause at once.
+  FEX_DEFAULT_VISIBILITY virtual void PauseBeforeFork() {}
+  // Call it once per fork, after the last UnlockAfterFork.
+  FEX_DEFAULT_VISIBILITY virtual void ResumeAfterFork(bool Child) {}
   FEX_DEFAULT_VISIBILITY virtual void LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) {}
   FEX_DEFAULT_VISIBILITY virtual void UnlockAfterFork(FEXCore::Core::InternalThreadState* Thread, bool Child) {}
 #endif

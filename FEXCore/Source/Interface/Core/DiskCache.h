@@ -202,6 +202,9 @@ namespace DiskCache {
     void Shutdown();
     void Reinit(FEXCore::Context::ContextImpl* CTX);
 
+    void PauseBeforeFork();
+    void ResumeAfterFork(bool Child);
+
     // Callers hold the code invalidation mutex shared until the last use of the cached entry.
     std::optional<CodeHitData> Lookup(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region, uint64_t GuestRIP,
                                       std::optional<uint64_t>& GuestCodeKey);
@@ -217,6 +220,8 @@ namespace DiskCache {
     XXH128_hash_t GetBucketHash() const {
       return BucketHash;
     }
+    // Also selects relocatable code generation, which each emitter fixes when it is created. So this stays true in a forked child,
+    // although that has no Writer and stores nothing.
     bool IsWritingDiskCache() const {
       return WritingDiskCache;
     }
