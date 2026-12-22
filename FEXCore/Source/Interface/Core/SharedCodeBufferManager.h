@@ -282,12 +282,17 @@ public:
     return Latest.get();
   }
 
+#ifndef _WIN32
+  void LockBeforeFork();
+  void UnlockAfterFork(bool Child);
+#endif
+
 private:
-  mutable std::mutex LatestMutex;
+  mutable FEXCore::ForkableUniqueMutex LatestMutex;
   fextl::shared_ptr<CodeBuffer> Latest;
   fextl::vector<fextl::shared_ptr<CodeBuffer>> Replaced;
 
-  fextl::shared_ptr<CodeBuffer> AllocateNewLocked(size_t Size, std::unique_lock<std::mutex>& lk);
+  fextl::shared_ptr<CodeBuffer> AllocateNewLocked(size_t Size, std::unique_lock<FEXCore::ForkableUniqueMutex>& lk);
 
   size_t InitialCodeSize {};
   size_t MaxCodeSize {};

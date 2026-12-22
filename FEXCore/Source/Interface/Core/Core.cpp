@@ -523,6 +523,7 @@ void ContextImpl::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThread
   CPUBackendAllocator.UnlockAfterFork(Child);
   FrontendAllocator.UnlockAfterFork(Child);
   OpDispatcherAllocator.UnlockAfterFork(Child);
+  SharedCodeBufferManager::UnlockAfterFork(Child);
 
   Profiler::PostForkAction(Child);
   if (Child) {
@@ -561,6 +562,7 @@ void ContextImpl::LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) {
   CodeInvalidationMutex.lock();
   ThreadListLock.lock();
   // Threads that start or end hold these without CodeInvalidationMutex. They may allocate meanwhile, so lock the allocator last.
+  SharedCodeBufferManager::LockBeforeFork();
   OpDispatcherAllocator.LockBeforeFork();
   FrontendAllocator.LockBeforeFork();
   CPUBackendAllocator.LockBeforeFork();
