@@ -155,7 +155,9 @@ public:
     CFInverted = CFInvertedABI;
 
     FlushRegisterCache();
-    GuestInstruction.Marked = false;
+    if (GuestInstruction.Mark != InstructionMark::NoInstruction) {
+      GuestInstruction.Mark = InstructionMark::None;
+    }
 
     // Start block in X87 state.
     // This is important to ensure that blocks always start with the same state independently of predecessors
@@ -1244,9 +1246,11 @@ public:
 
   // Call this before each guest instruction. Mark is false if the instruction can't fault.
   void StartGuestInstruction(uint64_t Offset, bool Mark) {
-    GuestInstruction = {.Offset = Offset, .Active = true};
+    GuestInstruction.Offset = Offset;
     if (Mark) {
       MarkGuestInstruction();
+    } else {
+      GuestInstruction.Mark = InstructionMark::None;
     }
   }
 
@@ -1373,7 +1377,7 @@ protected:
   // An instruction can change the form of the carry before it accesses memory. Mark it again in that case.
   void RecordGuestMemoryAccess() override {
     // Optimization passes emit memory accesses as well.
-    if (GuestInstruction.Active && (!GuestInstruction.Marked || GuestInstruction.MarkedCarryInverted != CFInverted)) {
+    if (GuestInstruction.Mark != CarryMark() && GuestInstruction.Mark != InstructionMark::NoInstruction) {
       MarkGuestInstruction();
     }
   }
@@ -1421,17 +1425,27 @@ protected:
   }
 
 private:
-  // The guest instruction that is being translated, and what its last IROp_GuestOpcode in this block says.
+  // What the last IROp_GuestOpcode of the instruction in this block says about the carry.
+  enum class InstructionMark : uint8_t {
+    CarryNotInverted,
+    CarryInverted,
+    None,
+    // No guest instruction is being translated.
+    NoInstruction,
+  };
+
+  // The guest instruction that is being translated.
   struct {
     uint64_t Offset {};
-    bool Active {};
-    bool Marked {};
-    bool MarkedCarryInverted {};
+    InstructionMark Mark {InstructionMark::NoInstruction};
   } GuestInstruction;
 
-  void MarkGuestInstruction() {
-    GuestInstruction.Marked = true;
-    GuestInstruction.MarkedCarryInverted = CFInverted;
+  InstructionMark CarryMark() const {
+    return CFInverted ? InstructionMark::CarryInverted : InstructionMark::CarryNotInverted;
+  }
+
+  [[gnu::noinline]] void MarkGuestInstruction() {
+    GuestInstruction.Mark = CarryMark();
     _GuestOpcode(GuestInstruction.Offset, CFInverted);
   }
 

@@ -325,6 +325,41 @@ private:
     return 1U << Reg.Reg;
   }
 
+  // One bit for each statically allocated register. Those of the FPRs are the upper 32.
+  static uint64_t FixedRegBit(PhysicalRegister Reg) {
+    static_assert(FEXCore::ToUnderlying(RegClass::GPRFixed) == 2 && FEXCore::ToUnderlying(RegClass::FPRFixed) == 4);
+    return 1ULL << (Reg.Reg | (Reg.Class & 4) << 3);
+  }
+
+  // Some accesses of guest memory write their results to registers that are arguments. These writes come after the access. Not inlined because
+  // few operations need it, and the loop that calls it has no registers left.
+  [[gnu::noinline]] uint64_t GetWrittenArguments(const IROp_Header* IROp, Ref* PoppedAddress) const {
+    uint64_t Written = 0;
+    for (int i = 0; i < IR::GetRAArgs(IROp->Op); ++i) {
+      auto Arg = IROp->Args[i];
+      Arg.ClearKill();
+      if (!IsValidArg(Arg)) {
+        continue;
+      }
+      const Ref Value = IR->GetNode(Arg);
+      const auto Reg = PreferredReg[Arg.ID().Value];
+      if (Reg.IsInvalid() || GetClass(Reg)->RegToSSA[Reg.Reg] != Value) {
+        continue;
+      }
+      const auto ArgOp = IR->GetOp<IROp_Header>(Value)->Op;
+      if (ArgOp != OP_ALLOCATEGPR && ArgOp != OP_ALLOCATEGPRAFTER && ArgOp != OP_ALLOCATEFPR) {
+        // The stack pointer of a POP was copied from the same register before, or from RBP by LEAVE, which can run again with that.
+        // Only the last POP of an instruction can write it to the guest register.
+        if (IROp->Op != OP_POP || Value == *PoppedAddress) {
+          continue;
+        }
+        *PoppedAddress = Value;
+      }
+      Written |= FixedRegBit(Reg);
+    }
+    return Written;
+  }
+
   bool IsInRegisterFile(Ref Node) const {
     auto ID = IR->GetID(Node).Value;
     LOGMAN_THROW_A_FMT(ID < SSAToReg.size(), "Only old nodes looked up");
@@ -391,9 +426,13 @@ private:
       }
     }
 
-    const uint8_t FlagOffset = Classes[FEXCore::ToUnderlying(RegClass::GPRFixed)].Count - 2;
     const bool IsAF = IROp->Op == OP_LOADAF || IROp->Op == OP_STOREAF;
-    return PhysicalRegister {RegClass::GPRFixed, uint8_t(FlagOffset + IsAF)};
+    return PhysicalRegister {RegClass::GPRFixed, uint8_t(FirstFlagReg() + IsAF)};
+  }
+
+  // PF, followed by AF.
+  uint8_t FirstFlagReg() const {
+    return Classes[FEXCore::ToUnderlying(RegClass::GPRFixed)].Count - 2;
   }
 
   // SRAReg is only used for loads and stores of statically allocated registers.
@@ -414,6 +453,15 @@ private:
   // Helper macro to walk the set bits b in a 32-bit word x, using ffs to get
   // the next set bit and then clearing on each iteration.
 #define foreach_bit(b, x) for (uint32_t __x = (x), b; ((b) = __builtin_ffs(__x) - 1, __x); __x &= ~(1 << (b)))
+
+  [[gnu::noinline]] void ClearPreferences(std::array<uint32_t, IR::NumClasses>& Masks) {
+    for (size_t c = 0; c < Masks.size(); ++c) {
+      foreach_bit(r, Masks[c]) {
+        Classes[c].RegToSSA[r] = nullptr;
+      }
+      Masks[c] = 0;
+    }
+  }
 
   void CalculateNextUses(IROp_CodeBlock* BlockIROp, IROp_Header* Until) {
     SourcesNextUses.clear();
@@ -1070,57 +1118,15 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
       std::array<uint32_t, IR::NumClasses> ChainedPreferredMask {};
       // False if ChainedPreferredMask is known to be zero, which it nearly always is.
       bool HasChainedPreferences = false;
-      auto ClearChainedPreferences = [&]() {
-        HasChainedPreferences = false;
-        for (size_t c = 0; c < ChainedPreferredMask.size(); ++c) {
-          uint32_t Mask = ChainedPreferredMask[c];
-          if (!Mask) {
-            continue;
-          }
-          foreach_bit(r, Mask) {
-            Classes[c].RegToSSA[r] = nullptr;
-          }
-          ChainedPreferredMask[c] = 0;
-        }
-      };
-
       // A guest register must not change before an earlier access of guest memory, by the same guest instruction or another one. If that
       // faults, the signal handler sees the register, and the instruction may run again from its start. So the store of a guest register
-      // can only be hoisted if the walk hasn't passed an access since then.
-      uint32_t NumAccesses = 0;
-      std::array<std::array<uint32_t, 32>, IR::NumClasses> AccessesAtStore;
+      // can only be hoisted if the walk hasn't passed an access since then. One bit for each register, see FixedRegBit.
+      uint64_t HoistableStores = 0;
+      // PF and AF are like NZCV: they are written before an instruction stores its result.
+      const uint64_t AlwaysHoistable = 3ULL << FirstFlagReg();
       Ref PoppedAddress = nullptr;
 
-      // Some accesses write their results to registers that are arguments. These writes come after the access.
-      const auto KeepWrittenArguments = [&](const IROp_Header* IROp) {
-        for (int i = 0; i < IR::GetRAArgs(IROp->Op); ++i) {
-          auto Arg = IROp->Args[i];
-          Arg.ClearKill();
-          if (!IsValidArg(Arg)) {
-            continue;
-          }
-          const Ref Value = IR->GetNode(Arg);
-          const auto Reg = Preferred[Arg.ID().Value];
-          if (Reg.IsInvalid() || GetClass(Reg)->RegToSSA[Reg.Reg] != Value) {
-            continue;
-          }
-          const auto ArgOp = IR->GetOp<IROp_Header>(Value)->Op;
-          if (ArgOp != OP_ALLOCATEGPR && ArgOp != OP_ALLOCATEGPRAFTER && ArgOp != OP_ALLOCATEFPR) {
-            // The stack pointer of a POP was copied from the same register before, or from RBP by LEAVE, which can run again with that.
-            // Only the last POP of an instruction can write it to the guest register.
-            if (IROp->Op != OP_POP || Value == PoppedAddress) {
-              continue;
-            }
-            PoppedAddress = Value;
-          }
-          auto& Accesses = AccessesAtStore[Reg.Class][Reg.Reg];
-          if (Accesses == NumAccesses) {
-            ++Accesses;
-          }
-        }
-      };
-
-      while (1) {
+      for (;; --CodeLast) {
         auto [CodeNode, IROp] = CodeLast();
         // End of iteration gunk
 
@@ -1135,10 +1141,15 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
           Preferred[View.GetID(SRANode).Value] = Reg;
           GetClass(Reg)->RegToSSA[Reg.Reg] = SRANode;
           ChainedPreferredMask[Reg.Class] &= ~(1u << Reg.Reg);
-          // PF and AF are like NZCV: they are written before an instruction stores its result.
-          AccessesAtStore[Reg.Class][Reg.Reg] = IROp->Op == OP_STOREREGISTER ? NumAccesses : ~0U;
+
+          // That is all for a load. It has no arguments, and it always gets the register that it loads.
+          if (Traits & TRAIT_SRA_LOAD) {
+            continue;
+          }
+          HoistableStores |= FixedRegBit(Reg);
         } else if (HasChainedPreferences && (Traits & TRAIT_ENDS_CHAINS)) {
-          ClearChainedPreferences();
+          HasChainedPreferences = false;
+          ClearPreferences(ChainedPreferredMask);
         }
 
         // Coalescing an SRA store is equivalent to hoisting the store,
@@ -1151,7 +1162,7 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
         PhysicalRegister ValidPref = PhysicalRegister::Invalid();
         const uint32_t CodeID = View.GetID(CodeNode).Value;
         if (auto Reg = Preferred[CodeID]; !Reg.IsInvalid()) {
-          if (GetClass(Reg)->RegToSSA[Reg.Reg] != CodeNode || AccessesAtStore[Reg.Class][Reg.Reg] < NumAccesses) {
+          if (GetClass(Reg)->RegToSSA[Reg.Reg] != CodeNode || !(HoistableStores & FixedRegBit(Reg))) {
             Preferred[CodeID] = PhysicalRegister::Invalid();
           } else {
             ValidPref = Reg;
@@ -1161,10 +1172,7 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
 
         // The result of an access is written after it.
         if (Traits & TRAIT_ACCESS) {
-          if (Traits & TRAIT_WRITES_ARGUMENTS) {
-            KeepWrittenArguments(IROp);
-          }
-          ++NumAccesses;
+          HoistableStores &= (Traits & TRAIT_WRITES_ARGUMENTS) ? AlwaysHoistable | GetWrittenArguments(IROp, &PoppedAddress) : AlwaysHoistable;
         }
 
         const int NumArgs = IR::GetRAArgs(IROp->Op);
@@ -1227,7 +1235,6 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
         if (CodeLast == CodeBegin) {
           break;
         }
-        --CodeLast;
       }
     }
 

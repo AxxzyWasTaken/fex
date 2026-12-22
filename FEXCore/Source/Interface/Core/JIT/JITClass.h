@@ -11,6 +11,7 @@ $end_info$
 #include "Interface/Core/CPUBackend.h"
 #include "Interface/Core/Dispatcher/Dispatcher.h"
 #include "Interface/Core/JIT/Relocations.h"
+#include "Interface/Core/JIT/LazyAFPAnalysis.h"
 #include "Interface/Core/JIT/SuspendAnalysis.h"
 #include "Interface/IR/IR.h"
 #include "Interface/IR/IntrusiveIRList.h"
@@ -137,6 +138,7 @@ private:
   // True once EnsureAFPActive() has been emitted in the current basic block and no mid-block
   // SpillStaticRegs/FillStaticRegs or PopRoundingMode has intervened.
   bool BlockAFPEnsured {};
+  LazyAFPAnalysis LazyAFP;
   // Set if any exit in the current multiblock targets an ARM64EC fast leaf; prevents DiskCache persistence.
   bool BlockHasArm64ECFastLeaf {};
   bool BlockSkipDiskCache {};
@@ -725,6 +727,11 @@ private:
   void InvalidateBlockAFPEnsured() {
     BlockAFPEnsured = false;
   }
+  bool IsAFPEnsuredAtEntry(uint32_t BlockID) const {
+    return !LazyAFP.EnsuredAtEntry.empty() && LazyAFP.EnsuredAtEntry[BlockID] != 0;
+  }
+  // Must come before a jump to TargetBlock: enables AFP if that block relies on it. Preserves NZCV and allocated registers.
+  void EnsureAFPForTarget(IR::OrderedNodeWrapper TargetBlock);
 
   [[nodiscard]] bool HasLiveCallerSavedDynamicRegsAfter(IR::Ref Node) const;
 

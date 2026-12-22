@@ -1,0 +1,222 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+
+#include "Interface/IR/IntrusiveIRList.h"
+
+#include <FEXCore/IR/IR.h>
+#include <FEXCore/fextl/vector.h>
+
+#include <array>
+#include <cstdint>
+
+namespace FEXCore::CPU {
+
+// Decides which blocks of a multiblock start with FEAT_AFP already enabled, when it is enabled on demand (LazyAFP).
+//
+// Without this, the first floating-point operation of a loop checks CpuStateFrame::AFPActive in every iteration. A block in
+// EnsuredAtEntry has no check of its own. Instead every jump to it must make sure of it, see Arm64JITCore::EnsureAFPForTarget.
+// That code generation tracks the real state, so a wrong guess in ClassifyLazyAFP costs a check and is never incorrect.
+//
+// A check only moves to the end of a block if every way on from there needs it, or behind a conditional jump, to the path that
+// falls through. So no path gets more checks than before.
+struct LazyAFPAnalysis {
+  enum class Effect : uint8_t {
+    None,
+    Needs,    ///< Needs AFP and leaves it enabled
+    Disables, ///< Calls out of the JIT, which disables AFP
+  };
+
+  struct BlockInfo {
+    Effect First;
+    Effect Last;
+    bool CanAssume;
+    bool NeededAtEntry;
+    bool NeededAtExit;
+    uint8_t NumSuccs;
+    uint32_t Succs[2]; ///< The last one is the block that a conditional jump falls through to
+  };
+
+  fextl::vector<uint8_t> EnsuredAtEntry;
+  fextl::vector<BlockInfo> Blocks;
+};
+
+constexpr LazyAFPAnalysis::Effect ClassifyLazyAFP(IR::IROps Op) {
+  using namespace FEXCore::IR;
+  switch (Op) {
+  case OP_FCMP:
+  case OP_FLOAT_FTOF:
+  case OP_FLOAT_FROMGPR_S:
+  case OP_FLOAT_TOGPR_S:
+  case OP_FLOAT_TOGPR_ZS:
+  case OP_VECTOR_F64TOI32:
+  case OP_VECTOR_FTOF:
+  case OP_VECTOR_FTOI:
+  case OP_VECTOR_FTOISIZED:
+  case OP_VECTOR_FTOS:
+  case OP_VECTOR_FTOZS:
+  case OP_VECTOR_STOF:
+  case OP_VFADD:
+  case OP_VFADDP:
+  case OP_VFADDSCALARINSERT:
+  case OP_VFADDV:
+  case OP_VFCADD:
+  case OP_VFCMPEQ:
+  case OP_VFCMPGT:
+  case OP_VFCMPLE:
+  case OP_VFCMPLT:
+  case OP_VFCMPNEQ:
+  case OP_VFCMPORD:
+  case OP_VFCMPSCALARINSERT:
+  case OP_VFCMPUNO:
+  case OP_VFCVTL2:
+  case OP_VFCVTN2:
+  case OP_VFDIV:
+  case OP_VFDIVSCALARINSERT:
+  case OP_VFMAX:
+  case OP_VFMAXSCALARINSERT:
+  case OP_VFMIN:
+  case OP_VFMINSCALARINSERT:
+  case OP_VFMLA:
+  case OP_VFMLAELEMENT:
+  case OP_VFMLASCALARINSERT:
+  case OP_VFMLS:
+  case OP_VFMLSELEMENT:
+  case OP_VFMLSSCALARINSERT:
+  case OP_VFMUL:
+  case OP_VFMULELEMENT:
+  case OP_VFMULSCALARINSERT:
+  case OP_VFNMLA:
+  case OP_VFNMLAELEMENT:
+  case OP_VFNMLASCALARINSERT:
+  case OP_VFNMLS:
+  case OP_VFNMLSELEMENT:
+  case OP_VFNMLSSCALARINSERT:
+  case OP_VFRECP:
+  case OP_VFRECPSCALARINSERT:
+  case OP_VFRSQRT:
+  case OP_VFRSQRTSCALARINSERT:
+  case OP_VFSQRT:
+  case OP_VFSQRTSCALARINSERT:
+  case OP_VFSUB:
+  case OP_VFSUBSCALARINSERT:
+  case OP_VFTOFSCALARINSERT:
+  case OP_VFTOISCALARINSERT:
+  case OP_VSTOFGPRINSERT:
+  case OP_VSTOFVECTORINSERT: return LazyAFPAnalysis::Effect::Needs;
+  case OP_CPUID:
+  case OP_F64ATAN:
+  case OP_F64COS:
+  case OP_F64F2XM1:
+  case OP_F64FPREM:
+  case OP_F64FPREM1:
+  case OP_F64FYL2X:
+  case OP_F64FYL2XP1:
+  case OP_F64SCALE:
+  case OP_F64SIN:
+  case OP_F64SINCOS:
+  case OP_F64TAN:
+  case OP_MONOBACKPATCHERWRITE:
+  case OP_POPROUNDINGMODE:
+  case OP_PRINT:
+  case OP_PRINTMSG:
+  case OP_PROCESSORID:
+  case OP_RDRAND:
+  case OP_THUNK:
+  case OP_XGETBV: return LazyAFPAnalysis::Effect::Disables;
+  default: return LazyAFPAnalysis::Effect::None;
+  }
+}
+
+// The effects of all ops, and whether an op ends a block with a jump.
+struct LazyAFPOp {
+  LazyAFPAnalysis::Effect Effect;
+  bool IsJump;
+};
+
+inline constexpr auto LazyAFPOps = [] {
+  std::array<LazyAFPOp, IR::OP_LAST + 1> Ret {};
+  for (size_t Op = 0; Op < Ret.size(); ++Op) {
+    Ret[Op] = {.Effect = ClassifyLazyAFP(IR::IROps(Op)), .IsJump = Op == IR::OP_JUMP || Op == IR::OP_CONDJUMP};
+  }
+  return Ret;
+}();
+
+// CanAssume(ID) is false for blocks that can be entered, or resumed, with AFP disabled.
+template<typename F>
+inline void AnalyzeLazyAFP(const IR::IRListView& IR, F&& CanAssume, LazyAFPAnalysis& Out) {
+  using Effect = LazyAFPAnalysis::Effect;
+  const uint32_t BlockCount = IR.GetHeader()->BlockCount;
+  auto& Blocks = Out.Blocks;
+  Blocks.assign(BlockCount, LazyAFPAnalysis::BlockInfo {});
+
+  auto BlockID = [&IR](IR::OrderedNodeWrapper Block) {
+    return IR.GetOp<IR::IROp_CodeBlock>(Block)->ID;
+  };
+
+  for (auto [BlockNode, BlockHeader] : IR.GetBlocks()) {
+    const auto* BlockOp = BlockHeader->template C<IR::IROp_CodeBlock>();
+    auto& Block = Blocks[BlockOp->ID];
+    Block.CanAssume = !BlockOp->EntryPoint && BlockOp->ID != 0 && CanAssume(BlockOp->ID);
+    Block.NeededAtEntry = true;
+    for (auto [CodeNode, IROp] : IR.GetCode(BlockNode)) {
+      const auto Op = LazyAFPOps[IROp->Op];
+      if (Op.Effect != Effect::None) {
+        Block.First = Block.First == Effect::None ? Op.Effect : Block.First;
+        Block.Last = Op.Effect;
+      } else if (!Op.IsJump) {
+        continue;
+      } else if (IROp->Op == IR::OP_JUMP) {
+        Block.Succs[0] = BlockID(IROp->template C<IR::IROp_Jump>()->TargetBlock);
+        Block.NumSuccs = 1;
+      } else {
+        const auto* Jump = IROp->template C<IR::IROp_CondJump>();
+        Block.Succs[0] = BlockID(Jump->TrueBlock);
+        Block.Succs[1] = BlockID(Jump->FalseBlock);
+        Block.NumSuccs = 2;
+      }
+    }
+  }
+
+  // Is it needed on every path from here, before anything disables it?
+  for (bool Changed = true; Changed;) {
+    Changed = false;
+    for (uint32_t ID = BlockCount; ID-- > 0;) {
+      auto& Block = Blocks[ID];
+      Block.NeededAtExit = Block.NumSuccs != 0;
+      for (uint32_t i = 0; i < Block.NumSuccs; ++i) {
+        const auto& Succ = Blocks[Block.Succs[i]];
+        Block.NeededAtExit &= Succ.CanAssume && Succ.NeededAtEntry;
+      }
+      const bool Needed = Block.First == Effect::None ? Block.NeededAtExit : Block.First == Effect::Needs;
+      Changed |= Needed != Block.NeededAtEntry;
+      Block.NeededAtEntry = Needed;
+    }
+  }
+
+  // A block can assume it if each block before it leaves it enabled, or may enable it on the way.
+  Out.EnsuredAtEntry.resize(BlockCount);
+  for (uint32_t ID = 0; ID < BlockCount; ++ID) {
+    Out.EnsuredAtEntry[ID] = Blocks[ID].CanAssume;
+  }
+  for (bool Changed = true; Changed;) {
+    Changed = false;
+    for (uint32_t ID = 0; ID < BlockCount; ++ID) {
+      const auto& Block = Blocks[ID];
+      const bool EnabledAtExit = Block.Last == Effect::None ? Out.EnsuredAtEntry[ID] != 0 : Block.Last == Effect::Needs;
+      if (EnabledAtExit || Block.NeededAtExit) {
+        continue;
+      }
+      for (uint32_t i = 0; i < Block.NumSuccs; ++i) {
+        const uint32_t Succ = Block.Succs[i];
+        const bool FallsThrough = i + 1 == Block.NumSuccs;
+        if (FallsThrough && Blocks[Succ].NeededAtEntry) {
+          continue;
+        }
+        Changed |= Out.EnsuredAtEntry[Succ] != 0;
+        Out.EnsuredAtEntry[Succ] = 0;
+      }
+    }
+  }
+}
+
+} // namespace FEXCore::CPU

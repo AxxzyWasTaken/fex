@@ -14,7 +14,7 @@
       "AFP",
       "CSSC"
     ],
-    "BinaryCacheVersion": 74
+    "BinaryCacheVersion": 75
   },
   "Comment": [
     "These are instruction combinations that could be more optimal if FEX optimized for them"
@@ -228,7 +228,7 @@
     },
     "adds xmm0, xmm1, xmm2": {
       "x86InstructionCount": 2,
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "Comment": [
         "Redundant scalar adds that can get eliminated without AFP."
       ],
@@ -237,10 +237,9 @@
         "addss xmm0, xmm2"
       ],
       "ExpectedArm64ASM": [
-        "fadd s0, s16, s17",
-        "mov v16.s[0], v0.s[0]",
-        "fadd s0, s16, s18",
-        "mov v16.s[0], v0.s[0]"
+        "fadd s2, s16, s17",
+        "fadd s2, s2, s18",
+        "mov v16.s[0], v2.s[0]"
       ]
     },
     "positive movsb": {
@@ -1558,10 +1557,10 @@
         "add x4, x4, x7",
         "str x4, [x8]",
         "ldr s2, [x9]",
-        "fmul s0, s16, s2",
-        "mov v16.s[0], v0.s[0]",
+        "fmul s2, s16, s2",
+        "mov v16.s[0], v2.s[0]",
         "mov w7, #0x0",
-        "fcmp s16, s18",
+        "fcmp s2, s18",
         "cset x26, vc",
         "axflag",
         "mov x27, x7"
@@ -1569,7 +1568,7 @@
     },
     "Control - random block using cvtss2si 2": {
       "x86InstructionCount": 6,
-      "ExpectedInstructionCount": 9,
+      "ExpectedInstructionCount": 8,
       "x86Insts": [
         "movss  xmm1,dword [rbp+0x40]",
         "roundss xmm1,xmm1,0x1",
@@ -1580,8 +1579,7 @@
       ],
       "ExpectedArm64ASM": [
         "ldr s17, [x9, #64]",
-        "frintm s0, s17",
-        "mov v17.s[0], v0.s[0]",
+        "frintm s17, s17",
         "frint32x s2, s17",
         "fcvtzs w4, s2",
         "str w4, [x29, #180]",

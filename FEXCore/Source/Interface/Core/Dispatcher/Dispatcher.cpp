@@ -39,7 +39,7 @@ static void SleepThread(FEXCore::Context::ContextImpl* CTX, FEXCore::Core::CpuSt
   CTX->SyscallHandler->SleepThread(CTX, Frame);
 }
 
-constexpr size_t MAX_DISPATCHER_CODE_SIZE = FEXCore::Utils::FEX_PAGE_SIZE * 4;
+constexpr size_t MAX_DISPATCHER_CODE_SIZE = FEXCore::Utils::FEX_PAGE_SIZE * 8;
 
 Dispatcher::Dispatcher(FEXCore::Context::ContextImpl* ctx)
   : Arm64Emitter(ctx, FEXCore::Allocator::VirtualAlloc(MAX_DISPATCHER_CODE_SIZE, true), MAX_DISPATCHER_CODE_SIZE)
@@ -1202,6 +1202,8 @@ void Dispatcher::EmitDispatcher() {
     for (auto ABI : ABIS) {
       ABIPointers[ABI] = GenerateABICall(ABI);
     }
+
+    EmitF80Handlers();
   }
 
 #ifdef ARCHITECTURE_arm64ec
@@ -3337,6 +3339,9 @@ void Dispatcher::InitThreadPointers(FEXCore::Core::InternalThreadState* Thread) 
 
     // Fill in the fallback handlers
     InterpreterOps::FillFallbackIndexPointers(Ptrs.FallbackHandlerPointers, &ABIPointers[0]);
+    for (const auto& [Index, Handler] : F80Handlers) {
+      Ptrs.FallbackHandlerPointers[Index].ABIHandler = Handler;
+    }
   }
 }
 

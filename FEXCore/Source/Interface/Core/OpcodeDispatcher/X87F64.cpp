@@ -46,8 +46,7 @@ void OpDispatchBuilder::X87LDENVF64(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::X87FLDCWF64(OpcodeArgs) {
-  _StackForceSlow();
-
+  // As in X87FLDCW, values on the virtual x87 stack don't depend on the new rounding mode.
   Ref NewFCW = LoadSourceGPR(Op, Op->Src[0], Op->Flags);
   // ignore the rounding precision, we're always 64-bit in F64.
   // extract rounding mode (bits [11:10]; bit 12 is x87 Infinity Control, not FTZ).

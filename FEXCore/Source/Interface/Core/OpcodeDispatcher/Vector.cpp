@@ -17,9 +17,11 @@ $end_info$
 #include <FEXCore/Core/X86Enums.h>
 #include <FEXCore/Utils/LogManager.h>
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstdint>
+#include <iterator>
 #include <stddef.h>
 
 namespace FEXCore::IR {
@@ -1895,6 +1897,64 @@ void OpDispatchBuilder::VPSHUFWOp(OpcodeArgs, IR::OpSize ElementSize, bool Low) 
   StoreResultFPR(Op, Result);
 }
 
+namespace {
+  // SHUFPS immediates that take exactly two permutes, found with a search over all pairs of them. This beats TBL2, which needs a table
+  // from memory and its sources in consecutive registers: up to five instructions.
+  enum class Permute : uint8_t { Zip, Zip2, UnZip, UnZip2, Trn, Trn2, ZipWide, Zip2Wide, Ext4, Ext8, Ext12, Rev64, Dup0, Dup1, Dup2, Dup3 };
+  enum class Src : uint8_t { LHS, RHS, Tmp };
+  struct TwoStepShuffle {
+    uint8_t Shuffle;
+    // Tmp = First(FirstLow, FirstHigh)
+    Permute First;
+    Src FirstLow, FirstHigh;
+    // Result = Second(SecondLow, SecondHigh)
+    Permute Second;
+    Src SecondLow, SecondHigh;
+  };
+  // Sorted by the immediate.
+  constexpr TwoStepShuffle TwoStepShuffles[] = {
+    {0x08, Permute::UnZip, Src::RHS, Src::RHS, Permute::UnZip, Src::LHS, Src::Tmp},
+    {0x0d, Permute::Dup0, Src::RHS, Src::RHS, Permute::UnZip2, Src::LHS, Src::Tmp},
+    {0x11, Permute::ZipWide, Src::LHS, Src::RHS, Permute::Rev64, Src::Tmp, Src::Tmp},
+    {0x1b, Permute::Ext8, Src::LHS, Src::RHS, Permute::Rev64, Src::Tmp, Src::Tmp},
+    {0x22, Permute::UnZip, Src::LHS, Src::RHS, Permute::Rev64, Src::Tmp, Src::Tmp},
+    {0x28, Permute::Ext8, Src::RHS, Src::RHS, Permute::UnZip, Src::LHS, Src::Tmp},
+    {0x2d, Permute::Ext4, Src::RHS, Src::RHS, Permute::UnZip2, Src::LHS, Src::Tmp},
+    {0x48, Permute::UnZip, Src::LHS, Src::LHS, Permute::ZipWide, Src::Tmp, Src::RHS},
+    {0x4d, Permute::UnZip2, Src::LHS, Src::LHS, Permute::ZipWide, Src::Tmp, Src::RHS},
+    {0x58, Permute::UnZip2, Src::RHS, Src::RHS, Permute::UnZip, Src::LHS, Src::Tmp},
+    {0x5d, Permute::ZipWide, Src::RHS, Src::RHS, Permute::UnZip2, Src::LHS, Src::Tmp},
+    {0x77, Permute::UnZip2, Src::LHS, Src::RHS, Permute::Rev64, Src::Tmp, Src::Tmp},
+    {0x78, Permute::Ext12, Src::RHS, Src::RHS, Permute::UnZip, Src::LHS, Src::Tmp},
+    {0x7d, Permute::Ext8, Src::RHS, Src::RHS, Permute::UnZip2, Src::LHS, Src::Tmp},
+    {0x80, Permute::UnZip, Src::LHS, Src::LHS, Permute::UnZip, Src::Tmp, Src::RHS},
+    {0x82, Permute::Ext8, Src::LHS, Src::LHS, Permute::UnZip, Src::Tmp, Src::RHS},
+    {0x84, Permute::Zip, Src::LHS, Src::LHS, Permute::UnZip, Src::Tmp, Src::RHS},
+    {0x85, Permute::UnZip2, Src::LHS, Src::LHS, Permute::UnZip, Src::Tmp, Src::RHS},
+    {0x87, Permute::Ext12, Src::LHS, Src::LHS, Permute::UnZip, Src::Tmp, Src::RHS},
+    {0x8a, Permute::Zip2Wide, Src::LHS, Src::LHS, Permute::UnZip, Src::Tmp, Src::RHS},
+    {0x8d, Permute::Rev64, Src::LHS, Src::LHS, Permute::UnZip, Src::Tmp, Src::RHS},
+    {0x8e, Permute::Zip2, Src::LHS, Src::LHS, Permute::UnZip, Src::Tmp, Src::RHS},
+    {0x8f, Permute::Dup3, Src::LHS, Src::LHS, Permute::UnZip, Src::Tmp, Src::RHS},
+    {0xa8, Permute::Zip2Wide, Src::RHS, Src::RHS, Permute::UnZip, Src::LHS, Src::Tmp},
+    {0xad, Permute::UnZip, Src::RHS, Src::RHS, Permute::UnZip2, Src::LHS, Src::Tmp},
+    {0xbb, Permute::Zip2Wide, Src::LHS, Src::RHS, Permute::Rev64, Src::Tmp, Src::Tmp},
+    {0xd0, Permute::Dup0, Src::LHS, Src::LHS, Permute::UnZip2, Src::Tmp, Src::RHS},
+    {0xd2, Permute::Ext4, Src::LHS, Src::LHS, Permute::UnZip2, Src::Tmp, Src::RHS},
+    {0xd4, Permute::Zip, Src::LHS, Src::LHS, Permute::UnZip2, Src::Tmp, Src::RHS},
+    {0xd5, Permute::ZipWide, Src::LHS, Src::LHS, Permute::UnZip2, Src::Tmp, Src::RHS},
+    {0xd7, Permute::Ext8, Src::LHS, Src::LHS, Permute::UnZip2, Src::Tmp, Src::RHS},
+    {0xd8, Permute::Rev64, Src::LHS, Src::LHS, Permute::UnZip2, Src::Tmp, Src::RHS},
+    {0xda, Permute::UnZip, Src::LHS, Src::LHS, Permute::UnZip2, Src::Tmp, Src::RHS},
+    {0xde, Permute::Zip2, Src::LHS, Src::LHS, Permute::UnZip2, Src::Tmp, Src::RHS},
+    {0xdf, Permute::UnZip2, Src::LHS, Src::LHS, Permute::UnZip2, Src::Tmp, Src::RHS},
+    {0xe8, Permute::UnZip, Src::LHS, Src::LHS, Permute::Zip2Wide, Src::Tmp, Src::RHS},
+    {0xed, Permute::UnZip2, Src::LHS, Src::LHS, Permute::Zip2Wide, Src::Tmp, Src::RHS},
+    {0xf8, Permute::Dup3, Src::RHS, Src::RHS, Permute::UnZip, Src::LHS, Src::Tmp},
+    {0xfd, Permute::UnZip2, Src::RHS, Src::RHS, Permute::UnZip2, Src::LHS, Src::Tmp},
+  };
+} // namespace
+
 Ref OpDispatchBuilder::SHUFOpImpl(IR::OpSize DstSize, IR::OpSize ElementSize, Ref Src1, Ref Src2, uint8_t Shuffle) {
   // Since 256-bit variants and up don't lane cross, we can construct
   // everything in terms of the 128-variant, as each lane is essentially
@@ -2119,6 +2179,38 @@ Ref OpDispatchBuilder::SHUFOpImpl(IR::OpSize DstSize, IR::OpSize ElementSize, Re
         return _VZip(OpSize::i128Bit, OpSize::i64Bit, DupSrc1, DupSrc2);
       }
       default:
+        const auto TwoStep = std::ranges::lower_bound(TwoStepShuffles, LaneShuffle, {}, &TwoStepShuffle::Shuffle);
+        if (TwoStep != std::end(TwoStepShuffles) && TwoStep->Shuffle == LaneShuffle) {
+          Ref Values[] = {LHS, RHS, nullptr};
+          auto Step = [&](Permute Op, Src LowSrc, Src HighSrc) -> Ref {
+            constexpr auto Size = OpSize::i128Bit;
+            Ref Low = Values[FEXCore::ToUnderlying(LowSrc)];
+            Ref High = Values[FEXCore::ToUnderlying(HighSrc)];
+            switch (Op) {
+            case Permute::Zip: return _VZip(Size, OpSize::i32Bit, Low, High);
+            case Permute::Zip2: return _VZip2(Size, OpSize::i32Bit, Low, High);
+            case Permute::UnZip: return _VUnZip(Size, OpSize::i32Bit, Low, High);
+            case Permute::UnZip2: return _VUnZip2(Size, OpSize::i32Bit, Low, High);
+            case Permute::Trn: return _VTrn(Size, OpSize::i32Bit, Low, High);
+            case Permute::Trn2: return _VTrn2(Size, OpSize::i32Bit, Low, High);
+            case Permute::ZipWide: return _VZip(Size, OpSize::i64Bit, Low, High);
+            case Permute::Zip2Wide: return _VZip2(Size, OpSize::i64Bit, Low, High);
+            case Permute::Ext4: return _VExtr(Size, OpSize::i8Bit, High, Low, 4);
+            case Permute::Ext8: return _VExtr(Size, OpSize::i8Bit, High, Low, 8);
+            case Permute::Ext12: return _VExtr(Size, OpSize::i8Bit, High, Low, 12);
+            case Permute::Rev64: return _VRev64(Size, OpSize::i32Bit, Low);
+            case Permute::Dup0:
+            case Permute::Dup1:
+            case Permute::Dup2:
+            case Permute::Dup3:
+              return _VDupElement(Size, OpSize::i32Bit, Low, FEXCore::ToUnderlying(Op) - FEXCore::ToUnderlying(Permute::Dup0));
+            }
+            FEX_UNREACHABLE;
+          };
+          Values[2] = Step(TwoStep->First, TwoStep->FirstLow, TwoStep->FirstHigh);
+          return Step(TwoStep->Second, TwoStep->SecondLow, TwoStep->SecondHigh);
+        }
+
         // Use a TBL2 operation to handle this implementation.
         auto LookupIndexes = LoadAndCacheIndexedNamedVectorConstant(
           OpSize::i128Bit, FEXCore::IR::IndexNamedVectorConstant::INDEXED_NAMED_VECTOR_SHUFPS, LaneShuffle * 16);

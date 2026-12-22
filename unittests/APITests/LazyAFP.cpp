@@ -317,8 +317,8 @@ TEST_CASE("LazyAFP - Per-block amortization and multi-block shared cold stub") {
     CHECK(CountContaining(Lines, "msr fpcr, x0") == 1);
   }
 
-  SECTION("Multiple FP basic blocks in one multiblock share one EnableAFP body") {
-    // test eax, eax; jz +4; addss xmm0, xmm1; ud2; mulss xmm0, xmm2; ud2
+  SECTION("A branch between two FP blocks checks once, in front of the branch") {
+    // test eax, eax; jz +6; addss xmm0, xmm1; ud2; mulss xmm0, xmm2; ud2
     const auto Lines = Env.CompileBytes({
       0x85, 0xc0,             // test eax, eax
       0x74, 0x06,             // jz +6 (over addss + ud2)
@@ -327,11 +327,63 @@ TEST_CASE("LazyAFP - Per-block amortization and multi-block shared cold stub") {
       0xf3, 0x0f, 0x59, 0xc2, // mulss xmm0, xmm2
       0x0f, 0x0b,             // ud2
     });
+    const auto LoadGuard = std::string("ldrb w0, ") + AFPActiveOffsetToken();
+    CHECK(CountContaining(Lines, LoadGuard) == 1);
+    CHECK(CountContaining(Lines, "msr fpcr, x0") == 1);
+    CHECK(CountContaining(Lines, "br x1") == 0);
+
+    const auto LoadIdx = FindFirstContaining(Lines, LoadGuard);
+    const auto BranchIdx = FindFirstContaining(Lines, "b.eq ");
+    const auto AddIdx = FindFirstContaining(Lines, "fadd s16, ");
+    const auto MulIdx = FindFirstContaining(Lines, "fmul s16, ");
+    REQUIRE((LoadIdx && BranchIdx && AddIdx && MulIdx));
+    CHECK(*LoadIdx < *BranchIdx);
+    CHECK(*BranchIdx < *AddIdx);
+    CHECK(*BranchIdx < *MulIdx);
+  }
+
+  SECTION("Multiple FP basic blocks in one multiblock share one EnableAFP body") {
+    // Only the path that falls through each branch uses FP, so neither check can move in front of its branch.
+    const auto Lines = Env.CompileBytes({
+      0x85, 0xc0,             // test eax, eax
+      0x74, 0x06,             // jz +6 (L1)
+      0xf3, 0x0f, 0x58, 0xc1, // addss xmm0, xmm1
+      0x0f, 0x0b,             // ud2
+      0x85, 0xc9,             // L1: test ecx, ecx
+      0x74, 0x06,             // jz +6 (L2)
+      0xf3, 0x0f, 0x59, 0xc2, // mulss xmm0, xmm2
+      0x0f, 0x0b,             // ud2
+      0x0f, 0x0b,             // L2: ud2
+    });
     const auto OffsetTok = AFPActiveOffsetToken();
     CHECK(CountContaining(Lines, std::string("ldrb w0, ") + OffsetTok) == 2);
     // Shared cold body: only ONE msr fpcr, x0 shared via adr x1 + b -> br x1.
     CHECK(CountContaining(Lines, "msr fpcr, x0") == 1);
     CHECK(CountContaining(Lines, "br x1") == 1);
+  }
+
+  SECTION("A loop checks once, in front of the loop") {
+    const auto Lines = Env.CompileBytes({
+      0x31, 0xc9,             // xor ecx, ecx
+      0xf3, 0x0f, 0x58, 0xc1, // L1: addss xmm0, xmm1
+      0xff, 0xc8,             // dec eax
+      0x75, 0xf8,             // jnz L1
+      0x0f, 0x0b,             // ud2
+    });
+    const auto LoadGuard = std::string("ldrb w0, ") + AFPActiveOffsetToken();
+    CHECK(CountContaining(Lines, LoadGuard) == 1);
+    CHECK(CountContaining(Lines, "msr fpcr, x0") == 1);
+
+    // The loop jumps to where the cold stub resumes, which is behind the check.
+    const auto LoopIdx = FindFirstContaining(Lines, "b.ne ");
+    const auto MsrIdx = FindFirstContaining(Lines, "msr fpcr, x0");
+    REQUIRE((LoopIdx && MsrIdx && *MsrIdx + 1 < Lines.size()));
+    const auto Target = [&](size_t Idx) {
+      const auto Pos = Lines[Idx].find("(addr ");
+      REQUIRE(Pos != fextl::string::npos);
+      return std::string(Lines[Idx].substr(Pos).c_str());
+    };
+    CHECK(Target(*LoopIdx) == Target(*MsrIdx + 1));
   }
 
   SECTION("Forward-CFG propagation elides redundant AFP guards in dominated FP blocks") {
