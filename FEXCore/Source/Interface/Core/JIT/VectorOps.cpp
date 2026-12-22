@@ -264,6 +264,11 @@ DEF_OP(VBcax) {
   bcax(Dst, Vector1, Vector2, Vector3);
 }
 
+DEF_OP(VSQDMulH) {
+  const auto Op = IROp->C<IR::IROp_VSQDMulH>();
+  sqdmulh(ConvertSubRegSize8(IROp), GetVReg(Node).Q(), GetVReg(Op->Vector1).Q(), GetVReg(Op->Vector2).Q());
+}
+
 DEF_BINOP(VAdd, add)
 DEF_BINOP(VSub, sub)
 DEF_BINOP(VUQAdd, uqadd)

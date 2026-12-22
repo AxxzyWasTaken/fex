@@ -4023,10 +4023,17 @@ Ref OpDispatchBuilder::PMADDUBSWOpImpl(IR::OpSize Size, Ref Src1, Ref Src2) {
     return _VSQXTN(MultSize, OpSize::i32Bit, ResAdd);
   }
 
-  // V{U,S}XTL{,2}/ and VUnZip{,2} can be optimized in this solution to save about one instruction.
-  // We can up-front zero extend and sign extend the elements in-place.
-  // This means extracting even and odd elements up-front so the unzips aren't required.
-  // Requires implementing IR ops for BIC (vector, immediate) although.
+  if (Size == OpSize::i128Bit) {
+    // Multiply the even and the odd bytes on their own. Then both products are already in the
+    // 16-bit lane that the saturating add needs, and no unzip is necessary.
+    const auto Half = OpSize::i16Bit;
+    Ref Odd = _VMul(Size, Half, _VUShrI(Size, Half, Src1, 8), _VSShrI(Size, Half, Src2, 8));
+    // SQDMULH returns (2 * x * y) >> 16. With x = u8 << 7 and y = s8 << 8 that is u8 * s8 exactly.
+    // It can't saturate, because x is never negative.
+    Ref EvenU8 = _VUShrI(Size, Half, _VShlI(Size, Half, Src1, 8), 1);
+    Ref Even = _VSQDMulH(Size, Half, EvenU8, _VShlI(Size, Half, Src2, 8));
+    return _VSQAdd(Size, Half, Even, Odd);
+  }
 
   // Src1 is unsigned
   auto Src1_16b_L = _VUXTL(Size, OpSize::i8Bit, Src1); // [7:0 ], [15:8], [23:16], [31:24], [39:32], [47:40], [55:48], [63:56]
