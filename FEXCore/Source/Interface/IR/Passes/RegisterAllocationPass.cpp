@@ -54,6 +54,62 @@ namespace {
     }
   }
 
+  // What the two passes over a block ask about every op, so that they only have to look it up once.
+  enum OpTrait : uint8_t {
+    // Loads a statically allocated register.
+    TRAIT_SRA_LOAD = 1U << 0,
+    // A preference that got propagated through a tied source must not be hoisted across this op.
+    TRAIT_ENDS_CHAINS = 1U << 1,
+    // Only exists for the register allocator, IsTrivial can be true.
+    TRAIT_MAYBE_TRIVIAL = 1U << 2,
+    // TryPostRAMerge can merge two of these in a row.
+    TRAIT_MERGES_WITH_SAME = 1U << 3,
+    // TryPostRAMerge can do something with this op after any op.
+    TRAIT_MERGES_WITH_ANY = 1U << 4,
+    // Stores a statically allocated register. The value is the first argument.
+    TRAIT_SRA_STORE = 1U << 5,
+    TRAIT_SRA = TRAIT_SRA_LOAD | TRAIT_SRA_STORE,
+    // Accesses guest memory. No store of a guest register must be hoisted across it.
+    TRAIT_ACCESS = 1U << 6,
+    // An access that writes registers which are its arguments.
+    TRAIT_WRITES_ARGUMENTS = 1U << 7,
+  };
+
+  constexpr auto OpTraits = [] {
+    std::array<uint8_t, IR::OP_LAST + 1> Traits {};
+    for (size_t Op = 0; Op < Traits.size(); ++Op) {
+      if (IR::HasSideEffects_[Op]) {
+        Traits[Op] |= TRAIT_ENDS_CHAINS;
+      }
+      if (IR::AccessesGuestMemory_[Op]) {
+        Traits[Op] |= TRAIT_ACCESS;
+      }
+    }
+    for (auto Op : {IR::OP_LOADMEMPAIR, IR::OP_POP, IR::OP_POPTWO, IR::OP_MEMCPY, IR::OP_CASPAIR}) {
+      Traits[Op] |= TRAIT_WRITES_ARGUMENTS;
+    }
+    for (auto Op : {IR::OP_GUESTOPCODE, IR::OP_LOADMEM, IR::OP_LOADMEMTSO, IR::OP_STOREMEM, IR::OP_STOREMEMTSO, IR::OP_VBROADCASTFROMMEM,
+                    IR::OP_LOADMEMX87SVEOPTPREDICATE}) {
+      Traits[Op] |= TRAIT_ENDS_CHAINS;
+    }
+    for (auto Op : {IR::OP_LOADREGISTER, IR::OP_LOADPF, IR::OP_LOADAF}) {
+      Traits[Op] |= TRAIT_SRA_LOAD | TRAIT_MAYBE_TRIVIAL;
+    }
+    for (auto Op : {IR::OP_STOREREGISTER, IR::OP_STOREPF, IR::OP_STOREAF}) {
+      Traits[Op] |= TRAIT_SRA_STORE | TRAIT_MAYBE_TRIVIAL;
+    }
+    for (auto Op : {IR::OP_ALLOCATEGPR, IR::OP_ALLOCATEGPRAFTER, IR::OP_ALLOCATEFPR, IR::OP_RMWHANDLE}) {
+      Traits[Op] |= TRAIT_MAYBE_TRIVIAL;
+    }
+    for (auto Op : {IR::OP_PUSH, IR::OP_POP, IR::OP_LOADMEM, IR::OP_STOREMEM, IR::OP_LOADCONTEXT, IR::OP_STORECONTEXT}) {
+      Traits[Op] |= TRAIT_MERGES_WITH_SAME;
+    }
+    for (auto Op : {IR::OP_DIV, IR::OP_UDIV, IR::OP_XGETBV}) {
+      Traits[Op] |= TRAIT_MERGES_WITH_ANY;
+    }
+    return Traits;
+  }();
+
   constexpr size_t NumSpillSizeBuckets = 6; // i8, i16, i32, i64, i128, i256
   constexpr size_t NumSpillPools = 2 * NumSpillSizeBuckets;
   // Keep small spill frames (<= 256 bytes) zero-aliasing; above that, require
@@ -129,6 +185,18 @@ public:
   void Run(IREmitter* IREmit) override;
   void AddRegisters(IR::RegClass Class, uint32_t RegisterCount) override;
   bool TryPostRAMerge(Ref LastNode, Ref CodeNode, IROp_Header* IROp, bool SameGuestOpcode);
+
+  // If this is false then TryPostRAMerge would not do anything. That is so for nearly every op.
+  static bool MayPostRAMerge(const IRListView& IR, Ref LastNode, Ref CodeNode, const IROp_Header* IROp, uint8_t Traits) {
+    const auto LastOp = IR.GetOp<IROp_Header>(LastNode)->Op;
+    if ((Traits & TRAIT_MERGES_WITH_ANY) || ((Traits & TRAIT_MERGES_WITH_SAME) && LastOp == IROp->Op)) {
+      return true;
+    }
+
+    // See KillMove
+    return (LastOp == OP_BFE || LastOp == OP_STOREREGISTER) && PhysicalRegister(LastNode) == PhysicalRegister(CodeNode);
+  }
+
   void SetGenerationsForTest(uint8_t SeenGenVal, uint32_t SpillSlotsGenVal) {
     CurrentSeenGen = SeenGenVal;
     CurrentSpillSlotsGenTag = (SpillSlotsGenVal & 0x0FFFu) << SpillGenShift;
@@ -299,32 +367,20 @@ private:
     return false;
   }
 
-  [[gnu::always_inline]] Ref DecodeSRANode(const IROp_Header* IROp, Ref Node) {
-    if (IROp->Op == OP_LOADREGISTER || IROp->Op == OP_LOADPF || IROp->Op == OP_LOADAF) {
+  [[gnu::always_inline]] static Ref DecodeSRANode(const IRListView& IR, const IROp_Header* IROp, Ref Node, uint8_t Traits) {
+    if (Traits & TRAIT_SRA_LOAD) {
       return Node;
-    } else if (IROp->Op == OP_STOREREGISTER) {
-      auto V = IROp->C<IR::IROp_StoreRegister>()->Value;
-      V.ClearKill();
-      return IR->GetNode(V);
-    } else if (IROp->Op == OP_STOREPF || IROp->Op == OP_STOREAF) {
-      auto V = IROp->C<IR::IROp_StorePF>()->Value;
-      V.ClearKill();
-      return IR->GetNode(V);
     }
 
-    return nullptr;
+    auto V = IROp->Args[0];
+    V.ClearKill();
+    return IR.GetNode(V);
   }
 
-  PhysicalRegister DecodeSRAReg(const IROp_Header* IROp, Ref Node) const {
-    uint8_t FlagOffset = Classes[FEXCore::ToUnderlying(RegClass::GPRFixed)].Count - 2;
-
+  [[gnu::always_inline]] PhysicalRegister DecodeSRAReg(const IROp_Header* IROp, Ref Node) const {
     if (IROp->Op == OP_STOREREGISTER) {
       return PhysicalRegister(Node);
-    } else if (IROp->Op == OP_LOADPF || IROp->Op == OP_STOREPF) {
-      return PhysicalRegister {RegClass::GPRFixed, FlagOffset};
-    } else if (IROp->Op == OP_LOADAF || IROp->Op == OP_STOREAF) {
-      return PhysicalRegister {RegClass::GPRFixed, uint8_t(FlagOffset + 1)};
-    } else {
+    } else if (IROp->Op == OP_LOADREGISTER) {
       const IROp_LoadRegister* Op = IROp->C<IR::IROp_LoadRegister>();
 
       LOGMAN_THROW_A_FMT(Op->Class == RegClass::GPR || Op->Class == RegClass::FPR, "SRA classes");
@@ -334,20 +390,23 @@ private:
         return PhysicalRegister {RegClass::GPRFixed, uint8_t(Op->Reg)};
       }
     }
+
+    const uint8_t FlagOffset = Classes[FEXCore::ToUnderlying(RegClass::GPRFixed)].Count - 2;
+    const bool IsAF = IROp->Op == OP_LOADAF || IROp->Op == OP_STOREAF;
+    return PhysicalRegister {RegClass::GPRFixed, uint8_t(FlagOffset + IsAF)};
   }
 
-  [[gnu::always_inline]] bool IsTrivial(Ref Node, const IROp_Header* Header) const {
+  // SRAReg is only used for loads and stores of statically allocated registers.
+  [[gnu::always_inline]] static bool IsTrivial(Ref Node, const IROp_Header* Header, uint8_t Traits, PhysicalRegister SRAReg) {
+    if (Traits & TRAIT_SRA) {
+      return ((Traits & TRAIT_SRA_LOAD) ? PhysicalRegister(Node) : PhysicalRegister(Header->Args[0])) == SRAReg;
+    }
+
     switch (Header->Op) {
     case OP_ALLOCATEGPR: return true;
     case OP_ALLOCATEGPRAFTER: return true;
     case OP_ALLOCATEFPR: return true;
     case OP_RMWHANDLE: return PhysicalRegister(Node) == PhysicalRegister(Header->Args[0]);
-    case OP_LOADREGISTER:
-    case OP_LOADPF:
-    case OP_LOADAF: return PhysicalRegister(Node) == DecodeSRAReg(Header, Node);
-    case OP_STOREREGISTER:
-    case OP_STOREPF:
-    case OP_STOREAF: return PhysicalRegister(Header->Args[0]) == DecodeSRAReg(Header, Node);
     default: return false;
     }
   }
@@ -657,18 +716,6 @@ static bool KillMove(const IROp_Header* LastOp, IROp_Header* IROp, Ref LastNode,
   return !IR::AccessesGuestMemory(IROp->Op);
 }
 
-// Operations on guest memory that write registers which are their arguments.
-static bool WritesItsArguments(IROps Op) {
-  switch (Op) {
-  case OP_LOADMEMPAIR:
-  case OP_POP:
-  case OP_POPTWO:
-  case OP_MEMCPY:
-  case OP_CASPAIR: return true;
-  default: return false;
-  }
-}
-
 static bool IsSignext(const IROp_Header* IROp, OrderedNodeWrapper Src, OpSize Size) {
   if (IROp->Op == OP_SBFE) {
     auto Sbfe = IROp->C<IR::IROp_Sbfe>();
@@ -959,7 +1006,11 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
   auto IR_ = IREmit->ViewIR();
   IR = &IR_;
 
-  const size_t SSACount = IR->GetSSACount();
+  // The loops below go through every op of the function. Work on copies that nothing else points to, so that the base
+  // pointers stay in registers.
+  const IRListView View = IR_;
+
+  const size_t SSACount = View.GetSSACount();
   PreferredReg.resize(SSACount, PhysicalRegister::Invalid());
   SSAToReg.resize(SSACount, PhysicalRegister::Invalid());
   HasSpillSlots = false;
@@ -972,7 +1023,12 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
     SeenGen.resize(SSACount, uint8_t {0});
   }
 
-  for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
+  PhysicalRegister* const Preferred = PreferredReg.data();
+  const PhysicalRegister* const Assigned = SSAToReg.data();
+  uint8_t* const Seen = SeenGen.data();
+  const uint8_t SeenNow = CurrentSeenGen;
+
+  for (auto [BlockNode, BlockHeader] : View.GetBlocks()) {
     // Spilling is local, so reset this per-block
     AnySpilled = false;
 
@@ -987,13 +1043,16 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
     {
       // Reverse iteration is not yet working with the iterators
       // We grab these nodes this way so we can iterate easily
-      auto CodeBegin = IR->at(BlockIROp->Begin);
-      auto CodeLast = IR->at(BlockIROp->Last);
+      auto CodeBegin = View.at(BlockIROp->Begin);
+      auto CodeLast = View.at(BlockIROp->Last);
 
       // Track chained TiedSource-propagated SRA preferences separately so they are
       // never hoisted across GuestOpcode or potentially faulting / side-effecting ops.
       std::array<uint32_t, IR::NumClasses> ChainedPreferredMask {};
+      // False if ChainedPreferredMask is known to be zero, which it nearly always is.
+      bool HasChainedPreferences = false;
       auto ClearChainedPreferences = [&]() {
+        HasChainedPreferences = false;
         for (size_t c = 0; c < ChainedPreferredMask.size(); ++c) {
           uint32_t Mask = ChainedPreferredMask[c];
           if (!Mask) {
@@ -1022,7 +1081,7 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
             continue;
           }
           const Ref Value = IR->GetNode(Arg);
-          const auto Reg = PreferredReg[Arg.ID().Value];
+          const auto Reg = Preferred[Arg.ID().Value];
           if (Reg.IsInvalid() || GetClass(Reg)->RegToSSA[Reg.Reg] != Value) {
             continue;
           }
@@ -1049,21 +1108,18 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
         // Record preferred registers for SRA. We also record the expected SSA Node
         // owning each register, used below. Since we initialized Class->Available,
         // RegToSSA is otherwise undefined so we can stash our temps there.
-        const Ref SRANode = DecodeSRANode(IROp, CodeNode);
-        bool IsAccess = false;
-        if (SRANode != nullptr) {
+        const uint8_t Traits = OpTraits[IROp->Op];
+        if (Traits & TRAIT_SRA) {
+          const Ref SRANode = DecodeSRANode(View, IROp, CodeNode, Traits);
           auto Reg = DecodeSRAReg(IROp, CodeNode);
 
-          PreferredReg[IR->GetID(SRANode).Value] = Reg;
+          Preferred[View.GetID(SRANode).Value] = Reg;
           GetClass(Reg)->RegToSSA[Reg.Reg] = SRANode;
           ChainedPreferredMask[Reg.Class] &= ~(1u << Reg.Reg);
           // PF and AF are like NZCV: they are written before an instruction stores its result.
           AccessesAtStore[Reg.Class][Reg.Reg] = IROp->Op == OP_STOREREGISTER ? NumAccesses : ~0U;
-        } else if (IROp->Op == OP_GUESTOPCODE || IROp->Op == OP_LOADMEM || IROp->Op == OP_LOADMEMTSO || IROp->Op == OP_STOREMEM ||
-                   IROp->Op == OP_STOREMEMTSO || IROp->Op == OP_VBROADCASTFROMMEM || IROp->Op == OP_LOADMEMX87SVEOPTPREDICATE ||
-                   IR::HasSideEffects(IROp->Op)) {
+        } else if (HasChainedPreferences && (Traits & TRAIT_ENDS_CHAINS)) {
           ClearChainedPreferences();
-          IsAccess = IR::AccessesGuestMemory(IROp->Op);
         }
 
         // Coalescing an SRA store is equivalent to hoisting the store,
@@ -1074,9 +1130,10 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
         //
         // Reset PreferredReg if that is not the case, ensuring SRA correctness.
         PhysicalRegister ValidPref = PhysicalRegister::Invalid();
-        if (auto Reg = PreferredReg[IR->GetID(CodeNode).Value]; !Reg.IsInvalid()) {
+        const uint32_t CodeID = View.GetID(CodeNode).Value;
+        if (auto Reg = Preferred[CodeID]; !Reg.IsInvalid()) {
           if (GetClass(Reg)->RegToSSA[Reg.Reg] != CodeNode || AccessesAtStore[Reg.Class][Reg.Reg] < NumAccesses) {
-            PreferredReg[IR->GetID(CodeNode).Value] = PhysicalRegister::Invalid();
+            Preferred[CodeID] = PhysicalRegister::Invalid();
           } else {
             ValidPref = Reg;
             ChainedPreferredMask[Reg.Class] &= ~(1u << Reg.Reg);
@@ -1084,8 +1141,8 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
         }
 
         // The result of an access is written after it.
-        if (IsAccess) {
-          if (WritesItsArguments(IROp->Op)) {
+        if (Traits & TRAIT_ACCESS) {
+          if (Traits & TRAIT_WRITES_ARGUMENTS) {
             KeepWrittenArguments(IROp);
           }
           ++NumAccesses;
@@ -1096,8 +1153,8 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
           const auto& Arg = IROp->Args[i];
           if (!Arg.IsInvalid()) {
             const uint32_t Index = Arg.ID().Value;
-            if (SeenGen[Index] != CurrentSeenGen) {
-              SeenGen[Index] = CurrentSeenGen;
+            if (Seen[Index] != SeenNow) {
+              Seen[Index] = SeenNow;
               IROp->Args[i].SetKill();
             }
           }
@@ -1125,7 +1182,7 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
                     break;
                   }
                 }
-                if (!AliasesOtherArg && PreferredReg[TiedID].IsInvalid()) {
+                if (!AliasesOtherArg && Preferred[TiedID].IsInvalid()) {
                   Ref TiedNode = IR->GetNode(TiedArgUnmarked);
                   const IROp_Header* TiedOp = IR->GetOp<IROp_Header>(TiedNode);
                   const auto TiedClass = GetRegClassFromNode(TiedOp);
@@ -1136,7 +1193,8 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
                                        TiedOp->Op == OP_ALLOCATEGPR || TiedOp->Op == OP_ALLOCATEGPRAFTER ||
                                        TiedOp->Op == OP_ALLOCATEFPR;
                   if (ClassMatches && !IsSRAOp) {
-                    PreferredReg[TiedID] = ValidPref;
+                    Preferred[TiedID] = ValidPref;
+                    HasChainedPreferences = true;
                     GetClass(ValidPref)->RegToSSA[ValidPref.Reg] = TiedNode;
                     ChainedPreferredMask[ValidPref.Class] |= (1u << ValidPref.Reg);
                   }
@@ -1162,7 +1220,7 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
     bool LastNodeSameGuestOpcode = false;
 
     // Forward pass: Assign registers, spilling & optimizing as we go.
-    for (auto [CodeNode, IROp] : IR->GetCode(BlockNode)) {
+    for (auto [CodeNode, IROp] : View.GetCode(BlockNode)) {
       bool AnySpilledBeforeThisInstruction = AnySpilled;
 
       // These do not read or write registers, and must be skipped for merging.
@@ -1180,9 +1238,14 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
         continue;
       }
 
+      const uint8_t Traits = OpTraits[IROp->Op];
+      PhysicalRegister SRAReg = PhysicalRegister::Invalid();
+
       // Static registers must be consistent at SRA load/store. Evict to ensure.
-      if (auto Node = DecodeSRANode(IROp, CodeNode); Node != nullptr) {
-        auto Reg = DecodeSRAReg(IROp, CodeNode);
+      if (Traits & TRAIT_SRA) {
+        const Ref Node = DecodeSRANode(View, IROp, CodeNode, Traits);
+        const auto Reg = DecodeSRAReg(IROp, CodeNode);
+        SRAReg = Reg;
         RegisterClassData* Class = &Classes[Reg.Class];
 
         if (!(Class->Available & (1u << Reg.Reg))) {
@@ -1257,7 +1320,7 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
         bool Kill = IROp->Args[s].HasKill();
         IROp->Args[s].ClearKill();
         const auto ID = IROp->Args[s].ID().Value;
-        auto Reg = SSAToReg[ID];
+        auto Reg = Assigned[ID];
 
         if (!Reg.IsInvalid()) {
           if (Kill) {
@@ -1288,10 +1351,11 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
         }
       }
 
-      if (IsTrivial(CodeNode, IROp)) {
+      if ((Traits & TRAIT_MAYBE_TRIVIAL) && IsTrivial(CodeNode, IROp, Traits, SRAReg)) {
         // Delete instructions that only exist for RA
         IREmit->RemovePostRA(CodeNode);
-      } else if (LastNode && TryPostRAMerge(LastNode, CodeNode, IROp, LastNodeSameGuestOpcode)) {
+      } else if (LastNode && MayPostRAMerge(View, LastNode, CodeNode, IROp, Traits) &&
+                 TryPostRAMerge(LastNode, CodeNode, IROp, LastNodeSameGuestOpcode)) {
         // Merge adjacent instructions
         IREmit->RemovePostRA(LastNode);
         LastNode = nullptr;
