@@ -19,6 +19,7 @@
 #include <FEXCore/Core/X86Enums.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/TypeDefines.h>
+#include <FEXCore/Utils/ELFLoaderHelpers.h>
 #include <FEXCore/Utils/FileLoading.h>
 #include <FEXCore/fextl/list.h>
 #include <FEXCore/fextl/string.h>
@@ -53,44 +54,24 @@ class ELFCodeLoader final : public FEX::CodeLoader {
 
   // This calculates the map size for ET_DYN type ELF files.
   // Can't be used for ET_EXEC ELF files because they can have large virtual mapping holes.
-  size_t CalculateDYNELFSize(const fextl::vector<Elf64_Phdr>& headers) const {
-    bool had_pt_load = false;
-    size_t min_map_address = ~0ULL;
-    size_t max_map_address = 0;
-    for (const auto& it : headers) {
-      if (it.p_type != PT_LOAD) {
-        // Skip everything but PT_LOAD.
-        continue;
-      }
-
-      had_pt_load = true;
-      min_map_address = std::min(min_map_address, Layout.Start(it.p_vaddr));
-      max_map_address = std::max(max_map_address, it.p_vaddr + it.p_memsz);
-    }
-
-    if (!had_pt_load) {
-      // No load segments, so need to be safe and return zero.
-      return 0;
-    }
-
-    return Layout.End(max_map_address - min_map_address);
+  std::optional<size_t> CalculateDYNELFSize(const fextl::vector<Elf64_Phdr>& headers) const {
+    return FEXCore::Utils::ELFLoader::CalculateDynElfSpan(headers, Layout.PageSize);
   }
 
   bool MapFile(const ELFParser& file, uintptr_t Base, const Elf64_Phdr& Header, int prot, int flags,
                FEX::HLE::SyscallMmapInterface* const Handler, FEXCore::Core::InternalThreadState* Thread) {
+    const auto Plan = FEXCore::Utils::ELFLoader::PlanSegmentFileMap(Base, Header, Layout.PageSize);
+    if (!Plan) {
+      LogMan::Msg::EFmt("MapFile: Invalid ELF segment bounds/offsets, fd: {}\n", file.fd);
+      return false;
+    }
 
-    auto addr = Base + Layout.Start(Header.p_vaddr);
-    auto size = Header.p_filesz + Layout.Offset(Header.p_vaddr);
-    auto off = Header.p_offset - Layout.Offset(Header.p_vaddr);
-
-    size = Layout.End(size);
-    if (size == 0) {
-      // PT_LOAD section without a file size
-      // Will need to have a memory size that is not zero instead
+    if (!Plan->HasFileData) {
+      // PT_LOAD section without file data (pure BSS); anonymous pages are mapped in LoadElfFile.
       return true;
     }
 
-    void* rv = Handler->GuestMmap(Thread, (void*)addr, size, prot, flags, file.fd, off);
+    void* rv = Handler->GuestMmap(Thread, reinterpret_cast<void*>(Plan->Addr), Plan->Size, prot, flags, file.fd, Plan->Offset);
 
     if (FEX::HLE::HasSyscallError(rv)) {
       // uhoh, something went wrong
@@ -100,7 +81,7 @@ class ELFCodeLoader final : public FEX::CodeLoader {
       char Tmp[PATH_MAX];
       auto PathLength = FEX::get_fdpath(file.fd, Tmp);
       if (PathLength != -1) {
-        Sections.push_back({Base, (uintptr_t)rv, size, (off_t)off, fextl::string(Tmp, PathLength), (prot & PROT_EXEC) != 0});
+        Sections.push_back({Base, (uintptr_t)rv, Plan->Size, Plan->Offset, fextl::string(Tmp, PathLength), (prot & PROT_EXEC) != 0});
       }
 
       return true;
@@ -135,7 +116,12 @@ class ELFCodeLoader final : public FEX::CodeLoader {
 
     if (DynELF) {
       // Allocate a base address plus BRK padding.
-      auto TotalSize = CalculateDYNELFSize(Elf.phdrs) + (BrkBase ? BRK_SIZE : 0);
+      const auto DynSize = CalculateDYNELFSize(Elf.phdrs);
+      const size_t BrkPad = BrkBase ? BRK_SIZE : 0;
+      if (!DynSize || *DynSize > std::numeric_limits<size_t>::max() - BrkPad) {
+        return {};
+      }
+      const size_t TotalSize = *DynSize + BrkPad;
       LoadBase =
         (uintptr_t)Handler->GuestMmap(Thread, reinterpret_cast<void*>(LoadHint), TotalSize, PROT_NONE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
       if (FEX::HLE::HasSyscallError(LoadBase)) {
@@ -161,18 +147,20 @@ class ELFCodeLoader final : public FEX::CodeLoader {
       }
 
       if (Header.p_memsz > Header.p_filesz) {
-        // clear bss
-        auto BSSStart = LoadBase + Header.p_vaddr + Header.p_filesz;
-        auto BSSPageStart = Layout.End(BSSStart);
-        auto BSSPageEnd = Layout.End(LoadBase + Header.p_vaddr + Header.p_memsz);
-
-        // Only clear padding bytes if the section is writable
-        if (Header.p_flags & PF_W) {
-          memset((void*)BSSStart, 0, BSSPageStart - BSSStart);
+        const auto BssPlan = FEXCore::Utils::ELFLoader::PlanSegmentBss(LoadBase, Header, Layout.PageSize);
+        if (!BssPlan) {
+          LogMan::Msg::EFmt("Invalid BSS bounds for segment\n");
+          return {};
         }
 
-        if (BSSPageStart != BSSPageEnd) {
-          auto bss = Handler->GuestMmap(Thread, (void*)BSSPageStart, BSSPageEnd - BSSPageStart, MapProt, MapType | MAP_ANONYMOUS, -1, 0);
+        // Only clear trailing file-page bytes if the section is writable and has a mapped file page.
+        if (BssPlan->ClearTail && (Header.p_flags & PF_W)) {
+          memset(reinterpret_cast<void*>(BssPlan->ClearAddr), 0, BssPlan->ClearSize);
+        }
+
+        if (BssPlan->AnonSize != 0) {
+          auto bss = Handler->GuestMmap(Thread, reinterpret_cast<void*>(BssPlan->AnonAddr), BssPlan->AnonSize, MapProt,
+                                        MapType | MAP_ANONYMOUS, -1, 0);
           if (FEX::HLE::HasSyscallError(bss)) {
             LogMan::Msg::EFmt("Failed to allocate BSS @ {}, {}\n", fmt::ptr(bss), errno);
             return {};
@@ -182,11 +170,22 @@ class ELFCodeLoader final : public FEX::CodeLoader {
 
       if (NeedsLateBRKMap) {
         // Keep track of highest address for BRK in the case of non-dynamic ELF files.
-        auto memend = LoadBase + Header.p_vaddr + Header.p_memsz;
+        if (Header.p_memsz > std::numeric_limits<uint64_t>::max() - Header.p_vaddr) {
+          return {};
+        }
+        const uint64_t MemEndRel = Header.p_vaddr + Header.p_memsz;
+        if (MemEndRel > std::numeric_limits<uint64_t>::max() - static_cast<uint64_t>(LoadBase)) {
+          return {};
+        }
+        const uint64_t memend = static_cast<uint64_t>(LoadBase) + MemEndRel;
 
         // track elf_brk
         if (memend > BrkLoadBase) {
-          BrkLoadBase = Layout.End(memend);
+          const auto AlignedBrk = FEXCore::Utils::ELFLoader::CheckedAlignUpPow2(memend, Layout.PageSize);
+          if (!AlignedBrk) {
+            return {};
+          }
+          BrkLoadBase = static_cast<uintptr_t>(*AlignedBrk);
         }
       }
     }
@@ -222,15 +221,15 @@ class ELFCodeLoader final : public FEX::CodeLoader {
 public:
 
   static fextl::string ResolveRootfsFile(const fextl::string& File, fextl::string RootFS) {
-    // If the path is relative then just run that
-    if (File[0] != '/') {
+    // If the path is empty or relative then just run that
+    if (File.empty() || File[0] != '/') {
       return File;
     }
 
     fextl::string RootFSLink = RootFS + File;
 
     char Filename[PATH_MAX];
-    while (FHU::Symlinks::IsSymlink(RootFSLink.c_str())) {
+    for (uint32_t Depth = 0; Depth < FEXCore::Utils::ELFLoader::MaxSymlinkDepth && FHU::Symlinks::IsSymlink(RootFSLink.c_str()); ++Depth) {
       // Do some special handling if the RootFS's linker is a symlink
       // Ubuntu's rootFS by default provides an absolute location symlink to the linker
       // Resolve this around back to the rootfs
@@ -301,9 +300,10 @@ public:
 #endif
     uint32_t HostKernel = FEX::LinuxVersion::CalculateHostKernelVersion();
     if ((HostKernel >= FEX::LinuxVersion::KernelVersion(5, 12, 0) && (AtFlags & AT_FLAGS_PRESERVE_ARGV0)) || LoadedWithFD) {
-
       // Erase the initial argument from the list in this case
-      ApplicationArgs.erase(ApplicationArgs.begin());
+      if (!ApplicationArgs.empty()) {
+        ApplicationArgs.erase(ApplicationArgs.begin());
+      }
     }
 
     // Append any additional arguments from config
@@ -634,7 +634,12 @@ public:
       }
     }
 
-    MainElfBase = LoadBase + MainElf.phdrs.front().p_vaddr - MainElf.phdrs.front().p_offset;
+    const auto ComputedBase = FEXCore::Utils::ELFLoader::ComputeElfFileBase(LoadBase, MainElf.ehdr.e_phoff, MainElf.phdrs);
+    if (!ComputedBase) {
+      LogMan::Msg::EFmt("Main ELF has no PT_LOAD segments");
+      return false;
+    }
+    MainElfBase = *ComputedBase;
     MainElfEntrypoint = LoadBase + MainElf.ehdr.e_entry;
 
     if (MainElf.InterpreterElf.empty()) {
@@ -677,6 +682,10 @@ public:
         // Newer glibc requires vsyscall to exist now. So let's allocate a buffer and stick a vsyscall in to it.
         auto VSyscallPage =
           Handler->GuestMmap(Thread, nullptr, FEXCore::Utils::FEX_PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+        if (FEX::HLE::HasSyscallError(VSyscallPage)) {
+          LogMan::Msg::EFmt("Failed to allocate 32-bit vsyscall page");
+          return false;
+        }
         constexpr static uint8_t VSyscallCode[] = {
           0xcd, 0x80, // int 0x80
           0xc3,       // ret
@@ -699,9 +708,7 @@ public:
 
     AuxVariables.emplace_back(auxv_t {0, 0}); // Null ender
 
-    SetupStack();
-
-    return true;
+    return SetupStack();
   }
 
   void CloseFDs() {
@@ -785,41 +792,28 @@ public:
     // 52*20 = 1040, so 2048 is a conservative upper bound
     char stat_buffer[2048];
     ssize_t bytes_read = FEXCore::FileLoading::LoadFileToBuffer("/proc/self/stat", stat_buffer);
-
-    // Ensure we don't read past the end into garbage data
-    stat_buffer[std::clamp(bytes_read, 0L, static_cast<ssize_t>(sizeof(stat_buffer)) - 1)] = '\0';
-
-    uint64_t start_code, end_code, start_stack, start_data, end_data, start_brk, arg_start, arg_end, env_start, env_end;
-
-    // See man proc_pid_stat
-    int items_read = sscanf(stat_buffer,
-                            "%*d %*s %*c %*d %*d " // 1 to 5
-                            "%*d %*d %*d %*u %*u " // 6 to 10
-                            "%*u %*u %*u %*u %*u " // 11 to 15
-                            "%*d %*d %*d %*d %*d " // 16 to 20
-                            "%*d %*u %*u %*d %*u " // 21 to 25
-                            "%lu %lu %lu %*u %*u " // 26 to 30
-                            "%*u %*u %*u %*u %*u " // 31 to 35
-                            "%*u %*u %*d %*d %*u " // 36 to 40
-                            "%*u %*u %*u %*d %lu " // 40 to 45
-                            "%lu %lu %lu %lu %lu " // 46 to 50
-                            "%lu",                 // 51
-                            &start_code, &end_code, &start_stack, &start_data, &end_data, &start_brk, &arg_start, &arg_end, &env_start, &env_end);
-
-    if (items_read != 10) {
+    if (bytes_read <= 0) {
       return false;
     }
 
-    map.start_code = start_code;
-    map.end_code = end_code;
-    map.start_stack = start_stack;
-    map.start_data = start_data;
-    map.end_data = end_data;
-    map.start_brk = start_brk;
-    map.arg_start = arg_start;
-    map.arg_end = arg_end;
-    map.env_start = env_start;
-    map.env_end = env_end;
+    const size_t StatLen = static_cast<size_t>(std::clamp(bytes_read, 0L, static_cast<ssize_t>(sizeof(stat_buffer)) - 1));
+    stat_buffer[StatLen] = '\0';
+
+    FEXCore::Utils::ELFLoader::ProcStatMemFields Fields {};
+    if (!FEXCore::Utils::ELFLoader::ParseProcSelfStatMemFields(stat_buffer, Fields)) {
+      return false;
+    }
+
+    map.start_code = Fields.start_code;
+    map.end_code = Fields.end_code;
+    map.start_stack = Fields.start_stack;
+    map.start_data = Fields.start_data;
+    map.end_data = Fields.end_data;
+    map.start_brk = Fields.start_brk;
+    map.arg_start = Fields.arg_start;
+    map.arg_end = Fields.arg_end;
+    map.env_start = Fields.env_start;
+    map.env_end = Fields.env_end;
 
     map.brk = reinterpret_cast<uint64_t>(sbrk(0));
 
@@ -848,44 +842,64 @@ public:
   }
 
   // Setups the stack initial data (argv, envp, auxv)
-  void SetupStack() {
+  bool SetupStack() {
     StackPointer += StackSize();
     // Set up our initial CPU state
-    uint64_t SizeOfPointer = Is64BitMode() ? 8 : 4;
+    const uint64_t SizeOfPointer = Is64BitMode() ? 8 : 4;
+    const std::string_view ExecFNView = ApplicationArgs.empty() ? std::string_view {} : std::string_view {ApplicationArgs[0]};
 
     uint64_t TotalArgumentMemSize {};
+    const uint64_t AuxEntrySize = (SizeOfPointer == 8) ? sizeof(auxv_t) : sizeof(auxv32_t);
+    const uint64_t PointerArrayEntries = 3ULL + ApplicationArgs.size() + EnvironmentVariables.size();
+    if (PointerArrayEntries > std::numeric_limits<uint64_t>::max() / SizeOfPointer ||
+        AuxVariables.size() > std::numeric_limits<uint64_t>::max() / AuxEntrySize) {
+      LogMan::Msg::EFmt("Initial stack argument/environment metadata overflows size limits");
+      return false;
+    }
 
-    TotalArgumentMemSize += SizeOfPointer;                               // Argument counter size
-    TotalArgumentMemSize += SizeOfPointer * ApplicationArgs.size();      // Pointers to strings
-    TotalArgumentMemSize += SizeOfPointer;                               // Padding for something
-    TotalArgumentMemSize += SizeOfPointer * EnvironmentVariables.size(); // Argument location for envp
-    TotalArgumentMemSize += SizeOfPointer;                               // envp nullptr ender
+    if (!FEXCore::Utils::ELFLoader::CheckedAddU64(TotalArgumentMemSize, PointerArrayEntries * SizeOfPointer)) {
+      return false;
+    }
 
-    uint64_t AuxVOffset = TotalArgumentMemSize;
-    if (SizeOfPointer == 8) {
-      TotalArgumentMemSize += sizeof(auxv_t) * AuxVariables.size();
-    } else {
-      TotalArgumentMemSize += sizeof(auxv32_t) * AuxVariables.size();
+    const uint64_t AuxVOffset = TotalArgumentMemSize;
+    if (!FEXCore::Utils::ELFLoader::CheckedAddU64(TotalArgumentMemSize, AuxEntrySize * AuxVariables.size())) {
+      return false;
     }
 
     ArgumentOffset = TotalArgumentMemSize;
-    TotalArgumentMemSize += ArgumentBackingSize;
+    if (!FEXCore::Utils::ELFLoader::CheckedAddU64(TotalArgumentMemSize, ArgumentBackingSize)) {
+      return false;
+    }
 
-    uint64_t EnvpOffset = TotalArgumentMemSize;
-    TotalArgumentMemSize += EnvironmentBackingSize;
+    const uint64_t EnvpOffset = TotalArgumentMemSize;
+    if (!FEXCore::Utils::ELFLoader::CheckedAddU64(TotalArgumentMemSize, EnvironmentBackingSize)) {
+      return false;
+    }
 
-    uint64_t PlatformNameLocation = TotalArgumentMemSize;
-    TotalArgumentMemSize += platform_string_max_size;
+    const uint64_t PlatformNameLocation = TotalArgumentMemSize;
+    if (!FEXCore::Utils::ELFLoader::CheckedAddU64(TotalArgumentMemSize, platform_string_max_size)) {
+      return false;
+    }
 
-    uint64_t ExecFNLocation = TotalArgumentMemSize;
-    TotalArgumentMemSize += ApplicationArgs[0].size() + 1;
+    const uint64_t ExecFNLocation = TotalArgumentMemSize;
+    if (!FEXCore::Utils::ELFLoader::CheckedAddU64(TotalArgumentMemSize, ExecFNView.size() + 1)) {
+      return false;
+    }
 
     // Align the argument block to 16 bytes to keep the stack aligned
-    TotalArgumentMemSize = FEXCore::AlignUp(TotalArgumentMemSize, 16);
+    const auto AlignedTotal = FEXCore::Utils::ELFLoader::CheckedAlignUpPow2(TotalArgumentMemSize, 16);
+    if (!AlignedTotal) {
+      return false;
+    }
+    TotalArgumentMemSize = *AlignedTotal;
 
     // Random number location
-    uint64_t RandomNumberLocation = TotalArgumentMemSize;
-    TotalArgumentMemSize += 16;
+    const uint64_t RandomNumberLocation = TotalArgumentMemSize;
+    if (!FEXCore::Utils::ELFLoader::CheckedAddU64(TotalArgumentMemSize, 16) || TotalArgumentMemSize > StackSize()) {
+      LogMan::Msg::EFmt("Initial stack arguments/environment ({} bytes) exceed mapped stack size ({} bytes)", TotalArgumentMemSize,
+                        StackSize());
+      return false;
+    }
 
     // Offset the stack by how much memory we need
     StackPointer -= TotalArgumentMemSize;
@@ -921,7 +935,10 @@ public:
     // Setup ExecFN aux
     AuxExecFN->val = StackPointer + ExecFNLocation;
     const auto InvocationName = reinterpret_cast<char*>(AuxExecFN->val);
-    strncpy(InvocationName, ApplicationArgs[0].c_str(), ApplicationArgs[0].size() + 1);
+    if (!ExecFNView.empty()) {
+      memcpy(InvocationName, ExecFNView.data(), ExecFNView.size());
+    }
+    InvocationName[ExecFNView.size()] = '\0';
 
     // Stack setup
     // [0, 8):   Argument Count
@@ -951,7 +968,7 @@ public:
     // Mesa uses this to determine application profiles.
     // Necessary when thunking is enabled otherwise mesa would only see FEX.
 
-    std::string_view INV = std::string_view(InvocationName, ApplicationArgs[0].size());
+    std::string_view INV = std::string_view(InvocationName, ExecFNView.size());
     auto short_name = InvocationName;
     auto iter = INV.rfind('/');
     if (iter != INV.npos) {
@@ -961,6 +978,7 @@ public:
     program_invocation_name = InvocationName;
     program_invocation_short_name = short_name;
 #endif
+    return true;
   }
 
   fextl::vector<const char*> GetExecveArguments() const override {
