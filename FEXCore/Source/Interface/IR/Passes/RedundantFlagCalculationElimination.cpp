@@ -367,6 +367,15 @@ private:
   // Bits of each XMM register that can be nonzero: everything from bit N up is known to be zero, 128 means unknown.
   using ZeroAboveRegs = std::array<uint8_t, 32>;
   static constexpr uint8_t ZeroAboveUnknown = 128;
+
+  // By value, so that the compiler sees no aliases and uses vector instructions.
+  static ZeroAboveRegs MaxOfRegs(ZeroAboveRegs A, ZeroAboveRegs B) {
+    for (size_t i = 0; i < A.size(); ++i) {
+      A[i] = std::max(A[i], B[i]);
+    }
+    return A;
+  }
+
   struct ZeroAboveFact {
     enum class Kind : uint8_t {
       LoadReg,    ///< Value[Dst] = Reg[R]
@@ -4421,11 +4430,7 @@ bool DeadFlagCalculationEliminination::SolveZeroAboveAcrossBlocks(IRListView& Cu
     for (const uint32_t BlockID : Order) {
       const uint32_t Begin = std::exchange(FactBegin, FactEnd[BlockID]);
       auto Regs = In[BlockID];
-      CFG.ForEachPredecessor(&CFG.BlockMap[BlockID], [&](uint32_t Pred) {
-        for (size_t i = 0; i < Regs.size(); ++i) {
-          Regs[i] = std::max(Regs[i], Out[Pred][i]);
-        }
-      });
+      CFG.ForEachPredecessor(&CFG.BlockMap[BlockID], [&](uint32_t Pred) { Regs = MaxOfRegs(Regs, Out[Pred]); });
       if (Round != 0 && Regs == In[BlockID]) {
         continue;
       }
