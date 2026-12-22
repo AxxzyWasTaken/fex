@@ -28,26 +28,42 @@ void WorkQueueThread::QueueWork(fextl::unique_ptr<WorkItem> Work) {
   CV.notify_one();
 }
 
-void WorkQueueThread::ThreadProc() {
-  while (true) {
-    fextl::unique_ptr<WorkItem> Work;
-    {
-      std::unique_lock lk {Mutex};
-      while (!(Stop || !Queue.empty())) {
-        CV.wait(lk);
-      }
-      if (Queue.empty()) {
-        // nothing to do? must be stopping
-        LOGMAN_THROW_A_FMT(Stop, "WorkQueueThread wakes up empty but no Stop?");
-        return;
-      }
+void WorkQueueThread::Pause() {
+  std::unique_lock lk {Mutex};
+  Paused = true;
+  IdleCV.wait(lk, [this] { return !Running; });
+}
 
-      Work = std::move(Queue.front());
-      Queue.pop_front();
+void WorkQueueThread::Resume() {
+  {
+    std::unique_lock lk {Mutex};
+    Paused = false;
+  }
+  CV.notify_one();
+}
+
+void WorkQueueThread::ThreadProc() {
+  std::unique_lock lk {Mutex};
+  while (true) {
+    CV.wait(lk, [this] { return !Paused && (Stop || !Queue.empty()); });
+    if (Queue.empty()) {
+      // nothing to do? must be stopping
+      LOGMAN_THROW_A_FMT(Stop, "WorkQueueThread wakes up empty but no Stop?");
+      return;
     }
 
+    auto Work = std::move(Queue.front());
+    Queue.pop_front();
+    Running = true;
+    lk.unlock();
+
     Work->Run();
-    // Work is destroyed here
+    // Destroying the item frees memory, which a fork must not interrupt either.
+    Work.reset();
+
+    lk.lock();
+    Running = false;
+    IdleCV.notify_one();
   }
 }
 

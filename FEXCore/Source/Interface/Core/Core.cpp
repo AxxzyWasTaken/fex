@@ -537,9 +537,11 @@ void ContextImpl::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThread
       FEXCore::Utils::SpinWaitLock::unlock(&StrictSplitLockMutex);
     }
   }
+  DiskCache.UnlockAfterFork(Child);
 }
 
 void ContextImpl::LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) {
+  DiskCache.LockBeforeFork();
   CodeInvalidationMutex.lock();
   ThreadListLock.lock();
   Allocator::LockBeforeFork(Thread);

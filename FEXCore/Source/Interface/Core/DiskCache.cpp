@@ -694,6 +694,24 @@ namespace DiskCache {
     Init(CTX);
   }
 
+  void DiskCache::LockBeforeFork() {
+    if (Writer) {
+      Writer->Pause();
+    }
+  }
+
+  void DiskCache::UnlockAfterFork(bool Child) {
+    if (!Writer) {
+      return;
+    }
+    if (Child) {
+      // The writer thread only exists in the parent, which also does the queued stores. It can't be joined here.
+      (void)Writer.release();
+    } else {
+      Writer->Resume();
+    }
+  }
+
   void DiskCache::Init(FEXCore::Context::ContextImpl* CTX) {
     this->CTX = CTX;
     Initialized = true;
@@ -1259,7 +1277,7 @@ namespace DiskCache {
       if (Writer) {
         Writer->QueueWork(fextl::make_unique<PruneMemoryLRUWorkItem>(this));
       } else {
-        // A cache with only read-only databases has no writer thread.
+        // A forked child, or a cache with only read-only databases, has no writer thread.
         PruneMemoryLRUWorkItem {this}.Run();
       }
     }
@@ -1401,7 +1419,8 @@ namespace DiskCache {
   bool DiskCache::Store(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region, uint64_t GuestRIP,
                         uint64_t GuestCodeKey, std::span<const uint8_t> GuestCode, const CPU::CPUBackend::CompiledCode& CompiledCode,
                         std::span<const FEXCore::CPU::Relocation> Relocations, const Frontend::Decoder::DecodedBlockInformation* DecodedBlockInfo) {
-    if (!IsWritingDiskCache() || CompiledCode.SkipDiskCache) {
+    // A forked child has no writer.
+    if (!Writer || CompiledCode.SkipDiskCache) {
       return false;
     }
     if (!DecodedBlockInfo || DecodedBlockInfo->HasNonDiskCacheableInline) {
