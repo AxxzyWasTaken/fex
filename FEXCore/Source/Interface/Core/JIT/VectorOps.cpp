@@ -349,6 +349,13 @@ void Arm64JITCore::VFScalarFMAOperation(IR::OpSize OpSize, IR::OpSize ElementSiz
                                                        ElementSize == IR::OpSize::i32Bit ? ARMEmitter::SubRegSize::i32Bit :
                                                                                            ARMEmitter::SubRegSize::i64Bit);
 
+  if (ElementSize == IR::OpSize::i64Bit && Dst != Upper) {
+    // One insert of the upper half replaces a move and an insert of the result.
+    ScalarEmit(Dst, Vector1, Vector2, Addend);
+    ins(SubRegSize.Vector, Dst.Q(), 1, Upper.Q(), 1);
+    return;
+  }
+
   // Either AFP is unavailable or Upper != Addend; emit into a temporary first so Dst aliasing inputs cannot clobber them.
   ScalarEmit(VTMP1, Vector1, Vector2, Addend);
   if (Dst != Upper) {
@@ -392,6 +399,14 @@ void Arm64JITCore::VFScalarOperation(IR::OpSize OpSize, IR::OpSize ElementSize, 
                                                                                            ARMEmitter::SubRegSize::i64Bit);
 
   constexpr auto Predicate = ARMEmitter::PReg::p0;
+
+  if (!HostSupportsAFP && !Is256Bit && ElementSize == IR::OpSize::i64Bit && Dst != Vector1) {
+    // One insert of the upper half replaces a move and an insert of the result.
+    // ScalarEmit writes Dst last, so it may alias Vector2.
+    ScalarEmit(Dst, Vector1, Vector2);
+    ins(SubRegSize.Vector, Dst.Q(), 1, Vector1.Q(), 1);
+    return;
+  }
 
   if (Dst == Vector1) {
     if (ZeroUpperBits) {
@@ -475,6 +490,14 @@ void Arm64JITCore::VFScalarUnaryOperation(IR::OpSize OpSize, IR::OpSize ElementS
   bool DstOverlapsVector2 = false;
   if (const auto* Vector2Reg = std::get_if<ARMEmitter::VRegister>(&Vector2)) {
     DstOverlapsVector2 = Dst == *Vector2Reg;
+  }
+
+  if (!HostSupportsAFP && !Is256Bit && ElementSize == IR::OpSize::i64Bit && Dst != Vector1) {
+    // One insert of the upper half replaces a move and an insert of the result.
+    // ScalarEmit writes Dst last, so it may alias Vector2.
+    ScalarEmit(Dst, Vector2);
+    ins(SubRegSize.Vector, Dst.Q(), 1, Vector1.Q(), 1);
+    return;
   }
 
   if (Dst == Vector1) {

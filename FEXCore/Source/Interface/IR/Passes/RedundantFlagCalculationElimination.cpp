@@ -4026,6 +4026,10 @@ static bool IsZeroVectorOp(const IROp_Header* H) {
   return false;
 }
 
+static bool IsScalarFMAInsert(IROps Op) {
+  return Op == OP_VFMLASCALARINSERT || Op == OP_VFMLSSCALARINSERT || Op == OP_VFNMLASCALARINSERT || Op == OP_VFNMLSSCALARINSERT;
+}
+
 static bool IsFPRClass(RegClass Class) {
   return Class == RegClass::FPRFixed || Class == RegClass::FPR;
 }
@@ -4225,9 +4229,9 @@ bool DeadFlagCalculationEliminination::SolveZeroAboveAcrossBlocks(IRListView& Cu
       case OP_VFMLSSCALARINSERT:
       case OP_VFNMLASCALARINSERT:
       case OP_VFNMLSSCALARINSERT:
-        // The first source supplies the bits above the element. With FEAT_AFP these are a single instruction already.
+        // The first source supplies the bits above the element. With FEAT_AFP most of these are a single instruction already.
         if (Is128Bit && IsFloatElement) {
-          HasInsert |= !AFP;
+          HasInsert |= !AFP || IsScalarFMAInsert(Op);
           const uint32_t Upper = IROp->Args[0].ID().Value;
           Add(Kind::Max, 0, IR::OpSizeAsBits(IROp->ElementSize), Upper, Upper);
         }
@@ -4693,8 +4697,7 @@ void DeadFlagCalculationEliminination::FoldScalarZeroInsert(IREmitter* IREmit, I
       }
 
       if (Op == OP_VFMINSCALARINSERT || Op == OP_VFMAXSCALARINSERT || Op == OP_VFRECPSCALARINSERT || Op == OP_VFRSQRTSCALARINSERT ||
-          Op == OP_VFTOISCALARINSERT || Op == OP_VFCMPSCALARINSERT || Op == OP_VFMLASCALARINSERT || Op == OP_VFMLSSCALARINSERT ||
-          Op == OP_VFNMLASCALARINSERT || Op == OP_VFNMLSSCALARINSERT) {
+          Op == OP_VFTOISCALARINSERT || Op == OP_VFCMPSCALARINSERT || IsScalarFMAInsert(Op)) {
         if (IROp->Size == OpSize::i128Bit && (IROp->ElementSize == OpSize::i32Bit || IROp->ElementSize == OpSize::i64Bit)) {
           const uint8_t ElemBits = static_cast<uint8_t>(IR::OpSizeAsBits(IROp->ElementSize));
           if (GetZeroAbove(IROp->Args[0]) <= ElemBits) {
@@ -4707,6 +4710,11 @@ void DeadFlagCalculationEliminination::FoldScalarZeroInsert(IREmitter* IREmit, I
             if (!AFP && ScalarZeroesUpper) {
               // With the size of the element, the JIT leaves out the insert and the scalar operation zeroes the rest.
               IROp->Size = IROp->ElementSize;
+            } else if (AFP && IsScalarFMAInsert(Op) && IROp->Args[0] != IROp->Args[3] && GetZeroAbove(IROp->Args[3]) <= ElemBits) {
+              // FMADD with FEAT_AFP merges into the addend, which is zero there as well. So the insert isn't necessary.
+              Ref Upper = CurrentIR.GetNode(IROp->Args[0]);
+              IREmit->ReplaceNodeArgument(CodeNode, 0, CurrentIR.GetNode(IROp->Args[3]));
+              CleanupDeadLoadOrZero(Upper);
             }
             SetZeroAbove(CodeNode, ElemBits);
           }
