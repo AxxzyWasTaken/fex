@@ -799,8 +799,7 @@ void OpDispatchBuilder::MOVMSKOpOne(OpcodeArgs) {
   Ref Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
   Ref VMask = LoadAndCacheNamedVectorConstant(SrcSize, NAMED_VECTOR_MOVMASKB);
 
-  auto VCMP = _VCMPLTZ(SrcSize, OpSize::i8Bit, Src);
-  auto VAnd = _VAnd(SrcSize, VCMP, VMask);
+  auto VAnd = _VAnd(SrcSize, SignToByteMask(SrcSize, Src), VMask);
 
   // Since we also handle the MM MOVMSKB here too,
   // we need to clamp the lower bound.
