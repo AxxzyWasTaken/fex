@@ -2374,6 +2374,15 @@
         "ElementSize": "ElementSize"
       },
 
+      "FPR = VUABD OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$Vector1, FPR:$Vector2": {
+        "Desc": ["Unsigned absolute difference"],
+        "DestSize": "RegisterSize",
+        "ElementSize": "ElementSize",
+        "EmitValidation": [
+          "RegisterSize == FEXCore::IR::OpSize::i128Bit"
+        ]
+      },
+
       "FPR = VSQDMulH OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$Vector1, FPR:$Vector2": {
         "Desc": ["Signed saturating (2 * Vector1 * Vector2) >> ElementSize"],
         "DestSize": "RegisterSize",
