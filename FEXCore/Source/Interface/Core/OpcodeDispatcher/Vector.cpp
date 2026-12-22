@@ -1622,10 +1622,9 @@ Ref OpDispatchBuilder::Single128Bit4ByteVectorShuffle(Ref Src, uint8_t Shuffle) 
     return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Tmp, Tmp, 8);
   }
   case 0b00'00'10'10: {
-    // Weird reverse low elements and broadcast to each half of the register
-    Ref Tmp = _VUnZip(OpSize::i128Bit, OpSize::i32Bit, Src, Src);
-    Tmp = _VRev64(OpSize::i128Bit, OpSize::i32Bit, Tmp);
-    return _VZip(OpSize::i128Bit, OpSize::i32Bit, Tmp, Tmp);
+    // 0 0 2 2, rotated by two elements.
+    Ref Tmp = _VTrn(OpSize::i128Bit, OpSize::i32Bit, Src, Src);
+    return _VExtr(OpSize::i128Bit, OpSize::i32Bit, Tmp, Tmp, 2);
   }
   case 0b00'00'11'10: {
     // First element duplicated and shifted in to the top.
@@ -1658,10 +1657,9 @@ Ref OpDispatchBuilder::Single128Bit4ByteVectorShuffle(Ref Src, uint8_t Shuffle) 
     return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Tmp, Tmp, 4);
   }
   case 0b00'10'10'00: {
-    // Weird reversed low elements in upper half of the register
-    Ref Tmp = _VUnZip(OpSize::i128Bit, OpSize::i32Bit, Src, Src);
-    Tmp = _VZip(OpSize::i128Bit, OpSize::i32Bit, Tmp, Tmp);
-    return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Tmp, Tmp, 4);
+    // 0 0 2 2 0 1 2 3 from element one on.
+    Ref Tmp = _VTrn(OpSize::i128Bit, OpSize::i32Bit, Src, Src);
+    return _VExtr(OpSize::i128Bit, OpSize::i32Bit, Src, Tmp, 1);
   }
   case 0b00'11'00'11: {
     ///< Weird Low plus high element reversed and broadcast
@@ -1705,9 +1703,8 @@ Ref OpDispatchBuilder::Single128Bit4ByteVectorShuffle(Ref Src, uint8_t Shuffle) 
     return _VZip(OpSize::i128Bit, OpSize::i32Bit, Src, Src);
   }
   case 0b01'01'10'10: {
-    ///< Weird reverse middle elements and broadcast to each half of the register
-    Ref Tmp = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Src, 4);
-    Tmp = _VRev64(OpSize::i128Bit, OpSize::i32Bit, Tmp);
+    // 2 1 2 3, low elements duplicated.
+    Ref Tmp = _VInsElement(OpSize::i128Bit, OpSize::i32Bit, 0, 2, Src, Src);
     return _VZip(OpSize::i128Bit, OpSize::i32Bit, Tmp, Tmp);
   }
   case 0b01'01'11'10:
@@ -1718,15 +1715,13 @@ Ref OpDispatchBuilder::Single128Bit4ByteVectorShuffle(Ref Src, uint8_t Shuffle) 
     return _VZip2(OpSize::i128Bit, OpSize::i64Bit, Src, Dup);
   }
   case 0b01'01'11'11: {
-    ///< Weird reverse odd elements and broadcast to each half of the register
-    Ref Tmp = _VUnZip2(OpSize::i128Bit, OpSize::i32Bit, Src, Src);
-    Tmp = _VRev64(OpSize::i128Bit, OpSize::i32Bit, Tmp);
-    return _VZip(OpSize::i128Bit, OpSize::i32Bit, Tmp, Tmp);
+    // 1 1 3 3, rotated by two elements.
+    Ref Tmp = _VTrn2(OpSize::i128Bit, OpSize::i32Bit, Src, Src);
+    return _VExtr(OpSize::i128Bit, OpSize::i32Bit, Tmp, Tmp, 2);
   }
   case 0b01'10'01'10: {
-    ///< Weird middle elements swizzle plus broadcast
-    Ref Tmp = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Src, 4);
-    Tmp = _VRev64(OpSize::i128Bit, OpSize::i32Bit, Tmp);
+    // 2 1 2 3, low 64 bits duplicated.
+    Ref Tmp = _VInsElement(OpSize::i128Bit, OpSize::i32Bit, 0, 2, Src, Src);
     return _VZip(OpSize::i128Bit, OpSize::i64Bit, Tmp, Tmp);
   }
   case 0b01'10'10'01: {
@@ -1741,16 +1736,14 @@ Ref OpDispatchBuilder::Single128Bit4ByteVectorShuffle(Ref Src, uint8_t Shuffle) 
     return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Tmp, Tmp, 4);
   }
   case 0b01'11'11'01: {
-    ///< Weird odd elements swizzle plus broadcast and reverse
-    Ref Tmp = _VUnZip2(OpSize::i128Bit, OpSize::i32Bit, Src, Src);
-    Tmp = _VZip(OpSize::i128Bit, OpSize::i32Bit, Tmp, Tmp);
-    return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Tmp, Tmp, 4);
+    // 1 1 3 3, rotated by one element.
+    Ref Tmp = _VTrn2(OpSize::i128Bit, OpSize::i32Bit, Src, Src);
+    return _VExtr(OpSize::i128Bit, OpSize::i32Bit, Tmp, Tmp, 1);
   }
   case 0b10'00'00'10: {
-    ///< Weird even elements swizzle plus broadcast and reverse
-    Ref Tmp = _VUnZip(OpSize::i128Bit, OpSize::i32Bit, Src, Src);
-    Tmp = _VZip(OpSize::i128Bit, OpSize::i32Bit, Tmp, Tmp);
-    return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Tmp, Tmp, 12);
+    // 0 0 2 2, rotated by three elements.
+    Ref Tmp = _VTrn(OpSize::i128Bit, OpSize::i32Bit, Src, Src);
+    return _VExtr(OpSize::i128Bit, OpSize::i32Bit, Tmp, Tmp, 3);
   }
   case 0b10'00'10'00:
     ///< Even elements broadcast
@@ -1770,11 +1763,9 @@ Ref OpDispatchBuilder::Single128Bit4ByteVectorShuffle(Ref Src, uint8_t Shuffle) 
     Ref Tmp = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Src, 4);
     return _VZip(OpSize::i128Bit, OpSize::i64Bit, Tmp, Tmp);
   }
-  case 0b10'10'00'00: {
-    ///< Broadcast even elements to each half of the register
-    Ref Tmp = _VUnZip(OpSize::i128Bit, OpSize::i32Bit, Src, Src);
-    return _VZip(OpSize::i128Bit, OpSize::i32Bit, Tmp, Tmp);
-  }
+  case 0b10'10'00'00:
+    // Duplicate the even elements.
+    return _VTrn(OpSize::i128Bit, OpSize::i32Bit, Src, Src);
   case 0b10'10'01'01: {
     ///< Broadcast middle elements to each half of the register
     Ref Tmp = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Src, 4);
@@ -1806,16 +1797,14 @@ Ref OpDispatchBuilder::Single128Bit4ByteVectorShuffle(Ref Src, uint8_t Shuffle) 
     return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Tmp, Tmp, 4);
   }
   case 0b11'00'11'00: {
-    ///< Weird low plus high element broadcast
-    Ref Tmp = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Src, 4);
-    Tmp = _VZip2(OpSize::i128Bit, OpSize::i64Bit, Tmp, Tmp);
-    return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Tmp, Tmp, 4);
+    // 0 0 2 3, odd elements twice.
+    Ref Tmp = _VInsElement(OpSize::i128Bit, OpSize::i32Bit, 1, 0, Src, Src);
+    return _VUnZip2(OpSize::i128Bit, OpSize::i32Bit, Tmp, Tmp);
   }
   case 0b11'01'01'11: {
-    ///< Weird odd elements swizzle plus broadcast and reverse
-    Ref Tmp = _VUnZip2(OpSize::i128Bit, OpSize::i32Bit, Src, Src);
-    Tmp = _VZip(OpSize::i128Bit, OpSize::i32Bit, Tmp, Tmp);
-    return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Tmp, Tmp, 12);
+    // 0 1 2 3 1 1 3 3 from element three on.
+    Ref Tmp = _VTrn2(OpSize::i128Bit, OpSize::i32Bit, Src, Src);
+    return _VExtr(OpSize::i128Bit, OpSize::i32Bit, Tmp, Src, 3);
   }
   case 0b11'01'11'01:
     ///< Odd elements broadcast
@@ -1835,16 +1824,13 @@ Ref OpDispatchBuilder::Single128Bit4ByteVectorShuffle(Ref Src, uint8_t Shuffle) 
     ///< Duplicate Top 64-bits
     return _VDupElement(OpSize::i128Bit, OpSize::i64Bit, Src, 1);
   case 0b11'11'00'00: {
-    ///< Weird Broadcast bottom and top element to each half of the register
-    Ref Tmp = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Src, 12);
-    Tmp = _VRev64(OpSize::i128Bit, OpSize::i32Bit, Tmp);
-    return _VZip(OpSize::i128Bit, OpSize::i32Bit, Tmp, Tmp);
+    // 0 0 2 3, odd elements duplicated.
+    Ref Tmp = _VInsElement(OpSize::i128Bit, OpSize::i32Bit, 1, 0, Src, Src);
+    return _VTrn2(OpSize::i128Bit, OpSize::i32Bit, Tmp, Tmp);
   }
-  case 0b11'11'01'01: {
-    ///< Broadcast odd elements to each half of the register
-    Ref Tmp = _VUnZip2(OpSize::i128Bit, OpSize::i32Bit, Src, Src);
-    return _VZip(OpSize::i128Bit, OpSize::i32Bit, Tmp, Tmp);
-  }
+  case 0b11'11'01'01:
+    // Duplicate the odd elements.
+    return _VTrn2(OpSize::i128Bit, OpSize::i32Bit, Src, Src);
   case 0b11'11'10'10:
     ///< Broadcast top two elements to each half of the register
     return _VZip2(OpSize::i128Bit, OpSize::i32Bit, Src, Src);
