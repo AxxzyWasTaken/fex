@@ -843,12 +843,14 @@ void OpDispatchBuilder::AVX128_ExtendVectorElements(OpcodeArgs, IR::OpSize Eleme
     for (auto CurrentElementSize = ElementSize; CurrentElementSize != SplitElementSize; CurrentElementSize = CurrentElementSize << 1) {
       Src = Signed ? _VSXTL(OpSize::i128Bit, CurrentElementSize, Src) : _VUXTL(OpSize::i128Bit, CurrentElementSize, Src);
     }
+    // The upper half comes first, so that the lower half is the last reader of the source and can
+    // replace it in place. "vpmovzxbw ymm0, xmm0" is the usual form.
     if (Signed) {
-      Result.Low = _VSXTL(OpSize::i128Bit, SplitElementSize, Src);
       Result.High = _VSXTL2(OpSize::i128Bit, SplitElementSize, Src);
+      Result.Low = _VSXTL(OpSize::i128Bit, SplitElementSize, Src);
     } else {
-      Result.Low = _VUXTL(OpSize::i128Bit, SplitElementSize, Src);
       Result.High = _VUXTL2(OpSize::i128Bit, SplitElementSize, Src);
+      Result.Low = _VUXTL(OpSize::i128Bit, SplitElementSize, Src);
     }
   } else {
     // 256-bit operation on SVE128: split the incoming source between lower and upper registers.
@@ -1471,8 +1473,10 @@ void OpDispatchBuilder::AVX128_VPERMQ(OpcodeArgs) {
     }
   };
 
-  Result.Low = SelectLane(SelectorLow, Src);
-  Result.High = SelectorLow == SelectorHigh ? Result.Low : SelectLane(SelectorHigh, Src);
+  // The upper half comes first, so that the lower half can replace the source in place. "vpermq ymm0, ymm0, 0xd8"
+  // after a pack is the usual form.
+  Result.High = SelectLane(SelectorHigh, Src);
+  Result.Low = SelectorLow == SelectorHigh ? Result.High : SelectLane(SelectorLow, Src);
 
   AVX128_StoreResult_WithOpSize(Op, Op->Dest, Result);
 }
