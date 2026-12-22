@@ -744,6 +744,13 @@ void X87StackOptimization::Run(IREmitter* Emit) {
     IREmit->SetCurrentCodeBlock(BlockNode);
     for (auto [CodeNode, IROp] : CurrentIR.GetCode(BlockNode)) {
       if (!LoweredX87(IROp->Op)) {
+        if (IROp->Op == OP_SYSCALL) {
+          // This leaves the block and doesn't come back to its end. The kernel or a new thread may need the state as well.
+          IREmit->SetWriteCursorBefore(CodeNode);
+          SynchronizeStackValues();
+          FlushCachedRegs();
+          Reset();
+        }
         continue;
       }
       IREmit->SetWriteCursor(CodeNode);
