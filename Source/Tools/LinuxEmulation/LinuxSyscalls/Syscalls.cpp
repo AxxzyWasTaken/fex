@@ -1055,6 +1055,8 @@ uint64_t UnimplementedSyscallSafe(FEXCore::Core::CpuStateFrame* Frame, uint64_t 
 
 void SyscallHandler::LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) {
   CTX->PauseBeforeFork();
+  // brk holds this while it takes the locks below, so it comes before them here too.
+  MMapMutex.lock();
   while (true) {
     TM.LockBeforeFork();
     Thread->CTX->LockBeforeFork(Thread);
@@ -1094,11 +1096,13 @@ void SyscallHandler::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThr
     InlineSMCMutex.StealAndDropActiveLocks();
     VMATracking.Mutex.StealAndDropActiveLocks();
     CodeCachePatchingMutex.StealAndDropActiveLocks();
+    MMapMutex.StealAndDropActiveLocks();
   } else {
     ThunkHandler->ThunksMutex.unlock();
     InlineSMCMutex.unlock();
     VMATracking.Mutex.unlock();
     CodeCachePatchingMutex.unlock();
+    MMapMutex.unlock();
   }
 
   CTX->UnlockAfterFork(LiveThread, Child);
