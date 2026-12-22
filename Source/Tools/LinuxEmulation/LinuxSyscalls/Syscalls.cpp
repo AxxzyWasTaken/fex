@@ -1055,6 +1055,7 @@ uint64_t UnimplementedSyscallSafe(FEXCore::Core::CpuStateFrame* Frame, uint64_t 
 
 void SyscallHandler::LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) {
   CTX->PauseBeforeFork();
+  FEX::LinuxEmulation::Threads::PauseBeforeFork();
   // brk holds this while it takes the locks below, so it comes before them here too.
   MMapMutex.lock();
   // Its holder waits for no other lock.
@@ -1116,6 +1117,7 @@ void SyscallHandler::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThr
 
   // After the child has freed the stacks of the other threads
   FEX::LinuxEmulation::Threads::UnlockAfterFork(Child);
+  FEX::LinuxEmulation::Threads::ResumeAfterFork(Child);
   CTX->ResumeAfterFork(Child);
 }
 

@@ -11,6 +11,7 @@
 
 #include <mutex>
 #include <sys/resource.h>
+#include <thread>
 
 namespace FEX::LinuxEmulation::Threads {
 void* StackTracker::AllocateStackObject() {
@@ -62,6 +63,35 @@ void StackTracker::RemoveStackFromLivePool(void* Ptr) {
       LiveStackPool.erase(it);
       return;
     }
+  }
+}
+
+void StackTracker::AddExitingThread() {
+  auto lk = FEXCore::MaskSignalsAndLockMutex(PThreadMutex);
+  RemoveExitedThreads();
+  ExitingThreads.push_back({FHU::Syscalls::gettid(), std::chrono::steady_clock::now()});
+}
+
+void StackTracker::RemoveExitedThreads() {
+  // What still exists after a second is most likely a new thread with the same TID.
+  const auto Oldest = std::chrono::steady_clock::now() - std::chrono::seconds {1};
+  std::erase_if(ExitingThreads,
+                [Oldest](const ExitingThread& Item) { return Item.Start < Oldest || FHU::Syscalls::tgkill(::getpid(), Item.TID, 0) == -1; });
+}
+
+void StackTracker::PauseBeforeFork() {
+  // From here on no other thread starts, or begins to exit
+  PThreadMutex.lock();
+  for (RemoveExitedThreads(); !ExitingThreads.empty(); RemoveExitedThreads()) {
+    std::this_thread::sleep_for(std::chrono::microseconds {100});
+  }
+}
+
+void StackTracker::ResumeAfterFork(bool Child) {
+  if (Child) {
+    PThreadMutex.StealAndDropActiveLocks();
+  } else {
+    PThreadMutex.unlock();
   }
 }
 
@@ -237,7 +267,10 @@ namespace PThreads {
       if (BlockingSignals) {
         OldMask = HLE::ThreadManager::SetSignalMask(~0ULL);
       }
-      pthread_create(&Thread, &Attr, InitializeThread, this);
+      {
+        std::lock_guard lk {STracker->PThreadMutex};
+        pthread_create(&Thread, &Attr, InitializeThread, this);
+      }
       if (BlockingSignals) {
         HLE::ThreadManager::SetSignalMask(OldMask);
       }
@@ -362,17 +395,22 @@ namespace PThreads {
     // Detach to ensure thread teardown occurs.
     Thread->detach();
 
+    // The first thread of a process, here one that another thread forked, stays a zombie until all others are gone.
+    // A fork couldn't tell when it has left glibc, so don't return to pthreads in it.
+    const bool IsLeader = FHU::Syscalls::gettid() == ::getpid();
+    const bool ReturnToPThreads = LongJumpExit && Status == 0 && !IsLeader;
+
     if (LongJumpExit) {
       // We have ownership of the thread object. Make sure to clean it up to prevent memory leaks.
       FEX::HLE::_SyscallHandler->TM.DestroyThread(ThreadObject, true);
-      if (Status == 0) {
+      if (ReturnToPThreads) {
         // If status is zero then we can safely deallocate this thread's pivot stack (Which is no longer used).
         STracker->DeallocateStackObjectImmediately(StackBase);
         StackBase = nullptr;
       }
     }
 
-    if (!LongJumpExit || Status != 0) {
+    if (!ReturnToPThreads) {
       // If we didn't have a long jump exit (So not a pthread thread) OR status wasn't zero then we need to terminate locally.
       // There is an api limitation in glibc/pthreads where a function's return value is ignored and not passed to SYS_exit.
       // In or to match error condition thread exits, we must call SYS_exit ourselves in this case.
@@ -383,6 +421,8 @@ namespace PThreads {
       STracker->DeallocateStackObjectAndExit(StackBase, Status);
       FEX_UNREACHABLE;
     }
+
+    STracker->AddExitingThread();
 
     // Give control back to pthreads.
     // This is required so glibc puts this thread's stack back in the stack cache, preventing a memory leak.
@@ -414,6 +454,14 @@ fextl::unique_ptr<StackTracker> SetupThreadHandlers() {
 
   PThreads::STracker = new StackTracker();
   return fextl::unique_ptr<StackTracker>(PThreads::STracker);
+}
+
+void PauseBeforeFork() {
+  PThreads::STracker->PauseBeforeFork();
+}
+
+void ResumeAfterFork(bool Child) {
+  PThreads::STracker->ResumeAfterFork(Child);
 }
 
 bool TryLockBeforeFork() {
