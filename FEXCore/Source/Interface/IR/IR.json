@@ -2831,6 +2831,17 @@
         "DestSize": "RegisterSize"
       },
 
+      "FPR = VBlendMask OpSize:#RegisterSize, FPR:$VectorFalse, FPR:$VectorTrue, FPR:$VectorMask": {
+        "Desc": ["VBSL for a mask that stays live, like a constant.",
+                 "Prefers to overwrite VectorFalse instead of the mask."
+                ],
+        "TiedSource": 0,
+        "DestSize": "RegisterSize",
+        "EmitValidation": [
+          "RegisterSize == FEXCore::IR::OpSize::i128Bit"
+        ]
+      },
+
       "GPR = VPCMPESTRX FPR:$LHS, FPR:$RHS, GPR:$RAX, GPR:$RDX, u16:$Control": {
         "Desc": ["NOTE: Currently unused. The OpcodeDispatcher implements the SSE4.2 string instructions inline.",
                  "Performs intermediate behavior analogous to the x86 PCMPESTRI/PCMPESTRM instruction",

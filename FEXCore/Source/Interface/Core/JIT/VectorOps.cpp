@@ -264,6 +264,25 @@ DEF_OP(VBcax) {
   bcax(Dst, Vector1, Vector2, Vector3);
 }
 
+DEF_OP(VBlendMask) {
+  const auto Op = IROp->C<IR::IROp_VBlendMask>();
+  const auto Dst = GetVReg(Node);
+  const auto VectorFalse = GetVReg(Op->VectorFalse);
+  const auto VectorTrue = GetVReg(Op->VectorTrue);
+  const auto VectorMask = GetVReg(Op->VectorMask);
+
+  if (Dst == VectorMask) {
+    bsl(Dst.Q(), VectorTrue.Q(), VectorFalse.Q());
+  } else if (Dst == VectorTrue) {
+    bif(Dst.Q(), VectorFalse.Q(), VectorMask.Q());
+  } else {
+    if (Dst != VectorFalse) {
+      mov(Dst.Q(), VectorFalse.Q());
+    }
+    bit(Dst.Q(), VectorTrue.Q(), VectorMask.Q());
+  }
+}
+
 DEF_OP(VUABD) {
   const auto Op = IROp->C<IR::IROp_VUABD>();
   uabd(ConvertSubRegSize8(IROp), GetVReg(Node).Q(), GetVReg(Op->Vector1).Q(), GetVReg(Op->Vector2).Q());

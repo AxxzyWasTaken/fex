@@ -4485,8 +4485,8 @@ Ref OpDispatchBuilder::VectorBlendImpl(OpSize Size, IR::OpSize ElementSize, Ref 
       // Dest[63:32]  = Src2[63:32]
       // Dest[95:64]  = Src2[95:64]
       // Dest[127:96] = Src1[127:96]
-      auto ConstantSwizzle = LoadAndCacheNamedVectorConstant(Size, FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_BLENDPS_0110B);
-      return _VTBX1(Size, Src1, Src2, ConstantSwizzle);
+      auto Mask = LoadAndCacheNamedVectorConstant(Size, FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_BLENDPS_0110B);
+      return _VBlendMask(Size, Src1, Src2, Mask);
     }
     case 0b0111:
       // Dest[31:0]   = Src2[31:0]
@@ -4505,8 +4505,8 @@ Ref OpDispatchBuilder::VectorBlendImpl(OpSize Size, IR::OpSize ElementSize, Ref 
       // Dest[63:32]  = Src1[63:32]
       // Dest[95:64]  = Src1[95:64]
       // Dest[127:96] = Src2[127:96]
-      auto ConstantSwizzle = LoadAndCacheNamedVectorConstant(Size, FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_BLENDPS_1001B);
-      return _VTBX1(Size, Src1, Src2, ConstantSwizzle);
+      auto Mask = LoadAndCacheNamedVectorConstant(Size, FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_BLENDPS_1001B);
+      return _VBlendMask(Size, Src1, Src2, Mask);
     }
     case 0b1010: {
       // Dest[31:0]   = Src1[31:0]
@@ -4669,11 +4669,11 @@ Ref OpDispatchBuilder::VectorBlendImpl(OpSize Size, IR::OpSize ElementSize, Ref 
     }
 
     // TODO: There are some of these swizzles that can be more optimal.
-    // NamedConstant + VTBX1 is quite quick already.
+    // NamedConstant + VBlendMask is quite quick already.
     // Implement more if it becomes relevant.
-    auto ConstantSwizzle =
+    auto Mask =
       LoadAndCacheIndexedNamedVectorConstant(Size, FEXCore::IR::IndexNamedVectorConstant::INDEXED_NAMED_VECTOR_PBLENDW, Selector * 16);
-    return _VTBX1(Size, Src1, Src2, ConstantSwizzle);
+    return _VBlendMask(Size, Src1, Src2, Mask);
   }
 
   FEX_UNREACHABLE;
@@ -5589,7 +5589,7 @@ Ref OpDispatchBuilder::VBLENDOpImpl(IR::OpSize VecSize, IR::OpSize ElementSize, 
     switch (MaskedSelector) {
     case 0b0110:
     case 0b1001:
-      // Keep the register-only two-insert path rather than loading a constant table + VTBX1.
+      // Keep the register-only two-insert path rather than loading a constant mask.
       break;
     default: return VectorBlendImpl(OpSize::i128Bit, ElementSize, Src1, Src2, MaskedSelector);
     }
