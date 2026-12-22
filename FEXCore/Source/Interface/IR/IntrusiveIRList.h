@@ -154,12 +154,6 @@ public:
     , ListSize(ListSize_) {}
 
   [[nodiscard]]
-  size_t GetInlineSize() const {
-    static_assert(sizeof(*this) == 32);
-    return sizeof(*this) + DataSize + ListSize;
-  }
-
-  [[nodiscard]]
   size_t GetDataSize() const {
     return DataSize;
   }
@@ -354,12 +348,12 @@ public:
 
   [[nodiscard]]
   uintptr_t GetData() const {
-    return reinterpret_cast<uintptr_t>(IRDataInternal ? IRDataInternal : InlineData);
+    return reinterpret_cast<uintptr_t>(IRDataInternal);
   }
 
   [[nodiscard]]
   uintptr_t GetListData() const {
-    return reinterpret_cast<uintptr_t>(ListDataInternal ? ListDataInternal : &InlineData[DataSize]);
+    return reinterpret_cast<uintptr_t>(ListDataInternal);
   }
 
 private:
@@ -367,7 +361,6 @@ private:
   void* ListDataInternal;
   size_t DataSize;
   size_t ListSize;
-  uint8_t InlineData[0];
 };
 
 } // namespace FEXCore::IR
