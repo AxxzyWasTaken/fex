@@ -46,6 +46,12 @@ TEST_CASE("X32Compat: FutexOpTakesTimespec includes FUTEX_LOCK_PI2 and flag comb
   CHECK(FutexOpTakesTimespec(FUTEX_WAIT_BITSET | FUTEX_CLOCK_REALTIME));
   CHECK(FutexOpTakesTimespec(FUTEX_WAIT_REQUEUE_PI | FUTEX_PRIVATE_FLAG));
 
+  // The Linux 7.3 flags must not hide the command either.
+  CHECK(FutexOpTakesTimespec(FUTEX_WAIT | X32FutexRobustUnlock));
+  CHECK(FutexOpTakesTimespec(FUTEX_LOCK_PI | FUTEX_PRIVATE_FLAG | X32FutexRobustList32));
+  CHECK_FALSE(FutexOpTakesTimespec(FUTEX_WAKE | X32FutexRobustUnlock));
+  CHECK_FALSE(FutexOpTakesTimespec(FUTEX_UNLOCK_PI | FUTEX_PRIVATE_FLAG | X32FutexRobustUnlock | X32FutexRobustList32));
+
   // Ops whose timeout parameter is an integer count or unused must not be dereferenced as timespec32.
   CHECK_FALSE(FutexOpTakesTimespec(FUTEX_WAKE));
   CHECK_FALSE(FutexOpTakesTimespec(FUTEX_WAKE | FUTEX_PRIVATE_FLAG));
@@ -54,7 +60,7 @@ TEST_CASE("X32Compat: FutexOpTakesTimespec includes FUTEX_LOCK_PI2 and flag comb
   CHECK_FALSE(FutexOpTakesTimespec(FUTEX_UNLOCK_PI));
   CHECK_FALSE(FutexOpTakesTimespec(FUTEX_TRYLOCK_PI));
   // Unknown upper bits must not be masked away to match FUTEX_WAIT.
-  CHECK_FALSE(FutexOpTakesTimespec(FUTEX_WAIT | 0x400));
+  CHECK_FALSE(FutexOpTakesTimespec(FUTEX_WAIT | 0x800));
 }
 
 TEST_CASE("X32Compat: rt_sigtimedwait handles negative -errno results and optional null info") {

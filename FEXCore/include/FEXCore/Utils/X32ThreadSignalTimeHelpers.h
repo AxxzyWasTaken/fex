@@ -28,7 +28,10 @@ inline constexpr uint32_t X32TLSEntryMax = 15; // exclusive
 // just like FUTEX_WAIT / FUTEX_LOCK_PI / FUTEX_WAIT_BITSET / FUTEX_WAIT_REQUEUE_PI.
 inline constexpr int X32FutexPrivateFlag = 128;
 inline constexpr int X32FutexClockRealtime = 256;
-inline constexpr int X32FutexCmdMask = ~(X32FutexPrivateFlag | X32FutexClockRealtime);
+// Linux 7.3+. Defined here because older kernel headers lack them, and FUTEX_CMD_MASK differs between header versions.
+inline constexpr int X32FutexRobustUnlock = 512;
+inline constexpr int X32FutexRobustList32 = 1024;
+inline constexpr int X32FutexCmdMask = ~(X32FutexPrivateFlag | X32FutexClockRealtime | X32FutexRobustUnlock | X32FutexRobustList32);
 inline constexpr int X32FutexWait = 0;
 inline constexpr int X32FutexLockPI = 6;
 inline constexpr int X32FutexWaitBitset = 9;
@@ -36,7 +39,14 @@ inline constexpr int X32FutexWaitRequeuePI = 11;
 inline constexpr int X32FutexLockPI2 = 13;
 
 #ifndef _WIN32
-static_assert(FUTEX_CMD_MASK == X32FutexCmdMask);
+static_assert(FUTEX_PRIVATE_FLAG == X32FutexPrivateFlag);
+static_assert(FUTEX_CLOCK_REALTIME == X32FutexClockRealtime);
+#ifdef FUTEX_ROBUST_UNLOCK
+static_assert(FUTEX_ROBUST_UNLOCK == X32FutexRobustUnlock);
+#endif
+#ifdef FUTEX_ROBUST_LIST32
+static_assert(FUTEX_ROBUST_LIST32 == X32FutexRobustList32);
+#endif
 static_assert(FUTEX_WAIT == X32FutexWait);
 static_assert(FUTEX_LOCK_PI == X32FutexLockPI);
 static_assert(FUTEX_WAIT_BITSET == X32FutexWaitBitset);
