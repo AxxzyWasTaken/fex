@@ -894,6 +894,13 @@ void Arm64JITCore::EnsureAFPActive() {
   BindOrRestart(&Stub.ResumeLabel);
 }
 
+void Arm64JITCore::EnsureAFPForTarget(IR::OrderedNodeWrapper TargetBlock) {
+  if (IsAFPEnsuredAtEntry(IR->GetOp<IR::IROp_CodeBlock>(TargetBlock)->ID)) {
+    // Emits nothing if the current block has enabled it.
+    EnsureAFPActive();
+  }
+}
+
 void Arm64JITCore::EmitEntryPoint(bool CheckTF, bool EmitSuspendCheck) {
   if (CheckTF) {
     EmitTFCheck();
@@ -1094,36 +1101,20 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   PendingCallReturnTargetLabel = nullptr;
   ZeroWrittenBySub = nullptr;
 
-  // Forward-CFG LazyAFP propagation: a non-EntryPoint block whose predecessors have all already
-  // been compiled and exited with AFP ensured (without any intervening invalidating op or call)
-  // inherits BlockAFPEnsured = true, eliminating redundant per-block AFPActive checks in FP DAGs.
-  const uint32_t NumBlocks = IR->GetHeader()->BlockCount;
-  fextl::vector<fextl::vector<uint32_t>> AFPBlockPreds;
-  fextl::vector<uint8_t> AFPBlockVisited;
-  fextl::vector<uint8_t> AFPBlockExitEnsured;
-  if (HostLazyAFP && NumBlocks > 1) {
-    AFPBlockPreds.resize(NumBlocks);
-    AFPBlockVisited.assign(NumBlocks, 0);
-    AFPBlockExitEnsured.assign(NumBlocks, 0);
-    for (auto [BNode, BHeader] : IR->GetBlocks()) {
-      const auto* BlockOp = BHeader->CW<FEXCore::IR::IROp_CodeBlock>();
-      const uint32_t PredID = BlockOp->ID;
-      for (auto [CNode, Op] : IR->GetCode(BNode)) {
-        if (Op->Op == IR::OP_JUMP) {
-          const auto* J = Op->C<IR::IROp_Jump>();
-          const uint32_t DstID = IR->GetOp<IR::IROp_CodeBlock>(J->TargetBlock)->ID;
-          AFPBlockPreds[DstID].push_back(PredID);
-        } else if (Op->Op == IR::OP_CONDJUMP) {
-          const auto* CJ = Op->C<IR::IROp_CondJump>();
-          const uint32_t TrueID = IR->GetOp<IR::IROp_CodeBlock>(CJ->TrueBlock)->ID;
-          const uint32_t FalseID = IR->GetOp<IR::IROp_CodeBlock>(CJ->FalseBlock)->ID;
-          AFPBlockPreds[TrueID].push_back(PredID);
-          if (FalseID != TrueID) {
-            AFPBlockPreds[FalseID].push_back(PredID);
-          }
-        }
-      }
-    }
+  // LazyAFP: find the blocks that every jump enters with AFP enabled, so that loops don't check it in each iteration.
+  LazyAFP.EnsuredAtEntry.clear();
+  if (HostLazyAFP && IR->GetHeader()->BlockCount > 1) {
+    AnalyzeLazyAFP(
+      *IR,
+      [&](uint32_t ID) {
+#ifdef _WIN32
+        // These blocks start with a suspend check, which can leave the JIT.
+        return CheckTF || !SuspendAnalysis.IsCallLoopBackEdgeTarget[ID];
+#else
+        return true;
+#endif
+      },
+      LazyAFP);
   }
 
   for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
@@ -1131,19 +1122,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
     LOGMAN_THROW_A_FMT(BlockIROp->Header.Op == IR::OP_CODEBLOCK, "IR type failed to be a code block");
 #endif
-    InvalidateBlockAFPEnsured();
-    if (HostLazyAFP && !BlockIROp->EntryPoint && !AFPBlockPreds.empty() && !AFPBlockPreds[BlockIROp->ID].empty()) {
-      bool AllPredsEnsured = true;
-      for (const uint32_t PredID : AFPBlockPreds[BlockIROp->ID]) {
-        if (!AFPBlockVisited[PredID] || !AFPBlockExitEnsured[PredID]) {
-          AllPredsEnsured = false;
-          break;
-        }
-      }
-      if (AllPredsEnsured) {
-        BlockAFPEnsured = true;
-      }
-    }
+    BlockAFPEnsured = IsAFPEnsuredAtEntry(BlockIROp->ID);
 
     auto BlockStartHostCode = GetCursorAddress<uint8_t*>();
     {
@@ -1262,11 +1241,6 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 
       default: Op_Unhandled(IROp, CodeNode); break;
       }
-    }
-
-    if (!AFPBlockVisited.empty()) {
-      AFPBlockVisited[BlockIROp->ID] = 1;
-      AFPBlockExitEnsured[BlockIROp->ID] = BlockAFPEnsured ? 1 : 0;
     }
 
     DebugData->Subblocks.push_back({static_cast<uint32_t>(BlockStartHostCode - CodeData.BlockBegin),

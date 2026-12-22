@@ -393,11 +393,14 @@ DEF_OP(ExitFunction) {
 DEF_OP(Jump) {
   const auto Op = IROp->C<IR::IROp_Jump>();
 
+  EnsureAFPForTarget(Op->TargetBlock);
   PendingTargetLabel = JumpTarget(Op->TargetBlock);
 }
 
 DEF_OP(CondJump) {
   auto Op = IROp->C<IR::IROp_CondJump>();
+
+  EnsureAFPForTarget(Op->TrueBlock);
 
   auto TrueTargetLabel = JumpTarget(Op->TrueBlock);
 
@@ -430,6 +433,7 @@ DEF_OP(CondJump) {
     }
   }
 
+  EnsureAFPForTarget(Op->FalseBlock);
   PendingTargetLabel = JumpTarget(Op->FalseBlock);
 }
 
