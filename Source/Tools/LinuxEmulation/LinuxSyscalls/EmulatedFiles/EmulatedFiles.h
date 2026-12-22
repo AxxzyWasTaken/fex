@@ -72,7 +72,7 @@ private:
 
   FEXCore::Context::Context* CTX;
   fextl::string cpus_online {};
-  std::once_flag cpu_info_initialized {};
+  FEXCore::ForkableUniqueMutex CPUInfoMutex;
   fextl::string cpu_info {};
   using FDReadStringFunc = std::function<int32_t(FEXCore::Context::Context* ctx, int32_t fd, const char* pathname, int32_t flags, mode_t mode)>;
   fextl::unordered_map<fextl::string, FDReadStringFunc> FDReadCreators;

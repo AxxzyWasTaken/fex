@@ -358,7 +358,7 @@ protected:
                                                           .Ptr = reinterpret_cast<void*>(&UnimplementedSyscall),
                                                           .NumArgs = 255,
                                                         }};
-  std::mutex MMapMutex;
+  FEXCore::ForkableUniqueMutex MMapMutex;
 
   // BRK management
   uint64_t DataSpace {};

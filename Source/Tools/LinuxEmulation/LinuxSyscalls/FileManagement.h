@@ -111,10 +111,28 @@ public:
     EmuFD.OnDupFD(oldfd, newfd);
   }
   bool TryLockBeforeFork() {
+#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+    if (!FEXTrackingFDMutex.try_lock()) {
+      return false;
+    }
+    if (!EmuFD.TryLockBeforeFork()) {
+      FEXTrackingFDMutex.unlock();
+      return false;
+    }
+    return true;
+#else
     return EmuFD.TryLockBeforeFork();
+#endif
   }
   void UnlockAfterFork(bool Child) {
     EmuFD.UnlockAfterFork(Child);
+#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+    if (Child) {
+      FEXTrackingFDMutex.StealAndDropActiveLocks();
+    } else {
+      FEXTrackingFDMutex.unlock();
+    }
+#endif
   }
   FEX::EmulatedFile::EmulatedFDManager& GetEmulatedFDManager() {
     return EmuFD;
@@ -122,28 +140,28 @@ public:
 
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
   void TrackFEXFD(int FD) noexcept {
-    std::lock_guard lk(FEXTrackingFDMutex);
+    auto lk = FEXCore::MaskSignalsAndLockMutex(FEXTrackingFDMutex);
     FEXTrackingFDs.emplace(FD);
   }
 
   void RemoveFEXFD(int FD) noexcept {
-    std::lock_guard lk(FEXTrackingFDMutex);
+    auto lk = FEXCore::MaskSignalsAndLockMutex(FEXTrackingFDMutex);
     FEXTrackingFDs.erase(FD);
   }
 
   void RemoveFEXFDRange(int begin, int end) noexcept {
-    std::lock_guard lk(FEXTrackingFDMutex);
+    auto lk = FEXCore::MaskSignalsAndLockMutex(FEXTrackingFDMutex);
 
     std::erase_if(FEXTrackingFDs, [begin, end](int FD) { return FD >= begin && (FD <= end || end == -1); });
   }
 
   bool CheckIfFDInTrackedSet(int FD) const noexcept {
-    std::lock_guard lk(FEXTrackingFDMutex);
+    auto lk = FEXCore::MaskSignalsAndLockMutex(FEXTrackingFDMutex);
     return FEXTrackingFDs.contains(FD);
   }
 
   bool CheckIfFDRangeInTrackedSet(int begin, int end) const noexcept {
-    std::lock_guard lk(FEXTrackingFDMutex);
+    auto lk = FEXCore::MaskSignalsAndLockMutex(FEXTrackingFDMutex);
     // Just linear scan since the number of tracking FDs is low.
     for (auto it : FEXTrackingFDs) {
       if (it >= begin && (it <= end || end == -1)) {
@@ -167,7 +185,7 @@ public:
 
 private:
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
-  mutable std::mutex FEXTrackingFDMutex;
+  mutable FEXCore::ForkableUniqueMutex FEXTrackingFDMutex;
   fextl::set<int> FEXTrackingFDs;
 #endif
 

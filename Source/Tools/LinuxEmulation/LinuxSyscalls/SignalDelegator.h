@@ -26,6 +26,7 @@ $end_info$
 
 #include <FEXCore/Core/SignalDelegator.h>
 #include <FEXCore/Utils/ArchHelpers/Arm64.h>
+#include <FEXCore/Utils/SignalScopeGuards.h>
 #include <FEXCore/Utils/Telemetry.h>
 
 namespace FEXCore::Context {
@@ -51,6 +52,9 @@ public:
   // Use the last signal just so we are less likely to ever conflict with something that the guest application is using
   // 64 is used internally by Valgrind
   constexpr static size_t SIGNAL_FOR_PAUSE {63};
+
+  // Guards the guest's signal actions. Public for the fork code.
+  FEXCore::ForkableUniqueMutex GuestDelegatorMutex;
 
   // Returns true if the host handled the signal
   // Arguments are the same as sigaction handler
@@ -204,7 +208,6 @@ private:
   FEX::VDSO::VDSOEntrypoints VDSOPointers {};
 
   std::mutex HostDelegatorMutex;
-  std::mutex GuestDelegatorMutex;
   bool SupportsAVX;
   bool SupportsSVE256;
 

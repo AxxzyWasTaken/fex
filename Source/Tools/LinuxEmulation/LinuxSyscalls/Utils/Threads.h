@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include <FEXCore/Utils/SignalScopeGuards.h>
 #include <FEXCore/fextl/deque.h>
 #include <FEXCore/fextl/memory.h>
+#include <FEXCore/fextl/vector.h>
 
+#include <chrono>
 #include <cstddef>
-#include <mutex>
+#include <sys/types.h>
 
 namespace FEXCore::Threads {
 class Thread;
@@ -44,17 +47,53 @@ public:
   [[noreturn]]
   void DeallocateStackObjectAndExit(void* Ptr, int Status);
 
+  // Call this right before the calling thread returns to pthreads for good.
+  void AddExitingThread();
+
+  void PauseBeforeFork();
+  void ResumeAfterFork(bool Child);
+  bool TryLockBeforeFork();
+  void UnlockAfterFork(bool Child);
+  // Call this in the child, before UnlockAfterFork.
   void CleanupAfterFork_PThread();
 
   void Shutdown();
 
+  // Hold this while pthreads creates a thread. A forked child can't unlock the locks that glibc takes for that.
+  FEXCore::ForkableUniqueMutex PThreadMutex {};
+
 private:
-  std::mutex DeadStackPoolMutex {};
-  std::mutex LiveStackPoolMutex {};
+  FEXCore::ForkableUniqueMutex DeadStackPoolMutex {};
+  FEXCore::ForkableUniqueMutex LiveStackPoolMutex {};
 
   fextl::deque<DeadStackPoolItem> DeadStackPool {};
   fextl::deque<StackPoolItem> LiveStackPool {};
+
+  struct ExitingThread {
+    pid_t TID;
+    std::chrono::steady_clock::time_point Start;
+  };
+  // Threads in glibc's own exit code, which takes the same locks. Guarded by PThreadMutex.
+  fextl::vector<ExitingThread> ExitingThreads {};
+  void RemoveExitedThreads();
 };
+
+/**
+ * @brief Waits until no other thread is in pthread_create or in the exit code of glibc, and keeps it so until ResumeAfterFork.
+ *
+ * Those threads may need any of the locks that a fork takes, so call this before the first of them.
+ */
+void PauseBeforeFork();
+void ResumeAfterFork(bool Child);
+
+/**
+ * @brief Locks the stack pools, so that a fork can't copy them while another thread changes them.
+ *
+ * @return false if another thread uses them. It might wait for a lock that the caller holds, like the one of the allocator.
+ */
+[[nodiscard]]
+bool TryLockBeforeFork();
+void UnlockAfterFork(bool Child);
 
 /**
  * @brief Allocates a stack object from the internally managed stack pool.

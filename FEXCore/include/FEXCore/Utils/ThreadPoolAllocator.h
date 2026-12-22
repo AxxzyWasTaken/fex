@@ -5,6 +5,7 @@
 #include <FEXCore/Utils/AllocatorHooks.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/MathUtils.h>
+#include <FEXCore/Utils/SignalScopeGuards.h>
 #include <FEXCore/Utils/TypeDefines.h>
 #include <FEXCore/fextl/list.h>
 
@@ -198,6 +199,20 @@ public:
     return ClaimBuffer(Size, CurrentClientFlag);
   }
 
+#ifndef _WIN32
+  void LockBeforeFork() {
+    AllocationMutex.lock();
+  }
+
+  void UnlockAfterFork(bool Child) {
+    if (Child) {
+      AllocationMutex.StealAndDropActiveLocks();
+    } else {
+      AllocationMutex.unlock();
+    }
+  }
+#endif
+
   virtual ~IntrusivePooledAllocator() = default;
 
   // XXX: Is this a good amount?
@@ -335,7 +350,7 @@ protected:
   /**
    * @brief Mutex to ensure thread safety while shuffling buffers around and allocating
    */
-  std::mutex AllocationMutex;
+  FEXCore::ForkableUniqueMutex AllocationMutex;
 
 private:
   virtual size_t NormalizeAllocationSize(size_t Size) const {

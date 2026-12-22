@@ -100,8 +100,12 @@ static void* ThreadHandler(void* Data) {
 
 FEX::HLE::ThreadStateObject* CreateNewThread(FEXCore::Context::Context* CTX, FEXCore::Core::CpuStateFrame* Frame, FEX::HLE::clone3_args* args) {
   uint64_t flags = args->args.flags;
-  auto NewThread = FEX::HLE::_SyscallHandler->TM.CreateThread(&Frame->State, args->args.parent_tid,
-                                                              FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame));
+  auto NewThread = [&] {
+    // This takes locks that a fork takes too. A guest signal handler must not run meanwhile, as it could fork.
+    FEXCore::DeferredSignalRefCountGuard Guard {Frame->Thread};
+    return FEX::HLE::_SyscallHandler->TM.CreateThread(&Frame->State, args->args.parent_tid,
+                                                      FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame));
+  }();
 
   NewThread->Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] = 0;
   if (args->Type == TYPE_CLONE3) {
