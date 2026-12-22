@@ -56,6 +56,7 @@ class OpDefinition:
     DynamicDispatch: bool
     LoweredX87: bool
     CodeMayChange: bool
+    AccessesGuestMemory: bool
     JITDispatch: bool
     JITDispatchOverride: str
     TiedSource: int
@@ -82,6 +83,7 @@ class OpDefinition:
         self.DynamicDispatch = False
         self.LoweredX87 = False
         self.CodeMayChange = False
+        self.AccessesGuestMemory = False
         self.JITDispatch = True
         self.JITDispatchOverride = None
         self.TiedSource = -1
@@ -278,6 +280,9 @@ def parse_ops(ops):
                 OpDef.CodeMayChange = bool(op_val["CodeMayChange"])
                 if OpDef.CodeMayChange and not OpDef.HasSideEffects:
                     ExitError(f"Op {OpDef.Name} can change guest code, so it must have side effects")
+
+            if "AccessesGuestMemory" in op_val:
+                OpDef.AccessesGuestMemory = bool(op_val["AccessesGuestMemory"])
 
             if "TiedSource" in op_val:
                 OpDef.TiedSource = op_val["TiedSource"]
@@ -512,6 +517,7 @@ def print_ir_hassideeffects():
         ("HasSideEffects", "bool"),
         ("ImplicitFlagClobber", "bool"),
         ("LoweredX87", "bool"),
+        ("AccessesGuestMemory", "bool"),
         ("TiedSource", "int8_t"),
     ]:
         output_file.write(
