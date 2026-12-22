@@ -30,7 +30,9 @@
 #include <set>
 #include <string>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -247,6 +249,60 @@ std::set<std::string> CacheFiles(const TempDir& Dir) {
   }
   return Files;
 }
+
+// Forks and calls UnlockAfterFork on both sides, as the frontend does, then runs Body in the child. Call LockBeforeFork first.
+// Returns the child's wait status. SIGALRM ends a child that hangs.
+template<typename F>
+int ForkLocked(Process& P, F&& Body) {
+  const pid_t Child = ::fork();
+  if (Child == 0) {
+    ::alarm(5);
+  }
+  P.CTX->UnlockAfterFork(P.Thread, Child == 0);
+  if (Child == 0) {
+    int Status = 1;
+    try {
+      Status = Body() ? 0 : 1;
+    } catch (...) {
+      // A failed REQUIRE must not unwind into the parent's test case and its cleanup.
+    }
+    ::_exit(Status);
+  }
+  REQUIRE(Child > 0);
+  int Status {};
+  REQUIRE(::waitpid(Child, &Status, 0) == Child);
+  return Status;
+}
+
+// Stalls the writer thread in the store that opens the next generation, until Release.
+struct StallWriterInMapper {
+  static inline std::atomic<uint32_t> Opens;
+  static inline std::atomic<bool> Armed;
+  static inline std::atomic<bool> Stalled;
+  static inline std::atomic<bool> Released;
+  StallWriterInMapper() {
+    Opens = 0;
+    Armed = Stalled = Released = false;
+    FEXCore::DiskCache::SetFileMapper(
+      [](int, uint64_t) -> void* {
+        ++Opens;
+        if (Armed.exchange(false)) {
+          Stalled = true;
+          Stalled.notify_all();
+          Released.wait(false);
+        }
+        return nullptr;
+      },
+      [](void*, uint64_t) {});
+  }
+  ~StallWriterInMapper() {
+    FEXCore::DiskCache::SetFileMapper(nullptr, nullptr);
+  }
+  static void Release() {
+    Released = true;
+    Released.notify_all();
+  }
+};
 } // namespace
 
 TEST_CASE("DiskCache - replaying a disk hit from memory relocates each copy independently") {
@@ -1277,6 +1333,62 @@ TEST_CASE("DiskCache - Store keys identical GuestHash by GuestFootprint cleanly"
       REQUIRE(Hit);
       CHECK((Hit->HostCode[0] == 0x11 || Hit->HostCode[0] == 0x22));
     }
+  }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - a fork waits for the store in progress and holds back the next one") {
+  TempDir Dir;
+  SetupConfig(Dir, 32 * 1024);
+  StallWriterInMapper Mapper;
+  {
+    Process P;
+    constexpr uint32_t Blocks = Process::CodeSize / Process::BlockStride;
+    Mapper.Armed = true;
+    for (uint32_t Index = 0; Index < Blocks; ++Index) {
+      P.Compile(Index);
+    }
+    Mapper.Stalled.wait(false);
+    const uint32_t Opens = Mapper.Opens;
+
+    // This store takes the code invalidation mutex after it is released, so the fork must not hold that while it waits.
+    std::thread Releaser([] {
+      std::this_thread::sleep_for(std::chrono::milliseconds {100});
+      StallWriterInMapper::Release();
+    });
+    P.CTX->LockBeforeFork(P.Thread);
+    CHECK(Mapper.Released);
+    Releaser.join();
+    // The stores left in the queue fill another generation. If one could start now, the writer would soon open that.
+    std::this_thread::sleep_for(std::chrono::milliseconds {100});
+    CHECK(Mapper.Opens == Opens);
+    CHECK(ForkLocked(P, [&] { return P.Hits(Blocks - 1); }) == 0);
+
+    // The parent goes on with the stores that were held back.
+    P.Reopen();
+    CHECK(P.Hits(Blocks - 1));
+  }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - a forked child can compile new blocks and reopen the cache") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  {
+    Process P;
+    P.Compile(0);
+    P.CTX->LockBeforeFork(P.Thread);
+    CHECK(ForkLocked(P, [&] {
+            P.Compile(1);
+            // Shuts the cache down first, without the writer thread that only the parent has.
+            P.Reopen();
+            P.Compile(2);
+            P.Reopen();
+            return P.Hits(2);
+          }) == 0);
+    P.Reopen();
+    CHECK(P.Hits(0));
+    CHECK(P.Hits(2));
   }
   FEXCore::Config::Shutdown();
 }
