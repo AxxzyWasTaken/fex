@@ -7,10 +7,12 @@
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/SignalDelegator.h>
 #include <FEXCore/fextl/memory.h>
+#include <FEXCore/fextl/vector.h>
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 
 namespace FEXCore {
 struct GuestSigAction;
@@ -135,6 +137,21 @@ private:
   void EmitI32ToExtF80();
   void EmitF32ToExtF80();
   void EmitF64ToExtF80();
+
+  // Handlers that finish the common cases of 80-bit x87 operations with integer instructions. See F80Handlers.cpp.
+  // They replace the generic ABI handler of their operation and continue in it for all other cases.
+  fextl::vector<std::pair<FEXCore::Core::FallbackHandlerIndex, uint64_t>> F80Handlers {};
+  void EmitF80Handlers();
+  uint64_t EmitF80AddSub(bool Subtract);
+  uint64_t EmitF80Mul();
+  uint64_t EmitF80Div();
+  uint64_t EmitF80Cmp();
+  uint64_t EmitF80ToFloat(bool Double);
+  uint64_t EmitF80ToInt(uint32_t Bits, bool Truncate, FEXCore::Core::FallbackHandlerIndex Index, FallbackABI ABI);
+  void EmitF80Fallback(FEXCore::Core::FallbackHandlerIndex Index, FallbackABI ABI);
+  void EmitF80RangeCheck(ARMEmitter::Register SignExp, ARMEmitter::Register Tmp, ARMEmitter::BiDirectionalLabel* Slow);
+  void EmitF80RoundNearest(ARMEmitter::Register Hi, ARMEmitter::Register Lo, ARMEmitter::Register Tmp);
+  void EmitF80RoundNearest(ARMEmitter::Register Hi, ARMEmitter::Register Lo, ARMEmitter::Register Tmp, uint32_t DropBits);
 
   // Shared label set for the LUT-based F64 log2 path used by both FYL2X and
   // FYL2XP1. The pool is emitted once via EmitF64Log2Constants.
