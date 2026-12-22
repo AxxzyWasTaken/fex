@@ -1054,6 +1054,7 @@ uint64_t UnimplementedSyscallSafe(FEXCore::Core::CpuStateFrame* Frame, uint64_t 
 }
 
 void SyscallHandler::LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) {
+  CTX->PauseBeforeFork();
   while (true) {
     TM.LockBeforeFork();
     Thread->CTX->LockBeforeFork(Thread);
@@ -1098,6 +1099,8 @@ void SyscallHandler::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThr
 
   // Clear all the other threads that are being tracked
   TM.UnlockAfterFork(LiveThread, Child);
+
+  CTX->ResumeAfterFork(Child);
 }
 
 void SyscallHandler::RegisterTLSState(FEX::HLE::ThreadStateObject* Thread) {

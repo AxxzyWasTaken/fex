@@ -11,7 +11,6 @@ set(TESTS
   CodeBufferMove
   CompactedEFLAGS
   CompatTool
-  DiskCache
   ELFLoadLayout
   ExtendedVolatileMetadata
   FaultSafeGuestRead
@@ -50,6 +49,16 @@ add_executable(DirectSyscallPassthrough DirectSyscallPassthrough.cpp)
 target_link_libraries(DirectSyscallPassthrough PRIVATE ${LIBS} CommonTools LinuxEmulation Catch2::Catch2WithMain)
 catch_discover_tests(DirectSyscallPassthrough
   TEST_SUFFIX ".DirectSyscallPassthrough.APITest")
+
+add_executable(DiskCache DiskCache.cpp)
+target_link_libraries(DiskCache PRIVATE ${LIBS} CommonTools LinuxEmulation Catch2::Catch2WithMain)
+catch_discover_tests(DiskCache
+  TEST_SUFFIX ".DiskCache.APITest")
+
+add_executable(WorkQueueThread WorkQueueThread.cpp)
+target_link_libraries(WorkQueueThread PRIVATE ${LIBS} CommonTools LinuxEmulation Catch2::Catch2WithMain)
+catch_discover_tests(WorkQueueThread
+  TEST_SUFFIX ".WorkQueueThread.APITest")
 
 add_executable(ThunkDBPrefixes ThunkDBPrefixes.cpp)
 target_link_libraries(ThunkDBPrefixes PRIVATE ${LIBS} CommonTools LinuxEmulation Catch2::Catch2WithMain)
@@ -122,4 +131,4 @@ add_custom_target(api_tests
 foreach(API_TEST ${TESTS})
   add_dependencies(api_tests ${API_TEST})
 endforeach()
-add_dependencies(api_tests DirectSyscallPassthrough ThunkDBPrefixes VMATracking ProcMaps XkbCompat Socket32SyscallFaults FDSelectSyscallFaults)
+add_dependencies(api_tests DirectSyscallPassthrough DiskCache WorkQueueThread ThunkDBPrefixes VMATracking ProcMaps XkbCompat Socket32SyscallFaults FDSelectSyscallFaults)

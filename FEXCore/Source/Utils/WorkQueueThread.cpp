@@ -30,14 +30,15 @@ void WorkQueueThread::QueueWork(fextl::unique_ptr<WorkItem> Work) {
 
 void WorkQueueThread::Pause() {
   std::unique_lock lk {Mutex};
-  Paused = true;
+  ++Pauses;
   IdleCV.wait(lk, [this] { return !Running; });
 }
 
 void WorkQueueThread::Resume() {
   {
     std::unique_lock lk {Mutex};
-    Paused = false;
+    LOGMAN_THROW_A_FMT(Pauses != 0, "WorkQueueThread resumed without a pause");
+    --Pauses;
   }
   CV.notify_one();
 }
@@ -45,7 +46,7 @@ void WorkQueueThread::Resume() {
 void WorkQueueThread::ThreadProc() {
   std::unique_lock lk {Mutex};
   while (true) {
-    CV.wait(lk, [this] { return !Paused && (Stop || !Queue.empty()); });
+    CV.wait(lk, [this] { return Stop || (Pauses == 0 && !Queue.empty()); });
     if (Queue.empty()) {
       // nothing to do? must be stopping
       LOGMAN_THROW_A_FMT(Stop, "WorkQueueThread wakes up empty but no Stop?");
@@ -63,7 +64,7 @@ void WorkQueueThread::ThreadProc() {
 
     lk.lock();
     Running = false;
-    IdleCV.notify_one();
+    IdleCV.notify_all();
   }
 }
 

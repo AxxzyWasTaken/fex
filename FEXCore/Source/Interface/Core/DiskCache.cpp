@@ -694,20 +694,17 @@ namespace DiskCache {
     Init(CTX);
   }
 
-  void DiskCache::LockBeforeFork() {
+  void DiskCache::PauseBeforeFork() {
     if (Writer) {
       Writer->Pause();
     }
   }
 
-  void DiskCache::UnlockAfterFork(bool Child) {
-    if (!Writer) {
-      return;
-    }
+  void DiskCache::ResumeAfterFork(bool Child) {
     if (Child) {
       // The writer thread only exists in the parent, which also does the queued stores. It can't be joined here.
       (void)Writer.release();
-    } else {
+    } else if (Writer) {
       Writer->Resume();
     }
   }

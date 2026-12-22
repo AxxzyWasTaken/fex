@@ -202,10 +202,8 @@ namespace DiskCache {
     void Shutdown();
     void Reinit(FEXCore::Context::ContextImpl* CTX);
 
-    // Call before taking the code invalidation mutex: the store that this waits for may need it. So that mutex doesn't keep two
-    // forks apart here. The frontend must, as it does with its thread creation mutex.
-    void LockBeforeFork();
-    void UnlockAfterFork(bool Child);
+    void PauseBeforeFork();
+    void ResumeAfterFork(bool Child);
 
     // Callers hold the code invalidation mutex shared until the last use of the cached entry.
     std::optional<CodeHitData> Lookup(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region, uint64_t GuestRIP,
