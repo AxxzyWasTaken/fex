@@ -152,3 +152,52 @@ TEST_CASE("VDSOLayout - Kernel MAP_FIXED_NOREPLACE rejects sub-page hints and ac
   CHECK((reinterpret_cast<uint64_t>(Mapped) % HostPageSize) == 0);
   REQUIRE(::munmap(Mapped, HostPageSize) == 0);
 }
+
+TEST_CASE("VDSOLayout - NeedsVDSOGeneratedCodePage avoids wasted 64-bit page and preserves 32-bit sigreturn") {
+  // Negative control: legacy condition `HasCallbackRet && (!Is64Bit || (HasSig32 && HasRtSig32))`
+  // returned false for 64-bit guests (allocating an unused host page on every 64-bit launch)
+  // and returned true for 32-bit guests missing sigreturn symbols (skipping fallback generation).
+  auto LegacySkip = [](bool Is64Bit, bool HasCb, bool HasSig, bool HasRtSig) {
+    return HasCb && (!Is64Bit || (HasSig && HasRtSig));
+  };
+  CHECK_FALSE(LegacySkip(true, true, false, false));
+  CHECK(LegacySkip(false, true, false, false));
+
+  // Fixed policy:
+  // 64-bit with __fex_callback_ret resolved needs NO fallback page.
+  CHECK_FALSE(FEXCore::Utils::NeedsVDSOGeneratedCodePage(true, true, false, false));
+  CHECK_FALSE(FEXCore::Utils::NeedsVDSOGeneratedCodePage(true, true, true, true));
+  // 64-bit missing __fex_callback_ret still allocates the fallback page.
+  CHECK(FEXCore::Utils::NeedsVDSOGeneratedCodePage(true, false, false, false));
+
+  // 32-bit needs all three trampolines (__fex_callback_ret, __kernel_sigreturn, __kernel_rt_sigreturn).
+  CHECK(FEXCore::Utils::NeedsVDSOGeneratedCodePage(false, true, false, false));
+  CHECK(FEXCore::Utils::NeedsVDSOGeneratedCodePage(false, true, true, false));
+  CHECK(FEXCore::Utils::NeedsVDSOGeneratedCodePage(false, true, false, true));
+  CHECK(FEXCore::Utils::NeedsVDSOGeneratedCodePage(false, false, true, true));
+  CHECK_FALSE(FEXCore::Utils::NeedsVDSOGeneratedCodePage(false, true, true, true));
+}
+
+TEST_CASE("VDSOLayout - ELF range, symbol count, and bounded string helpers prevent SIGFPE and OOB") {
+  CHECK(FEXCore::Utils::ValidateVDSOByteRange(4096, 64, 128));
+  CHECK(FEXCore::Utils::ValidateVDSOByteRange(4096, 4096, 0));
+  CHECK_FALSE(FEXCore::Utils::ValidateVDSOByteRange(4096, 4097, 0));
+  CHECK_FALSE(FEXCore::Utils::ValidateVDSOByteRange(4096, 4000, 128));
+  CHECK_FALSE(FEXCore::Utils::ValidateVDSOByteRange(4096, std::numeric_limits<uint64_t>::max(), 1));
+
+  // Zero or undersized sh_entsize returns 0 instead of dividing by zero or reading past struct bounds.
+  CHECK(FEXCore::Utils::ComputeVDSOSymbolCount(256, 0, 24) == 0);
+  CHECK(FEXCore::Utils::ComputeVDSOSymbolCount(256, 16, 24) == 0);
+  CHECK(FEXCore::Utils::ComputeVDSOSymbolCount(240, 24, 24) == 10);
+  CHECK(FEXCore::Utils::ComputeVDSOSymbolCount(250, 24, 24) == 10);
+
+  // Bounded string table reads reject unterminated tails and out-of-range offsets.
+  const char StrTab[] = {'\0', '_', 'v', 'd', 's', 'o', '\0', 'b', 'a', 'd'};
+  const auto Ok = FEXCore::Utils::ReadVDSOBoundedString(StrTab, sizeof(StrTab), 1);
+  REQUIRE(Ok.has_value());
+  CHECK(*Ok == "_vdso");
+
+  CHECK_FALSE(FEXCore::Utils::ReadVDSOBoundedString(nullptr, sizeof(StrTab), 0).has_value());
+  CHECK_FALSE(FEXCore::Utils::ReadVDSOBoundedString(StrTab, sizeof(StrTab), sizeof(StrTab)).has_value());
+  CHECK_FALSE(FEXCore::Utils::ReadVDSOBoundedString(StrTab, sizeof(StrTab), 7).has_value());
+}

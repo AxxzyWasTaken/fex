@@ -768,21 +768,15 @@
       ]
     },
     "shld ax, bx, cl": {
-      "ExpectedInstructionCount": 21,
+      "ExpectedInstructionCount": 15,
       "Comment": "0x0f 0xad",
       "ExpectedArm64ASM": [
         "uxth w20, w6",
         "uxth w21, w4",
         "and x22, x7, #0x1f",
-        "mov w23, #0x10",
-        "sub x23, x23, x22",
-        "lsl x24, x21, x22",
-        "lsr w20, w20, w23",
-        "orr x20, x24, x20",
-        "mrs x23, nzcv",
-        "cmp x22, #0x0 (0)",
-        "csel x20, x21, x20, eq",
-        "msr nzcv, x23",
+        "orr x20, x20, x21, lsl #16",
+        "lsl x20, x20, x22",
+        "lsr x20, x20, #16",
         "and w0, w22, #0x1f",
         "cbz w0, #+0x1c",
         "cmn wzr, w20, lsl #16",
@@ -1295,7 +1289,7 @@
       ]
     },
     "btc [rax], bx": {
-      "ExpectedInstructionCount": 10,
+      "ExpectedInstructionCount": 9,
       "Comment": "0x0f 0xbb",
       "ExpectedArm64ASM": [
         "ubfx x20, x6, #0, #3",
@@ -1305,8 +1299,7 @@
         "ldrb w23, [x4, x21, sxtx]",
         "eor x22, x23, x22",
         "strb w22, [x4, x21, sxtx]",
-        "lsr w20, w23, w20",
-        "eor x20, x20, #0x1",
+        "lsr x20, x22, x20",
         "rmif x20, #63, #nzCv"
       ]
     },
@@ -1322,7 +1315,7 @@
       ]
     },
     "btc [rax], ebx": {
-      "ExpectedInstructionCount": 10,
+      "ExpectedInstructionCount": 9,
       "Comment": "0x0f 0xbb",
       "ExpectedArm64ASM": [
         "ubfx x20, x6, #0, #3",
@@ -1332,8 +1325,7 @@
         "ldrb w23, [x4, x21, sxtx]",
         "eor x22, x23, x22",
         "strb w22, [x4, x21, sxtx]",
-        "lsr w20, w23, w20",
-        "eor x20, x20, #0x1",
+        "lsr x20, x22, x20",
         "rmif x20, #63, #nzCv"
       ]
     },
@@ -1349,7 +1341,7 @@
       ]
     },
     "btc [rax], rbx": {
-      "ExpectedInstructionCount": 10,
+      "ExpectedInstructionCount": 9,
       "Comment": "0x0f 0xbb",
       "ExpectedArm64ASM": [
         "ubfx x20, x6, #0, #3",
@@ -1359,8 +1351,7 @@
         "ldrb w23, [x4, x21, sxtx]",
         "eor x22, x23, x22",
         "strb w22, [x4, x21, sxtx]",
-        "lsr w20, w23, w20",
-        "eor x20, x20, #0x1",
+        "lsr x20, x22, x20",
         "rmif x20, #63, #nzCv"
       ]
     },

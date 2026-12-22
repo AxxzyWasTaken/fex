@@ -1229,13 +1229,9 @@ void OpDispatchBuilder::SAHFOp(OpcodeArgs) {
   // Extract AH
   Ref Src = LoadGPRRegister(X86State::REG_RAX, OpSize::i8Bit, 8);
 
-  // Clear bits that aren't supposed to be set
-  Src = _Andn(OpSize::i64Bit, Src, Constant(0b101000));
-
-  // Set the bit that is always set here
-  Src = _Or(OpSize::i64Bit, Src, _InlineConstant(0b10));
-
-  // Store the lower 8 bits in to RFLAGS
+  // Store the lower 8 bits in to RFLAGS.
+  // SetPackedRFLAG(true, ...) only consumes bits 0 (CF), 2 (PF), 4 (AF), 6 (ZF), and 7 (SF);
+  // reserved bits 1, 3, and 5 are synthesized on read by GetPackedRFLAG/LAHF.
   SetPackedRFLAG(true, Src);
 }
 void OpDispatchBuilder::LAHFOp(OpcodeArgs) {
@@ -1557,13 +1553,13 @@ void OpDispatchBuilder::SHLDOp(OpcodeArgs) {
     Res = _Or(OpSize, Tmp1, Tmp2);
   } else {
     Shift = _And(OpSize::i64Bit, Shift, _InlineConstant(0x1F));
-    auto ShiftRight = Sub(OpSize::i64Bit, Constant(Size), Shift);
-
-    auto Tmp1 = _Lshl(OpSize::i64Bit, Dest, Shift);
-    auto Tmp2 = _Lshr(OpSize::i32Bit, Src, ShiftRight);
-
-    Res = _Or(OpSize::i64Bit, Tmp1, Tmp2);
-    Res = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::EQ, Shift, Constant(0), Dest, Res);
+    // Combine (Dest[15:0] << 16) | Src[15:0] in 64 bits, shift left by Shift, then right by 16.
+    // Branchless and NZCV-preserving:
+    //   Shift == 0: produces Dest[15:0].
+    //   1 <= Shift <= 16: bits [15:0] hold (Dest << Shift) | (Src >> (16 - Shift)),
+    //   and bit 16 holds Dest[16 - Shift] (the last bit shifted out for ShiftFlags CF).
+    auto Combined = _Orlshl(OpSize::i64Bit, Src, Dest, 16);
+    Res = _Lshr(OpSize::i64Bit, _Lshl(OpSize::i64Bit, Combined, Shift), _InlineConstant(16));
   }
 
   HandleShift(Op, Res, Dest, ShiftType::LSL, Shift);
@@ -1632,13 +1628,12 @@ void OpDispatchBuilder::SHRDOp(OpcodeArgs) {
     Res = _Or(OpSize, Tmp1, Tmp2);
   } else {
     Shift = _And(OpSize::i64Bit, Shift, _InlineConstant(0x1F));
-    auto ShiftLeft = Sub(OpSize::i64Bit, Constant(Size), Shift);
-
-    auto Tmp1 = _Lshr(OpSize::i32Bit, Dest, Shift);
-    auto Tmp2 = _Lshl(OpSize::i64Bit, Src, ShiftLeft);
-
-    Res = _Or(OpSize::i64Bit, Tmp1, Tmp2);
-    Res = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::EQ, Shift, Constant(0), Dest, Res);
+    // Combine (Src[15:0] << 16) | Dest[15:0] in 64 bits and shift right by Shift.
+    // Branchless and NZCV-preserving:
+    //   Shift == 0: low 16 bits hold Dest[15:0].
+    //   1 <= Shift <= 16: low 16 bits hold (Dest >> Shift) | (Src << (16 - Shift)).
+    auto Combined = _Orlshl(OpSize::i64Bit, Dest, Src, 16);
+    Res = _Lshr(OpSize::i64Bit, Combined, Shift);
   }
 
   HandleShift(Op, Res, Dest, ShiftType::LSR, Shift);
@@ -1793,29 +1788,26 @@ void OpDispatchBuilder::BEXTRBMIOp(OpcodeArgs) {
 
   const auto Size = OpSizeFromSrc(Op);
   const auto SrcSize = IR::OpSizeAsBits(Size);
-  const auto MaxSrcBit = SrcSize - 1;
-  auto MaxSrcBitOp = Constant(MaxSrcBit);
+  const uint64_t OutOfRangeMask = 0xFFULL & ~(static_cast<uint64_t>(SrcSize) - 1);
 
-  // Shift the operand down to the starting bit
-  auto Start = _Bfe(OpSizeFromSrc(Op), 8, 0, Src2);
-  auto Shifted = _Lshr(Size, Src1, Start);
+  // We clobber NZCV internally via _TestNZ before setting the final flags below.
+  HandleNZCVWrite();
 
-  // Shifts larger than operand size need to be set to zero.
-  auto SanitizedShifted = _Select(Size, Size, CondClass::ULE, Start, MaxSrcBitOp, Shifted, Constant(0));
+  // ARM64 LSR masks shift counts to log2(SrcSize) bits, so shift directly by Src2
+  // and zero out the result when Start (bits [7:0]) >= SrcSize.
+  auto Shifted = _Lshr(Size, Src1, Src2);
+  _TestNZ(OpSize::i64Bit, Src2, Constant(OutOfRangeMask));
+  auto SanitizedShifted = _NZCVSelect(Size, CondClass::EQ, Shifted, _InlineConstant(0));
 
-  // Now handle the length specifier.
+  // Extract Length (bits [15:8]) and build up the inverted mask ~((1 << Length) - 1) = (~0 << Length).
   auto Length = _Bfe(Size, 8, 8, Src2);
-
-  // Now build up the mask
-  // (1 << Length) - 1 = ~(~0 << Length)
   auto AllOnes = Constant(~0ull);
   auto InvertedMask = _Lshl(Size, AllOnes, Length);
-
-  // Now put it all together and make the result.
   auto Masked = _Andn(Size, SanitizedShifted, InvertedMask);
 
-  // Sanitize the length. If it is above the max, we don't do the masking.
-  auto Dest = _Select(Size, Size, CondClass::ULE, Length, MaxSrcBitOp, Masked, SanitizedShifted);
+  // If Length >= SrcSize, return SanitizedShifted unmasked.
+  _TestNZ(OpSize::i64Bit, Src2, Constant(OutOfRangeMask << 8));
+  auto Dest = _NZCVSelect(Size, CondClass::EQ, Masked, SanitizedShifted);
 
   // Finally store the result.
   StoreResultGPR(Op, Dest);
@@ -2371,9 +2363,10 @@ void OpDispatchBuilder::RCRSmallerOp(OpcodeArgs, bool UseRCX) {
 
     StoreResultGPR(Op, Res);
 
-    // Our new CF will be bit (Shift - 1) of the source.
-    auto NewCF = _Lshr(OpSize::i32Bit, Tmp, Sub(OpSize::i32Bit, Src.Ref(), 1));
-    SetCFDirect(NewCF, 0, true);
+    // NewCF lives directly at bit Size of Res (matching the periodic cascade):
+    //   8-bit:  bit (Shift + 8) <= 39 <= 44, (Shift + 8) mod 9 == (Shift - 1) mod 9
+    //   16-bit: bit (Shift + 16) <= 47 <= 50, (Shift + 16) mod 17 == (Shift - 1) mod 17
+    SetCFDirect(Res, Size, true);
 
     // OF is the top two MSBs XOR'd together
     // Only when Shift == 1, it is undefined otherwise
@@ -2726,13 +2719,17 @@ void OpDispatchBuilder::BTOp(OpcodeArgs, uint32_t SrcIndex, BTAction Action) {
 
         auto Modified = _Xor(OpSize::i64Bit, Value, BitMask);
         _StoreMemGPRAutoTSO(OpSize::i8Bit, Address, Modified, OpSize::i8Bit);
+        Value = Modified;
       }
       break;
     }
     }
 
-    // Now shift in to the correct bit location
-    if (!BitSelect.IsDefinitelyZero()) {
+    const bool UseConstantBitOffset = BitSelect.IsConstant && CTX->HostFeatures.SupportsFlagM;
+    const unsigned CFBitOffset = UseConstantBitOffset ? static_cast<unsigned>(BitSelect.C) : 0;
+
+    // Now shift in to the correct bit location unless RMIF can extract the constant bit directly.
+    if (!UseConstantBitOffset && !BitSelect.IsDefinitelyZero()) {
       Value = _Lshr(std::max(OpSize::i32Bit, GetOpSize(Value)), Value, BitSelect.Ref());
     }
 
@@ -2740,7 +2737,13 @@ void OpDispatchBuilder::BTOp(OpcodeArgs, uint32_t SrcIndex, BTAction Action) {
     // Intel: OF/SF/AF/PF undefined. ZF must be preserved.
     // We choose to preserve ZF/OF/SF since we just use an rmif
     // to insert into CF directly. We could optimize perhaps.
-    SetCFDirect(Value, 0, true);
+    if (Action == BTAction::BTComplement && !DestIsLockedMem(Op)) {
+      // Unlocked memory BTC already complemented the selected bit in Value,
+      // matching FEX's inverted CF convention without an extra XOR.
+      SetCFInverted(Value, CFBitOffset, true);
+    } else {
+      SetCFDirect(Value, CFBitOffset, true);
+    }
   }
 
   AcidTestFlags(X86State::RFLAG_OF_RAW_LOC, X86State::RFLAG_SF_RAW_LOC, X86State::RFLAG_ZF_RAW_LOC, X86State::RFLAG_AF_RAW_LOC,

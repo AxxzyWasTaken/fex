@@ -57,7 +57,25 @@ void OpDispatchBuilder::SetPackedRFLAG(bool Lower8, Ref Src) {
       continue;
     }
 
-    if (FlagOffset == FEXCore::X86State::RFLAG_AF_RAW_LOC) {
+    if (FlagOffset == FEXCore::X86State::RFLAG_SF_RAW_LOC) {
+      // Inserted together with ZF below.
+      continue;
+    } else if (FlagOffset == FEXCore::X86State::RFLAG_ZF_RAW_LOC) {
+      // ZF (bit 6) and SF (bit 7) are adjacent in the same order as ARM64 NZCV Z (bit 30) and N (bit 31).
+      static_assert(FEXCore::X86State::RFLAG_ZF_RAW_LOC == 6);
+      static_assert(FEXCore::X86State::RFLAG_SF_RAW_LOC == 7);
+      if (CTX->HostFeatures.SupportsFlagM) {
+        if (NZCVDirty && CachedNZCV) {
+          _StoreNZCV(CachedNZCV);
+        }
+        CachedNZCV = nullptr;
+        NZCVDirty = false;
+        _RmifNZCV(Src, 4, 0b1100 /* NZcv */);
+      } else {
+        Ref NZ = _Bfe(OpSize::i64Bit, 2, FEXCore::X86State::RFLAG_ZF_RAW_LOC, Src);
+        SetNZCV(_Bfi(OpSize::i32Bit, 2, 30, GetNZCV(), NZ));
+      }
+    } else if (FlagOffset == FEXCore::X86State::RFLAG_AF_RAW_LOC) {
       // AF is in bit 4 architecturally, and we need to store it to bit 4 of our
       // AF register, with garbage in the other bits. The extract is deferred.
       // We also defer a XOR with the result bit, which is implemented as XOR

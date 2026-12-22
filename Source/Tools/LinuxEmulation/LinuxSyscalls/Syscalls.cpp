@@ -1059,7 +1059,10 @@ void SyscallHandler::LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) 
     Thread->CTX->LockBeforeFork(Thread);
     if (std::try_lock(CodeCachePatchingMutex, VMATracking.Mutex, InlineSMCMutex) == -1) {
       if (FM.TryLockBeforeFork()) {
-        break;
+        if (SeccompEmulator.TryLockBeforeFork()) {
+          break;
+        }
+        FM.UnlockAfterFork(false);
       }
       InlineSMCMutex.unlock();
       VMATracking.Mutex.unlock();
@@ -1075,6 +1078,8 @@ void SyscallHandler::LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) 
 }
 
 void SyscallHandler::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThread, bool Child) {
+  // Release SeccompEmulator before TM.UnlockAfterFork() so child cleanup can safely call FreeSeccompFilters().
+  SeccompEmulator.UnlockAfterFork(Child);
   FM.UnlockAfterFork(Child);
   if (Child) {
     // Code maps are closed upon fork in the child
