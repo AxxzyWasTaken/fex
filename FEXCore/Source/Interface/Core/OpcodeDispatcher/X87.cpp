@@ -626,10 +626,10 @@ void OpDispatchBuilder::X87FSTCW(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::X87FLDCW(OpcodeArgs) {
-  // FIXME: Because loading control flags will affect several instructions in fast path, we might have
-  // to switch for now to slow mode whenever these are manually changed.
-  // Remove the next line and try DF_04.asm in fast path.
-  _StackForceSlow();
+  // The virtual x87 stack can stay in registers: its values are already rounded, and the stack pass lowers every
+  // operation in place, so each one reads the control word that is current at its position in the block.
+  // Values that were popped aren't written back, here as anywhere else. A CPU keeps them in the empty register, where MMX instructions
+  // can read them. Getting that right would take a store for each pop.
   Ref NewFCW = LoadSourceGPR(Op, Op->Src[0], Op->Flags);
   _StoreContextGPR(OpSize::i16Bit, NewFCW, offsetof(FEXCore::Core::CPUState, FCW));
 }
