@@ -4346,7 +4346,7 @@ void OpDispatchBuilder::BeginFunction(uint64_t RIP, const fextl::vector<FEXCore:
 }
 
 void OpDispatchBuilder::Finalize() {
-  GuestInstruction = {};
+  GuestInstruction.Mark = InstructionMark::NoInstruction;
 
   // This usually doesn't emit any IR but in the case of hitting the block instruction limit it will
   FlushRegisterCache();
