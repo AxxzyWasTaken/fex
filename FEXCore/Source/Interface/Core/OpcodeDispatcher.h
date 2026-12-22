@@ -3104,7 +3104,8 @@ private:
 
   Ref VZeroExtendOperand(OpSize Size, X86Tables::DecodedOperand Op, Ref Value) {
     bool IsMMX = Op.IsGPR() && Op.Data.GPR.GPR >= X86State::REG_MM_0;
-    bool AlreadyExtended = Op.IsGPRDirect() || Op.IsGPRIndirect() || IsMMX;
+    // Every load to a vector register clears the bits above the loaded size, whatever the addressing mode.
+    bool AlreadyExtended = !Op.IsGPR() || IsMMX;
 
     return AlreadyExtended ? Value : _VMov(Size, Value);
   }
