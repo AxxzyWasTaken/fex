@@ -749,15 +749,20 @@ uint64_t SyscallHandler::GuestMunmap(bool Is64Bit, FEXCore::Core::InternalThread
     // To be more optimal the frontend should provide this code with a valid Thread object earlier.
     auto lk = FEXCore::GuardSignalDeferringSectionWithFallback(VMATracking.Mutex, Thread);
 
-    if (reinterpret_cast<uintptr_t>(addr) < 0x1'0000'0000ULL) {
-      Result = Get32BitAllocator()->Munmap(addr, length);
-      if (FEX::HLE::HasSyscallError(Result)) {
-        return Result;
-      }
-    } else {
+    if (Is64Bit) {
+      // Any mapping of a 64-bit process can lie below 4 GiB, and a range can reach across that. The allocator only has the ones that were
+      // made with MAP_32BIT.
       Result = ::munmap(addr, length);
       if (Result == -1) {
         return -errno;
+      }
+      if (reinterpret_cast<uintptr_t>(addr) < 0x1'0000'0000ULL) {
+        Get32BitAllocator()->MarkUnmapped(addr, length);
+      }
+    } else {
+      Result = Get32BitAllocator()->Munmap(addr, length);
+      if (FEX::HLE::HasSyscallError(Result)) {
+        return Result;
       }
     }
     TrackMunmap(Thread, addr, length);
