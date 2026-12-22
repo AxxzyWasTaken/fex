@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include <FEXCore/Utils/SignalScopeGuards.h>
 #include <FEXCore/fextl/deque.h>
 #include <FEXCore/fextl/memory.h>
 
 #include <cstddef>
-#include <mutex>
 
 namespace FEXCore::Threads {
 class Thread;
@@ -44,17 +44,29 @@ public:
   [[noreturn]]
   void DeallocateStackObjectAndExit(void* Ptr, int Status);
 
+  bool TryLockBeforeFork();
+  void UnlockAfterFork(bool Child);
+  // Call this in the child, before UnlockAfterFork.
   void CleanupAfterFork_PThread();
 
   void Shutdown();
 
 private:
-  std::mutex DeadStackPoolMutex {};
-  std::mutex LiveStackPoolMutex {};
+  FEXCore::ForkableUniqueMutex DeadStackPoolMutex {};
+  FEXCore::ForkableUniqueMutex LiveStackPoolMutex {};
 
   fextl::deque<DeadStackPoolItem> DeadStackPool {};
   fextl::deque<StackPoolItem> LiveStackPool {};
 };
+
+/**
+ * @brief Locks the stack pools, so that a fork can't copy them while another thread changes them.
+ *
+ * @return false if another thread uses them. It might wait for a lock that the caller holds, like the one of the allocator.
+ */
+[[nodiscard]]
+bool TryLockBeforeFork();
+void UnlockAfterFork(bool Child);
 
 /**
  * @brief Allocates a stack object from the internally managed stack pool.

@@ -1061,7 +1061,10 @@ void SyscallHandler::LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) 
     if (std::try_lock(CodeCachePatchingMutex, VMATracking.Mutex, InlineSMCMutex) == -1) {
       if (FM.TryLockBeforeFork()) {
         if (SeccompEmulator.TryLockBeforeFork()) {
-          break;
+          if (FEX::LinuxEmulation::Threads::TryLockBeforeFork()) {
+            break;
+          }
+          SeccompEmulator.UnlockAfterFork(false);
         }
         FM.UnlockAfterFork(false);
       }
@@ -1100,6 +1103,8 @@ void SyscallHandler::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThr
   // Clear all the other threads that are being tracked
   TM.UnlockAfterFork(LiveThread, Child);
 
+  // After the child has freed the stacks of the other threads
+  FEX::LinuxEmulation::Threads::UnlockAfterFork(Child);
   CTX->ResumeAfterFork(Child);
 }
 

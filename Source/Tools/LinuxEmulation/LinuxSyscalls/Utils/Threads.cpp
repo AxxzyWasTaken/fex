@@ -8,6 +8,8 @@
 #include <FEXCore/Utils/SignalScopeGuards.h>
 #include <FEXCore/Utils/Threads.h>
 #include <FEXHeaderUtils/Syscalls.h>
+
+#include <mutex>
 #include <sys/resource.h>
 
 namespace FEX::LinuxEmulation::Threads {
@@ -63,9 +65,23 @@ void StackTracker::RemoveStackFromLivePool(void* Ptr) {
   }
 }
 
+bool StackTracker::TryLockBeforeFork() {
+  return std::try_lock(DeadStackPoolMutex, LiveStackPoolMutex) == -1;
+}
+
+void StackTracker::UnlockAfterFork(bool Child) {
+  if (Child) {
+    LiveStackPoolMutex.StealAndDropActiveLocks();
+    DeadStackPoolMutex.StealAndDropActiveLocks();
+  } else {
+    LiveStackPoolMutex.unlock();
+    DeadStackPoolMutex.unlock();
+  }
+}
+
 void StackTracker::CleanupAfterFork_PThread() {
   // We don't need to pull the mutex here
-  // After a fork we are the only thread running
+  // After a fork we are the only thread running, and TryLockBeforeFork made sure that the pools are complete
   // Just need to make sure not to delete our own stack
   uintptr_t StackLocation = reinterpret_cast<uintptr_t>(alloca(0));
 
@@ -398,6 +414,14 @@ fextl::unique_ptr<StackTracker> SetupThreadHandlers() {
 
   PThreads::STracker = new StackTracker();
   return fextl::unique_ptr<StackTracker>(PThreads::STracker);
+}
+
+bool TryLockBeforeFork() {
+  return PThreads::STracker->TryLockBeforeFork();
+}
+
+void UnlockAfterFork(bool Child) {
+  PThreads::STracker->UnlockAfterFork(Child);
 }
 
 void* AllocateStackObject() {
