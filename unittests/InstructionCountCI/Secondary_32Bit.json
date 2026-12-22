@@ -7,7 +7,7 @@
       "SVE256",
       "AFP"
     ],
-    "BinaryCacheVersion": 71
+    "BinaryCacheVersion": 72
   },
   "Instructions": {
     "push fs": {

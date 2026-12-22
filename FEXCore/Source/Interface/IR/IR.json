@@ -2374,6 +2374,24 @@
         "ElementSize": "ElementSize"
       },
 
+      "FPR = VUABD OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$Vector1, FPR:$Vector2": {
+        "Desc": ["Unsigned absolute difference"],
+        "DestSize": "RegisterSize",
+        "ElementSize": "ElementSize",
+        "EmitValidation": [
+          "RegisterSize == FEXCore::IR::OpSize::i128Bit"
+        ]
+      },
+
+      "FPR = VSQDMulH OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$Vector1, FPR:$Vector2": {
+        "Desc": ["Signed saturating (2 * Vector1 * Vector2) >> ElementSize"],
+        "DestSize": "RegisterSize",
+        "ElementSize": "ElementSize",
+        "EmitValidation": [
+          "RegisterSize == FEXCore::IR::OpSize::i64Bit || RegisterSize == FEXCore::IR::OpSize::i128Bit"
+        ]
+      },
+
       "FPR = VSQAdd OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$Vector1, FPR:$Vector2": {
         "DestSize": "RegisterSize",
         "ElementSize": "ElementSize"
@@ -2811,6 +2829,17 @@
                 ],
         "TiedSource": 0,
         "DestSize": "RegisterSize"
+      },
+
+      "FPR = VBlendMask OpSize:#RegisterSize, FPR:$VectorFalse, FPR:$VectorTrue, FPR:$VectorMask": {
+        "Desc": ["VBSL for a mask that stays live, like a constant.",
+                 "Prefers to overwrite VectorFalse instead of the mask."
+                ],
+        "TiedSource": 0,
+        "DestSize": "RegisterSize",
+        "EmitValidation": [
+          "RegisterSize == FEXCore::IR::OpSize::i128Bit"
+        ]
       },
 
       "GPR = VPCMPESTRX FPR:$LHS, FPR:$RHS, GPR:$RAX, GPR:$RDX, u16:$Control": {

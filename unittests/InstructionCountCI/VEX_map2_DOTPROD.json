@@ -13,7 +13,7 @@
       "SVEBITPERM",
       "I8MM"
     ],
-    "BinaryCacheVersion": 71
+    "BinaryCacheVersion": 72
   },
   "Instructions": {
     "vpdpbusd xmm0, xmm1, xmm2": {

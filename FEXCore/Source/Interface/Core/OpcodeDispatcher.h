@@ -2286,7 +2286,48 @@ private:
 
     // The index of the current instruction in the current block.
     uint32_t Index;
+
+    // XMM registers in which every byte is known to be 0 or 0xff, and the ID of the first
+    // IR node after the write. An older LoadRegister node has read another value.
+    uint16_t ByteMasks;
+    uint32_t ByteMaskSince[16];
   } RegCache {};
+
+  // True if every byte of the vector is known to be 0 or 0xff: compare results and logic on them.
+  bool IsByteMask(Ref Node, uint32_t Depth = 0) {
+    const auto Wrapped = WrapNode(Node);
+    const auto* Header = GetOpHeader(Wrapped);
+    switch (Header->Op) {
+    case OP_VCMPEQ:
+    case OP_VCMPEQZ:
+    case OP_VCMPGT:
+    case OP_VCMPGTZ:
+    case OP_VCMPLTZ: return true;
+    case OP_LOADREGISTER: {
+      const auto* Load = Header->C<IR::IROp_LoadRegister>();
+      return Load->Class == RegClass::FPR && Load->Reg < 16 && ((RegCache.ByteMasks >> Load->Reg) & 1) != 0 &&
+             Wrapped.ID().Value >= RegCache.ByteMaskSince[Load->Reg];
+    }
+    case OP_VUMIN:
+    case OP_VUMAX:
+      if (Header->ElementSize != OpSize::i8Bit) {
+        return false;
+      }
+      [[fallthrough]];
+    case OP_VAND:
+    case OP_VANDN:
+    case OP_VOR:
+    case OP_VXOR:
+      // The limit bounds the work for long chains in the upper halves of YMM registers.
+      return Depth < 3 && IsByteMask(UnwrapNode(Header->Args[0]), Depth + 1) && IsByteMask(UnwrapNode(Header->Args[1]), Depth + 1);
+    default: return false;
+    }
+  }
+
+  // Copies the sign bit of every byte to the whole byte.
+  Ref SignToByteMask(IR::OpSize Size, Ref Src) {
+    return IsByteMask(Src) ? Src : _VCMPLTZ(Size, OpSize::i8Bit, Src);
+  }
 
   void ClearLastDefCache() {
     uint64_t Mask = RegCache.LastDefValid;
@@ -2299,6 +2340,7 @@ private:
       Mask &= Mask - 1;
     }
     RegCache.LastDefValid = 0;
+    RegCache.ByteMasks = 0;
   }
 
   AddrBaseCache AddrCache {};
@@ -2334,6 +2376,8 @@ private:
     RegCache.LastDef[Index] = nullptr;
     if (Index >= GPR0Index && Index <= GPR15Index) {
       AddrCache.InvalidateGPR(Index - GPR0Index);
+    } else if (Index >= FPR0Index && Index <= FPR15Index) {
+      RegCache.ByteMasks &= ~(1U << (Index - FPR0Index));
     }
   }
 
@@ -2459,6 +2503,11 @@ private:
     RegCache.LastDefIndex[Index] = RegCache.Index;
     if (Index >= GPR0Index && Index <= GPR15Index) {
       AddrCache.InvalidateGPR(Index - GPR0Index);
+    } else if (Index >= FPR0Index && Index <= FPR15Index) {
+      const uint32_t XMM = Index - FPR0Index;
+      const bool ByteMask = IsByteMask(Value);
+      RegCache.ByteMasks = (RegCache.ByteMasks & ~(1U << XMM)) | (uint32_t(ByteMask) << XMM);
+      RegCache.ByteMaskSince[XMM] = DualListData.ListSize() / sizeof(OrderedNode);
     }
   }
 
@@ -2671,6 +2720,9 @@ private:
 
   fextl::vector<std::pair<uint64_t, Ref>> CachedIndexedNamedVectorConstants;
 
+  // The index mask of PSHUFB for the current block, by log2 of the vector size.
+  Ref CachedPSHUFBMask[NamedVectorConstantSizeSlots] {};
+
   // Load and cache a named vector constant.
   Ref LoadAndCacheNamedVectorConstant(IR::OpSize Size, FEXCore::IR::NamedVectorConstant NamedConstant) {
     const auto log2_size_bytes = FEXCore::ilog2(IR::OpSizeToSize(Size));
@@ -2725,6 +2777,7 @@ private:
     }
     NumDirtyNamedVectorSlots = 0;
     CachedIndexedNamedVectorConstants.clear();
+    std::fill(std::begin(CachedPSHUFBMask), std::end(CachedPSHUFBMask), nullptr);
   }
 
   std::optional<CondClass> DecodeNZCVCondition(uint8_t OP);
@@ -3051,7 +3104,8 @@ private:
 
   Ref VZeroExtendOperand(OpSize Size, X86Tables::DecodedOperand Op, Ref Value) {
     bool IsMMX = Op.IsGPR() && Op.Data.GPR.GPR >= X86State::REG_MM_0;
-    bool AlreadyExtended = Op.IsGPRDirect() || Op.IsGPRIndirect() || IsMMX;
+    // Every load to a vector register clears the bits above the loaded size, whatever the addressing mode.
+    bool AlreadyExtended = !Op.IsGPR() || IsMMX;
 
     return AlreadyExtended ? Value : _VMov(Size, Value);
   }

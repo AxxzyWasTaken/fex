@@ -12,13 +12,13 @@
       "RPRES",
       "AFP"
     ],
-    "BinaryCacheVersion": 71
+    "BinaryCacheVersion": 72
   },
   "Comment": [],
   "Instructions": {
     "libnss3 sha": {
       "x86InstructionCount": 168,
-      "ExpectedInstructionCount": 332,
+      "ExpectedInstructionCount": 329,
       "Comment": [
         "This block of code comes from libnss3 which causes panic spilling in FEX's RA.",
         "This code is hit in steamwebhelper calling in to this function.",
@@ -211,15 +211,12 @@
         "mov v20.16b, v18.16b",
         "mov v17.16b, v19.16b",
         "movi v2.16b, #0x8f",
-        "and v2.16b, v16.16b, v2.16b",
-        "tbl v21.16b, {v21.16b}, v2.16b",
-        "movi v2.16b, #0x8f",
-        "and v2.16b, v16.16b, v2.16b",
-        "tbl v22.16b, {v22.16b}, v2.16b",
-        "movi v2.16b, #0x8f",
-        "and v2.16b, v16.16b, v2.16b",
-        "tbl v23.16b, {v23.16b}, v2.16b",
-        "movi v2.16b, #0x8f",
+        "and v3.16b, v16.16b, v2.16b",
+        "tbl v21.16b, {v21.16b}, v3.16b",
+        "and v3.16b, v16.16b, v2.16b",
+        "tbl v22.16b, {v22.16b}, v3.16b",
+        "and v3.16b, v16.16b, v2.16b",
+        "tbl v23.16b, {v23.16b}, v3.16b",
         "and v2.16b, v16.16b, v2.16b",
         "tbl v24.16b, {v24.16b}, v2.16b",
         "ldr q16, [x20]",
