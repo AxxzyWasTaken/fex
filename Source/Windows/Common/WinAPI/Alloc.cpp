@@ -179,7 +179,8 @@ DLLEXPORT_FUNC(void*, TlsGetValue, (DWORD dwTlsIndex)) {
     SetLastError(ERROR_INVALID_PARAMETER);
     return nullptr;
   }
-  SetLastError(ERROR_SUCCESS);
+  // Unlike the Windows function, this leaves the last error alone. FEX calls it while it handles guest exceptions, and on ARM64EC
+  // the guest reads the same TEB field.
   return GetCurrentTEB()->TlsSlots[dwTlsIndex];
 }
 
