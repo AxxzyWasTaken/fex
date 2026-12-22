@@ -1828,10 +1828,14 @@ void ContextImpl::MarkMonoBackpatcherBlock(uint64_t BlockEntry) {
 void ContextImpl::RemoveCustomIREntrypoint(FEXCore::Core::InternalThreadState* Thread, uintptr_t Entrypoint) {
   LOGMAN_THROW_A_FMT(Config.Is64BitMode || !(Entrypoint >> 32), "64-bit Entrypoint in 32-bit mode {:x}", Entrypoint);
 
-  std::scoped_lock lk(CustomIRMutex);
+  {
+    std::scoped_lock lk(CustomIRMutex);
 
-  CustomIRHandlers.erase(Entrypoint);
-  HasCustomIRHandlers = !CustomIRHandlers.empty();
+    CustomIRHandlers.erase(Entrypoint);
+    HasCustomIRHandlers = !CustomIRHandlers.empty();
+  }
+
+  // This takes CodeInvalidationMutex, which a fork locks before CustomIRMutex.
   SyscallHandler->InvalidateGuestCodeRange(Thread, Entrypoint, 1);
 }
 
