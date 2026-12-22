@@ -2671,6 +2671,9 @@ private:
 
   fextl::vector<std::pair<uint64_t, Ref>> CachedIndexedNamedVectorConstants;
 
+  // The index mask of PSHUFB for the current block, by log2 of the vector size.
+  Ref CachedPSHUFBMask[NamedVectorConstantSizeSlots] {};
+
   // Load and cache a named vector constant.
   Ref LoadAndCacheNamedVectorConstant(IR::OpSize Size, FEXCore::IR::NamedVectorConstant NamedConstant) {
     const auto log2_size_bytes = FEXCore::ilog2(IR::OpSizeToSize(Size));
@@ -2725,6 +2728,7 @@ private:
     }
     NumDirtyNamedVectorSlots = 0;
     CachedIndexedNamedVectorConstants.clear();
+    std::fill(std::begin(CachedPSHUFBMask), std::end(CachedPSHUFBMask), nullptr);
   }
 
   std::optional<CondClass> DecodeNZCVCondition(uint8_t OP);

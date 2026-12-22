@@ -885,7 +885,12 @@ Ref OpDispatchBuilder::GeneratePSHUFBMask(IR::OpSize SrcSize) {
   // Bits [6:3] is reserved for 64-bit
   const uint8_t MaskImm = SrcSize == OpSize::i64Bit ? 0b1000'0111 : 0b1000'1111;
 
-  return _VectorImm(SrcSize, OpSize::i8Bit, MaskImm);
+  // Code with one PSHUFB usually has several, so load the mask once per block.
+  Ref& Mask = CachedPSHUFBMask[FEXCore::ilog2(IR::OpSizeToSize(SrcSize))];
+  if (!Mask) {
+    Mask = _VectorImm(SrcSize, OpSize::i8Bit, MaskImm);
+  }
+  return Mask;
 }
 
 Ref OpDispatchBuilder::PSHUFBOpImpl(IR::OpSize SrcSize, Ref Src1, Ref Src2, Ref MaskVector) {
