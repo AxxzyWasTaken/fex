@@ -8,7 +8,7 @@
       "RPRES",
       "AFP"
     ],
-    "BinaryCacheVersion": 73
+    "BinaryCacheVersion": 74
   },
   "Comment": [
     "Instructions that explicitly push against the limits of ARM's loadstore instructions"
