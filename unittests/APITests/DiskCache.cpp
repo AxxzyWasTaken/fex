@@ -8,6 +8,7 @@
 #include "LinuxSyscalls/ThreadManager.h"
 #include "LinuxSyscalls/Utils/Threads.h"
 #include "LinuxSyscalls/x64/Syscalls.h"
+#include "Thunks.h"
 
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/Context.h>
@@ -264,12 +265,13 @@ std::set<std::string> CacheFiles(const TempDir& Dir) {
 struct Frontend {
   fextl::unique_ptr<FEX::LinuxEmulation::Threads::StackTracker> StackTracker {FEX::LinuxEmulation::Threads::SetupThreadHandlers()};
   fextl::unique_ptr<FEX::HLE::SignalDelegator> SignalDelegation;
+  fextl::unique_ptr<FEX::HLE::ThunkHandler> ThunkHandler {FEX::HLE::CreateThunkHandler()};
   fextl::unique_ptr<FEX::HLE::SyscallHandler> Handler;
   FEX::HLE::ThreadStateObject ThreadObject;
 
   explicit Frontend(Process& P)
     : SignalDelegation {FEX::HLE::CreateSignalDelegator(P.CTX.get(), {}, false, false)}
-    , Handler {FEX::HLE::x64::CreateHandler(P.CTX.get(), SignalDelegation.get(), nullptr)} {
+    , Handler {FEX::HLE::x64::CreateHandler(P.CTX.get(), SignalDelegation.get(), ThunkHandler.get())} {
     // Only the stack pools are needed, not the frontend's threads
     SetThreadPointers();
     ThreadObject.Thread = P.Thread;

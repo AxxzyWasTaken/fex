@@ -571,7 +571,7 @@ private:
   bool ExitOnHLT = false;
   FEX_CONFIG_OPT(AppFilename, APP_FILENAME);
 
-  std::shared_mutex CustomIRMutex;
+  FEXCore::ForkableSharedMutex CustomIRMutex;
   std::atomic<bool> HasCustomIRHandlers {};
   struct CustomIRHandlerEntry final {
     CustomIREntrypointHandler Handler;

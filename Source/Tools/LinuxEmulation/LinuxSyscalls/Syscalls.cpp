@@ -1058,7 +1058,7 @@ void SyscallHandler::LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) 
   while (true) {
     TM.LockBeforeFork();
     Thread->CTX->LockBeforeFork(Thread);
-    if (std::try_lock(CodeCachePatchingMutex, VMATracking.Mutex, InlineSMCMutex) == -1) {
+    if (std::try_lock(CodeCachePatchingMutex, VMATracking.Mutex, InlineSMCMutex, ThunkHandler->ThunksMutex) == -1) {
       if (FM.TryLockBeforeFork()) {
         if (SeccompEmulator.TryLockBeforeFork()) {
           if (FEX::LinuxEmulation::Threads::TryLockBeforeFork()) {
@@ -1068,6 +1068,7 @@ void SyscallHandler::LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) 
         }
         FM.UnlockAfterFork(false);
       }
+      ThunkHandler->ThunksMutex.unlock();
       InlineSMCMutex.unlock();
       VMATracking.Mutex.unlock();
       CodeCachePatchingMutex.unlock();
@@ -1089,10 +1090,12 @@ void SyscallHandler::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThr
     // Code maps are closed upon fork in the child
     FM.SetProtectedCodeMapFD(-1);
 
+    ThunkHandler->ThunksMutex.StealAndDropActiveLocks();
     InlineSMCMutex.StealAndDropActiveLocks();
     VMATracking.Mutex.StealAndDropActiveLocks();
     CodeCachePatchingMutex.StealAndDropActiveLocks();
   } else {
+    ThunkHandler->ThunksMutex.unlock();
     InlineSMCMutex.unlock();
     VMATracking.Mutex.unlock();
     CodeCachePatchingMutex.unlock();

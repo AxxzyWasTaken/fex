@@ -538,10 +538,12 @@ void ContextImpl::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThread
     // Only the forking thread survives in the child: not the thread of CodeBufferRetirer either, so it can't be joined.
     CodeBufferRetirerLock.StealAndDropActiveLocks();
     (void)CodeBufferRetirer.release();
+    CustomIRMutex.StealAndDropActiveLocks();
     ThreadListLock.StealAndDropActiveLocks();
     ThreadList.clear();
     ThreadList.emplace_back(LiveThread);
   } else {
+    CustomIRMutex.unlock();
     ThreadListLock.unlock();
     CodeInvalidationMutex.unlock();
     if (Config.StrictInProcessSplitLocks) {
@@ -561,6 +563,8 @@ void ContextImpl::ResumeAfterFork(bool Child) {
 void ContextImpl::LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) {
   CodeInvalidationMutex.lock();
   ThreadListLock.lock();
+  // A thunk that links a guest function holds this without CodeInvalidationMutex.
+  CustomIRMutex.lock();
   // Threads that start or end hold these without CodeInvalidationMutex. They may allocate meanwhile, so lock the allocator last.
   SharedCodeBufferManager::LockBeforeFork();
   OpDispatcherAllocator.LockBeforeFork();
