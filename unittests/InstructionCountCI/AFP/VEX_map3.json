@@ -7,7 +7,7 @@
       "AFP"
     ],
     "DisabledHostFeatures": [],
-    "BinaryCacheVersion": 71
+    "BinaryCacheVersion": 72
   },
   "Instructions": {
     "vroundss xmm0, xmm1, 00000000b": {

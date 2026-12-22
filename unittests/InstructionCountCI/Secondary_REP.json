@@ -12,7 +12,7 @@
       "FRINTTS",
       "CSSC"
     ],
-    "BinaryCacheVersion": 71
+    "BinaryCacheVersion": 72
   },
   "Instructions": {
     "movss xmm0, xmm1": {
