@@ -401,6 +401,17 @@ struct FEX_PACKED X80SoftFloat {
 #endif
   }
 
+  FEXCORE_PRESERVE_ALL_ATTR static X80SoftFloat FYL2XP1(softfloat_state* state, const X80SoftFloat& lhs, const X80SoftFloat& rhs) {
+#ifdef DEBUG_X86_FLOAT
+    return FYL2X(state, FADD(state, lhs, i32_to_extF80(1)), rhs);
+#else
+    // The sum has more than the 64 bits of an x87 register.
+    static const float128_t one {0x0ULL, 0x3fff000000000000ULL};
+    auto Sum = f128_add(state, lhs.ToFMax(state), one);
+    return X80SoftFloat(state, f128_mul(state, rhs.ToFMax(state), FEXCore::cephes_128bit::log2l(Sum)));
+#endif
+  }
+
   FEXCORE_PRESERVE_ALL_ATTR static X80SoftFloat FATAN(softfloat_state* state, const X80SoftFloat& lhs, const X80SoftFloat& rhs) {
 #ifdef DEBUG_X86_FLOAT
     BIGFLOAT Result;
@@ -540,7 +551,12 @@ struct FEX_PACKED X80SoftFloat {
 
   BIGFLOAT ToFMax(softfloat_state* state) const {
 #if BIGFLOATSIZE == 16
-    const float128_t Result = extF80_to_f128(state, *this);
+    extFloat80_t Value = *this;
+    if (Top.Exponent == 0 && (Significand & IntegerBit)) {
+      // Denormal numbers have the same exponent as the smallest normal ones, and may have the integer bit too. SoftFloat doesn't expect that.
+      Value.signExp |= 1;
+    }
+    const float128_t Result = extF80_to_f128(state, Value);
     return std::bit_cast<BIGFLOAT>(Result);
 #else
     BIGFLOAT result {};

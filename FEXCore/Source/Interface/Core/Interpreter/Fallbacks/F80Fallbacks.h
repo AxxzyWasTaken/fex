@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "Common/SoftFloat.h"
+#include "Common/X87Math.h"
 
 #include "Interface/Core/Interpreter/Fallbacks/FallbackOpHandler.h"
 #include "Interface/IR/IR.h"
@@ -297,8 +298,26 @@ template<>
 struct OpHandlers<IR::OP_F80FYL2X> {
   FEXCORE_PRESERVE_ALL_ATTR static VectorRegType handle(uint16_t FCW, VectorRegType Src1, VectorRegType Src2, FEXCore::Core::CpuStateFrame* Frame) {
     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
+    X87Math::Unrounded Value;
+    X80SoftFloat Result;
+    if (X87Math::FYL2X(&Value, Src1, Src2) && X87Math::Round(&Result, FCW, Value)) [[likely]] {
+      return Result;
+    }
+    return Slow(FCW, Src1, Src2, Frame);
+  }
+
+private:
+  [[gnu::noinline]]
+  FEXCORE_PRESERVE_ALL_ATTR static VectorRegType Slow(uint16_t FCW, VectorRegType Src1, VectorRegType Src2, FEXCore::Core::CpuStateFrame* Frame) {
+    X87Math::Unrounded Value {};
+    X87Math::FYL2X(&Value, Src1, Src2); // Again. A value that is passed would cost the fast path a stack frame.
+
     ScopedSoftFloatState State {FCW, Frame, true};
-    return X80SoftFloat::FYL2X(&State.State, Src1, Src2);
+    X80SoftFloat Result;
+    if (X87Math::SpecialFYL2X(&Result, &State.State, Src1, Src2)) {
+      return Result;
+    }
+    return X87Math::Choose(FCW, Value, X80SoftFloat::FYL2X(&State.State, Src1, Src2));
   }
 };
 
@@ -306,9 +325,32 @@ template<>
 struct OpHandlers<IR::OP_F80FYL2XP1> {
   FEXCORE_PRESERVE_ALL_ATTR static VectorRegType handle(uint16_t FCW, VectorRegType Src1, VectorRegType Src2, FEXCore::Core::CpuStateFrame* Frame) {
     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
+    X87Math::Unrounded Value;
+    X80SoftFloat Result;
+    if (X87Math::FYL2XP1(&Value, Src1, Src2) && X87Math::Round(&Result, FCW, Value)) [[likely]] {
+      return Result;
+    }
+    return Slow(FCW, Src1, Src2, Frame);
+  }
+
+private:
+  [[gnu::noinline]]
+  FEXCORE_PRESERVE_ALL_ATTR static VectorRegType Slow(uint16_t FCW, VectorRegType Src1, VectorRegType Src2, FEXCore::Core::CpuStateFrame* Frame) {
+    X87Math::Unrounded Value {};
+    X87Math::FYL2XP1(&Value, Src1, Src2); // Again. A value that is passed would cost the fast path a stack frame.
+
     ScopedSoftFloatState State {FCW, Frame, true};
-    const X80SoftFloat One {&State.State, 1.0};
-    return X80SoftFloat::FYL2X(&State.State, X80SoftFloat::FADD(&State.State, Src1, One), Src2);
+    X80SoftFloat Result;
+    if (X87Math::SpecialFYL2XP1(&Result, &State.State, Src1, Src2)) {
+      return Result;
+    }
+    if (Value.Error && X80SoftFloat(Src1).Top.Exponent < 16383 - 24) {
+      // Adding 1 first costs too many bits for small numbers. The estimate is better.
+      Value.Error = 0;
+      X87Math::Round(&Result, FCW, Value);
+      return Result;
+    }
+    return X87Math::Choose(FCW, Value, X80SoftFloat::FYL2XP1(&State.State, Src1, Src2));
   }
 };
 
