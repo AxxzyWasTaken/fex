@@ -561,6 +561,20 @@ constexpr auto FlagInfos = [] {
   return ret;
 }();
 
+// What the walks over all ops need to know about an op, so that the common ones cost one load and one test.
+enum OpTrait : uint8_t {
+  // FoldNegImmAddSub: an addition or subtraction.
+  TRAIT_ADD_SUB = 1U << 0,
+};
+
+constexpr auto OpTraits = [] {
+  std::array<uint8_t, OP_LAST + 1> Ret {};
+  for (auto Op : {OP_ADD, OP_SUB, OP_ADDWITHFLAGS, OP_SUBWITHFLAGS, OP_ADDNZCV, OP_SUBNZCV}) {
+    Ret[Op] |= TRAIT_ADD_SUB;
+  }
+  return Ret;
+}();
+
 FlagInfo DeadFlagCalculationEliminination::ClassifyAPFLG(IROp_Header* IROp, FlagInfo Info) {
   unsigned Read = Info.Read();
   unsigned Write = Info.Write();
@@ -3374,7 +3388,7 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
       }
 
       if constexpr (!kDryRun) {
-        if (!Eliminated) {
+        if (!Eliminated && (OpTraits[IROp->Op] & TRAIT_ADD_SUB)) {
           FoldNegImmAddSub<kAPFLG>(IREmit, CurrentIR, CodeNode, IROp, LiveFlags);
         }
       }
