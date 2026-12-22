@@ -51,6 +51,8 @@ namespace FEX::HLE {
 struct ExecutionThreadHandler {
   FEXCore::Context::Context* CTX;
   FEX::HLE::ThreadStateObject* Thread;
+  // The guest's signal mask in the thread that creates this one.
+  uint64_t SignalMask;
   Event ThreadWaiting {};
 
   // Pause on thread start handling.
@@ -72,6 +74,10 @@ static void* ThreadHandler(void* Data) {
   FEXCore::Allocator::InitializeThread();
 
   FEX::HLE::_SyscallHandler->RegisterTLSState(Thread);
+
+  // The host's mask isn't the one to inherit: glibc unblocks signal 32 in each thread that it creates, and FEX never lets the host block
+  // signals like SIGSEGV. The parent gets our TID after this, so nothing can send us a signal that the guest blocks before.
+  FEX::HLE::_SyscallHandler->GetSignalDelegator()->GuestSigProcMask(Thread, SIG_SETMASK, &Handler->SignalMask, nullptr);
 
   // Now notify the thread that we are initialized
   Handler->ThreadWaiting.NotifyOne();
@@ -123,8 +129,12 @@ FEX::HLE::ThreadStateObject* CreateNewThread(FEXCore::Context::Context* CTX, FEX
   ExecutionThreadHandler Arg {
     .CTX = CTX,
     .Thread = NewThread,
+    .SignalMask = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame)->SignalInfo.CurrentSignalMask.Val,
   };
+  // The new thread can't handle a signal before it has called RegisterTLSState, so it starts with all of them blocked.
+  const uint64_t HostSignalMask = FEX::HLE::ThreadManager::SetSignalMask(~0ULL);
   NewThread->ExecutionThread = FEXCore::Threads::Thread::Create(ThreadHandler, &Arg);
+  FEX::HLE::ThreadManager::SetSignalMask(HostSignalMask);
 
   // Wait for the thread to have started.
   Arg.ThreadWaiting.Wait();

@@ -2,10 +2,6 @@
 ### Disabled tests ###
 ###
 
-# These sometimes crash FEX with SIGSEGV
-timer-sigev-thread.32
-timer-sigev-thread.64
-
 # These trigger various quirks in FEX's signal handling
 synchronous-signal-block.32
 synchronous-signal-block.64
