@@ -35,6 +35,8 @@ extern "C" rp_munmap_hook_type rp_munmap_hook;
 extern "C" rp_mcommit_hook_type rp_mcommit_hook;
 extern "C" rp_mdecommit_hook_type rp_mdecommit_hook;
 extern "C" vma_name_hook_type rp_name_hook;
+extern "C" void FEX_rpmalloc_lock_heaps();
+extern "C" void FEX_rpmalloc_unlock_heaps();
 
 #ifndef _WIN32
 mmap_hook_type fex_mmap_hook = ::mmap;
@@ -208,6 +210,14 @@ void InitializeAllocator(size_t PageSize) {
   rp_mdecommit_hook = FEX_rp_memory_decommit;
   rp_name_hook = LocalVirtualName;
 }
+
+void LockHeaps() {
+  FEX_rpmalloc_lock_heaps();
+}
+
+void UnlockHeaps() {
+  FEX_rpmalloc_unlock_heaps();
+}
 #else
 void SetupAllocatorHooks(vma_name_hook_type NameHook) {
   rp_name_hook = NameHook;
@@ -254,6 +264,9 @@ void aligned_free(void* ptr) {
 void SetupAllocatorHooks(mmap_hook_type MMapHook, munmap_hook_type MunmapHook) {}
 
 void InitializeAllocator(size_t PageSize) {}
+
+void LockHeaps() {}
+void UnlockHeaps() {}
 
 #endif
 } // namespace FEXCore::Allocator

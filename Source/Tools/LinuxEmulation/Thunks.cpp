@@ -114,8 +114,6 @@ namespace ThunkFunctions {
 } // namespace ThunkFunctions
 
 struct ThunkHandler_impl final : public FEX::HLE::ThunkHandler {
-  std::shared_mutex ThunksMutex;
-
   // Can't be a string_view. We need to keep a copy of the library name in-case string_view pointer goes away.
   // Ideally we track when a library has been unloaded and remove it from this set before the memory backing goes away.
   fextl::set<fextl::string> Libs;
@@ -261,7 +259,7 @@ void ThunkHandler_impl::LoadLib(std::string_view Name) {
   }
 
   {
-    std::lock_guard lk(ThunksMutex);
+    auto lk = FEXCore::GuardSignalDeferringSection(ThunksMutex, ThreadObject->Thread);
 
     Libs.insert(fextl::string {Name});
 
@@ -306,10 +304,12 @@ MakeHostTrampolineForGuestFunction(void* HostPacker, uintptr_t GuestTarget, uint
   const auto ThunkHandler = reinterpret_cast<ThunkHandler_impl*>(FEX::HLE::_SyscallHandler->GetThunkHandler());
 
   const GuestcallInfo gci = {GuestUnpacker, GuestTarget};
+  // A thread of a host library has no thread object
+  const auto Thread = ThreadObject ? ThreadObject->Thread : nullptr;
 
   // Try first with shared_lock
   {
-    std::shared_lock lk(ThunkHandler->ThunksMutex);
+    auto lk = FEXCore::GuardSignalDeferringSectionWithFallback<std::shared_lock>(ThunkHandler->ThunksMutex, Thread);
 
     auto found = ThunkHandler->GuestcallToHostTrampoline.find(gci);
     if (found != ThunkHandler->GuestcallToHostTrampoline.end()) {
@@ -317,7 +317,7 @@ MakeHostTrampolineForGuestFunction(void* HostPacker, uintptr_t GuestTarget, uint
     }
   }
 
-  std::lock_guard lk(ThunkHandler->ThunksMutex);
+  auto lk = FEXCore::GuardSignalDeferringSectionWithFallback(ThunkHandler->ThunksMutex, Thread);
 
   // Retry lookup with full lock before making a new trampoline to avoid double trampolines
   {
@@ -389,7 +389,7 @@ namespace ThunkFunctions {
     auto ThunkHandler = reinterpret_cast<ThunkHandler_impl*>(FEX::HLE::_SyscallHandler->GetThunkHandler());
 
     {
-      std::shared_lock lk(ThunkHandler->ThunksMutex);
+      auto lk = FEXCore::GuardSignalDeferringSection<std::shared_lock>(ThunkHandler->ThunksMutex, ThreadObject->Thread);
       rv = ThunkHandler->Libs.contains(Name);
     }
   }
@@ -432,6 +432,7 @@ namespace ThunkFunctions {
 
     auto args = reinterpret_cast<args_t*>(argsv);
     auto CTX = static_cast<FEXCore::Context::Context*>(ThreadObject->Thread->CTX);
+    FEXCore::DeferredSignalRefCountGuard Guard {ThreadObject->Thread};
     CTX->AddThunkTrampolineIRHandler(args->original_callee, args->target_addr);
   }
 

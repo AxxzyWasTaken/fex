@@ -200,7 +200,7 @@ SharedCodeBufferManager::SharedCodeBufferManager() {
   MaxCodeSize = Limits.MaxSize;
 }
 
-fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNewLocked(size_t Size, std::unique_lock<std::mutex>& lk) {
+fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNewLocked(size_t Size, std::unique_lock<FEXCore::ForkableUniqueMutex>& lk) {
 #ifndef _WIN32
   // MDWE (Memory-Deny-Write-Execute) is a new Linux 6.3 feature.
   // It's equivalent to systemd's `MemoryDenyWriteExecute` but implemented entirely in the kernel.
@@ -278,4 +278,23 @@ fextl::vector<fextl::shared_ptr<CodeBuffer>> SharedCodeBufferManager::TakeReplac
   Out.swap(Replaced);
   return Out;
 }
+
+#ifndef _WIN32
+void SharedCodeBufferManager::LockBeforeFork() {
+  LatestMutex.lock();
+}
+
+void SharedCodeBufferManager::UnlockAfterFork(bool Child) {
+  if (!Child) {
+    LatestMutex.unlock();
+    return;
+  }
+
+  LatestMutex.StealAndDropActiveLocks();
+  if (!Replaced.empty()) {
+    // The thread that was about to retire these only exists in the parent
+    RetirePending.store(true, std::memory_order_relaxed);
+  }
+}
+#endif
 } // namespace FEXCore::CPU

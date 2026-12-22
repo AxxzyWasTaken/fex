@@ -441,9 +441,12 @@ void LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) {
   if (Alloc64) {
     Alloc64->LockBeforeFork(Thread);
   }
+  // Last, as other threads spin on it. Its holder waits for no other lock.
+  LockHeaps();
 }
 
 void UnlockAfterFork(FEXCore::Core::InternalThreadState* Thread, bool Child) {
+  UnlockHeaps();
   if (Alloc64) {
     Alloc64->UnlockAfterFork(Thread, Child);
   }

@@ -534,6 +534,12 @@ void ContextImpl::DestroyThread(FEXCore::Core::InternalThreadState* Thread) {
 void ContextImpl::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThread, bool Child) {
   Allocator::UnlockAfterFork(LiveThread, Child);
 
+  // The child needs these to free the other threads
+  CPUBackendAllocator.UnlockAfterFork(Child);
+  FrontendAllocator.UnlockAfterFork(Child);
+  OpDispatcherAllocator.UnlockAfterFork(Child);
+  SharedCodeBufferManager::UnlockAfterFork(Child);
+
   Profiler::PostForkAction(Child);
   if (Child) {
     if (CodeMapWriter) {
@@ -547,10 +553,12 @@ void ContextImpl::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThread
     // Only the forking thread survives in the child: not the thread of CodeBufferRetirer either, so it can't be joined.
     CodeBufferRetirerLock.StealAndDropActiveLocks();
     (void)CodeBufferRetirer.release();
+    CustomIRMutex.StealAndDropActiveLocks();
     ThreadListLock.StealAndDropActiveLocks();
     ThreadList.clear();
     ThreadList.emplace_back(LiveThread);
   } else {
+    CustomIRMutex.unlock();
     ThreadListLock.unlock();
     CodeInvalidationMutex.unlock();
     if (Config.StrictInProcessSplitLocks) {
@@ -570,6 +578,13 @@ void ContextImpl::ResumeAfterFork(bool Child) {
 void ContextImpl::LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) {
   CodeInvalidationMutex.lock();
   ThreadListLock.lock();
+  // A thunk that links a guest function holds this without CodeInvalidationMutex.
+  CustomIRMutex.lock();
+  // Threads that start or end hold these without CodeInvalidationMutex. They may allocate meanwhile, so lock the allocator last.
+  SharedCodeBufferManager::LockBeforeFork();
+  OpDispatcherAllocator.LockBeforeFork();
+  FrontendAllocator.LockBeforeFork();
+  CPUBackendAllocator.LockBeforeFork();
   Allocator::LockBeforeFork(Thread);
   if (Config.StrictInProcessSplitLocks) {
     FEXCore::Utils::SpinWaitLock::lock(&StrictSplitLockMutex);
@@ -1824,10 +1839,14 @@ void ContextImpl::MarkMonoBackpatcherBlock(uint64_t BlockEntry) {
 void ContextImpl::RemoveCustomIREntrypoint(FEXCore::Core::InternalThreadState* Thread, uintptr_t Entrypoint) {
   LOGMAN_THROW_A_FMT(Config.Is64BitMode || !(Entrypoint >> 32), "64-bit Entrypoint in 32-bit mode {:x}", Entrypoint);
 
-  std::scoped_lock lk(CustomIRMutex);
+  {
+    std::scoped_lock lk(CustomIRMutex);
 
-  CustomIRHandlers.erase(Entrypoint);
-  HasCustomIRHandlers = !CustomIRHandlers.empty();
+    CustomIRHandlers.erase(Entrypoint);
+    HasCustomIRHandlers = !CustomIRHandlers.empty();
+  }
+
+  // This takes CodeInvalidationMutex, which a fork locks before CustomIRMutex.
   SyscallHandler->InvalidateGuestCodeRange(Thread, Entrypoint, 1);
 }
 

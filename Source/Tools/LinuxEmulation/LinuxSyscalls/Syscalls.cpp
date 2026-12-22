@@ -1055,16 +1055,25 @@ uint64_t UnimplementedSyscallSafe(FEXCore::Core::CpuStateFrame* Frame, uint64_t 
 
 void SyscallHandler::LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) {
   CTX->PauseBeforeFork();
+  FEX::LinuxEmulation::Threads::PauseBeforeFork();
+  // brk holds this while it takes the locks below, so it comes before them here too.
+  MMapMutex.lock();
+  // Its holder waits for no other lock.
+  SignalDelegation->GuestDelegatorMutex.lock();
   while (true) {
     TM.LockBeforeFork();
     Thread->CTX->LockBeforeFork(Thread);
-    if (std::try_lock(CodeCachePatchingMutex, VMATracking.Mutex, InlineSMCMutex) == -1) {
+    if (std::try_lock(CodeCachePatchingMutex, VMATracking.Mutex, InlineSMCMutex, ThunkHandler->ThunksMutex) == -1) {
       if (FM.TryLockBeforeFork()) {
         if (SeccompEmulator.TryLockBeforeFork()) {
-          break;
+          if (FEX::LinuxEmulation::Threads::TryLockBeforeFork()) {
+            break;
+          }
+          SeccompEmulator.UnlockAfterFork(false);
         }
         FM.UnlockAfterFork(false);
       }
+      ThunkHandler->ThunksMutex.unlock();
       InlineSMCMutex.unlock();
       VMATracking.Mutex.unlock();
       CodeCachePatchingMutex.unlock();
@@ -1086,13 +1095,19 @@ void SyscallHandler::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThr
     // Code maps are closed upon fork in the child
     FM.SetProtectedCodeMapFD(-1);
 
+    ThunkHandler->ThunksMutex.StealAndDropActiveLocks();
     InlineSMCMutex.StealAndDropActiveLocks();
     VMATracking.Mutex.StealAndDropActiveLocks();
     CodeCachePatchingMutex.StealAndDropActiveLocks();
+    SignalDelegation->GuestDelegatorMutex.StealAndDropActiveLocks();
+    MMapMutex.StealAndDropActiveLocks();
   } else {
+    ThunkHandler->ThunksMutex.unlock();
     InlineSMCMutex.unlock();
     VMATracking.Mutex.unlock();
     CodeCachePatchingMutex.unlock();
+    SignalDelegation->GuestDelegatorMutex.unlock();
+    MMapMutex.unlock();
   }
 
   CTX->UnlockAfterFork(LiveThread, Child);
@@ -1100,6 +1115,9 @@ void SyscallHandler::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThr
   // Clear all the other threads that are being tracked
   TM.UnlockAfterFork(LiveThread, Child);
 
+  // After the child has freed the stacks of the other threads
+  FEX::LinuxEmulation::Threads::UnlockAfterFork(Child);
+  FEX::LinuxEmulation::Threads::ResumeAfterFork(Child);
   CTX->ResumeAfterFork(Child);
 }
 

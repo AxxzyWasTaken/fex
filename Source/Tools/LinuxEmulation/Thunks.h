@@ -2,6 +2,7 @@
 #pragma once
 
 #include <FEXCore/Core/Thunks.h>
+#include <FEXCore/Utils/SignalScopeGuards.h>
 #include <FEXCore/fextl/memory.h>
 #include <FEXCore/IR/IR.h>
 
@@ -20,6 +21,10 @@ public:
    * @param Definitions A vector of thunk definitions that the frontend controls
    */
   virtual void AppendThunkDefinitions(std::span<const FEXCore::IR::ThunkDefinition> Definitions) = 0;
+
+  // Guards the loaded libraries, their thunks and the host trampolines. Public for the fork code.
+  // Don't let a guest signal handler run while holding it, as it could fork.
+  FEXCore::ForkableSharedMutex ThunksMutex;
 };
 fextl::unique_ptr<ThunkHandler> CreateThunkHandler();
 } // namespace FEX::HLE

@@ -6,7 +6,9 @@
 #include "LinuxSyscalls/SignalDelegator.h"
 #include "LinuxSyscalls/Syscalls.h"
 #include "LinuxSyscalls/ThreadManager.h"
+#include "LinuxSyscalls/Utils/Threads.h"
 #include "LinuxSyscalls/x64/Syscalls.h"
+#include "Thunks.h"
 
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/Context.h>
@@ -133,6 +135,10 @@ fextl::unique_ptr<FEXCore::Threads::Thread> CreatePThread(FEXCore::Threads::Thre
   return T;
 }
 
+void SetThreadPointers() {
+  FEXCore::Threads::Thread::SetInternalPointers({.CreateThread = CreatePThread, .CleanupAfterFork = [] {}});
+}
+
 struct TempDir {
   std::filesystem::path Path;
   TempDir() {
@@ -146,7 +152,7 @@ struct TempDir {
 };
 
 void SetupConfig(const TempDir& Dir, uint64_t MaxFileSize) {
-  FEXCore::Threads::Thread::SetInternalPointers({.CreateThread = CreatePThread, .CleanupAfterFork = [] {}});
+  SetThreadPointers();
   FEXCore::Config::Shutdown();
   FEXCore::Config::Initialize();
   FEXCore::Config::AddLayer(fextl::make_unique<EmptyLayer>());
@@ -257,19 +263,24 @@ std::set<std::string> CacheFiles(const TempDir& Dir) {
 
 // The Linux frontend's syscall handler, for its fork locks.
 struct Frontend {
+  fextl::unique_ptr<FEX::LinuxEmulation::Threads::StackTracker> StackTracker {FEX::LinuxEmulation::Threads::SetupThreadHandlers()};
   fextl::unique_ptr<FEX::HLE::SignalDelegator> SignalDelegation;
+  fextl::unique_ptr<FEX::HLE::ThunkHandler> ThunkHandler {FEX::HLE::CreateThunkHandler()};
   fextl::unique_ptr<FEX::HLE::SyscallHandler> Handler;
   FEX::HLE::ThreadStateObject ThreadObject;
 
   explicit Frontend(Process& P)
     : SignalDelegation {FEX::HLE::CreateSignalDelegator(P.CTX.get(), {}, false, false)}
-    , Handler {FEX::HLE::x64::CreateHandler(P.CTX.get(), SignalDelegation.get(), nullptr)} {
+    , Handler {FEX::HLE::x64::CreateHandler(P.CTX.get(), SignalDelegation.get(), ThunkHandler.get())} {
+    // Only the stack pools are needed, not the frontend's threads
+    SetThreadPointers();
     ThreadObject.Thread = P.Thread;
     P.Thread->FrontendPtr = &ThreadObject;
   }
 
   ~Frontend() {
     ThreadObject.Thread->FrontendPtr = nullptr;
+    FEX::LinuxEmulation::Threads::Shutdown(std::move(StackTracker));
   }
 };
 

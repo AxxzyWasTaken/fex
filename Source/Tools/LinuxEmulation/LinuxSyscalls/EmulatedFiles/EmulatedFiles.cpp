@@ -539,7 +539,13 @@ EmulatedFDManager::EmulatedFDManager(FEXCore::Context::Context* ctx)
     // Only allow a single thread to initialize the cpu_info.
     // Jit in-case multiple threads try to initialize at once.
     // Check if deferred cpuinfo initialization has occured.
-    std::call_once(cpu_info_initialized, [&]() { cpu_info = GenerateCPUInfo(ctx, ThreadsConfig); });
+    // Not std::call_once, which never returns in a child that was forked while another thread was in it.
+    {
+      auto lk = FEXCore::MaskSignalsAndLockMutex(CPUInfoMutex);
+      if (cpu_info.empty()) {
+        cpu_info = GenerateCPUInfo(ctx, ThreadsConfig);
+      }
+    }
 
     return CreateSealedTmpFD(pathname, flags, cpu_info.data(), cpu_info.size());
   };
@@ -1037,7 +1043,7 @@ stale:
 }
 
 bool EmulatedFDManager::TryLockBeforeFork() {
-  if (!ProcMapsMutex.try_lock()) {
+  if (std::try_lock(ProcMapsMutex, CPUInfoMutex) != -1) {
     return false;
   }
 
@@ -1053,6 +1059,7 @@ bool EmulatedFDManager::TryLockBeforeFork() {
         Locked->Mutex.unlock();
       }
       LockedForkStates.clear();
+      CPUInfoMutex.unlock();
       ProcMapsMutex.unlock();
       return false;
     }
@@ -1067,12 +1074,14 @@ void EmulatedFDManager::UnlockAfterFork(bool Child) {
       Locked->Mutex.StealAndDropActiveLocks();
     }
     LockedForkStates.clear();
+    CPUInfoMutex.StealAndDropActiveLocks();
     ProcMapsMutex.StealAndDropActiveLocks();
   } else {
     for (auto* Locked : LockedForkStates) {
       Locked->Mutex.unlock();
     }
     LockedForkStates.clear();
+    CPUInfoMutex.unlock();
     ProcMapsMutex.unlock();
   }
 }
