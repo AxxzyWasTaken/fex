@@ -145,3 +145,138 @@ TEST_CASE("X87Math: small arc tangents") {
     CHECK(Same(Result, Case.Result));
   }
 }
+
+TEST_CASE("X87Math: FSIN, FCOS, FSINCOS and FPTAN") {
+  const auto Generate = [] {
+    return std::pair {Number(-10, 20), X80SoftFloat {}};
+  };
+  const auto Sin = [](softfloat_state* State, const X80SoftFloat& x, const X80SoftFloat&) {
+    return X80SoftFloat::FSIN(State, x);
+  };
+  const auto Cos = [](softfloat_state* State, const X80SoftFloat& x, const X80SoftFloat&) {
+    return X80SoftFloat::FCOS(State, x);
+  };
+  Compare(true, [](X87Math::Unrounded* Value, const X80SoftFloat& x, const X80SoftFloat&) { return X87Math::FSINOrFCOS(Value, x, 0); }, Sin, Generate);
+  Compare(true, [](X87Math::Unrounded* Value, const X80SoftFloat& x, const X80SoftFloat&) { return X87Math::FSINOrFCOS(Value, x, 1); }, Cos, Generate);
+  X87Math::Unrounded Other;
+  Compare(true, [&](X87Math::Unrounded* Value, const X80SoftFloat& x, const X80SoftFloat&) { return X87Math::FSINCOS(Value, &Other, x); }, Sin, Generate);
+  Compare(true, [&](X87Math::Unrounded* Value, const X80SoftFloat& x, const X80SoftFloat&) { return X87Math::FSINCOS(&Other, Value, x); }, Cos, Generate);
+  Compare(
+    true, [](X87Math::Unrounded* Value, const X80SoftFloat& x, const X80SoftFloat&) { return X87Math::FPTAN(Value, x); },
+    [](softfloat_state* State, const X80SoftFloat& x, const X80SoftFloat&) { return X80SoftFloat::FTAN(State, x); }, Generate);
+}
+
+TEST_CASE("X87Math: cosine of small angles") {
+  // The square of these is where the rounding changes, and more than 113 bits are needed to know the side.
+  const X80SoftFloat One(0, 16383, 1ULL << 63), Below(0, 16382, ~0ULL), Below2(0, 16382, ~1ULL);
+  const auto Cos = [](uint16_t FCW, uint32_t Exponent, uint64_t Significand) {
+    X87Math::Unrounded Sin, Value, Value2;
+    X80SoftFloat Result, Result2;
+    const X80SoftFloat x(1, Exponent, Significand);
+    REQUIRE(X87Math::FSINOrFCOS(&Value, x, 1));
+    REQUIRE(X87Math::Round(&Result, FCW, Value));
+    REQUIRE(X87Math::FSINCOS(&Sin, &Value2, x));
+    REQUIRE(X87Math::Round(&Result2, FCW, Value2));
+    CHECK(Same(Result, Result2));
+    return Result;
+  };
+  // Nearest
+  CHECK(Same(Cos(0x37F, 16383 - 32, 1ULL << 63), One));
+  CHECK(Same(Cos(0x37F, 16383 - 32, (1ULL << 63) + 1), Below));
+  CHECK(Same(Cos(0x37F, 16383 - 33, ~0ULL), One));
+  // 1 - 2^-63 and a bit more
+  CHECK(Same(Cos(0x37F, 16383 - 31, 1ULL << 63), Below2));
+  CHECK(Same(Cos(0x77F, 16383 - 31, 1ULL << 63), Below2)); // Down
+  CHECK(Same(Cos(0xB7F, 16383 - 31, 1ULL << 63), Below));  // Up
+  CHECK(Same(Cos(0xF7F, 16383 - 31, 1ULL << 63), Below2)); // Towards zero
+}
+
+TEST_CASE("X87Math: next to the middle of two numbers") {
+  // Calculated with 320 bits. The terms that decide are below the 113 bits of the 128-bit functions.
+  const X80SoftFloat One(0, 0x3FFF, 1ULL << 63), Two(0, 0x4000, 1ULL << 63), Three(0, 0x4000, 3ULL << 62);
+  constexpr uint16_t Nearest = 0x37F, Down = 0x77F, Up = 0xB7F, Truncate = 0xF7F;
+  const auto Check = [](bool Known, const X87Math::Unrounded& Value, uint16_t FCW, const X80SoftFloat& Expected) {
+    X80SoftFloat Result;
+    REQUIRE(Known);
+    REQUIRE(X87Math::Round(&Result, FCW, Value));
+    INFO(Result.str().c_str() << " instead of " << Expected.str().c_str() << ", control word " << FCW);
+    CHECK(Same(Result, Expected));
+  };
+  struct Case {
+    uint16_t FCW;
+    X80SoftFloat x, Result;
+  };
+  X87Math::Unrounded Value, Other;
+
+  const Case Sines[] = {
+    {Nearest, {0, 0x3FE4, 0x9000000000000000ULL}, {0, 0x3FE4, 0x8FFFFFFFFFFFFF87ULL}},
+    {Down, {0, 0x3FE4, 0x9000000000000000ULL}, {0, 0x3FE4, 0x8FFFFFFFFFFFFF86ULL}},
+    {Nearest, {0, 0x3FE1, 0xBFFFFFFFFFFFFFFFULL}, {0, 0x3FE1, 0xBFFFFFFFFFFFFFFBULL}},
+    {Nearest, {0, 0x3FE2, 0xC000000000000000ULL}, {0, 0x3FE2, 0xBFFFFFFFFFFFFFEEULL}},
+    {Up, {0, 0x3FE2, 0xC000000000000000ULL}, {0, 0x3FE2, 0xBFFFFFFFFFFFFFEFULL}},
+    {Down, {1, 0x3FE8, 0xC000000000000000ULL}, {1, 0x3FE8, 0xBFFFFFFFFFFEE001ULL}},
+    {Up, {1, 0x3FE8, 0xC000000000000000ULL}, {1, 0x3FE8, 0xBFFFFFFFFFFEE000ULL}},
+  };
+  for (const auto& Case : Sines) {
+    Check(X87Math::FSINOrFCOS(&Value, Case.x, 0), Value, Case.FCW, Case.Result);
+    Check(X87Math::FSINCOS(&Value, &Other, Case.x), Value, Case.FCW, Case.Result);
+  }
+
+  const Case Cosines[] = {
+    // The error has to be small if the result is close to 1. The last ones are right only with all bits of the square.
+    {Nearest, {0, 0x3FEB, 0xA590E4A5FDBFE5F5ULL}, {0, 0x3FFE, 0xFFFFFFFFFF29D7CFULL}},
+    {Truncate, {0, 0x3FEB, 0xA590E4A5FDBFE5F5ULL}, {0, 0x3FFE, 0xFFFFFFFFFF29D7CEULL}},
+    {Down, {0, 0x3FEB, 0xA4714AD1D8253F88ULL}, {0, 0x3FFE, 0xFFFFFFFFFF2CBD4CULL}},
+    {Up, {1, 0x3FEB, 0xA4714AD1D8253F88ULL}, {0, 0x3FFE, 0xFFFFFFFFFF2CBD4DULL}},
+    {Up, {0, 0x3FE3, 0xC000000000000012ULL}, {0, 0x3FFE, 0xFFFFFFFFFFFFFEE1ULL}},
+    {Down, {0, 0x3FE3, 0xC000000000000012ULL}, {0, 0x3FFE, 0xFFFFFFFFFFFFFEE0ULL}},
+    {Up, {0, 0x3FE4, 0xC000000000000048ULL}, {0, 0x3FFE, 0xFFFFFFFFFFFFFB81ULL}},
+    {Nearest, {0, 0x3FE4, 0xC000000000000048ULL}, {0, 0x3FFE, 0xFFFFFFFFFFFFFB80ULL}},
+  };
+  for (const auto& Case : Cosines) {
+    Check(X87Math::FSINOrFCOS(&Value, Case.x, 1), Value, Case.FCW, Case.Result);
+    Check(X87Math::FSINCOS(&Other, &Value, Case.x), Value, Case.FCW, Case.Result);
+  }
+
+  const Case Tangents[] = {
+    {Up, {0, 0x3FE1, 0xC000000000000000ULL}, {0, 0x3FE1, 0xC00000000000000AULL}},
+    {Nearest, {0, 0x3FE1, 0xC000000000000000ULL}, {0, 0x3FE1, 0xC000000000000009ULL}},
+    {Nearest, {0, 0x3FE4, 0x9000000000000000ULL}, {0, 0x3FE4, 0x90000000000000F3ULL}},
+    {Down, {1, 0x3FE7, 0xC000000000000000ULL}, {1, 0x3FE7, 0xC000000000009001ULL}},
+    {Up, {0, 0x3FE9, 0x9000000000000000ULL}, {0, 0x3FE9, 0x900000000003CC01ULL}},
+  };
+  for (const auto& Case : Tangents) {
+    Check(X87Math::FPTAN(&Value, Case.x), Value, Case.FCW, Case.Result);
+  }
+
+  const struct {
+    uint16_t FCW;
+    X80SoftFloat y, x, Result;
+  } ArcTangents[] = {
+    {Up, {0, 0x3FE1, 0xC000000000000000ULL}, One, {0, 0x3FE1, 0xBFFFFFFFFFFFFFF8ULL}},
+    {Nearest, {0, 0x3FE1, 0xC000000000000000ULL}, One, {0, 0x3FE1, 0xBFFFFFFFFFFFFFF7ULL}},
+    {Up, {0, 0x3FE8, 0xC000000000000000ULL}, One, {0, 0x3FE8, 0xBFFFFFFFFFFDC001ULL}},
+    {Up, {1, 0x3FD6, 0xC000000000000000ULL}, One, {1, 0x3FD6, 0xBFFFFFFFFFFFFFFFULL}},
+    {Truncate, {0, 0x3FE5, 0xC000000000000000ULL}, Two, {0, 0x3FE4, 0xBFFFFFFFFFFFFDC0ULL}},
+    {Up, {0, 0x3FE6, 0x9000000000000000ULL}, Three, {0, 0x3FE4, 0xBFFFFFFFFFFFFDC1ULL}},
+  };
+  for (const auto& Case : ArcTangents) {
+    Check(X87Math::FPATAN(&Value, Case.y, Case.x), Value, Case.FCW, Case.Result);
+  }
+}
+
+TEST_CASE("X87Math: large angles") {
+  // Calculated with 400 bits. The 128-bit functions give up here.
+  X87Math::Unrounded Value;
+  X80SoftFloat Result;
+  // The closest number of 64 bits to a multiple of pi / 2.
+  const X80SoftFloat x(0, 16383 + 48, 0xfb3ab09a4ba1d149ULL);
+  REQUIRE(X87Math::FSINOrFCOS(&Value, x, 0));
+  REQUIRE(X87Math::Round(&Result, 0x37F, Value));
+  CHECK(Same(Result, X80SoftFloat(1, 16383, 0x8000000000000000ULL)));
+  REQUIRE(X87Math::FSINOrFCOS(&Value, x, 1));
+  REQUIRE(X87Math::Round(&Result, 0x37F, Value));
+  CHECK(Same(Result, X80SoftFloat(1, 16383 - 69, 0xdde293c6704a0ec2ULL)));
+  // Too large
+  CHECK(!X87Math::FSINOrFCOS(&Value, X80SoftFloat(0, 16383 + 63, 1ULL << 63), 0));
+}

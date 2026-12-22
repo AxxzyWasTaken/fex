@@ -32,6 +32,7 @@ struct Unrounded {
 constexpr uint64_t LogError = 1ULL << 45;  // The sum is 2^44.6, the largest error found was 2^42.3.
 constexpr uint64_t ExpError = 1ULL << 43;  // 2^39.8, found 2^39.1
 constexpr uint64_t AtanError = 1ULL << 41; // 2^38.3, found 2^37.8
+constexpr uint64_t SinError = 1ULL << 43;  // 2^39.1, and 2^39.8 for the tangent, found 2^38.6
 
 // Loads need fewer instructions than the up to four moves that the compiler takes for a constant that it knows.
 template<typename T>
@@ -483,6 +484,288 @@ inline bool FPATAN(Unrounded* Result, const X80SoftFloat& ST1, const X80SoftFloa
   return true;
 }
 
+// An angle in quarters of a turn, split into an integer and a fraction from -1/2 to 1/2.
+struct Quarters {
+  Uint128 Fraction; // Q128, without its sign
+  uint64_t Low;     // 64 more bits of the fraction, for angles close to a multiple of a quarter
+  uint32_t Integer; // Modulo 4
+  bool Negative;    // Sign of the fraction
+};
+
+// For an angle from 2^-21 to 2^63.
+[[gnu::always_inline]]
+inline Quarters ToQuarters(const Operand& x) {
+  // The highest 256 bits of the product. The error is less than 2^-192 after the shift. No number of 64 bits in this range is closer than
+  // 2^-69 to a multiple of a quarter other than zero, so at least 123 bits of the distance are right. x87_math_tables.py checks this with
+  // the continued fractions of 2 / pi * 2^n, which give the integers below 2^64 with the closest multiples.
+  const auto& Factor = FromMemory(QuartersPerRadian);
+  const Uint128 P1 = Uint128 {x.Significand} * Factor[2] + High(Uint128 {x.Significand} * Factor[3]);
+  const Uint128 P2 = Uint128 {x.Significand} * Factor[1] + High(P1);
+  const Uint128 P3 = Uint128 {x.Significand} * Factor[0] + High(P2);
+
+  Quarters Result {};
+  if (x.Exponent >= 0) [[likely]] {
+    const uint32_t Shift = (1 + x.Exponent) & 63; // 1 to 63
+    Result.Integer = High(P3) >> (64 - Shift);
+    Result.Fraction = (P3 << Shift) | (static_cast<uint64_t>(P2) >> (64 - Shift));
+    Result.Low = (static_cast<uint64_t>(P2) << Shift) | (static_cast<uint64_t>(P1) >> (64 - Shift));
+  } else {
+    const uint32_t Shift = (-1 - x.Exponent) & 63; // 0 to 31
+    Result.Fraction = P3 >> Shift;
+    Result.Low = static_cast<uint64_t>(P3) << 1 << (63 - Shift);
+  }
+
+  // The error of negating like this is 2^-192.
+  Result.Negative = Result.Fraction >> 127;
+  if (Result.Negative) {
+    ++Result.Integer;
+    Result.Low = ~Result.Low;
+    Result.Fraction = ~Result.Fraction;
+  }
+  return Result;
+}
+
+// Sine and cosine of a small angle, the distance to the next 64th of a quarter.
+struct SmallAngle {
+  Uint128 Ratio;       // Sine / angle, Q127
+  Uint128 Sin;         // Q133
+  Uint128 OneMinusCos; // Q139
+  uint32_t Index;
+  bool Negative;
+};
+
+// Angle is in Q128. It is Index / 64 + h with |h| <= 2^-7.
+// The ratio has an error of 2^-92: the polynomial (2^-64.9, steps with 64 bits 2^-67) gets multiplied by h^4, and the 64 bits of h^2 in the
+// product with it, 2^-79.6, by h^2. The cosine has one of 2^-90: the polynomial (2^-62.3, steps 2^-65) multiplied by h^4.
+[[gnu::always_inline]]
+inline SmallAngle SplitAngle(Uint128 Angle) {
+  SmallAngle Result;
+  Result.Index = ((High(Angle) >> 57) + 1) >> 1;
+  const Uint128 Difference = Angle - (Uint128 {Result.Index} << 122);
+  Result.Negative = Difference >> 127;
+  const Uint128 h = (Result.Negative ? -Difference : Difference) << 6; // Q134
+
+  const Uint128 Square = MulHigh(h, h); // Q140
+  const uint64_t s = High(Square);      // Q76
+  const auto& Constants = FromMemory(SinConstants);
+  uint64_t Sin = Constants.Sin[2], Cos = Constants.Cos[2]; // Q67, Q65
+  for (int i = 1; i >= 0; --i) {
+    Sin = Constants.Sin[i] - (High(Uint128 {Sin} * s) >> 12); // Q79 to Q67
+    Cos = Constants.Cos[i] - (High(Uint128 {Cos} * s) >> 12); // Q77 to Q65
+  }
+  const Uint128 SinTail = (Uint128 {s} * Sin) >> 15; // Q143 to Q128
+  // With all bits of the square, because CosOfFraction() needs this to the last bits for small angles.
+  const Uint128 CosTail = MulHigh(Cos, Square) >> 14;                            // Q141 to Q127
+  Result.Ratio = Constants.S1 - (MulHigh(Square, Constants.S3 - SinTail) >> 13); // Q140 to Q127
+  Result.Sin = MulHigh(h, Result.Ratio);
+  Result.OneMinusCos = MulHigh(Square, Constants.C2 - CosTail);
+  return Result;
+}
+
+// Sine of Index / 64 + h or Index / 64 - h, in Q127. The cosine is the sine of the rest of the quarter.
+// The error of OneMinusCos counts most. The smallest result for an index other than zero is half of the sine of the index, so the relative
+// error is 2^-88.9. It is 2^-92 for the index zero, and 2^-88.2 for the quotient of sine and cosine.
+[[gnu::always_inline]]
+inline Uint128 SinOfSum(uint32_t Index, const SmallAngle& h, bool Negative) {
+  const Uint128 Sin = SinOf64th[Index];
+  const Uint128 Main = Sin - (MulHigh(Sin, h.OneMinusCos) >> 11);
+  const Uint128 Change = MulHigh(SinOf64th[64 - Index], h.Sin) >> 5;
+  return Negative ? Main - Change : Main + Change;
+}
+
+struct Normalized {
+  Uint128 Mantissa;
+  int32_t Exponent;
+  uint64_t Error;
+};
+
+// Sine of the fraction. This is right relative to the result, however small it is.
+[[gnu::always_inline]]
+inline Normalized SinOfFraction(const Quarters& Angle, const SmallAngle& h) {
+  Uint128 Value;
+  int32_t Exponent = 0;
+  if (h.Index == 0) {
+    Value = Angle.Fraction;
+    if (High(Value) >> 32) [[likely]] {
+      Exponent = -Normalize(&Value);
+    } else {
+      const int Shift = CountLeadingZeros(Value); // Less than 69, see ToQuarters()
+      Value = (Value << Shift) | ((Uint128 {Angle.Low} << 63) >> (127 - Shift));
+      Exponent = -Shift;
+    }
+    Value = MulHigh(Value, h.Ratio);
+  } else {
+    Value = SinOfSum(h.Index, h, h.Negative);
+  }
+  const int Shift = Normalize(&Value);
+  return {.Mantissa = Value, .Exponent = Exponent - Shift, .Error = SinError};
+}
+
+[[gnu::always_inline]]
+inline Normalized CosOfFraction(const SmallAngle& h) {
+  if (h.Index == 0 && h.OneMinusCos < (Uint128 {1} << (139 - 40))) [[unlikely]] {
+    // Very close to 1, so nearly nothing is left of the errors of the polynomial: 2^-62 * h^4 with h < 2^-20. The products are less than
+    // 2^-136 too small, and the shift cuts off up to 2^-128. That is one unit of the mantissa. If the result is even closer to 1, only the
+    // side matters, and the angle is never exactly zero.
+    const Uint128 Less = h.OneMinusCos >> 11;
+    return {.Mantissa = -std::max<Uint128>(Less, 64), .Exponent = -1, .Error = Less < 64 ? 0U : 2U};
+  }
+  Uint128 Value = SinOfSum(64 - h.Index, h, !h.Negative);
+  const int Shift = Normalize(&Value);
+  return {.Mantissa = Value, .Exponent = -Shift, .Error = SinError};
+}
+
+// The result is x, and a bit less or more by a part that is smaller than 2^-65.
+[[gnu::always_inline]]
+inline Unrounded SlightlyLess(uint64_t Significand, int32_t Exponent, bool Sign) {
+  const Uint128 Value = (Uint128 {Significand} << 64) - 1;
+  const int Shift = !(Value >> 127);
+  return {.Mantissa = Value << Shift, .Exponent = Exponent - Shift, .Sign = Sign, .Error = 0};
+}
+
+[[gnu::always_inline]]
+inline Unrounded SlightlyMore(uint64_t Significand, int32_t Exponent, bool Sign) {
+  return {.Mantissa = (Uint128 {Significand} << 64) + 1, .Exponent = Exponent, .Sign = Sign, .Error = 0};
+}
+
+// Sine of a number below 2^-20 or tangent of one below 2^-21, with all bits: x - x^3 / 6 + x^5 / 120 or x + x^3 / 3 + 2 * x^5 / 15. If the
+// number is three times one with few bits, the first two parts can be exactly where the rounding changes. Then the third one decides, but
+// that can be too small for the slow way. The low bits of fifteen times such a number can cancel the third part as well, like for the sine
+// of 3fe5'f0000000000000e1. The slow way guesses then.
+[[gnu::always_inline]]
+inline Unrounded SinOrTanOfSmall(const Operand& x, bool Tangent) {
+  if (x.Exponent < -32) {
+    return Tangent ? SlightlyMore(x.Significand, x.Exponent, x.Sign) : SlightlyLess(x.Significand, x.Exponent, x.Sign);
+  }
+  // All parts are in units of the lowest bit of the result, 2^-64 of the lowest bit of x. The second one is m^3 / (3 * 2^CubicShift).
+  const uint64_t m = x.Significand;
+  const uint32_t CubicShift = (Tangent ? 62 : 63) - 2 * x.Exponent; // 105 to 127
+  const Uint128 Square = Uint128 {m} * m;
+  const uint64_t Third = m / 3, Remainder = m - Third * 3;
+  const Uint128 Cubic = MulHigh(Square, (Uint128 {Third} << 64) | (Remainder * 0x5555'5555'5555'5555ULL)) >> (CubicShift - 64);
+  const bool CubicIsExact = Remainder == 0 && 3 * std::countr_zero(m) >= static_cast<int>(CubicShift);
+  // Less than 2^42. The next part is less than 1/4.
+  const uint64_t Quintic = (High(Uint128 {High(Uint128 {m} * High(Square))} * High(Square)) >> ((Tangent ? -72 : -68) - 4 * x.Exponent)) / 120;
+
+  // The second and third part are up to 1 too small each. That makes the sine up to 1 too large or too small, and the tangent up to 2 too
+  // small. The next part adds 0.05 for the sine and 0.25 for the tangent. The shift at the end doubles the error of the sine, so it's 2.25
+  // at most.
+  const Uint128 Sum = Uint128 {m} << 64;
+  Unrounded Result {.Mantissa = (Tangent ? Sum + Cubic : Sum - Cubic) + Quintic, .Exponent = x.Exponent, .Sign = x.Sign, .Error = 3};
+  if (CubicIsExact) {
+    // Only the third part was cut off, so the right value is between 0.05 below and 1.25 above this. That alone doesn't tell the side of a
+    // border that is as close, but there is none: of all 356 million numbers with an exact second part, none gets within 4 of a border.
+    Result.Mantissa |= 1;
+    Result.Error = 0;
+  }
+  if (!(Result.Mantissa >> 127)) {
+    // Less than a power of two, or 2^128 or more.
+    Result.Mantissa = Tangent ? (Result.Mantissa >> 1) | (Uint128 {1} << 127) : Result.Mantissa << 1;
+    Result.Exponent += Tangent ? 1 : -1;
+  }
+  return Result;
+}
+
+// Cosine of a number below 2^-20, with all bits: 1 - x^2 / 2 + x^4 / 24 - x^6 / 720. If the number has few bits, like 2^-32, the first two
+// parts can be exactly where the rounding changes. The low bits of x^2 / 2 can also cancel x^4 / 24, like for 3fe3'c000000000000012.
+[[gnu::always_inline]]
+inline Unrounded CosOfSmall(const Operand& x) {
+  if (x.Exponent < -32) {
+    return SlightlyLess(1ULL << 63, 0, false);
+  }
+  // Q(127 - 2 * Exponent), so that all bits of x^2 / 2 are there. This many of them are below the mantissa.
+  const uint32_t Extra = -1 - 2 * x.Exponent; // 41 to 63
+  const Uint128 Second = Uint128 {x.Significand} * x.Significand;
+  const uint64_t s = High(Second);
+  const Uint128 Fourth = MulHigh(MulHigh(Second, Second), FromMemory(ExpConstants).C3) >> Extra;
+  const uint64_t Sixth = (High(Uint128 {High(Uint128 {s} * s)} * s) >> (2 * Extra - 64)) / 90;
+  // One minus the result, wrong by less than 2.
+  const Uint128 Less = Second - Fourth + Sixth;
+
+  // The right value is between this mantissa and the next one below or above, and the rounding only changes at even ones.
+  Unrounded Result {.Mantissa = ~(Less >> Extra) | 1, .Exponent = -1, .Sign = false, .Error = 0};
+  const uint64_t CutOff = (1ULL << Extra) - 1;
+  if (((static_cast<uint64_t>(Less) + 2) & CutOff) <= 4) {
+    Result.Error = 2;
+  }
+  return Result;
+}
+
+// Sine of x if Quarter is 0, cosine if it is 1.
+[[gnu::always_inline]]
+inline bool FSINOrFCOS(Unrounded* Result, const X80SoftFloat& ST0, uint32_t Quarter) {
+  Operand x;
+  if (!Decode(&x, ST0) || x.Exponent >= 63) [[unlikely]] {
+    return false;
+  }
+  if (x.Exponent < -20) [[unlikely]] {
+    *Result = Quarter ? CosOfSmall(x) : SinOrTanOfSmall(x, false);
+    return true;
+  }
+
+  const Quarters Angle = ToQuarters(x);
+  const SmallAngle h = SplitAngle(Angle.Fraction);
+  const uint32_t Integer = Angle.Integer + Quarter;
+  const bool Odd = Integer & 1;
+  const Normalized Value = Odd ? CosOfFraction(h) : SinOfFraction(Angle, h);
+  const bool Sign = ((Integer >> 1) & 1) ^ (Quarter ? false : x.Sign) ^ (Odd ? false : Angle.Negative);
+  *Result = {.Mantissa = Value.Mantissa, .Exponent = Value.Exponent, .Sign = Sign, .Error = Value.Error};
+  return true;
+}
+
+[[gnu::always_inline]]
+inline bool FSINCOS(Unrounded* Sin, Unrounded* Cos, const X80SoftFloat& ST0) {
+  Operand x;
+  if (!Decode(&x, ST0) || x.Exponent >= 63) [[unlikely]] {
+    return false;
+  }
+  if (x.Exponent < -20) [[unlikely]] {
+    *Sin = SinOrTanOfSmall(x, false);
+    *Cos = CosOfSmall(x);
+    return true;
+  }
+
+  const Quarters Angle = ToQuarters(x);
+  const SmallAngle h = SplitAngle(Angle.Fraction);
+  const bool Odd = Angle.Integer & 1, Half = (Angle.Integer >> 1) & 1;
+  Normalized SinOfX = SinOfFraction(Angle, h), CosOfX = CosOfFraction(h);
+  if (Odd) {
+    std::swap(SinOfX, CosOfX);
+  }
+  *Sin = {.Mantissa = SinOfX.Mantissa,
+          .Exponent = SinOfX.Exponent,
+          .Sign = static_cast<bool>(x.Sign ^ Half ^ (!Odd && Angle.Negative)),
+          .Error = SinOfX.Error};
+  *Cos = {
+    .Mantissa = CosOfX.Mantissa, .Exponent = CosOfX.Exponent, .Sign = static_cast<bool>(Half ^ (Odd && !Angle.Negative)), .Error = CosOfX.Error};
+  return true;
+}
+
+[[gnu::always_inline]]
+inline bool FPTAN(Unrounded* Result, const X80SoftFloat& ST0) {
+  Operand x;
+  if (!Decode(&x, ST0) || x.Exponent >= 63) [[unlikely]] {
+    return false;
+  }
+  if (x.Exponent < -21) [[unlikely]] {
+    *Result = SinOrTanOfSmall(x, true);
+    return true;
+  }
+
+  const Quarters Angle = ToQuarters(x);
+  const SmallAngle h = SplitAngle(Angle.Fraction);
+  const Normalized Sin = SinOfFraction(Angle, h);
+  const Normalized Cos = CosOfFraction(h);
+
+  const bool Odd = Angle.Integer & 1;
+  Uint128 Quotient = Odd ? Divide(Cos.Mantissa, Sin.Mantissa) : Divide(Sin.Mantissa, Cos.Mantissa);
+  const int32_t Exponent = Sin.Exponent - Cos.Exponent;
+  const int Shift = Normalize(&Quotient);
+  *Result = {
+    .Mantissa = Quotient, .Exponent = (Odd ? -Exponent : Exponent) - Shift, .Sign = static_cast<bool>(x.Sign ^ Odd ^ Angle.Negative), .Error = SinError};
+  return true;
+}
+
 // Results for operands that aren't numbers other than zero, as the CPU has them. These functions return false for other operands.
 enum class OperandClass {
   Zero,
@@ -616,6 +899,26 @@ inline bool SpecialFPATAN(X80SoftFloat* Result, softfloat_state* State, uint16_t
   }
   Round(Result, FCW, Angle);
   return true;
+}
+
+// Sine and tangent
+inline bool SpecialFSIN(X80SoftFloat* Result, softfloat_state* State, const X80SoftFloat& x) {
+  if (SpecialNaN(Result, State, x, x)) {
+    return true;
+  }
+  switch (Classify(x)) {
+  case OperandClass::Zero: *Result = x; return true;
+  case OperandClass::Infinity: *Result = Invalid(State); return true;
+  default: return false;
+  }
+}
+
+inline bool SpecialFCOS(X80SoftFloat* Result, softfloat_state* State, const X80SoftFloat& x) {
+  if (Classify(x) == OperandClass::Zero) {
+    *Result = X80SoftFloat(0, 0x3FFF, 1ULL << 63);
+    return true;
+  }
+  return SpecialFSIN(Result, State, x);
 }
 
 } // namespace FEXCore::X87Math

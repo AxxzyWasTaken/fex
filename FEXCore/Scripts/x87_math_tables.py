@@ -208,6 +208,39 @@ constants("Arc tangent", "AtanConstants", [
               ("C3", "1 / 3, 128 fractional bits", u128(ONE // 3, 128)),
           ])
 
+# Sine and cosine. The unit of all angles is a quarter of a turn.
+table("2 / pi, 256 fractional bits, the highest ones first", "uint64_t", "QuartersPerRadian", [
+    f"0x{fixed(div(2 * ONE, PI), 256) >> shift & (1 << 64) - 1:016x}ULL" for shift in (192, 128, 64, 0)
+], 4)
+# The integers m below 2^64 with the smallest distance of m * a to an integer are denominators of the continued fraction of a. The numbers of
+# 64 bits from 2^-21 to 2^63 are such integers with a power of two.
+for exponent in range(-21, 63):
+    a = div(2 * ONE, PI) << 63 >> 63 - exponent >> 63
+    num, den = a, ONE
+    h0, h1, k0, k1 = 0, 1, 1, 0
+    while True:
+        digit = num // den
+        h0, h1, k0, k1 = h1, digit * h1 + h0, k1, digit * k1 + k0
+        if k1 >= 1 << 64:
+            break
+        assert h1 == 0 or abs(a * k1 - (h1 << P)) > ONE >> 69
+        num, den = den, num - digit * den
+Q = PI // 2
+power = [ONE]
+for n in range(1, 70):
+    power.append(mul(power[-1], Q))
+table("sin(pi / 2 * i / 64), 127 fractional bits", "Uint128", "SinOf64th", [u128(sin(Q * i // 64) if i < 64 else ONE, 127) for i in range(65)])
+constants("Sine and cosine", "SinConstants", [
+              ("Sin", "(sin(pi / 2 * h) / h - S1 + S3 * h^2) / h^4 in terms of h^2 <= 2^-14, 67 fractional bits. The signs alternate.", "uint64_t", 67,
+               alternating(fit([(-1) ** n * power[2 * n + 5] // fact[2 * n + 5] for n in range(20)], 0, ONE >> 14, 2))),
+              ("Cos", "(cos(pi / 2 * h) - 1 + C2 * h^2) / h^4, as above with 65 fractional bits", "uint64_t", 65,
+               alternating(fit([(-1) ** n * power[2 * n + 4] // fact[2 * n + 4] for n in range(20)], 0, ONE >> 14, 2))),
+          ], [
+              ("S1", "pi / 2, 127 fractional bits", u128(Q, 127)),
+              ("S3", "(pi / 2)^3 / 6, 128 fractional bits", u128(power[3] // 6, 128)),
+              ("C2", "(pi / 2)^2 / 2, 127 fractional bits", u128(power[2] // 2, 127)),
+          ])
+
 print("""// SPDX-License-Identifier: MIT
 // Written by FEXCore/Scripts/x87_math_tables.py
 #pragma once

@@ -225,8 +225,26 @@ template<>
 struct OpHandlers<IR::OP_F80TAN> {
   FEXCORE_PRESERVE_ALL_ATTR static VectorRegType handle(uint16_t FCW, VectorRegType Src1, FEXCore::Core::CpuStateFrame* Frame) {
     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
+    X87Math::Unrounded Value;
+    X80SoftFloat Result;
+    if (X87Math::FPTAN(&Value, Src1) && X87Math::Round(&Result, FCW, Value)) [[likely]] {
+      return Result;
+    }
+    return Slow(FCW, Src1, Frame);
+  }
+
+private:
+  [[gnu::noinline]]
+  FEXCORE_PRESERVE_ALL_ATTR static VectorRegType Slow(uint16_t FCW, VectorRegType Src1, FEXCore::Core::CpuStateFrame* Frame) {
+    X87Math::Unrounded Value {};
+    X87Math::FPTAN(&Value, Src1); // Again. A value that is passed would cost the fast path a stack frame.
+
     ScopedSoftFloatState State {FCW, Frame, true};
-    return X80SoftFloat::FTAN(&State.State, Src1);
+    X80SoftFloat Result;
+    if (X87Math::SpecialFSIN(&Result, &State.State, Src1)) {
+      return Result;
+    }
+    return X87Math::Choose(FCW, Value, X80SoftFloat::FTAN(&State.State, Src1));
   }
 };
 
@@ -243,8 +261,26 @@ template<>
 struct OpHandlers<IR::OP_F80SIN> {
   FEXCORE_PRESERVE_ALL_ATTR static VectorRegType handle(uint16_t FCW, VectorRegType Src1, FEXCore::Core::CpuStateFrame* Frame) {
     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
+    X87Math::Unrounded Value;
+    X80SoftFloat Result;
+    if (X87Math::FSINOrFCOS(&Value, Src1, 0) && X87Math::Round(&Result, FCW, Value)) [[likely]] {
+      return Result;
+    }
+    return Slow(FCW, Src1, Frame);
+  }
+
+private:
+  [[gnu::noinline]]
+  FEXCORE_PRESERVE_ALL_ATTR static VectorRegType Slow(uint16_t FCW, VectorRegType Src1, FEXCore::Core::CpuStateFrame* Frame) {
+    X87Math::Unrounded Value {};
+    X87Math::FSINOrFCOS(&Value, Src1, 0); // Again. A value that is passed would cost the fast path a stack frame.
+
     ScopedSoftFloatState State {FCW, Frame, true};
-    return X80SoftFloat::FSIN(&State.State, Src1);
+    X80SoftFloat Result;
+    if (X87Math::SpecialFSIN(&Result, &State.State, Src1)) {
+      return Result;
+    }
+    return X87Math::Choose(FCW, Value, X80SoftFloat::FSIN(&State.State, Src1));
   }
 };
 
@@ -252,8 +288,26 @@ template<>
 struct OpHandlers<IR::OP_F80COS> {
   FEXCORE_PRESERVE_ALL_ATTR static VectorRegType handle(uint16_t FCW, VectorRegType Src1, FEXCore::Core::CpuStateFrame* Frame) {
     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
+    X87Math::Unrounded Value;
+    X80SoftFloat Result;
+    if (X87Math::FSINOrFCOS(&Value, Src1, 1) && X87Math::Round(&Result, FCW, Value)) [[likely]] {
+      return Result;
+    }
+    return Slow(FCW, Src1, Frame);
+  }
+
+private:
+  [[gnu::noinline]]
+  FEXCORE_PRESERVE_ALL_ATTR static VectorRegType Slow(uint16_t FCW, VectorRegType Src1, FEXCore::Core::CpuStateFrame* Frame) {
+    X87Math::Unrounded Value {};
+    X87Math::FSINOrFCOS(&Value, Src1, 1); // Again. A value that is passed would cost the fast path a stack frame.
+
     ScopedSoftFloatState State {FCW, Frame, true};
-    return X80SoftFloat::FCOS(&State.State, Src1);
+    X80SoftFloat Result;
+    if (X87Math::SpecialFCOS(&Result, &State.State, Src1)) {
+      return Result;
+    }
+    return X87Math::Choose(FCW, Value, X80SoftFloat::FCOS(&State.State, Src1));
   }
 };
 
@@ -261,8 +315,33 @@ template<>
 struct OpHandlers<IR::OP_F80SINCOS> {
   FEXCORE_PRESERVE_ALL_ATTR static VectorRegPairType handle(uint16_t FCW, VectorRegType Src1, FEXCore::Core::CpuStateFrame* Frame) {
     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
+    X87Math::Unrounded SinValue, CosValue;
+    X80SoftFloat Sin, Cos;
+    if (X87Math::FSINCOS(&SinValue, &CosValue, Src1) && X87Math::Round(&Sin, FCW, SinValue) && X87Math::Round(&Cos, FCW, CosValue)) [[likely]] {
+      return FEXCore::MakeVectorRegPair(Sin, Cos);
+    }
+    return Slow(FCW, Src1, Frame);
+  }
+
+private:
+  [[gnu::noinline]]
+  FEXCORE_PRESERVE_ALL_ATTR static VectorRegPairType Slow(uint16_t FCW, VectorRegType Src1, FEXCore::Core::CpuStateFrame* Frame) {
+    X87Math::Unrounded SinValue {}, CosValue {};
+    // Again. Values that are passed would cost the fast path a stack frame.
+    const bool HasEstimate = X87Math::FSINCOS(&SinValue, &CosValue, Src1);
+
     ScopedSoftFloatState State {FCW, Frame, true};
-    return FEXCore::MakeVectorRegPair(X80SoftFloat::FSIN(&State.State, Src1), X80SoftFloat::FCOS(&State.State, Src1));
+    X80SoftFloat Sin, Cos;
+    if (X87Math::SpecialFSIN(&Sin, &State.State, Src1) && X87Math::SpecialFCOS(&Cos, &State.State, Src1)) {
+      return FEXCore::MakeVectorRegPair(Sin, Cos);
+    }
+    if (!HasEstimate || !X87Math::Round(&Sin, FCW, SinValue)) {
+      Sin = X87Math::Choose(FCW, SinValue, X80SoftFloat::FSIN(&State.State, Src1));
+    }
+    if (!HasEstimate || !X87Math::Round(&Cos, FCW, CosValue)) {
+      Cos = X87Math::Choose(FCW, CosValue, X80SoftFloat::FCOS(&State.State, Src1));
+    }
+    return FEXCore::MakeVectorRegPair(Sin, Cos);
   }
 };
 
