@@ -766,11 +766,13 @@ inline bool FPTAN(Unrounded* Result, const X80SoftFloat& ST0) {
   return true;
 }
 
-// Square root of a positive number, rounded to 64 bits. This is always exact.
+// Square root of a positive number, rounded as the control word says. This is always exact.
 [[gnu::always_inline]]
 inline bool FSQRT(X80SoftFloat* Result, uint16_t FCW, const X80SoftFloat& ST0) {
+  // Precision control: 0 is 24 bits, 2 is 53, 3 is 64, and 1 is invalid.
+  const uint32_t Precision = (FCW >> 8) & 3;
   Operand x;
-  if (!Decode(&x, ST0) || x.Sign || ((FCW >> 8) & 3) != 3) [[unlikely]] {
+  if (!Decode(&x, ST0) || x.Sign || Precision == 1) [[unlikely]] {
     return false;
   }
 
@@ -795,7 +797,17 @@ inline bool FSQRT(X80SoftFloat* Result, uint16_t FCW, const X80SoftFloat& ST0) {
   }
 
   const uint32_t Mode = (FCW >> 10) & 3;
-  const uint64_t Up = Mode == 0 ? Rest > static_cast<__int128>(Uint128 {Root}) : Mode == 2 && Rest != 0;
+  uint64_t Up;
+  if (Precision == 3) {
+    Up = Mode == 0 ? Rest > static_cast<__int128>(Uint128 {Root}) : Mode == 2 && Rest != 0;
+  } else {
+    // Unlike with 64 bits, the root can be exactly between two results with 24 bits.
+    const uint64_t LowestBit = 1ULL << (Precision == 2 ? 11 : 40);
+    const uint64_t Below = Root & (LowestBit - 1);
+    Root -= Below;
+    const bool RoundUp = Mode == 0 ? Below + (Rest != 0 || (Root & LowestBit)) > LowestBit / 2 : Mode == 2 && (Below | (Rest != 0));
+    Up = RoundUp ? LowestBit : 0;
+  }
   Root += Up;
   const uint32_t Carry = Root < Up;
   *Result = X80SoftFloat(0, ((x.Exponent - static_cast<int32_t>(Odd)) >> 1) + 16383 + Carry, Root | (static_cast<uint64_t>(Carry) << 63));

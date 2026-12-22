@@ -27,7 +27,7 @@ softfloat_state MakeState(uint16_t FCW) {
   constexpr uint_fast8_t Modes[] = {softfloat_round_near_even, softfloat_round_min, softfloat_round_max, softfloat_round_minMag};
   softfloat_state State {};
   State.detectTininess = softfloat_tininess_afterRounding;
-  State.roundingPrecision = 80;
+  State.roundingPrecision = ((FCW >> 8) & 3) == 3 ? 80 : ((FCW >> 8) & 3) == 2 ? 64 : 32;
   State.roundingMode = Modes[(FCW >> 10) & 3];
   return State;
 }
@@ -282,10 +282,18 @@ TEST_CASE("X87Math: large angles") {
 }
 
 TEST_CASE("X87Math: FSQRT") {
-  for (size_t i = 0; i < Count; ++i) {
+  // Precision of 64, 53 and 24 bits
+  constexpr uint16_t ControlWords[] = {0x37F, 0x27F, 0x07F};
+  for (size_t i = 0; i < Count * 3; ++i) {
     auto x = Number(-16382, 16383);
     x.Top.Sign = 0;
-    const uint16_t FCW = 0x37F | (i & 3) << 10;
+    if (i % 8 == 0) {
+      // The square of a number with 25 bits is exactly between two results with 24 bits.
+      const uint64_t Root = (Random() >> 39) | (1ULL << 24) | 1;
+      const int LeadingZeros = std::countl_zero(Root * Root);
+      x = X80SoftFloat(0, 16383 + 63 - LeadingZeros, (Root * Root) << LeadingZeros);
+    }
+    const uint16_t FCW = ControlWords[i % 3] | (i & 3) << 10;
     X80SoftFloat Result;
     REQUIRE(X87Math::FSQRT(&Result, FCW, x));
     auto State = MakeState(FCW);
