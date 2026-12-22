@@ -174,6 +174,20 @@ constants("Logarithm", "LogConstants", [
               ("C2", "1 / (3 * ln(2)), 128 fractional bits", u128(div(ONE, LN2) // 3, 128)),
           ])
 
+# Power of two
+table("2^(i / 64), 126 fractional bits", "Uint128", "ExpOf64th", [u128(exp(LN2 * i // 64), 126) for i in range(65)])
+W = LN2 >> 7
+fact = [1]
+for n in range(1, 80):
+    fact.append(fact[-1] * n)
+constants("Power of two", "ExpConstants", [
+              ("Poly", "(e^w - 1 - w - w^2 / 2 - w^3 / 6) / w^4 for |w| <= ln(2) / 128, 67 fractional bits", "int64_t", 67,
+               fit([ONE // fact[n + 4] for n in range(60)], -W, W, 5)),
+          ], [
+              ("Ln2", "ln(2), 128 fractional bits", u128(LN2, 128)),
+              ("C3", "1 / 6, 128 fractional bits", u128(ONE // 6, 128)),
+          ])
+
 print("""// SPDX-License-Identifier: MIT
 // Written by FEXCore/Scripts/x87_math_tables.py
 #pragma once

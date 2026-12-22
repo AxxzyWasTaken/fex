@@ -192,8 +192,32 @@ template<>
 struct OpHandlers<IR::OP_F80F2XM1> {
   FEXCORE_PRESERVE_ALL_ATTR static VectorRegType handle(uint16_t FCW, VectorRegType Src1, FEXCore::Core::CpuStateFrame* Frame) {
     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
+    X87Math::Unrounded Value;
+    X80SoftFloat Result;
+    if (X87Math::F2XM1(&Value, Src1) && X87Math::Round(&Result, FCW, Value)) [[likely]] {
+      return Result;
+    }
+    return Slow(FCW, Src1, Frame);
+  }
+
+private:
+  [[gnu::noinline]]
+  FEXCORE_PRESERVE_ALL_ATTR static VectorRegType Slow(uint16_t FCW, VectorRegType Src1, FEXCore::Core::CpuStateFrame* Frame) {
+    X87Math::Unrounded Value {};
+    X87Math::F2XM1(&Value, Src1); // Again. A value that is passed would cost the fast path a stack frame.
+
     ScopedSoftFloatState State {FCW, Frame, true};
-    return X80SoftFloat::F2XM1(&State.State, Src1);
+    X80SoftFloat Result;
+    if (X87Math::SpecialF2XM1(&Result, &State.State, Src1)) {
+      return Result;
+    }
+    if (Value.Error && X80SoftFloat(Src1).Top.Exponent < 16383 - 23) {
+      // Subtracting 1 at the end costs too many bits for small numbers. The estimate is better.
+      Value.Error = 0;
+      X87Math::Round(&Result, FCW, Value);
+      return Result;
+    }
+    return X87Math::Choose(FCW, Value, X80SoftFloat::F2XM1(&State.State, Src1));
   }
 };
 

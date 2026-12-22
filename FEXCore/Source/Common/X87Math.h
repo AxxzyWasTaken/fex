@@ -29,6 +29,7 @@ struct Unrounded {
 
 // The largest errors of the mantissas. The sums behind them are next to the polynomials, a relative error of 2^-n is up to 2^(128 - n) here.
 constexpr uint64_t LogError = 1ULL << 45;  // The sum is 2^44.6, the largest error found was 2^42.3.
+constexpr uint64_t ExpError = 1ULL << 43;  // 2^39.8, found 2^39.1
 
 // Loads need fewer instructions than the up to four moves that the compiler takes for a constant that it knows.
 template<typename T>
@@ -286,6 +287,64 @@ inline bool FYL2XP1(Unrounded* Result, const X80SoftFloat& ST0, const X80SoftFlo
   return true;
 }
 
+// (e^w - 1) / w in Q127. w is +-W in Q134 and not larger than ln(2) / 128, 2^-7.5.
+// The error is less than 2^-88.3: q is wrong by 2^-66.5 (polynomial 2^-68.3, steps with 64 bits 2^-67) and gets multiplied by w^3. The
+// product w * q has only 64 bits of w, that's 2^-74.5 and gets multiplied by w^2.
+[[gnu::always_inline]]
+inline Uint128 ExpRatio(Uint128 W, bool Negative) {
+  const int64_t w = Negative ? -static_cast<int64_t>(High(W)) : static_cast<int64_t>(High(W)); // Q70
+  const auto& Constants = FromMemory(ExpConstants);
+  int64_t q = Constants.Poly[5];
+  for (int i = 4; i >= 0; --i) {
+    q = Constants.Poly[i] + (MulHighSigned(q, w) >> 6);
+  }
+
+  // 1 + w / 2 + w^2 * (1 / 6 + w * q)
+  const Uint128 wq = (Uint128 {High(W)} * static_cast<uint64_t>(q)) >> 9;
+  const Uint128 Tail = MulHigh(MulHigh(W, W), Negative ? Constants.C3 - wq : Constants.C3 + wq) >> 13;
+  constexpr Uint128 One = Uint128 {1} << 127;
+  return (Negative ? One - (W >> 8) : One + (W >> 8)) + Tail;
+}
+
+// 2^x - 1 for -1 <= x <= 1
+[[gnu::always_inline]]
+inline bool F2XM1(Unrounded* Result, const X80SoftFloat& ST0) {
+  Operand x;
+  if (!Decode(&x, ST0) || x.Exponent >= 0) [[unlikely]] {
+    if (x.Exponent != 0 || x.Significand != 1ULL << 63) {
+      return false;
+    }
+    *Result = {.Mantissa = Uint128 {1} << 127, .Exponent = x.Sign ? -1 : 0, .Sign = x.Sign, .Error = 0};
+    return true;
+  }
+  Result->Sign = x.Sign;
+  Result->Error = ExpError;
+
+  if (x.Exponent < -7) {
+    const Uint128 W = MulHigh(x.Significand, FromMemory(ExpConstants).Ln2);
+    Result->Mantissa = MulHigh(W, ExpRatio(ShiftRight(W, -7 - x.Exponent), x.Sign));
+    Result->Exponent = x.Exponent + 1 - Normalize(&Result->Mantissa);
+    return true;
+  }
+
+  // |x| = Index / 64 + h with |h| <= 2^-7
+  const Uint128 Fixed = Uint128 {x.Significand} << ((x.Exponent + 7) & 7); // Q70
+  const uint64_t Low = static_cast<uint64_t>(Fixed);
+  const uint32_t Index = High(Fixed) + (Low >> 63);
+  const bool NegativeH = Low >> 63;
+  const uint64_t h = NegativeH ? -Low : Low;
+  const Uint128 W = MulHigh(h, FromMemory(ExpConstants).Ln2);
+  const bool Negative = NegativeH ^ x.Sign;
+  const Uint128 Factor = ExpOf64th[x.Sign ? 64 - Index : Index];
+  // The error is |h| * 2^-88.3, and |h| isn't larger than |x|. So the result has nearly the same relative error.
+  const Uint128 Change = MulHigh(Factor, MulHigh(W, ExpRatio(W, Negative))) >> 5; // Q131 to Q126
+  const Uint128 Power = Negative ? Factor - Change : Factor + Change;
+  // The factor is twice the right one for a negative x.
+  Result->Mantissa = x.Sign ? (Uint128 {1} << 127) - Power : Power - (Uint128 {1} << 126);
+  Result->Exponent = (x.Sign ? 0 : 1) - Normalize(&Result->Mantissa);
+  return true;
+}
+
 // Results for operands that aren't numbers other than zero, as the CPU has them. These functions return false for other operands.
 enum class OperandClass {
   Zero,
@@ -382,6 +441,17 @@ inline bool SpecialFYL2XP1(X80SoftFloat* Result, softfloat_state* State, const X
     return false;
   }
   return true;
+}
+
+inline bool SpecialF2XM1(X80SoftFloat* Result, softfloat_state* State, const X80SoftFloat& x) {
+  if (SpecialNaN(Result, State, x, x)) {
+    return true;
+  }
+  switch (Classify(x)) {
+  case OperandClass::Zero: *Result = x; return true;
+  case OperandClass::Infinity: *Result = x.Top.Sign ? X80SoftFloat(1, 0x3FFF, 1ULL << 63) : x; return true;
+  default: return false;
+  }
 }
 
 } // namespace FEXCore::X87Math

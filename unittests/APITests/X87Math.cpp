@@ -110,3 +110,10 @@ TEST_CASE("X87Math: FYL2XP1 close to -1") {
   REQUIRE(X87Math::Round(&Result, 0x37F, Value));
   CHECK(Same(Result, X80SoftFloat(1, 0x3FFF + 6, 1ULL << 63)));
 }
+
+TEST_CASE("X87Math: F2XM1") {
+  Compare(
+    true, [](X87Math::Unrounded* Value, const X80SoftFloat& x, const X80SoftFloat&) { return X87Math::F2XM1(Value, x); },
+    [](softfloat_state* State, const X80SoftFloat& x, const X80SoftFloat&) { return X80SoftFloat::F2XM1(State, x); },
+    [] { return std::pair {Number(-8, -1), X80SoftFloat {}}; });
+}
