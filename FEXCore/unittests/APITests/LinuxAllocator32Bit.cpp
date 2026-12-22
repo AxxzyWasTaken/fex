@@ -256,6 +256,33 @@ TEST_CASE("Allocator32Bit - 16 KiB and 64 KiB host page alignment for Mmap, MAP_
   }
 }
 
+TEST_CASE("Allocator32Bit - MarkUnmapped frees the pages below 4 GiB of a range") {
+  using Allocator = FEXCore::Utils::Allocator32BitCore<MockKernelOps>;
+  for (size_t HostPageSize : {size_t {4096}, size_t {16384}}) {
+    Allocator Alloc(HostPageSize, MockKernelOps {.HostPageSize = HostPageSize});
+    const uint64_t MinPage = 16;
+    const uint64_t TopPages = HostPageSize >> 12;
+    Alloc.SetUsedPages(MinPage, Allocator::NUM_PAGES - MinPage);
+
+    // One byte frees a whole host page.
+    Alloc.MarkUnmapped(reinterpret_cast<void*>(0x20'0000), 1);
+    CHECK_FALSE(Alloc.IsPageMapped(0x200));
+    CHECK_FALSE(Alloc.IsPageMapped(0x200 + TopPages - 1));
+    CHECK(Alloc.IsPageMapped(0x200 + TopPages));
+    CHECK(Alloc.IsPageMapped(0x1FF));
+
+    // The reserved pages at both ends stay used.
+    Alloc.MarkUnmapped(reinterpret_cast<void*>(0x1'0000), 0x1'0000'0000ULL);
+    CHECK_FALSE(Alloc.IsPageMapped(MinPage));
+    CHECK_FALSE(Alloc.IsPageMapped(Allocator::NUM_PAGES - TopPages - 1));
+    CHECK(Alloc.IsPageMapped(MinPage - 1));
+    CHECK(Alloc.IsPageMapped(Allocator::NUM_PAGES - TopPages));
+
+    Alloc.MarkUnmapped(reinterpret_cast<void*>(0x1'0000'0000ULL), 0x1000);
+    CHECK(Alloc.IsPageMapped(Allocator::NUM_PAGES - 1));
+  }
+}
+
 TEST_CASE("Allocator32Bit - Mremap MREMAP_FIXED returns immediately without double-mremap or leak") {
   for (size_t HostPageSize : {size_t {4096}, size_t {16384}}) {
     MockKernelOps Ops {.HostPageSize = HostPageSize};

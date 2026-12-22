@@ -25,6 +25,10 @@ public:
     return Core.Munmap(addr, length);
   }
 
+  void MarkUnmapped(const void* addr, size_t length) override {
+    Core.MarkUnmapped(addr, length);
+  }
+
   void* Mremap(void* old_address, size_t old_size, size_t new_size, int flags, void* new_address) override {
     return Core.Mremap(old_address, old_size, new_size, flags, new_address);
   }
@@ -55,6 +59,8 @@ public:
     uint64_t Result = (uint64_t)::munmap(addr, length);
     SYSCALL_ERRNO();
   }
+
+  void MarkUnmapped(const void* addr, size_t length) override { }
 
   void* Mremap(void* old_address, size_t old_size, size_t new_size, int flags, void* new_address) override {
     uint64_t Result = (uint64_t)::mremap(old_address, old_size, new_size, flags, new_address);

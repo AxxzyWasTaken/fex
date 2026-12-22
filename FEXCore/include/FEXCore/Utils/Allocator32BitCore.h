@@ -289,6 +289,12 @@ public:
     return 0;
   }
 
+  // For a range that was unmapped without this allocator. It can end above 4 GiB, and the length is rounded up like the kernel does it.
+  void MarkUnmapped(const void* addr, size_t length) {
+    std::scoped_lock<std::mutex> lk {AllocMutex};
+    SetFreePages(reinterpret_cast<uintptr_t>(addr) >> FEX_PAGE_SHIFT, FEXCore::AlignUp(length, HostPageSize) >> FEX_PAGE_SHIFT);
+  }
+
   void* Mremap(void* old_address, size_t old_size, size_t new_size, int flags, void* new_address) {
     if (new_size == 0) {
       return ErrorPtr(EINVAL);
