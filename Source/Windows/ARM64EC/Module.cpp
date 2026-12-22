@@ -1365,7 +1365,7 @@ static void ReconstructThreadState(FEXCore::Core::InternalThreadState* Thread, A
   }
 
   // Spill EFlags
-  uint32_t EFlags = CTX->ReconstructCompactedEFLAGS(Thread, true, Context.X, Context.Cpsr);
+  uint32_t EFlags = CTX->ReconstructCompactedEFLAGS(Thread, Context.Pc, Context.X, Context.Cpsr);
   CTX->SetFlagsFromCompactedEFLAGS(Thread, EFlags);
 
   // TODO: These are super incorrect for debug registers.
@@ -1429,7 +1429,7 @@ static ARM64_NT_CONTEXT StoreStateToPackedECContext(FEXCore::Core::InternalThrea
 
   // NZCV+SS will be converted into EFlags by ntdll, the rest are lost during exception handling.
   // See HandleGuestException
-  uint32_t EFlags = CTX->ReconstructCompactedEFLAGS(Thread, false, nullptr, 0);
+  uint32_t EFlags = CTX->ReconstructCompactedEFLAGS(Thread, 0, nullptr, 0);
   ECContext.Cpsr = 0;
   ECContext.Cpsr |= (EFlags & (1U << FEXCore::X86State::RFLAG_TF_RAW_LOC)) ? (1U << 21) : 0;
   ECContext.Cpsr |= (EFlags & (1U << FEXCore::X86State::RFLAG_OF_RAW_LOC)) ? (1U << 28) : 0;
@@ -1463,7 +1463,7 @@ static void RaiseException(FEXCore::Core::InternalThreadState* Thread, const EXC
   // X64 Windows always clears TF, DF and AF when handling an exception, restoring after.
   // Current ARM64EC windows can only restore NZCV+SS when returning from an exception and other flags are left untouched from the handler context.
   // TODO: Can extend wine to support this by mapping the remaining EFlags into reserved cpsr members.
-  uint32_t EFlags = CTX->ReconstructCompactedEFLAGS(Thread, false, nullptr, 0);
+  uint32_t EFlags = CTX->ReconstructCompactedEFLAGS(Thread, 0, nullptr, 0);
   EFlags &= ~(1 << FEXCore::X86State::RFLAG_TF_RAW_LOC);
   CTX->SetFlagsFromCompactedEFLAGS(Thread, EFlags);
 
@@ -1586,7 +1586,7 @@ extern "C" void SyncThreadContext(CONTEXT* Context) {
                                                (1U << FEXCore::X86State::RFLAG_ZF_RAW_LOC) | (1U << FEXCore::X86State::RFLAG_SF_RAW_LOC) |
                                                (1U << FEXCore::X86State::RFLAG_TF_RAW_LOC)};
 
-  uint32_t StateEFlags = CTX->ReconstructCompactedEFLAGS(Thread, false, nullptr, 0);
+  uint32_t StateEFlags = CTX->ReconstructCompactedEFLAGS(Thread, 0, nullptr, 0);
   Context->EFlags = (Context->EFlags & ECValidEFlagsMask) | (StateEFlags & ~ECValidEFlagsMask);
   Exception::LoadStateFromECContext(Thread, *Context);
 }

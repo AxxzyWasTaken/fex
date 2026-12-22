@@ -9,7 +9,7 @@
       "SVE128",
       "SVE256"
     ],
-    "BinaryCacheVersion": 72
+    "BinaryCacheVersion": 73
   },
   "Instructions": {
     "rsqrtps xmm0, xmm1": {

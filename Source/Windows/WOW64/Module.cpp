@@ -322,7 +322,7 @@ void StoreWowContextFromState(WOW64_CONTEXT* Context) {
   Context->Esp = State.gregs[FEXCore::X86State::REG_RSP];
 
   Context->Eip = State.rip;
-  Context->EFlags = CTX->ReconstructCompactedEFLAGS(Thread, false, nullptr, 0);
+  Context->EFlags = CTX->ReconstructCompactedEFLAGS(Thread, 0, nullptr, 0);
 
   Context->SegEs = State.es_idx;
   Context->SegCs = State.cs_idx;
@@ -384,7 +384,7 @@ void ReconstructThreadState(CONTEXT* Context) {
   }
 
   // Spill EFlags
-  uint32_t EFlags = CTX->ReconstructCompactedEFLAGS(Thread, true, Context->X, Context->Cpsr);
+  uint32_t EFlags = CTX->ReconstructCompactedEFLAGS(Thread, Context->Pc, Context->X, Context->Cpsr);
   CTX->SetFlagsFromCompactedEFLAGS(Thread, EFlags);
 }
 

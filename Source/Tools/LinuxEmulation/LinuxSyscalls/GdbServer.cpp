@@ -279,7 +279,7 @@ GdbServer::GDBContextDefinition GdbServer::GenerateContextDefinition(const FEX::
   // Encode the GDB context definition
   memcpy(&GDB.gregs[0], &state.gregs[0], sizeof(GDB.gregs));
   GDB.rip = ThreadObject->Thread->CurrentFrame->State.rip;
-  GDB.eflags = CTX->ReconstructCompactedEFLAGS(ThreadObject->Thread, false, nullptr, 0);
+  GDB.eflags = CTX->ReconstructCompactedEFLAGS(ThreadObject->Thread, 0, nullptr, 0);
 
   for (size_t i = 0; i < FEXCore::Core::CPUState::NUM_MMS; ++i) {
     memcpy(&GDB.mm[i], &state.mm[i], sizeof(GDB.mm[i]));

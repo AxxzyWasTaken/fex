@@ -411,3 +411,105 @@ TEST_CASE("Signals: sigreturn applies the handler's register changes") {
   RunAll();
 }
 #endif
+
+// The handler changes MXCSR, once each time that a test asks for it.
+static volatile uint32_t MXCSREdited;
+static uint32_t NewMXCSR;
+
+static void MXCSRHandler(int, siginfo_t*, void* Context) {
+  if (!InLoop || MXCSREdited) {
+    return;
+  }
+  auto* FPState = reinterpret_cast<char*>(static_cast<ucontext_t*>(Context)->uc_mcontext.fpregs);
+#ifdef __x86_64__
+  constexpr size_t FXSaveArea = 0;
+#else
+  constexpr size_t FXSaveArea = 112;
+#endif
+  memcpy(FPState + FXSaveArea + 24, &NewMXCSR, sizeof(NewMXCSR));
+  MXCSREdited = 1;
+}
+
+struct MXCSRResults {
+  uint32_t MXCSR;
+  // The first two depend on the rounding mode, the others on flush-to-zero and denormals-are-zero.
+  float Product, NegativeProduct, SmallProduct, SmallSource;
+  bool operator==(const MXCSRResults&) const = default;
+};
+
+// Loads StartMXCSR, waits for the handler if Wait is set, and calculates with what MXCSR is then.
+__attribute__((noinline)) static MXCSRResults CalculateWithMXCSR(uint32_t StartMXCSR, bool Wait) {
+  struct {
+    uint32_t Start, Default = 0x1f80, Wait;
+    float A = 1.1f, B = 3.3f, NegativeA = -1.1f, Small = 1e-30f, Factor = 1e-10f, Denormal = 1e-40f, Large = 1e10f;
+    MXCSRResults Results {};
+  } Data {.Start = StartMXCSR, .Wait = Wait};
+  __asm volatile(R"(
+    ldmxcsr dword ptr [%[Data]]
+    mov eax, dword ptr [%[Data] + 8]
+    mov dword ptr [%[InLoop]], eax
+    test eax, eax
+    jz 3f
+  2:
+    mov eax, dword ptr [%[Edited]]
+    test eax, eax
+    jz 2b
+    mov dword ptr [%[InLoop]], 0
+  3:
+    movss xmm0, dword ptr [%[Data] + 12]
+    mulss xmm0, dword ptr [%[Data] + 16]
+    movss dword ptr [%[Data] + 44], xmm0
+    movss xmm0, dword ptr [%[Data] + 20]
+    mulss xmm0, dword ptr [%[Data] + 16]
+    movss dword ptr [%[Data] + 48], xmm0
+    movss xmm0, dword ptr [%[Data] + 24]
+    mulss xmm0, dword ptr [%[Data] + 28]
+    movss dword ptr [%[Data] + 52], xmm0
+    movss xmm0, dword ptr [%[Data] + 32]
+    mulss xmm0, dword ptr [%[Data] + 36]
+    movss dword ptr [%[Data] + 56], xmm0
+    stmxcsr dword ptr [%[Data] + 40]
+    ldmxcsr dword ptr [%[Data] + 4]
+  )"
+                 :
+                 : [Data] "r"(&Data), [InLoop] "r"(&InLoop), [Edited] "r"(&MXCSREdited)
+                 : "memory", "cc", "eax", "xmm0");
+  // Without the exception flags.
+  Data.Results.MXCSR &= ~0x3fU;
+  return Data.Results;
+}
+
+TEST_CASE("Signals: rt_sigreturn applies the handler's MXCSR") {
+  struct sigaction act {};
+  act.sa_sigaction = MXCSRHandler;
+  act.sa_flags = SA_SIGINFO | SA_RESTART;
+  REQUIRE(sigaction(SIGUSR1, &act, nullptr) == 0);
+
+  const pid_t Tid = ::gettid();
+  std::atomic<bool> Done {};
+  std::thread Sender([&] {
+    while (!Done) {
+      tgkill(::getpid(), Tid, SIGUSR1);
+      usleep(1000);
+    }
+  });
+
+  // Rounding to nearest, down, up and to zero, and flush-to-zero.
+  constexpr uint32_t Values[] = {0x1f80, 0x3f80, 0x5f80, 0x7f80, 0x9f80, 0xbf80};
+  int Wrong = 0;
+  for (int i = 0; i < 10; i++) {
+    for (const uint32_t From : Values) {
+      for (const uint32_t To : Values) {
+        const auto Expected = CalculateWithMXCSR(To, false);
+        NewMXCSR = To;
+        MXCSREdited = 0;
+        Wrong += CalculateWithMXCSR(From, true) != Expected;
+      }
+    }
+  }
+  CHECK(Wrong == 0);
+  CHECK(CalculateWithMXCSR(0x3f80, false) != CalculateWithMXCSR(0x5f80, false));
+
+  Done = true;
+  Sender.join();
+}

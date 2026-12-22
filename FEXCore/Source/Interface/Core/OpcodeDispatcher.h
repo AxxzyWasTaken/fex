@@ -155,6 +155,7 @@ public:
     CFInverted = CFInvertedABI;
 
     FlushRegisterCache();
+    GuestInstruction.Marked = false;
 
     // Start block in X87 state.
     // This is important to ensure that blocks always start with the same state independently of predecessors
@@ -1241,6 +1242,14 @@ public:
     _StoreContext(Size, Class, Value, Offset);
   }
 
+  // Call this before each guest instruction. Mark is false if the instruction can't fault.
+  void StartGuestInstruction(uint64_t Offset, bool Mark) {
+    GuestInstruction = {.Offset = Offset, .Active = true};
+    if (Mark) {
+      MarkGuestInstruction();
+    }
+  }
+
   // KeepLazyPFAF: see CalculateDeferredFlags.
   void FlushRegisterCache(bool SRAOnly = false, bool MMXOnly = false, bool KeepLazyPFAF = false) {
     // At block boundaries, fix up the carry flag.
@@ -1353,6 +1362,14 @@ protected:
     MayHaveChangedCode = true;
   }
 
+  // An instruction can change the form of the carry before it accesses memory. Mark it again in that case.
+  void RecordGuestMemoryAccess() override {
+    // Optimization passes emit memory accesses as well.
+    if (GuestInstruction.Active && (!GuestInstruction.Marked || GuestInstruction.MarkedCarryInverted != CFInverted)) {
+      MarkGuestInstruction();
+    }
+  }
+
   void SaveNZCV(IROps Op = OP_DUMMY) override {
     /* Some opcodes are conservatively marked as clobbering flags, but in fact
      * do not clobber flags in certain conditions. Check for that here as an
@@ -1396,6 +1413,20 @@ protected:
   }
 
 private:
+  // The guest instruction that is being translated, and what its last IROp_GuestOpcode in this block says.
+  struct {
+    uint64_t Offset {};
+    bool Active {};
+    bool Marked {};
+    bool MarkedCarryInverted {};
+  } GuestInstruction;
+
+  void MarkGuestInstruction() {
+    GuestInstruction.Marked = true;
+    GuestInstruction.MarkedCarryInverted = CFInverted;
+    _GuestOpcode(GuestInstruction.Offset, CFInverted);
+  }
+
   FEX_CONFIG_OPT(ReducedPrecisionMode, X87REDUCEDPRECISION);
   FEX_CONFIG_OPT(UndefinedFlagAcidTest, UNDEFINEDFLAGACIDTEST);
 

@@ -13,7 +13,7 @@
       "I8MM",
       "DOTPROD"
     ],
-    "BinaryCacheVersion": 72
+    "BinaryCacheVersion": 73
   },
   "Instructions": {
     "vpshufb xmm0, xmm1, xmm2": {
@@ -919,14 +919,15 @@
       ]
     },
     "vmovntdqa ymm0, [rax]": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 2 0b01 0x2a 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr q16, [x4]",
-        "ldr q2, [x4, #16]",
-        "str q2, [x28, #192]"
+        "ldr q2, [x4]",
+        "ldr q3, [x4, #16]",
+        "str q3, [x28, #192]",
+        "mov v16.16b, v2.16b"
       ]
     },
     "vpackusdw xmm0, xmm1, xmm2": {
@@ -981,7 +982,7 @@
       ]
     },
     "vmaskmovps ymm0, ymm1, [rax]": {
-      "ExpectedInstructionCount": 37,
+      "ExpectedInstructionCount": 38,
       "Comment": [
         "Map 2 0b01 0x2c 256-bit"
       ],
@@ -1003,7 +1004,7 @@
         "mov w0, v17.s[3]",
         "tbz w0, #31, #+0x8",
         "ld1 {v0.s}[3], [x1]",
-        "mov v16.16b, v0.16b",
+        "mov v3.16b, v0.16b",
         "movi v0.2d, #0x0",
         "add x1, x4, #0x10 (16)",
         "mov w0, v2.s[0]",
@@ -1022,7 +1023,8 @@
         "tbz w0, #31, #+0x8",
         "ld1 {v0.s}[3], [x1]",
         "mov v2.16b, v0.16b",
-        "str q2, [x28, #192]"
+        "str q2, [x28, #192]",
+        "mov v16.16b, v3.16b"
       ]
     },
     "vmaskmovpd xmm0, xmm1, [rax]": {
@@ -1044,7 +1046,7 @@
       ]
     },
     "vmaskmovpd ymm0, ymm1, [rax]": {
-      "ExpectedInstructionCount": 21,
+      "ExpectedInstructionCount": 22,
       "Comment": [
         "Map 2 0b01 0x2d 256-bit"
       ],
@@ -1058,7 +1060,7 @@
         "mov x0, v17.d[1]",
         "tbz x0, #63, #+0x8",
         "ld1 {v0.d}[1], [x1]",
-        "mov v16.16b, v0.16b",
+        "mov v3.16b, v0.16b",
         "movi v0.2d, #0x0",
         "add x1, x4, #0x10 (16)",
         "mov x0, v2.d[0]",
@@ -1069,7 +1071,8 @@
         "tbz x0, #63, #+0x8",
         "ld1 {v0.d}[1], [x1]",
         "mov v2.16b, v0.16b",
-        "str q2, [x28, #192]"
+        "str q2, [x28, #192]",
+        "mov v16.16b, v3.16b"
       ]
     },
     "vmaskmovps [rax], xmm0, xmm1": {
@@ -2583,7 +2586,7 @@
       ]
     },
     "vpmaskmovd ymm0, ymm1, [rax]": {
-      "ExpectedInstructionCount": 37,
+      "ExpectedInstructionCount": 38,
       "Comment": [
         "Map 2 0b01 0x8c 256-bit"
       ],
@@ -2605,7 +2608,7 @@
         "mov w0, v17.s[3]",
         "tbz w0, #31, #+0x8",
         "ld1 {v0.s}[3], [x1]",
-        "mov v16.16b, v0.16b",
+        "mov v3.16b, v0.16b",
         "movi v0.2d, #0x0",
         "add x1, x4, #0x10 (16)",
         "mov w0, v2.s[0]",
@@ -2624,7 +2627,8 @@
         "tbz w0, #31, #+0x8",
         "ld1 {v0.s}[3], [x1]",
         "mov v2.16b, v0.16b",
-        "str q2, [x28, #192]"
+        "str q2, [x28, #192]",
+        "mov v16.16b, v3.16b"
       ]
     },
     "vpmaskmovq xmm0, xmm1, [rax]": {
@@ -2646,7 +2650,7 @@
       ]
     },
     "vpmaskmovq ymm0, ymm1, [rax]": {
-      "ExpectedInstructionCount": 21,
+      "ExpectedInstructionCount": 22,
       "Comment": [
         "Map 2 0b01 0x8c 256-bit"
       ],
@@ -2660,7 +2664,7 @@
         "mov x0, v17.d[1]",
         "tbz x0, #63, #+0x8",
         "ld1 {v0.d}[1], [x1]",
-        "mov v16.16b, v0.16b",
+        "mov v3.16b, v0.16b",
         "movi v0.2d, #0x0",
         "add x1, x4, #0x10 (16)",
         "mov x0, v2.d[0]",
@@ -2671,7 +2675,8 @@
         "tbz x0, #63, #+0x8",
         "ld1 {v0.d}[1], [x1]",
         "mov v2.16b, v0.16b",
-        "str q2, [x28, #192]"
+        "str q2, [x28, #192]",
+        "mov v16.16b, v3.16b"
       ]
     },
     "vpmaskmovd [rax], xmm0, xmm1": {
@@ -2901,33 +2906,34 @@
       ]
     },
     "vpgatherdd ymm0, [ymm1*1 + rax], ymm2": {
-      "ExpectedInstructionCount": 45,
+      "ExpectedInstructionCount": 47,
       "Comment": [
         "Map 2 0b01 0x90 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldp q2, q3, [x28, #192]",
         "ldr q4, [x28, #224]",
+        "mov v5.16b, v16.16b",
         "mov w0, v18.s[0]",
         "tbz w0, #31, #+0x10",
         "smov x0, v17.s[0]",
         "add x1, x4, w0, sxtw",
-        "ld1 {v16.s}[0], [x1]",
+        "ld1 {v5.s}[0], [x1]",
         "mov w0, v18.s[1]",
         "tbz w0, #31, #+0x10",
         "smov x0, v17.s[1]",
         "add x1, x4, w0, sxtw",
-        "ld1 {v16.s}[1], [x1]",
+        "ld1 {v5.s}[1], [x1]",
         "mov w0, v18.s[2]",
         "tbz w0, #31, #+0x10",
         "smov x0, v17.s[2]",
         "add x1, x4, w0, sxtw",
-        "ld1 {v16.s}[2], [x1]",
+        "ld1 {v5.s}[2], [x1]",
         "mov w0, v18.s[3]",
         "tbz w0, #31, #+0x10",
         "smov x0, v17.s[3]",
         "add x1, x4, w0, sxtw",
-        "ld1 {v16.s}[3], [x1]",
+        "ld1 {v5.s}[3], [x1]",
         "mov w0, v4.s[0]",
         "tbz w0, #31, #+0x10",
         "smov x0, v3.s[0]",
@@ -2950,37 +2956,39 @@
         "ld1 {v2.s}[3], [x1]",
         "movi v18.2d, #0x0",
         "stp xzr, xzr, [x28, #224]",
-        "str q2, [x28, #192]"
+        "str q2, [x28, #192]",
+        "mov v16.16b, v5.16b"
       ]
     },
     "vpgatherdd ymm0, [ymm1*2 + rax], ymm2": {
-      "ExpectedInstructionCount": 45,
+      "ExpectedInstructionCount": 47,
       "Comment": [
         "Map 2 0b01 0x90 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldp q2, q3, [x28, #192]",
         "ldr q4, [x28, #224]",
+        "mov v5.16b, v16.16b",
         "mov w0, v18.s[0]",
         "tbz w0, #31, #+0x10",
         "smov x0, v17.s[0]",
         "add x1, x4, w0, sxtw #1",
-        "ld1 {v16.s}[0], [x1]",
+        "ld1 {v5.s}[0], [x1]",
         "mov w0, v18.s[1]",
         "tbz w0, #31, #+0x10",
         "smov x0, v17.s[1]",
         "add x1, x4, w0, sxtw #1",
-        "ld1 {v16.s}[1], [x1]",
+        "ld1 {v5.s}[1], [x1]",
         "mov w0, v18.s[2]",
         "tbz w0, #31, #+0x10",
         "smov x0, v17.s[2]",
         "add x1, x4, w0, sxtw #1",
-        "ld1 {v16.s}[2], [x1]",
+        "ld1 {v5.s}[2], [x1]",
         "mov w0, v18.s[3]",
         "tbz w0, #31, #+0x10",
         "smov x0, v17.s[3]",
         "add x1, x4, w0, sxtw #1",
-        "ld1 {v16.s}[3], [x1]",
+        "ld1 {v5.s}[3], [x1]",
         "mov w0, v4.s[0]",
         "tbz w0, #31, #+0x10",
         "smov x0, v3.s[0]",
@@ -3003,37 +3011,39 @@
         "ld1 {v2.s}[3], [x1]",
         "movi v18.2d, #0x0",
         "stp xzr, xzr, [x28, #224]",
-        "str q2, [x28, #192]"
+        "str q2, [x28, #192]",
+        "mov v16.16b, v5.16b"
       ]
     },
     "vpgatherdd ymm0, [ymm1*4 + rax], ymm2": {
-      "ExpectedInstructionCount": 45,
+      "ExpectedInstructionCount": 47,
       "Comment": [
         "Map 2 0b01 0x90 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldp q2, q3, [x28, #192]",
         "ldr q4, [x28, #224]",
+        "mov v5.16b, v16.16b",
         "mov w0, v18.s[0]",
         "tbz w0, #31, #+0x10",
         "smov x0, v17.s[0]",
         "add x1, x4, w0, sxtw #2",
-        "ld1 {v16.s}[0], [x1]",
+        "ld1 {v5.s}[0], [x1]",
         "mov w0, v18.s[1]",
         "tbz w0, #31, #+0x10",
         "smov x0, v17.s[1]",
         "add x1, x4, w0, sxtw #2",
-        "ld1 {v16.s}[1], [x1]",
+        "ld1 {v5.s}[1], [x1]",
         "mov w0, v18.s[2]",
         "tbz w0, #31, #+0x10",
         "smov x0, v17.s[2]",
         "add x1, x4, w0, sxtw #2",
-        "ld1 {v16.s}[2], [x1]",
+        "ld1 {v5.s}[2], [x1]",
         "mov w0, v18.s[3]",
         "tbz w0, #31, #+0x10",
         "smov x0, v17.s[3]",
         "add x1, x4, w0, sxtw #2",
-        "ld1 {v16.s}[3], [x1]",
+        "ld1 {v5.s}[3], [x1]",
         "mov w0, v4.s[0]",
         "tbz w0, #31, #+0x10",
         "smov x0, v3.s[0]",
@@ -3056,37 +3066,39 @@
         "ld1 {v2.s}[3], [x1]",
         "movi v18.2d, #0x0",
         "stp xzr, xzr, [x28, #224]",
-        "str q2, [x28, #192]"
+        "str q2, [x28, #192]",
+        "mov v16.16b, v5.16b"
       ]
     },
     "vpgatherdd ymm0, [ymm1*8 + rax], ymm2": {
-      "ExpectedInstructionCount": 45,
+      "ExpectedInstructionCount": 47,
       "Comment": [
         "Map 2 0b01 0x90 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldp q2, q3, [x28, #192]",
         "ldr q4, [x28, #224]",
+        "mov v5.16b, v16.16b",
         "mov w0, v18.s[0]",
         "tbz w0, #31, #+0x10",
         "smov x0, v17.s[0]",
         "add x1, x4, w0, sxtw #3",
-        "ld1 {v16.s}[0], [x1]",
+        "ld1 {v5.s}[0], [x1]",
         "mov w0, v18.s[1]",
         "tbz w0, #31, #+0x10",
         "smov x0, v17.s[1]",
         "add x1, x4, w0, sxtw #3",
-        "ld1 {v16.s}[1], [x1]",
+        "ld1 {v5.s}[1], [x1]",
         "mov w0, v18.s[2]",
         "tbz w0, #31, #+0x10",
         "smov x0, v17.s[2]",
         "add x1, x4, w0, sxtw #3",
-        "ld1 {v16.s}[2], [x1]",
+        "ld1 {v5.s}[2], [x1]",
         "mov w0, v18.s[3]",
         "tbz w0, #31, #+0x10",
         "smov x0, v17.s[3]",
         "add x1, x4, w0, sxtw #3",
-        "ld1 {v16.s}[3], [x1]",
+        "ld1 {v5.s}[3], [x1]",
         "mov w0, v4.s[0]",
         "tbz w0, #31, #+0x10",
         "smov x0, v3.s[0]",
@@ -3109,7 +3121,8 @@
         "ld1 {v2.s}[3], [x1]",
         "movi v18.2d, #0x0",
         "stp xzr, xzr, [x28, #224]",
-        "str q2, [x28, #192]"
+        "str q2, [x28, #192]",
+        "mov v16.16b, v5.16b"
       ]
     },
     "vpgatherdq xmm0, [xmm1*1 + rax], xmm2": {
@@ -3197,23 +3210,24 @@
       ]
     },
     "vpgatherdq ymm0, [xmm1*1 + rax], ymm2": {
-      "ExpectedInstructionCount": 25,
+      "ExpectedInstructionCount": 27,
       "Comment": [
         "Map 2 0b01 0x90 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldr q2, [x28, #192]",
         "ldr q3, [x28, #224]",
+        "mov v4.16b, v16.16b",
         "mov x0, v18.d[0]",
         "tbz x0, #63, #+0x10",
         "smov x0, v17.s[0]",
         "add x1, x4, w0, sxtw",
-        "ld1 {v16.d}[0], [x1]",
+        "ld1 {v4.d}[0], [x1]",
         "mov x0, v18.d[1]",
         "tbz x0, #63, #+0x10",
         "smov x0, v17.s[1]",
         "add x1, x4, w0, sxtw",
-        "ld1 {v16.d}[1], [x1]",
+        "ld1 {v4.d}[1], [x1]",
         "mov x0, v3.d[0]",
         "tbz x0, #63, #+0x10",
         "smov x0, v17.s[2]",
@@ -3226,27 +3240,29 @@
         "ld1 {v2.d}[1], [x1]",
         "movi v18.2d, #0x0",
         "stp xzr, xzr, [x28, #224]",
-        "str q2, [x28, #192]"
+        "str q2, [x28, #192]",
+        "mov v16.16b, v4.16b"
       ]
     },
     "vpgatherdq ymm0, [xmm1*2 + rax], ymm2": {
-      "ExpectedInstructionCount": 25,
+      "ExpectedInstructionCount": 27,
       "Comment": [
         "Map 2 0b01 0x90 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldr q2, [x28, #192]",
         "ldr q3, [x28, #224]",
+        "mov v4.16b, v16.16b",
         "mov x0, v18.d[0]",
         "tbz x0, #63, #+0x10",
         "smov x0, v17.s[0]",
         "add x1, x4, w0, sxtw #1",
-        "ld1 {v16.d}[0], [x1]",
+        "ld1 {v4.d}[0], [x1]",
         "mov x0, v18.d[1]",
         "tbz x0, #63, #+0x10",
         "smov x0, v17.s[1]",
         "add x1, x4, w0, sxtw #1",
-        "ld1 {v16.d}[1], [x1]",
+        "ld1 {v4.d}[1], [x1]",
         "mov x0, v3.d[0]",
         "tbz x0, #63, #+0x10",
         "smov x0, v17.s[2]",
@@ -3259,27 +3275,29 @@
         "ld1 {v2.d}[1], [x1]",
         "movi v18.2d, #0x0",
         "stp xzr, xzr, [x28, #224]",
-        "str q2, [x28, #192]"
+        "str q2, [x28, #192]",
+        "mov v16.16b, v4.16b"
       ]
     },
     "vpgatherdq ymm0, [xmm1*4 + rax], ymm2": {
-      "ExpectedInstructionCount": 25,
+      "ExpectedInstructionCount": 27,
       "Comment": [
         "Map 2 0b01 0x90 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldr q2, [x28, #192]",
         "ldr q3, [x28, #224]",
+        "mov v4.16b, v16.16b",
         "mov x0, v18.d[0]",
         "tbz x0, #63, #+0x10",
         "smov x0, v17.s[0]",
         "add x1, x4, w0, sxtw #2",
-        "ld1 {v16.d}[0], [x1]",
+        "ld1 {v4.d}[0], [x1]",
         "mov x0, v18.d[1]",
         "tbz x0, #63, #+0x10",
         "smov x0, v17.s[1]",
         "add x1, x4, w0, sxtw #2",
-        "ld1 {v16.d}[1], [x1]",
+        "ld1 {v4.d}[1], [x1]",
         "mov x0, v3.d[0]",
         "tbz x0, #63, #+0x10",
         "smov x0, v17.s[2]",
@@ -3292,27 +3310,29 @@
         "ld1 {v2.d}[1], [x1]",
         "movi v18.2d, #0x0",
         "stp xzr, xzr, [x28, #224]",
-        "str q2, [x28, #192]"
+        "str q2, [x28, #192]",
+        "mov v16.16b, v4.16b"
       ]
     },
     "vpgatherdq ymm0, [xmm1*8 + rax], ymm2": {
-      "ExpectedInstructionCount": 25,
+      "ExpectedInstructionCount": 27,
       "Comment": [
         "Map 2 0b01 0x90 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldr q2, [x28, #192]",
         "ldr q3, [x28, #224]",
+        "mov v4.16b, v16.16b",
         "mov x0, v18.d[0]",
         "tbz x0, #63, #+0x10",
         "smov x0, v17.s[0]",
         "add x1, x4, w0, sxtw #3",
-        "ld1 {v16.d}[0], [x1]",
+        "ld1 {v4.d}[0], [x1]",
         "mov x0, v18.d[1]",
         "tbz x0, #63, #+0x10",
         "smov x0, v17.s[1]",
         "add x1, x4, w0, sxtw #3",
-        "ld1 {v16.d}[1], [x1]",
+        "ld1 {v4.d}[1], [x1]",
         "mov x0, v3.d[0]",
         "tbz x0, #63, #+0x10",
         "smov x0, v17.s[2]",
@@ -3325,7 +3345,8 @@
         "ld1 {v2.d}[1], [x1]",
         "movi v18.2d, #0x0",
         "stp xzr, xzr, [x28, #224]",
-        "str q2, [x28, #192]"
+        "str q2, [x28, #192]",
+        "mov v16.16b, v4.16b"
       ]
     },
     "vpgatherqd xmm0, [xmm1*1 + rax], xmm2": {
@@ -3633,23 +3654,24 @@
       ]
     },
     "vpgatherqq ymm0, [ymm1*1 + rax], ymm2": {
-      "ExpectedInstructionCount": 25,
+      "ExpectedInstructionCount": 27,
       "Comment": [
         "Map 2 0b01 0x91 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldp q2, q3, [x28, #192]",
         "ldr q4, [x28, #224]",
+        "mov v5.16b, v16.16b",
         "mov x0, v18.d[0]",
         "tbz x0, #63, #+0x10",
         "mov x0, v17.d[0]",
         "add x1, x4, x0",
-        "ld1 {v16.d}[0], [x1]",
+        "ld1 {v5.d}[0], [x1]",
         "mov x0, v18.d[1]",
         "tbz x0, #63, #+0x10",
         "mov x0, v17.d[1]",
         "add x1, x4, x0",
-        "ld1 {v16.d}[1], [x1]",
+        "ld1 {v5.d}[1], [x1]",
         "mov x0, v4.d[0]",
         "tbz x0, #63, #+0x10",
         "mov x0, v3.d[0]",
@@ -3662,27 +3684,29 @@
         "ld1 {v2.d}[1], [x1]",
         "movi v18.2d, #0x0",
         "stp xzr, xzr, [x28, #224]",
-        "str q2, [x28, #192]"
+        "str q2, [x28, #192]",
+        "mov v16.16b, v5.16b"
       ]
     },
     "vpgatherqq ymm0, [ymm1*2 + rax], ymm2": {
-      "ExpectedInstructionCount": 25,
+      "ExpectedInstructionCount": 27,
       "Comment": [
         "Map 2 0b01 0x91 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldp q2, q3, [x28, #192]",
         "ldr q4, [x28, #224]",
+        "mov v5.16b, v16.16b",
         "mov x0, v18.d[0]",
         "tbz x0, #63, #+0x10",
         "mov x0, v17.d[0]",
         "add x1, x4, x0, lsl #1",
-        "ld1 {v16.d}[0], [x1]",
+        "ld1 {v5.d}[0], [x1]",
         "mov x0, v18.d[1]",
         "tbz x0, #63, #+0x10",
         "mov x0, v17.d[1]",
         "add x1, x4, x0, lsl #1",
-        "ld1 {v16.d}[1], [x1]",
+        "ld1 {v5.d}[1], [x1]",
         "mov x0, v4.d[0]",
         "tbz x0, #63, #+0x10",
         "mov x0, v3.d[0]",
@@ -3695,27 +3719,29 @@
         "ld1 {v2.d}[1], [x1]",
         "movi v18.2d, #0x0",
         "stp xzr, xzr, [x28, #224]",
-        "str q2, [x28, #192]"
+        "str q2, [x28, #192]",
+        "mov v16.16b, v5.16b"
       ]
     },
     "vpgatherqq ymm0, [ymm1*4 + rax], ymm2": {
-      "ExpectedInstructionCount": 25,
+      "ExpectedInstructionCount": 27,
       "Comment": [
         "Map 2 0b01 0x91 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldp q2, q3, [x28, #192]",
         "ldr q4, [x28, #224]",
+        "mov v5.16b, v16.16b",
         "mov x0, v18.d[0]",
         "tbz x0, #63, #+0x10",
         "mov x0, v17.d[0]",
         "add x1, x4, x0, lsl #2",
-        "ld1 {v16.d}[0], [x1]",
+        "ld1 {v5.d}[0], [x1]",
         "mov x0, v18.d[1]",
         "tbz x0, #63, #+0x10",
         "mov x0, v17.d[1]",
         "add x1, x4, x0, lsl #2",
-        "ld1 {v16.d}[1], [x1]",
+        "ld1 {v5.d}[1], [x1]",
         "mov x0, v4.d[0]",
         "tbz x0, #63, #+0x10",
         "mov x0, v3.d[0]",
@@ -3728,27 +3754,29 @@
         "ld1 {v2.d}[1], [x1]",
         "movi v18.2d, #0x0",
         "stp xzr, xzr, [x28, #224]",
-        "str q2, [x28, #192]"
+        "str q2, [x28, #192]",
+        "mov v16.16b, v5.16b"
       ]
     },
     "vpgatherqq ymm0, [ymm1*8 + rax], ymm2": {
-      "ExpectedInstructionCount": 25,
+      "ExpectedInstructionCount": 27,
       "Comment": [
         "Map 2 0b01 0x91 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldp q2, q3, [x28, #192]",
         "ldr q4, [x28, #224]",
+        "mov v5.16b, v16.16b",
         "mov x0, v18.d[0]",
         "tbz x0, #63, #+0x10",
         "mov x0, v17.d[0]",
         "add x1, x4, x0, lsl #3",
-        "ld1 {v16.d}[0], [x1]",
+        "ld1 {v5.d}[0], [x1]",
         "mov x0, v18.d[1]",
         "tbz x0, #63, #+0x10",
         "mov x0, v17.d[1]",
         "add x1, x4, x0, lsl #3",
-        "ld1 {v16.d}[1], [x1]",
+        "ld1 {v5.d}[1], [x1]",
         "mov x0, v4.d[0]",
         "tbz x0, #63, #+0x10",
         "mov x0, v3.d[0]",
@@ -3761,7 +3789,8 @@
         "ld1 {v2.d}[1], [x1]",
         "movi v18.2d, #0x0",
         "stp xzr, xzr, [x28, #224]",
-        "str q2, [x28, #192]"
+        "str q2, [x28, #192]",
+        "mov v16.16b, v5.16b"
       ]
     },
     "vgatherdps xmm0, [xmm1*1 + rax], xmm2": {
@@ -3889,33 +3918,34 @@
       ]
     },
     "vgatherdps ymm0, [ymm1*1 + rax], ymm2": {
-      "ExpectedInstructionCount": 45,
+      "ExpectedInstructionCount": 47,
       "Comment": [
         "Map 2 0b01 0x92 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldp q2, q3, [x28, #192]",
         "ldr q4, [x28, #224]",
+        "mov v5.16b, v16.16b",
         "mov w0, v18.s[0]",
         "tbz w0, #31, #+0x10",
         "smov x0, v17.s[0]",
         "add x1, x4, w0, sxtw",
-        "ld1 {v16.s}[0], [x1]",
+        "ld1 {v5.s}[0], [x1]",
         "mov w0, v18.s[1]",
         "tbz w0, #31, #+0x10",
         "smov x0, v17.s[1]",
         "add x1, x4, w0, sxtw",
-        "ld1 {v16.s}[1], [x1]",
+        "ld1 {v5.s}[1], [x1]",
         "mov w0, v18.s[2]",
         "tbz w0, #31, #+0x10",
         "smov x0, v17.s[2]",
         "add x1, x4, w0, sxtw",
-        "ld1 {v16.s}[2], [x1]",
+        "ld1 {v5.s}[2], [x1]",
         "mov w0, v18.s[3]",
         "tbz w0, #31, #+0x10",
         "smov x0, v17.s[3]",
         "add x1, x4, w0, sxtw",
-        "ld1 {v16.s}[3], [x1]",
+        "ld1 {v5.s}[3], [x1]",
         "mov w0, v4.s[0]",
         "tbz w0, #31, #+0x10",
         "smov x0, v3.s[0]",
@@ -3938,37 +3968,39 @@
         "ld1 {v2.s}[3], [x1]",
         "movi v18.2d, #0x0",
         "stp xzr, xzr, [x28, #224]",
-        "str q2, [x28, #192]"
+        "str q2, [x28, #192]",
+        "mov v16.16b, v5.16b"
       ]
     },
     "vgatherdps ymm0, [ymm1*2 + rax], ymm2": {
-      "ExpectedInstructionCount": 45,
+      "ExpectedInstructionCount": 47,
       "Comment": [
         "Map 2 0b01 0x92 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldp q2, q3, [x28, #192]",
         "ldr q4, [x28, #224]",
+        "mov v5.16b, v16.16b",
         "mov w0, v18.s[0]",
         "tbz w0, #31, #+0x10",
         "smov x0, v17.s[0]",
         "add x1, x4, w0, sxtw #1",
-        "ld1 {v16.s}[0], [x1]",
+        "ld1 {v5.s}[0], [x1]",
         "mov w0, v18.s[1]",
         "tbz w0, #31, #+0x10",
         "smov x0, v17.s[1]",
         "add x1, x4, w0, sxtw #1",
-        "ld1 {v16.s}[1], [x1]",
+        "ld1 {v5.s}[1], [x1]",
         "mov w0, v18.s[2]",
         "tbz w0, #31, #+0x10",
         "smov x0, v17.s[2]",
         "add x1, x4, w0, sxtw #1",
-        "ld1 {v16.s}[2], [x1]",
+        "ld1 {v5.s}[2], [x1]",
         "mov w0, v18.s[3]",
         "tbz w0, #31, #+0x10",
         "smov x0, v17.s[3]",
         "add x1, x4, w0, sxtw #1",
-        "ld1 {v16.s}[3], [x1]",
+        "ld1 {v5.s}[3], [x1]",
         "mov w0, v4.s[0]",
         "tbz w0, #31, #+0x10",
         "smov x0, v3.s[0]",
@@ -3991,37 +4023,39 @@
         "ld1 {v2.s}[3], [x1]",
         "movi v18.2d, #0x0",
         "stp xzr, xzr, [x28, #224]",
-        "str q2, [x28, #192]"
+        "str q2, [x28, #192]",
+        "mov v16.16b, v5.16b"
       ]
     },
     "vgatherdps ymm0, [ymm1*4 + rax], ymm2": {
-      "ExpectedInstructionCount": 45,
+      "ExpectedInstructionCount": 47,
       "Comment": [
         "Map 2 0b01 0x92 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldp q2, q3, [x28, #192]",
         "ldr q4, [x28, #224]",
+        "mov v5.16b, v16.16b",
         "mov w0, v18.s[0]",
         "tbz w0, #31, #+0x10",
         "smov x0, v17.s[0]",
         "add x1, x4, w0, sxtw #2",
-        "ld1 {v16.s}[0], [x1]",
+        "ld1 {v5.s}[0], [x1]",
         "mov w0, v18.s[1]",
         "tbz w0, #31, #+0x10",
         "smov x0, v17.s[1]",
         "add x1, x4, w0, sxtw #2",
-        "ld1 {v16.s}[1], [x1]",
+        "ld1 {v5.s}[1], [x1]",
         "mov w0, v18.s[2]",
         "tbz w0, #31, #+0x10",
         "smov x0, v17.s[2]",
         "add x1, x4, w0, sxtw #2",
-        "ld1 {v16.s}[2], [x1]",
+        "ld1 {v5.s}[2], [x1]",
         "mov w0, v18.s[3]",
         "tbz w0, #31, #+0x10",
         "smov x0, v17.s[3]",
         "add x1, x4, w0, sxtw #2",
-        "ld1 {v16.s}[3], [x1]",
+        "ld1 {v5.s}[3], [x1]",
         "mov w0, v4.s[0]",
         "tbz w0, #31, #+0x10",
         "smov x0, v3.s[0]",
@@ -4044,37 +4078,39 @@
         "ld1 {v2.s}[3], [x1]",
         "movi v18.2d, #0x0",
         "stp xzr, xzr, [x28, #224]",
-        "str q2, [x28, #192]"
+        "str q2, [x28, #192]",
+        "mov v16.16b, v5.16b"
       ]
     },
     "vgatherdps ymm0, [ymm1*8 + rax], ymm2": {
-      "ExpectedInstructionCount": 45,
+      "ExpectedInstructionCount": 47,
       "Comment": [
         "Map 2 0b01 0x92 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldp q2, q3, [x28, #192]",
         "ldr q4, [x28, #224]",
+        "mov v5.16b, v16.16b",
         "mov w0, v18.s[0]",
         "tbz w0, #31, #+0x10",
         "smov x0, v17.s[0]",
         "add x1, x4, w0, sxtw #3",
-        "ld1 {v16.s}[0], [x1]",
+        "ld1 {v5.s}[0], [x1]",
         "mov w0, v18.s[1]",
         "tbz w0, #31, #+0x10",
         "smov x0, v17.s[1]",
         "add x1, x4, w0, sxtw #3",
-        "ld1 {v16.s}[1], [x1]",
+        "ld1 {v5.s}[1], [x1]",
         "mov w0, v18.s[2]",
         "tbz w0, #31, #+0x10",
         "smov x0, v17.s[2]",
         "add x1, x4, w0, sxtw #3",
-        "ld1 {v16.s}[2], [x1]",
+        "ld1 {v5.s}[2], [x1]",
         "mov w0, v18.s[3]",
         "tbz w0, #31, #+0x10",
         "smov x0, v17.s[3]",
         "add x1, x4, w0, sxtw #3",
-        "ld1 {v16.s}[3], [x1]",
+        "ld1 {v5.s}[3], [x1]",
         "mov w0, v4.s[0]",
         "tbz w0, #31, #+0x10",
         "smov x0, v3.s[0]",
@@ -4097,7 +4133,8 @@
         "ld1 {v2.s}[3], [x1]",
         "movi v18.2d, #0x0",
         "stp xzr, xzr, [x28, #224]",
-        "str q2, [x28, #192]"
+        "str q2, [x28, #192]",
+        "mov v16.16b, v5.16b"
       ]
     },
     "vgatherdpd xmm0, [xmm1*1 + rax], xmm2": {
@@ -4185,23 +4222,24 @@
       ]
     },
     "vgatherdpd ymm0, [xmm1*1 + rax], ymm2": {
-      "ExpectedInstructionCount": 25,
+      "ExpectedInstructionCount": 27,
       "Comment": [
         "Map 2 0b01 0x92 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldr q2, [x28, #192]",
         "ldr q3, [x28, #224]",
+        "mov v4.16b, v16.16b",
         "mov x0, v18.d[0]",
         "tbz x0, #63, #+0x10",
         "smov x0, v17.s[0]",
         "add x1, x4, w0, sxtw",
-        "ld1 {v16.d}[0], [x1]",
+        "ld1 {v4.d}[0], [x1]",
         "mov x0, v18.d[1]",
         "tbz x0, #63, #+0x10",
         "smov x0, v17.s[1]",
         "add x1, x4, w0, sxtw",
-        "ld1 {v16.d}[1], [x1]",
+        "ld1 {v4.d}[1], [x1]",
         "mov x0, v3.d[0]",
         "tbz x0, #63, #+0x10",
         "smov x0, v17.s[2]",
@@ -4214,27 +4252,29 @@
         "ld1 {v2.d}[1], [x1]",
         "movi v18.2d, #0x0",
         "stp xzr, xzr, [x28, #224]",
-        "str q2, [x28, #192]"
+        "str q2, [x28, #192]",
+        "mov v16.16b, v4.16b"
       ]
     },
     "vgatherdpd ymm0, [xmm1*2 + rax], ymm2": {
-      "ExpectedInstructionCount": 25,
+      "ExpectedInstructionCount": 27,
       "Comment": [
         "Map 2 0b01 0x92 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldr q2, [x28, #192]",
         "ldr q3, [x28, #224]",
+        "mov v4.16b, v16.16b",
         "mov x0, v18.d[0]",
         "tbz x0, #63, #+0x10",
         "smov x0, v17.s[0]",
         "add x1, x4, w0, sxtw #1",
-        "ld1 {v16.d}[0], [x1]",
+        "ld1 {v4.d}[0], [x1]",
         "mov x0, v18.d[1]",
         "tbz x0, #63, #+0x10",
         "smov x0, v17.s[1]",
         "add x1, x4, w0, sxtw #1",
-        "ld1 {v16.d}[1], [x1]",
+        "ld1 {v4.d}[1], [x1]",
         "mov x0, v3.d[0]",
         "tbz x0, #63, #+0x10",
         "smov x0, v17.s[2]",
@@ -4247,27 +4287,29 @@
         "ld1 {v2.d}[1], [x1]",
         "movi v18.2d, #0x0",
         "stp xzr, xzr, [x28, #224]",
-        "str q2, [x28, #192]"
+        "str q2, [x28, #192]",
+        "mov v16.16b, v4.16b"
       ]
     },
     "vgatherdpd ymm0, [xmm1*4 + rax], ymm2": {
-      "ExpectedInstructionCount": 25,
+      "ExpectedInstructionCount": 27,
       "Comment": [
         "Map 2 0b01 0x92 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldr q2, [x28, #192]",
         "ldr q3, [x28, #224]",
+        "mov v4.16b, v16.16b",
         "mov x0, v18.d[0]",
         "tbz x0, #63, #+0x10",
         "smov x0, v17.s[0]",
         "add x1, x4, w0, sxtw #2",
-        "ld1 {v16.d}[0], [x1]",
+        "ld1 {v4.d}[0], [x1]",
         "mov x0, v18.d[1]",
         "tbz x0, #63, #+0x10",
         "smov x0, v17.s[1]",
         "add x1, x4, w0, sxtw #2",
-        "ld1 {v16.d}[1], [x1]",
+        "ld1 {v4.d}[1], [x1]",
         "mov x0, v3.d[0]",
         "tbz x0, #63, #+0x10",
         "smov x0, v17.s[2]",
@@ -4280,27 +4322,29 @@
         "ld1 {v2.d}[1], [x1]",
         "movi v18.2d, #0x0",
         "stp xzr, xzr, [x28, #224]",
-        "str q2, [x28, #192]"
+        "str q2, [x28, #192]",
+        "mov v16.16b, v4.16b"
       ]
     },
     "vgatherdpd ymm0, [xmm1*8 + rax], ymm2": {
-      "ExpectedInstructionCount": 25,
+      "ExpectedInstructionCount": 27,
       "Comment": [
         "Map 2 0b01 0x92 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldr q2, [x28, #192]",
         "ldr q3, [x28, #224]",
+        "mov v4.16b, v16.16b",
         "mov x0, v18.d[0]",
         "tbz x0, #63, #+0x10",
         "smov x0, v17.s[0]",
         "add x1, x4, w0, sxtw #3",
-        "ld1 {v16.d}[0], [x1]",
+        "ld1 {v4.d}[0], [x1]",
         "mov x0, v18.d[1]",
         "tbz x0, #63, #+0x10",
         "smov x0, v17.s[1]",
         "add x1, x4, w0, sxtw #3",
-        "ld1 {v16.d}[1], [x1]",
+        "ld1 {v4.d}[1], [x1]",
         "mov x0, v3.d[0]",
         "tbz x0, #63, #+0x10",
         "smov x0, v17.s[2]",
@@ -4313,7 +4357,8 @@
         "ld1 {v2.d}[1], [x1]",
         "movi v18.2d, #0x0",
         "stp xzr, xzr, [x28, #224]",
-        "str q2, [x28, #192]"
+        "str q2, [x28, #192]",
+        "mov v16.16b, v4.16b"
       ]
     },
     "vgatherqps xmm0, [xmm1*1 + rax], xmm2": {
@@ -4621,23 +4666,24 @@
       ]
     },
     "vgatherqpd ymm0, [ymm1*1 + rax], ymm2": {
-      "ExpectedInstructionCount": 25,
+      "ExpectedInstructionCount": 27,
       "Comment": [
         "Map 2 0b01 0x93 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldp q2, q3, [x28, #192]",
         "ldr q4, [x28, #224]",
+        "mov v5.16b, v16.16b",
         "mov x0, v18.d[0]",
         "tbz x0, #63, #+0x10",
         "mov x0, v17.d[0]",
         "add x1, x4, x0",
-        "ld1 {v16.d}[0], [x1]",
+        "ld1 {v5.d}[0], [x1]",
         "mov x0, v18.d[1]",
         "tbz x0, #63, #+0x10",
         "mov x0, v17.d[1]",
         "add x1, x4, x0",
-        "ld1 {v16.d}[1], [x1]",
+        "ld1 {v5.d}[1], [x1]",
         "mov x0, v4.d[0]",
         "tbz x0, #63, #+0x10",
         "mov x0, v3.d[0]",
@@ -4650,27 +4696,29 @@
         "ld1 {v2.d}[1], [x1]",
         "movi v18.2d, #0x0",
         "stp xzr, xzr, [x28, #224]",
-        "str q2, [x28, #192]"
+        "str q2, [x28, #192]",
+        "mov v16.16b, v5.16b"
       ]
     },
     "vgatherqpd ymm0, [ymm1*2 + rax], ymm2": {
-      "ExpectedInstructionCount": 25,
+      "ExpectedInstructionCount": 27,
       "Comment": [
         "Map 2 0b01 0x93 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldp q2, q3, [x28, #192]",
         "ldr q4, [x28, #224]",
+        "mov v5.16b, v16.16b",
         "mov x0, v18.d[0]",
         "tbz x0, #63, #+0x10",
         "mov x0, v17.d[0]",
         "add x1, x4, x0, lsl #1",
-        "ld1 {v16.d}[0], [x1]",
+        "ld1 {v5.d}[0], [x1]",
         "mov x0, v18.d[1]",
         "tbz x0, #63, #+0x10",
         "mov x0, v17.d[1]",
         "add x1, x4, x0, lsl #1",
-        "ld1 {v16.d}[1], [x1]",
+        "ld1 {v5.d}[1], [x1]",
         "mov x0, v4.d[0]",
         "tbz x0, #63, #+0x10",
         "mov x0, v3.d[0]",
@@ -4683,27 +4731,29 @@
         "ld1 {v2.d}[1], [x1]",
         "movi v18.2d, #0x0",
         "stp xzr, xzr, [x28, #224]",
-        "str q2, [x28, #192]"
+        "str q2, [x28, #192]",
+        "mov v16.16b, v5.16b"
       ]
     },
     "vgatherqpd ymm0, [ymm1*4 + rax], ymm2": {
-      "ExpectedInstructionCount": 25,
+      "ExpectedInstructionCount": 27,
       "Comment": [
         "Map 2 0b01 0x93 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldp q2, q3, [x28, #192]",
         "ldr q4, [x28, #224]",
+        "mov v5.16b, v16.16b",
         "mov x0, v18.d[0]",
         "tbz x0, #63, #+0x10",
         "mov x0, v17.d[0]",
         "add x1, x4, x0, lsl #2",
-        "ld1 {v16.d}[0], [x1]",
+        "ld1 {v5.d}[0], [x1]",
         "mov x0, v18.d[1]",
         "tbz x0, #63, #+0x10",
         "mov x0, v17.d[1]",
         "add x1, x4, x0, lsl #2",
-        "ld1 {v16.d}[1], [x1]",
+        "ld1 {v5.d}[1], [x1]",
         "mov x0, v4.d[0]",
         "tbz x0, #63, #+0x10",
         "mov x0, v3.d[0]",
@@ -4716,27 +4766,29 @@
         "ld1 {v2.d}[1], [x1]",
         "movi v18.2d, #0x0",
         "stp xzr, xzr, [x28, #224]",
-        "str q2, [x28, #192]"
+        "str q2, [x28, #192]",
+        "mov v16.16b, v5.16b"
       ]
     },
     "vgatherqpd ymm0, [ymm1*8 + rax], ymm2": {
-      "ExpectedInstructionCount": 25,
+      "ExpectedInstructionCount": 27,
       "Comment": [
         "Map 2 0b01 0x93 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldp q2, q3, [x28, #192]",
         "ldr q4, [x28, #224]",
+        "mov v5.16b, v16.16b",
         "mov x0, v18.d[0]",
         "tbz x0, #63, #+0x10",
         "mov x0, v17.d[0]",
         "add x1, x4, x0, lsl #3",
-        "ld1 {v16.d}[0], [x1]",
+        "ld1 {v5.d}[0], [x1]",
         "mov x0, v18.d[1]",
         "tbz x0, #63, #+0x10",
         "mov x0, v17.d[1]",
         "add x1, x4, x0, lsl #3",
-        "ld1 {v16.d}[1], [x1]",
+        "ld1 {v5.d}[1], [x1]",
         "mov x0, v4.d[0]",
         "tbz x0, #63, #+0x10",
         "mov x0, v3.d[0]",
@@ -4749,7 +4801,8 @@
         "ld1 {v2.d}[1], [x1]",
         "movi v18.2d, #0x0",
         "stp xzr, xzr, [x28, #224]",
-        "str q2, [x28, #192]"
+        "str q2, [x28, #192]",
+        "mov v16.16b, v5.16b"
       ]
     },
     "vfmaddsub132ps xmm0, xmm1, xmm2": {
