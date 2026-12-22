@@ -309,12 +309,11 @@ void ThreadManager::StopThread(FEX::HLE::ThreadStateObject* Thread) {
 
 void ThreadManager::HandleThreadDeletion(FEX::HLE::ThreadStateObject* Thread, bool NeedsTLSUninstall) {
   if (Thread->ExecutionThread) {
-    if (Thread->ExecutionThread->joinable()) {
-      Thread->ExecutionThread->join(nullptr);
-    }
-
     if (Thread->ExecutionThread->IsSelf()) {
+      // Nobody joins a thread that deletes itself, so pthreads must free it.
       Thread->ExecutionThread->detach();
+    } else if (Thread->ExecutionThread->joinable()) {
+      Thread->ExecutionThread->join(nullptr);
     }
   }
 
