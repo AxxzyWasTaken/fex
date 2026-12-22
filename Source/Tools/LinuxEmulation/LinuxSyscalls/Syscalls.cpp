@@ -1057,6 +1057,8 @@ void SyscallHandler::LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) 
   CTX->PauseBeforeFork();
   // brk holds this while it takes the locks below, so it comes before them here too.
   MMapMutex.lock();
+  // Its holder waits for no other lock.
+  SignalDelegation->GuestDelegatorMutex.lock();
   while (true) {
     TM.LockBeforeFork();
     Thread->CTX->LockBeforeFork(Thread);
@@ -1096,12 +1098,14 @@ void SyscallHandler::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThr
     InlineSMCMutex.StealAndDropActiveLocks();
     VMATracking.Mutex.StealAndDropActiveLocks();
     CodeCachePatchingMutex.StealAndDropActiveLocks();
+    SignalDelegation->GuestDelegatorMutex.StealAndDropActiveLocks();
     MMapMutex.StealAndDropActiveLocks();
   } else {
     ThunkHandler->ThunksMutex.unlock();
     InlineSMCMutex.unlock();
     VMATracking.Mutex.unlock();
     CodeCachePatchingMutex.unlock();
+    SignalDelegation->GuestDelegatorMutex.unlock();
     MMapMutex.unlock();
   }
 
