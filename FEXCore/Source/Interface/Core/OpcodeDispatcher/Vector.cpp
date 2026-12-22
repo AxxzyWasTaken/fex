@@ -1592,10 +1592,22 @@ Ref OpDispatchBuilder::Single128Bit4ByteVectorShuffle(Ref Src, uint8_t Shuffle) 
     // Special case element duplicate and broadcast to low or high 64-bits.
     return _VDupElement(OpSize::i128Bit, OpSize::i32Bit, Src, Shuffle & 0b11);
   }
+  // Shuffles that change one element. The common ones are 0xE8, which compilers use to narrow
+  // 64-bit elements to 32 bits, and 0xE5, which moves element 1 down to read it as a scalar.
+  case 0b11'10'01'01:
+  case 0b11'10'01'10:
+  case 0b11'10'01'11: return _VInsElement(OpSize::i128Bit, OpSize::i32Bit, 0, Shuffle & 0b11, Src, Src);
+  case 0b11'10'00'00:
+  case 0b11'10'10'00:
+  case 0b11'10'11'00: return _VInsElement(OpSize::i128Bit, OpSize::i32Bit, 1, (Shuffle >> 2) & 0b11, Src, Src);
+  case 0b11'00'01'00:
+  case 0b11'01'01'00:
+  case 0b11'11'01'00: return _VInsElement(OpSize::i128Bit, OpSize::i32Bit, 2, (Shuffle >> 4) & 0b11, Src, Src);
+  case 0b00'10'01'00:
+  case 0b01'10'01'00:
+  case 0b10'10'01'00: return _VInsElement(OpSize::i128Bit, OpSize::i32Bit, 3, (Shuffle >> 6) & 0b11, Src, Src);
   case 0b00'00'01'00:
-  case 0b01'01'01'00:
-  case 0b10'10'01'00:
-  case 0b11'11'01'00: {
+  case 0b01'01'01'00: {
     // Low 64-bits preserved, high 64-bits broadcast from selected element.
     auto Dup = _VDupElement(OpSize::i128Bit, OpSize::i32Bit, Src, (Shuffle >> 4) & 0b11);
     return _VZip(OpSize::i128Bit, OpSize::i64Bit, Src, Dup);
@@ -1804,8 +1816,6 @@ Ref OpDispatchBuilder::Single128Bit4ByteVectorShuffle(Ref Src, uint8_t Shuffle) 
   case 0b11'01'11'01:
     ///< Odd elements broadcast
     return _VUnZip2(OpSize::i128Bit, OpSize::i32Bit, Src, Src);
-  case 0b11'10'00'00:
-  case 0b11'10'01'01:
   case 0b11'10'10'10:
   case 0b11'10'11'11: {
     // Low 64-bits broadcast from selected element, high 64-bits preserved.
