@@ -280,3 +280,17 @@ TEST_CASE("X87Math: large angles") {
   // Too large
   CHECK(!X87Math::FSINOrFCOS(&Value, X80SoftFloat(0, 16383 + 63, 1ULL << 63), 0));
 }
+
+TEST_CASE("X87Math: FSQRT") {
+  for (size_t i = 0; i < Count; ++i) {
+    auto x = Number(-16382, 16383);
+    x.Top.Sign = 0;
+    const uint16_t FCW = 0x37F | (i & 3) << 10;
+    X80SoftFloat Result;
+    REQUIRE(X87Math::FSQRT(&Result, FCW, x));
+    auto State = MakeState(FCW);
+    if (!Same(Result, X80SoftFloat::FSQRT(&State, x))) {
+      FAIL("x " << x.str().c_str() << " control word " << FCW);
+    }
+  }
+}

@@ -766,6 +766,42 @@ inline bool FPTAN(Unrounded* Result, const X80SoftFloat& ST0) {
   return true;
 }
 
+// Square root of a positive number, rounded to 64 bits. This is always exact.
+[[gnu::always_inline]]
+inline bool FSQRT(X80SoftFloat* Result, uint16_t FCW, const X80SoftFloat& ST0) {
+  Operand x;
+  if (!Decode(&x, ST0) || x.Sign || ((FCW >> 8) & 3) != 3) [[unlikely]] {
+    return false;
+  }
+
+  // The root of this number has 64 bits before the point.
+  const uint32_t Odd = x.Exponent & 1;
+  const Uint128 Square = Uint128 {x.Significand} << (63 + Odd);
+
+  // A bit too small to be never 2^64, in any rounding mode.
+  const double Estimate = __builtin_sqrt(static_cast<double>(x.Significand) * (Odd ? 0x1p64 : 0x1p63)) * 0x1.ffffffffffffcp-1;
+  uint64_t Root = static_cast<uint64_t>(Estimate);
+  // One step of Newton's method gets it right but for the last bit.
+  __int128 Rest = Square - Uint128 {Root} * Root;
+  Root += static_cast<int64_t>(static_cast<double>(static_cast<int64_t>(Rest >> 17)) * 0x1p16 / Estimate);
+  Rest = Square - Uint128 {Root} * Root;
+  while (Rest < 0) {
+    --Root;
+    Rest += Uint128 {Root} * 2 + 1;
+  }
+  while (Rest > static_cast<__int128>(Uint128 {Root} * 2)) {
+    Rest -= Uint128 {Root} * 2 + 1;
+    ++Root;
+  }
+
+  const uint32_t Mode = (FCW >> 10) & 3;
+  const uint64_t Up = Mode == 0 ? Rest > static_cast<__int128>(Uint128 {Root}) : Mode == 2 && Rest != 0;
+  Root += Up;
+  const uint32_t Carry = Root < Up;
+  *Result = X80SoftFloat(0, ((x.Exponent - static_cast<int32_t>(Odd)) >> 1) + 16383 + Carry, Root | (static_cast<uint64_t>(Carry) << 63));
+  return true;
+}
+
 // Results for operands that aren't numbers other than zero, as the CPU has them. These functions return false for other operands.
 enum class OperandClass {
   Zero,
