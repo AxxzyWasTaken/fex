@@ -188,6 +188,7 @@ struct BlockInfo {
   uint32_t PredCount;
   uint8_t Flags;
   bool InWorklist;
+  bool Seen; ///< SinkCarryInvert has reached this block
 };
 
 struct ControlFlowGraph {
@@ -210,6 +211,7 @@ struct ControlFlowGraph {
         .PredCount = 0,
         .Flags = FLAG_ALL,
         .InWorklist = true,
+        .Seen = false,
       };
       Worklist.PushBack(ID);
     }
@@ -224,6 +226,7 @@ struct ControlFlowGraph {
       .PredCount = 0,
       .Flags = FLAG_ALL,
       .InWorklist = false,
+      .Seen = false,
     };
   }
 
@@ -1024,6 +1027,7 @@ void DeadFlagCalculationEliminination::SinkCarryInvert(IREmitter* IREmit, IRList
   // successor block that actually needs FLAG_C so the hot path executes zero `cfinv` ops.
   for (auto [Block, _] : CurrentIR.GetBlocks()) {
     auto BlockIROp = CurrentIR.GetOp<IR::IROp_CodeBlock>(Block);
+    CFG.Get(BlockIROp)->Seen = true;
     auto CodeLast = CurrentIR.at(BlockIROp->Last);
     --CodeLast;
 
@@ -1077,16 +1081,7 @@ void DeadFlagCalculationEliminination::SinkCarryInvert(IREmitter* IREmit, IRList
 
     // The JIT looks for pending signals before the first operation of a block that a later one jumps back to. The signal handler sees the
     // carry there, and the block can be entered again with what the handler left.
-    const bool JumpsBack = [&]() {
-      const Ref LiveTarget = CurrentIR.GetNode(LiveTargetWrap);
-      for (auto [Other, _] : CurrentIR.GetBlocks()) {
-        if (Other == LiveTarget || Other == Block) {
-          return Other == LiveTarget;
-        }
-      }
-      return true;
-    }();
-    if (JumpsBack) {
+    if (LiveTargetInfo->Seen) {
       continue;
     }
 
