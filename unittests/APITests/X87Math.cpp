@@ -294,3 +294,17 @@ TEST_CASE("X87Math: FSQRT") {
     }
   }
 }
+
+TEST_CASE("X87Math: FRNDINT") {
+  for (size_t i = 0; i < Count; ++i) {
+    // Exponents from 1/16 to 2^66
+    const auto x = i % 16 ? Number(-4, 66) : Number(-16382, 16383);
+    const uint16_t FCW = 0x37F | (i & 3) << 10;
+    X80SoftFloat Result;
+    REQUIRE(X87Math::FRNDINT(&Result, FCW, x));
+    auto State = MakeState(FCW);
+    if (!Same(Result, X80SoftFloat::FRNDINT(&State, x))) {
+      FAIL("x " << x.str().c_str() << " control word " << FCW);
+    }
+  }
+}

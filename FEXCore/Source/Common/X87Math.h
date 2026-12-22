@@ -802,6 +802,34 @@ inline bool FSQRT(X80SoftFloat* Result, uint16_t FCW, const X80SoftFloat& ST0) {
   return true;
 }
 
+// Rounds to an integer as the control word says. This is always exact.
+[[gnu::always_inline]]
+inline bool FRNDINT(X80SoftFloat* Result, uint16_t FCW, const X80SoftFloat& ST0) {
+  Operand x;
+  if (!Decode(&x, ST0)) [[unlikely]] {
+    return false;
+  }
+  if (x.Exponent >= 63) {
+    *Result = ST0;
+    return true;
+  }
+
+  // The integer is in the upper half and the fraction in the lower one. With 65 all of the number is still in the lower half and is less
+  // than 1/2.
+  const uint32_t Shift = std::min(62 - x.Exponent, 65);
+  const Uint128 Fixed = (Uint128 {x.Significand} << 63) >> Shift;
+  uint64_t Integer = High(Fixed);
+  const uint64_t Fraction = static_cast<uint64_t>(Fixed);
+
+  const uint32_t Mode = (FCW >> 10) & 3;
+  const bool AwayFromZero = Mode == (x.Sign ? 1 : 2);
+  // Bit 0 of the fraction is clear if the integer isn't zero, so the addition can't overflow.
+  Integer += Mode == 0 ? Fraction + (Integer & 1) > 1ULL << 63 : AwayFromZero && Fraction;
+  const int LeadingZeros = std::countl_zero(Integer);
+  *Result = Integer ? X80SoftFloat(x.Sign, 16383 + 63 - LeadingZeros, Integer << LeadingZeros) : X80SoftFloat(x.Sign, 0, 0);
+  return true;
+}
+
 // x * 2^y with the integer part of y
 [[gnu::always_inline]]
 inline bool FSCALE(X80SoftFloat* Result, uint16_t FCW, const X80SoftFloat& ST0, const X80SoftFloat& ST1) {
