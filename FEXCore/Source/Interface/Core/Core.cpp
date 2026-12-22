@@ -519,6 +519,11 @@ void ContextImpl::DestroyThread(FEXCore::Core::InternalThreadState* Thread) {
 void ContextImpl::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThread, bool Child) {
   Allocator::UnlockAfterFork(LiveThread, Child);
 
+  // The child needs these to free the other threads
+  CPUBackendAllocator.UnlockAfterFork(Child);
+  FrontendAllocator.UnlockAfterFork(Child);
+  OpDispatcherAllocator.UnlockAfterFork(Child);
+
   Profiler::PostForkAction(Child);
   if (Child) {
     if (CodeMapWriter) {
@@ -555,6 +560,10 @@ void ContextImpl::ResumeAfterFork(bool Child) {
 void ContextImpl::LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) {
   CodeInvalidationMutex.lock();
   ThreadListLock.lock();
+  // Threads that start or end hold these without CodeInvalidationMutex. They may allocate meanwhile, so lock the allocator last.
+  OpDispatcherAllocator.LockBeforeFork();
+  FrontendAllocator.LockBeforeFork();
+  CPUBackendAllocator.LockBeforeFork();
   Allocator::LockBeforeFork(Thread);
   if (Config.StrictInProcessSplitLocks) {
     FEXCore::Utils::SpinWaitLock::lock(&StrictSplitLockMutex);
