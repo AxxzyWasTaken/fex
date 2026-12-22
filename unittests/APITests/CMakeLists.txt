@@ -11,7 +11,6 @@ set(TESTS
   CodeBufferMove
   CompactedEFLAGS
   CompatTool
-  DiskCache
   ELFLoadLayout
   ExtendedVolatileMetadata
   FaultSafeGuestRead
@@ -38,6 +37,13 @@ set(TESTS
 
 list(APPEND LIBS Common FEXCore FEXCore_Base JemallocLibs)
 
+# Tests include FEXCore's internal headers, so they need its CPU flags (crc32.h) and its VIXL_DISASSEMBLER setting, which changes
+# the layout of Arm64Emitter. The tests also use it to skip their disassembly checks.
+add_compile_options(${FEX_TUNE_COMPILE_FLAGS})
+if (ENABLE_VIXL_DISASSEMBLER)
+  add_compile_definitions(VIXL_DISASSEMBLER=1)
+endif()
+
 foreach(API_TEST ${TESTS})
   add_executable(${API_TEST} ${API_TEST}.cpp)
   target_link_libraries(${API_TEST} PRIVATE ${LIBS} Catch2::Catch2WithMain)
@@ -50,6 +56,16 @@ add_executable(DirectSyscallPassthrough DirectSyscallPassthrough.cpp)
 target_link_libraries(DirectSyscallPassthrough PRIVATE ${LIBS} CommonTools LinuxEmulation Catch2::Catch2WithMain)
 catch_discover_tests(DirectSyscallPassthrough
   TEST_SUFFIX ".DirectSyscallPassthrough.APITest")
+
+add_executable(DiskCache DiskCache.cpp)
+target_link_libraries(DiskCache PRIVATE ${LIBS} CommonTools LinuxEmulation Catch2::Catch2WithMain)
+catch_discover_tests(DiskCache
+  TEST_SUFFIX ".DiskCache.APITest")
+
+add_executable(WorkQueueThread WorkQueueThread.cpp)
+target_link_libraries(WorkQueueThread PRIVATE ${LIBS} CommonTools LinuxEmulation Catch2::Catch2WithMain)
+catch_discover_tests(WorkQueueThread
+  TEST_SUFFIX ".WorkQueueThread.APITest")
 
 add_executable(ThunkDBPrefixes ThunkDBPrefixes.cpp)
 target_link_libraries(ThunkDBPrefixes PRIVATE ${LIBS} CommonTools LinuxEmulation Catch2::Catch2WithMain)
@@ -94,17 +110,13 @@ target_include_directories(ColdBranchStubs PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/
 target_include_directories(CompatTool PRIVATE "${CMAKE_SOURCE_DIR}/Source/Steam/")
 target_include_directories(DiskCache PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(HardwareTSO PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(LazyAFP PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(LookupCacheL1 PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(PatchableDataMasks PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(RIPAnchorAndCfinv PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(TinyLeafInline PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(VectorMemPair PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(WritePriorityMutex PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
-if (ENABLE_VIXL_DISASSEMBLER)
-  target_compile_definitions(CallReturnNopPadding PRIVATE VIXL_DISASSEMBLER=1)
-  target_compile_definitions(PatchableDataMasks PRIVATE VIXL_DISASSEMBLER=1)
-  target_compile_definitions(VectorMemPair PRIVATE VIXL_DISASSEMBLER=1)
-endif()
 if (ENABLE_VIXL_DISASSEMBLER OR ENABLE_VIXL_SIMULATOR)
   target_link_libraries(Arm64ECFastLeaves PRIVATE vixl::vixl)
   target_link_libraries(ColdBranchStubs PRIVATE vixl::vixl)
@@ -124,4 +136,4 @@ add_custom_target(api_tests
 foreach(API_TEST ${TESTS})
   add_dependencies(api_tests ${API_TEST})
 endforeach()
-add_dependencies(api_tests DirectSyscallPassthrough ThunkDBPrefixes VMATracking ProcMaps XkbCompat Socket32SyscallFaults FDSelectSyscallFaults)
+add_dependencies(api_tests DirectSyscallPassthrough DiskCache WorkQueueThread ThunkDBPrefixes VMATracking ProcMaps XkbCompat Socket32SyscallFaults FDSelectSyscallFaults)

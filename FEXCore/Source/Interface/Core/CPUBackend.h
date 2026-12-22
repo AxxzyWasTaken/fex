@@ -94,10 +94,17 @@ namespace CPU {
       // Shared-code modification spin-loop futex.
       uint32_t SpinLockFutex;
 
+      // How far the block lowers the stack pointer for its spill slots.
+      uint32_t StackSize;
+
       // If this block represents a single guest instruction.
       bool SingleInst;
 
       uint8_t _Pad[3];
+
+      // Offset after this block to one bit for each RIP entry, which is set if the host carry is CF. Usually it's the inverse of CF, and if
+      // that is so for all entries, this is 0.
+      uint32_t OffsetToCarryNotInverted;
     };
 
     /**

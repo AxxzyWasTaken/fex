@@ -56,6 +56,7 @@ class OpDefinition:
     DynamicDispatch: bool
     LoweredX87: bool
     CodeMayChange: bool
+    AccessesGuestMemory: bool
     JITDispatch: bool
     JITDispatchOverride: str
     TiedSource: int
@@ -82,6 +83,7 @@ class OpDefinition:
         self.DynamicDispatch = False
         self.LoweredX87 = False
         self.CodeMayChange = False
+        self.AccessesGuestMemory = False
         self.JITDispatch = True
         self.JITDispatchOverride = None
         self.TiedSource = -1
@@ -279,6 +281,9 @@ def parse_ops(ops):
                 if OpDef.CodeMayChange and not OpDef.HasSideEffects:
                     ExitError(f"Op {OpDef.Name} can change guest code, so it must have side effects")
 
+            if "AccessesGuestMemory" in op_val:
+                OpDef.AccessesGuestMemory = bool(op_val["AccessesGuestMemory"])
+
             if "TiedSource" in op_val:
                 OpDef.TiedSource = op_val["TiedSource"]
 
@@ -416,23 +421,15 @@ def print_ir_sizes():
 
     [[nodiscard]] inline size_t GetSize(IROps Op) { return IRSizes[Op]; }
     [[nodiscard, gnu::const]] std::string_view const& GetName(IROps Op);
-    [[nodiscard, gnu::const]] uint8_t GetArgs(IROps Op);
-    [[nodiscard, gnu::const]] uint8_t GetRAArgs(IROps Op);
-    [[nodiscard, gnu::const]] FEXCore::IR::RegClass GetRegClass(IROps Op);
-    [[nodiscard, gnu::const]] bool HasSideEffects(IROps Op);
-    [[nodiscard, gnu::const]] bool ImplicitFlagClobber(IROps Op);
-    [[nodiscard, gnu::const]] bool GetHasDest(IROps Op);
-    [[nodiscard, gnu::const]] bool LoweredX87(IROps Op);
-    [[nodiscard, gnu::const]] int8_t TiedSource(IROps Op);
 
     #undef IROP_SIZES
     #endif
     """))
 
 def print_ir_reg_classes():
-    output_file.write("#ifdef IROP_REG_CLASSES_IMPL\n")
+    output_file.write("#ifdef IROP_REG_CLASSES\n")
 
-    output_file.write("constexpr std::array<FEXCore::IR::RegClass, IROps::OP_LAST + 1> IRRegClasses = {\n")
+    output_file.write("inline constexpr std::array<FEXCore::IR::RegClass, IROps::OP_LAST + 1> IRRegClasses = {\n")
     for op in IROps:
         if op.Name == "Last":
             output_file.write("\tRegClass::Invalid,\n")
@@ -454,9 +451,9 @@ def print_ir_reg_classes():
     output_file.write("// Make sure our array maps directly to the IROps enum\n")
     output_file.write("static_assert(IRRegClasses[IROps::OP_LAST] == RegClass::Invalid);\n\n")
 
-    output_file.write("FEXCore::IR::RegClass GetRegClass(IROps Op) { return IRRegClasses[Op]; }\n\n")
+    output_file.write("[[nodiscard]] inline FEXCore::IR::RegClass GetRegClass(IROps Op) { return IRRegClasses[Op]; }\n\n")
 
-    output_file.write("#undef IROP_REG_CLASSES_IMPL\n")
+    output_file.write("#undef IROP_REG_CLASSES\n")
     output_file.write("#endif\n\n")
 
 # Print out the name printer implementation
@@ -479,9 +476,9 @@ def print_ir_getname():
 
 # Print out the number of SSA args that need to be RA'd
 def print_ir_getraargs():
-    output_file.write("#ifdef IROP_GETRAARGS_IMPL\n")
+    output_file.write("#ifdef IROP_GETRAARGS\n")
 
-    output_file.write("constexpr std::array<uint8_t, OP_LAST + 1> IRRAArgs = {\n")
+    output_file.write("inline constexpr std::array<uint8_t, OP_LAST + 1> IRRAArgs = {\n")
     for op in IROps:
         SSAArgs = op.SSAArgNum
 
@@ -495,35 +492,36 @@ def print_ir_getraargs():
     output_file.write("};\n\n")
 
 
-    output_file.write("constexpr std::array<uint8_t, OP_LAST + 1> IRArgs = {\n")
+    output_file.write("inline constexpr std::array<uint8_t, OP_LAST + 1> IRArgs = {\n")
     for op in IROps:
         SSAArgs = op.SSAArgNum
         output_file.write("\t{},\n".format(SSAArgs))
 
     output_file.write("};\n\n")
 
-    output_file.write("uint8_t GetRAArgs(IROps Op) {\n")
+    output_file.write("[[nodiscard]] inline uint8_t GetRAArgs(IROps Op) {\n")
     output_file.write("  return IRRAArgs[Op];\n")
     output_file.write("}\n")
 
-    output_file.write("uint8_t GetArgs(IROps Op) {\n")
+    output_file.write("[[nodiscard]] inline uint8_t GetArgs(IROps Op) {\n")
     output_file.write("  return IRArgs[Op];\n")
     output_file.write("}\n")
 
-    output_file.write("#undef IROP_GETRAARGS_IMPL\n")
+    output_file.write("#undef IROP_GETRAARGS\n")
     output_file.write("#endif\n\n")
 
 def print_ir_hassideeffects():
-    output_file.write("#ifdef IROP_HASSIDEEFFECTS_IMPL\n")
+    output_file.write("#ifdef IROP_HASSIDEEFFECTS\n")
 
     for prop, T in [
         ("HasSideEffects", "bool"),
         ("ImplicitFlagClobber", "bool"),
         ("LoweredX87", "bool"),
+        ("AccessesGuestMemory", "bool"),
         ("TiedSource", "int8_t"),
     ]:
         output_file.write(
-            f"constexpr std::array<{'uint8_t' if T == 'bool' else T}, OP_LAST + 1> {prop}_ = {{\n"
+            f"inline constexpr std::array<{'uint8_t' if T == 'bool' else T}, OP_LAST + 1> {prop}_ = {{\n"
         )
         for op in IROps:
             if T == "bool":
@@ -535,17 +533,17 @@ def print_ir_hassideeffects():
 
         output_file.write("};\n\n")
 
-        output_file.write(f"{T} {prop}(IROps Op) {{\n")
+        output_file.write(f"[[nodiscard]] inline {T} {prop}(IROps Op) {{\n")
         output_file.write(f"  return {prop}_[Op];\n")
         output_file.write("}\n")
 
-    output_file.write("#undef IROP_HASSIDEEFFECTS_IMPL\n")
+    output_file.write("#undef IROP_HASSIDEEFFECTS\n")
     output_file.write("#endif\n\n")
 
 def print_ir_gethasdest():
-    output_file.write("#ifdef IROP_GETHASDEST_IMPL\n")
+    output_file.write("#ifdef IROP_GETHASDEST\n")
 
-    output_file.write("constexpr std::array<bool, OP_LAST + 1> IRDest = {\n")
+    output_file.write("inline constexpr std::array<bool, OP_LAST + 1> IRDest = {\n")
     for op in IROps:
         if op.HasDest:
             output_file.write("\ttrue,\n")
@@ -554,11 +552,11 @@ def print_ir_gethasdest():
 
     output_file.write("};\n\n")
 
-    output_file.write("bool GetHasDest(IROps Op) {\n")
+    output_file.write("[[nodiscard]] inline bool GetHasDest(IROps Op) {\n")
     output_file.write("  return IRDest[Op];\n")
     output_file.write("}\n")
 
-    output_file.write("#undef IROP_GETHASDEST_IMPL\n")
+    output_file.write("#undef IROP_GETHASDEST\n")
     output_file.write("#endif\n\n")
 
 # Print out IR argument printing
@@ -731,6 +729,10 @@ def print_ir_allocator_helpers():
             # Lets the dispatcher see which guest instructions can be followed by changed code, for inline SMC checks.
             if op.CodeMayChange:
                 output_file.write("\t\tRecordCodeMayChange();\n")
+
+            # Lets the dispatcher record the state that a fault finds. This is after SaveNZCV, which can move the flags.
+            if op.AccessesGuestMemory:
+                output_file.write("\t\tRecordGuestMemoryAccess();\n")
 
             output_file.write("\t\tauto _Op = AllocateOp<IROp_{}, IROps::OP_{}>();\n".format(op.Name, op.Name.upper()))
 

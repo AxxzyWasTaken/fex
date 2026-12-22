@@ -10,7 +10,7 @@
       "FLAGM2",
       "CRYPTO"
     ],
-    "BinaryCacheVersion": 70
+    "BinaryCacheVersion": 73
   },
   "Instructions": {
     "pshufb mm0, mm1": {
@@ -143,7 +143,7 @@
       ]
     },
     "pmaddubsw xmm0, xmm1": {
-      "ExpectedInstructionCount": 9,
+      "ExpectedInstructionCount": 8,
       "Comment": [
         "{u,s}xtl{,2} and uzp{1,2} can be more optimal",
         "Up-front zero extend and sign extend the elements in place",
@@ -152,15 +152,14 @@
         "0x66 0x0f 0x38 0x04"
       ],
       "ExpectedArm64ASM": [
-        "uxtl v2.8h, v16.8b",
-        "sxtl v3.8h, v17.8b",
+        "ushr v2.8h, v16.8h, #8",
+        "sshr v3.8h, v17.8h, #8",
         "mul v2.8h, v2.8h, v3.8h",
-        "uxtl2 v3.8h, v16.16b",
-        "sxtl2 v4.8h, v17.16b",
-        "mul v3.8h, v3.8h, v4.8h",
-        "uzp1 v4.8h, v2.8h, v3.8h",
-        "uzp2 v2.8h, v2.8h, v3.8h",
-        "sqadd v16.8h, v4.8h, v2.8h"
+        "shl v3.8h, v16.8h, #8",
+        "ushr v3.8h, v3.8h, #1",
+        "shl v4.8h, v17.8h, #8",
+        "sqdmulh v3.8h, v3.8h, v4.8h",
+        "sqadd v16.8h, v3.8h, v2.8h"
       ]
     },
     "phsubw mm0, mm1": {

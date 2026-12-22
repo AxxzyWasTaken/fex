@@ -157,12 +157,23 @@ public:
   [[nodiscard]]
   JITBlockInfo GetBlockInfoFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) const;
 
+  struct GuestInstructionInfo {
+    // Null if HostPC isn't in a block.
+    const CPU::CPUBackend::JITCodeTail* InlineTail {};
+    uint64_t RIP {};
+    // The host carry is the inverse of CF.
+    bool CarryInverted {true};
+  };
+  [[nodiscard]]
+  GuestInstructionInfo GetGuestInstructionFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) const;
+
   bool IsAddressInCurrentBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, uint64_t Address, uint64_t Size) override;
   bool IsCurrentBlockSingleInst(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
   uint64_t GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
+  uint32_t GetBlockStackSize(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
 
   uint64_t RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
-  uint32_t ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, bool WasInJIT, const uint64_t* HostGPRs, uint64_t PSTATE) override;
+  uint32_t ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, const uint64_t* HostGPRs, uint64_t PSTATE) override;
   void SetFlagsFromCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, uint32_t EFLAGS) override;
   uint64_t FlipHostEFLAGS(uint32_t ChangedEFLAGS, uint64_t* HostGPRs, uint64_t PSTATE) override;
 
@@ -205,6 +216,8 @@ public:
   void DestroyThread(FEXCore::Core::InternalThreadState* Thread) override;
 
 #ifndef _WIN32
+  void PauseBeforeFork() override;
+  void ResumeAfterFork(bool Child) override;
   void LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) override;
   void UnlockAfterFork(FEXCore::Core::InternalThreadState* Thread, bool Child) override;
 #endif

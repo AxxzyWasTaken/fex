@@ -27,9 +27,9 @@ namespace CPU {
     {0x0000'0000'0000'0000ULL, 0x8000'0000'0000'0000ULL}, // NAMED_VECTOR_PSUBADDPD_INVERT_UPPER
     {0x0000'0001'0000'0000ULL, 0x0000'0003'0000'0002ULL}, // NAMED_VECTOR_MOVMSKPS_SHIFT
     {0x040B'0E01'0B0E'0104ULL, 0x0C03'0609'0306'090CULL}, // NAMED_VECTOR_AESKEYGENASSIST_SWIZZLE
-    {0x0706'0504'FFFF'FFFFULL, 0xFFFF'FFFF'0B0A'0908ULL}, // NAMED_VECTOR_BLENDPS_0110B
+    {0xFFFF'FFFF'0000'0000ULL, 0x0000'0000'FFFF'FFFFULL}, // NAMED_VECTOR_BLENDPS_0110B
     {0x0706'0504'0302'0100ULL, 0xFFFF'FFFF'0B0A'0908ULL}, // NAMED_VECTOR_BLENDPS_0111B
-    {0xFFFF'FFFF'0302'0100ULL, 0x0F0E'0D0C'FFFF'FFFFULL}, // NAMED_VECTOR_BLENDPS_1001B
+    {0x0000'0000'FFFF'FFFFULL, 0xFFFF'FFFF'0000'0000ULL}, // NAMED_VECTOR_BLENDPS_1001B
     {0x0706'0504'0302'0100ULL, 0x0F0E'0D0C'FFFF'FFFFULL}, // NAMED_VECTOR_BLENDPS_1011B
     {0xFFFF'FFFF'0302'0100ULL, 0x0F0E'0D0C'0B0A'0908ULL}, // NAMED_VECTOR_BLENDPS_1101B
     {0x0706'0504'FFFF'FFFFULL, 0x0F0E'0D0C'0B0A'0908ULL}, // NAMED_VECTOR_BLENDPS_1110B
@@ -239,7 +239,7 @@ namespace CPU {
       uint16_t Val[8];
     };
     // 16-bit words in [127:112], [111:96], [95:80], [79:64], [63:48], [47:32], [31:16], [15:0] are selected using 8-bit swizzle.
-    // Expectation for this LUT is to simulate PBLENDW with ARM's TBX (one register) instruction.
+    // Expectation for this LUT is to simulate PBLENDW with ARM's BSL, BIT and BIF instructions.
     // PBLENDW behaviour:
     // 16-bit words from the source is moved in to the destination based on the bit in the swizzle.
     // Dest[15:0]    = Swizzle[0] ? Src[15:0] : Dest[15:0]
@@ -252,16 +252,10 @@ namespace CPU {
     // Dest[127:112] = Swizzle[7] ? Src[127:112] : Dest[127:112]
 
     std::array<LUTType, 256> TotalLUT {};
-    const uint16_t WordSelectionSrc[8] = {
-      0x01'00, 0x03'02, 0x05'04, 0x07'06, 0x09'08, 0x0B'0A, 0x0D'0C, 0x0F'0E,
-    };
-
-    constexpr uint16_t OriginalDest = 0xFF'FF;
-
     for (size_t i = 0; i < 256; ++i) {
       auto& LUT = TotalLUT[i];
       for (size_t j = 0; j < 8; ++j) {
-        LUT.Val[j] = ((i >> j) & 1) ? WordSelectionSrc[j] : OriginalDest;
+        LUT.Val[j] = ((i >> j) & 1) ? 0xFFFF : 0;
       }
     }
     return TotalLUT;

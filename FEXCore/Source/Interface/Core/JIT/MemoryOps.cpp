@@ -2067,13 +2067,13 @@ DEF_OP(MemSet) {
 
           // If backwards, then we need to adjust the starting address because
           // set{p, m, e} memset forwards, so we need to slide this bad boy
-          // back like: (address - count) + 1.
+          // back like: (address - count) + element size.
           //
           // This lets us offset the address such that we can treat a backwards
           // memset as if it were a forwards one.
           if (IsBackwards) {
             sub(TMP2, TMP2, TMP1);
-            add(ARMEmitter::Size::i64Bit, TMP2, TMP2, 1);
+            add(ARMEmitter::Size::i64Bit, TMP2, TMP2, Size);
           }
 
           // Unfortunately set operations fiddle with NZCV, so we need to preserve it.
@@ -2354,7 +2354,8 @@ DEF_OP(MemCpy) {
         ARMEmitter::ForwardLabel OverlapCase;
         mrs(TMP4, ARMEmitter::SystemRegister::NZCV);
         sub(ARMEmitter::Size::i64Bit, TMP1, TMP2, TMP3);
-        cmp(ARMEmitter::Size::i64Bit, TMP1, Length.X());
+        // Length counts elements, while the distance is in bytes.
+        cmp(ARMEmitter::Size::i64Bit, TMP1, Length.X(), ARMEmitter::ShiftType::LSL, FEXCore::ilog2(Size));
         mov(TMP1, Length.X());
         (void)bc(ARMEmitter::Condition::CC_LT, &OverlapCase);
 

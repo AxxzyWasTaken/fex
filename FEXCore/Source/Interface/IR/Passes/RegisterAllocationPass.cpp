@@ -649,7 +649,24 @@ static bool KillMove(const IROp_Header* LastOp, IROp_Header* IROp, Ref LastNode,
     }
   }
 
-  return LastOp->Op == OP_STOREREGISTER;
+  if (LastOp->Op != OP_STOREREGISTER) {
+    return false;
+  }
+
+  // If an access of guest memory faults, the signal handler sees the register, and the instruction may run again from its start.
+  return !IR::AccessesGuestMemory(IROp->Op);
+}
+
+// Operations on guest memory that write registers which are their arguments.
+static bool WritesItsArguments(IROps Op) {
+  switch (Op) {
+  case OP_LOADMEMPAIR:
+  case OP_POP:
+  case OP_POPTWO:
+  case OP_MEMCPY:
+  case OP_CASPAIR: return true;
+  default: return false;
+  }
 }
 
 static bool IsSignext(const IROp_Header* IROp, OrderedNodeWrapper Src, OpSize Size) {
@@ -989,6 +1006,42 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
         }
       };
 
+      // A guest register must not change before an earlier access of guest memory, by the same guest instruction or another one. If that
+      // faults, the signal handler sees the register, and the instruction may run again from its start. So the store of a guest register
+      // can only be hoisted if the walk hasn't passed an access since then.
+      uint32_t NumAccesses = 0;
+      std::array<std::array<uint32_t, 32>, IR::NumClasses> AccessesAtStore;
+      Ref PoppedAddress = nullptr;
+
+      // Some accesses write their results to registers that are arguments. These writes come after the access.
+      const auto KeepWrittenArguments = [&](const IROp_Header* IROp) {
+        for (int i = 0; i < IR::GetRAArgs(IROp->Op); ++i) {
+          auto Arg = IROp->Args[i];
+          Arg.ClearKill();
+          if (!IsValidArg(Arg)) {
+            continue;
+          }
+          const Ref Value = IR->GetNode(Arg);
+          const auto Reg = PreferredReg[Arg.ID().Value];
+          if (Reg.IsInvalid() || GetClass(Reg)->RegToSSA[Reg.Reg] != Value) {
+            continue;
+          }
+          const auto ArgOp = IR->GetOp<IROp_Header>(Value)->Op;
+          if (ArgOp != OP_ALLOCATEGPR && ArgOp != OP_ALLOCATEGPRAFTER && ArgOp != OP_ALLOCATEFPR) {
+            // The stack pointer of a POP was copied from the same register before, or from RBP by LEAVE, which can run again with that.
+            // Only the last POP of an instruction can write it to the guest register.
+            if (IROp->Op != OP_POP || Value == PoppedAddress) {
+              continue;
+            }
+            PoppedAddress = Value;
+          }
+          auto& Accesses = AccessesAtStore[Reg.Class][Reg.Reg];
+          if (Accesses == NumAccesses) {
+            ++Accesses;
+          }
+        }
+      };
+
       while (1) {
         auto [CodeNode, IROp] = CodeLast();
         // End of iteration gunk
@@ -997,32 +1050,45 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
         // owning each register, used below. Since we initialized Class->Available,
         // RegToSSA is otherwise undefined so we can stash our temps there.
         const Ref SRANode = DecodeSRANode(IROp, CodeNode);
+        bool IsAccess = false;
         if (SRANode != nullptr) {
           auto Reg = DecodeSRAReg(IROp, CodeNode);
 
           PreferredReg[IR->GetID(SRANode).Value] = Reg;
           GetClass(Reg)->RegToSSA[Reg.Reg] = SRANode;
           ChainedPreferredMask[Reg.Class] &= ~(1u << Reg.Reg);
+          // PF and AF are like NZCV: they are written before an instruction stores its result.
+          AccessesAtStore[Reg.Class][Reg.Reg] = IROp->Op == OP_STOREREGISTER ? NumAccesses : ~0U;
         } else if (IROp->Op == OP_GUESTOPCODE || IROp->Op == OP_LOADMEM || IROp->Op == OP_LOADMEMTSO || IROp->Op == OP_STOREMEM ||
                    IROp->Op == OP_STOREMEMTSO || IROp->Op == OP_VBROADCASTFROMMEM || IROp->Op == OP_LOADMEMX87SVEOPTPREDICATE ||
                    IR::HasSideEffects(IROp->Op)) {
           ClearChainedPreferences();
+          IsAccess = IR::AccessesGuestMemory(IROp->Op);
         }
 
         // Coalescing an SRA store is equivalent to hoisting the store,
         // implying write-after-write and read-after-write hazards. We can only
-        // coalesce if there is no intervening load/store (and for chained
-        // TiedSource preferences, no intervening GuestOpcode or faulting op).
+        // coalesce if there is no intervening load/store of the register and no
+        // intervening access of guest memory (and for chained TiedSource
+        // preferences, no intervening GuestOpcode or faulting op).
         //
         // Reset PreferredReg if that is not the case, ensuring SRA correctness.
         PhysicalRegister ValidPref = PhysicalRegister::Invalid();
         if (auto Reg = PreferredReg[IR->GetID(CodeNode).Value]; !Reg.IsInvalid()) {
-          if (GetClass(Reg)->RegToSSA[Reg.Reg] != CodeNode) {
+          if (GetClass(Reg)->RegToSSA[Reg.Reg] != CodeNode || AccessesAtStore[Reg.Class][Reg.Reg] < NumAccesses) {
             PreferredReg[IR->GetID(CodeNode).Value] = PhysicalRegister::Invalid();
           } else {
             ValidPref = Reg;
             ChainedPreferredMask[Reg.Class] &= ~(1u << Reg.Reg);
           }
+        }
+
+        // The result of an access is written after it.
+        if (IsAccess) {
+          if (WritesItsArguments(IROp->Op)) {
+            KeepWrittenArguments(IROp);
+          }
+          ++NumAccesses;
         }
 
         const int NumArgs = IR::GetRAArgs(IROp->Op);

@@ -91,7 +91,7 @@ TEST_CASE("ReconstructCompactedEFLAGS does not leak RFLAG_NZCV_LOC or upper flag
       // Set garbage upper bits in a 1-bit flag slot to verify & 1U masking prevents bit bleed.
       Frame->State.flags[FEXCore::X86State::RFLAG_ID_LOC] = 0xFF;
 
-      const uint32_t Reconstructed = Env.CTX->ReconstructCompactedEFLAGS(Env.Thread, false, nullptr, 0);
+      const uint32_t Reconstructed = Env.CTX->ReconstructCompactedEFLAGS(Env.Thread, 0, nullptr, 0);
       CHECK((Reconstructed & 0xFFC00000U) == 0);
       CHECK(Reconstructed == InputEFLAGS);
     }
@@ -119,7 +119,7 @@ TEST_CASE("SetFlagsFromCompactedEFLAGS stops at RFLAG_ID_LOC and ignores bits 22
         CHECK(Frame->State.flags[i] == 0);
       }
 
-      const uint32_t Reconstructed = Env.CTX->ReconstructCompactedEFLAGS(Env.Thread, false, nullptr, 0);
+      const uint32_t Reconstructed = Env.CTX->ReconstructCompactedEFLAGS(Env.Thread, 0, nullptr, 0);
       CHECK((Reconstructed & 0xFFC00000U) == 0);
       CHECK((Reconstructed & (1U << FEXCore::X86State::RFLAG_ID_LOC)) != 0);
     }

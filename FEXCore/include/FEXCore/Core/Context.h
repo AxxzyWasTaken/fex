@@ -83,6 +83,8 @@ public:
   IsAddressInCurrentBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, uint64_t Address, uint64_t Size) = 0;
   FEX_DEFAULT_VISIBILITY virtual bool IsCurrentBlockSingleInst(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) = 0;
   FEX_DEFAULT_VISIBILITY virtual uint64_t GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) = 0;
+  ///< How far the stack pointer is lowered inside of the block. To leave it other than through its exits, add this again.
+  FEX_DEFAULT_VISIBILITY virtual uint32_t GetBlockStackSize(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) = 0;
 
   ///< State reconstruction helpers
   ///< Reconstructs the guest RIP from the passed in thread context and related Host PC.
@@ -91,17 +93,17 @@ public:
    * @brief Reconstructs a compacted EFLAGS from FEX's internal EFLAG representation.
    *
    * @param Thread The thread getting the state reconstructed
-   * @param WasInJIT If the code was in the JIT at the time.
-   * @param HostGPRs The host Arm64 GPRs at the point of state inside the JIT.
+   * @param HostPC The host PC if the code was in the JIT at the time. The JIT keeps the carry in different forms, depending on the PC.
+   * @param HostGPRs The host Arm64 GPRs at the point of state inside the JIT, or nullptr.
    * @param PSTATE The Arm64 PState value.
    *
-   * If WasInJIT is false then HostGPRs and PSTATE is ignored, with the assumption that the FEX JIT has already stored all state in to the
+   * If HostGPRs is nullptr then HostPC and PSTATE are ignored, with the assumption that the FEX JIT has already stored all state in to the
    * ThreadState object.
    *
    * @return x86 EFLAGS reconstructed
    */
   FEX_DEFAULT_VISIBILITY virtual uint32_t
-  ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, bool WasInJIT, const uint64_t* HostGPRs, uint64_t PSTATE) = 0;
+  ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, const uint64_t* HostGPRs, uint64_t PSTATE) = 0;
   ///< Sets FEX's internal EFLAGS representation to the passed in compacted form.
   FEX_DEFAULT_VISIBILITY virtual void SetFlagsFromCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, uint32_t EFLAGS) = 0;
   /**
@@ -135,6 +137,11 @@ public:
 
   FEX_DEFAULT_VISIBILITY virtual void DestroyThread(FEXCore::Core::InternalThreadState* Thread) = 0;
 #ifndef _WIN32
+  // Waits for the running disk cache store and holds back the next one until ResumeAfterFork. Call it once per fork, before the first
+  // LockBeforeFork: the store may need those locks, and retrying them must not let another store start. Several threads can pause at once.
+  FEX_DEFAULT_VISIBILITY virtual void PauseBeforeFork() {}
+  // Call it once per fork, after the last UnlockAfterFork.
+  FEX_DEFAULT_VISIBILITY virtual void ResumeAfterFork(bool Child) {}
   FEX_DEFAULT_VISIBILITY virtual void LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) {}
   FEX_DEFAULT_VISIBILITY virtual void UnlockAfterFork(FEXCore::Core::InternalThreadState* Thread, bool Child) {}
 #endif

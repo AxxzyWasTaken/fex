@@ -155,6 +155,7 @@ public:
     CFInverted = CFInvertedABI;
 
     FlushRegisterCache();
+    GuestInstruction.Marked = false;
 
     // Start block in X87 state.
     // This is important to ensure that blocks always start with the same state independently of predecessors
@@ -1241,6 +1242,14 @@ public:
     _StoreContext(Size, Class, Value, Offset);
   }
 
+  // Call this before each guest instruction. Mark is false if the instruction can't fault.
+  void StartGuestInstruction(uint64_t Offset, bool Mark) {
+    GuestInstruction = {.Offset = Offset, .Active = true};
+    if (Mark) {
+      MarkGuestInstruction();
+    }
+  }
+
   // KeepLazyPFAF: see CalculateDeferredFlags.
   void FlushRegisterCache(bool SRAOnly = false, bool MMXOnly = false, bool KeepLazyPFAF = false) {
     // At block boundaries, fix up the carry flag.
@@ -1275,6 +1284,11 @@ public:
 
       Mask &= (GPRMask | FPRMask);
       Bits &= Mask;
+
+      // A signal frame gets DF from the context, and if the handler changes RIP, the code after it runs with DF from the frame. Writes of DF are
+      // rare, so store them at once, but keep the cached value.
+      Bits |= RegCache.Written & (1ull << DFIndex);
+      RegCache.Written &= ~(1ull << DFIndex);
     }
 
     if (MMXOnly) {
@@ -1348,6 +1362,14 @@ protected:
     MayHaveChangedCode = true;
   }
 
+  // An instruction can change the form of the carry before it accesses memory. Mark it again in that case.
+  void RecordGuestMemoryAccess() override {
+    // Optimization passes emit memory accesses as well.
+    if (GuestInstruction.Active && (!GuestInstruction.Marked || GuestInstruction.MarkedCarryInverted != CFInverted)) {
+      MarkGuestInstruction();
+    }
+  }
+
   void SaveNZCV(IROps Op = OP_DUMMY) override {
     /* Some opcodes are conservatively marked as clobbering flags, but in fact
      * do not clobber flags in certain conditions. Check for that here as an
@@ -1391,6 +1413,20 @@ protected:
   }
 
 private:
+  // The guest instruction that is being translated, and what its last IROp_GuestOpcode in this block says.
+  struct {
+    uint64_t Offset {};
+    bool Active {};
+    bool Marked {};
+    bool MarkedCarryInverted {};
+  } GuestInstruction;
+
+  void MarkGuestInstruction() {
+    GuestInstruction.Marked = true;
+    GuestInstruction.MarkedCarryInverted = CFInverted;
+    _GuestOpcode(GuestInstruction.Offset, CFInverted);
+  }
+
   FEX_CONFIG_OPT(ReducedPrecisionMode, X87REDUCEDPRECISION);
   FEX_CONFIG_OPT(UndefinedFlagAcidTest, UNDEFINEDFLAGACIDTEST);
 
@@ -2281,7 +2317,48 @@ private:
 
     // The index of the current instruction in the current block.
     uint32_t Index;
+
+    // XMM registers in which every byte is known to be 0 or 0xff, and the ID of the first
+    // IR node after the write. An older LoadRegister node has read another value.
+    uint16_t ByteMasks;
+    uint32_t ByteMaskSince[16];
   } RegCache {};
+
+  // True if every byte of the vector is known to be 0 or 0xff: compare results and logic on them.
+  bool IsByteMask(Ref Node, uint32_t Depth = 0) {
+    const auto Wrapped = WrapNode(Node);
+    const auto* Header = GetOpHeader(Wrapped);
+    switch (Header->Op) {
+    case OP_VCMPEQ:
+    case OP_VCMPEQZ:
+    case OP_VCMPGT:
+    case OP_VCMPGTZ:
+    case OP_VCMPLTZ: return true;
+    case OP_LOADREGISTER: {
+      const auto* Load = Header->C<IR::IROp_LoadRegister>();
+      return Load->Class == RegClass::FPR && Load->Reg < 16 && ((RegCache.ByteMasks >> Load->Reg) & 1) != 0 &&
+             Wrapped.ID().Value >= RegCache.ByteMaskSince[Load->Reg];
+    }
+    case OP_VUMIN:
+    case OP_VUMAX:
+      if (Header->ElementSize != OpSize::i8Bit) {
+        return false;
+      }
+      [[fallthrough]];
+    case OP_VAND:
+    case OP_VANDN:
+    case OP_VOR:
+    case OP_VXOR:
+      // The limit bounds the work for long chains in the upper halves of YMM registers.
+      return Depth < 3 && IsByteMask(UnwrapNode(Header->Args[0]), Depth + 1) && IsByteMask(UnwrapNode(Header->Args[1]), Depth + 1);
+    default: return false;
+    }
+  }
+
+  // Copies the sign bit of every byte to the whole byte.
+  Ref SignToByteMask(IR::OpSize Size, Ref Src) {
+    return IsByteMask(Src) ? Src : _VCMPLTZ(Size, OpSize::i8Bit, Src);
+  }
 
   void ClearLastDefCache() {
     uint64_t Mask = RegCache.LastDefValid;
@@ -2294,6 +2371,7 @@ private:
       Mask &= Mask - 1;
     }
     RegCache.LastDefValid = 0;
+    RegCache.ByteMasks = 0;
   }
 
   AddrBaseCache AddrCache {};
@@ -2329,6 +2407,8 @@ private:
     RegCache.LastDef[Index] = nullptr;
     if (Index >= GPR0Index && Index <= GPR15Index) {
       AddrCache.InvalidateGPR(Index - GPR0Index);
+    } else if (Index >= FPR0Index && Index <= FPR15Index) {
+      RegCache.ByteMasks &= ~(1U << (Index - FPR0Index));
     }
   }
 
@@ -2454,6 +2534,11 @@ private:
     RegCache.LastDefIndex[Index] = RegCache.Index;
     if (Index >= GPR0Index && Index <= GPR15Index) {
       AddrCache.InvalidateGPR(Index - GPR0Index);
+    } else if (Index >= FPR0Index && Index <= FPR15Index) {
+      const uint32_t XMM = Index - FPR0Index;
+      const bool ByteMask = IsByteMask(Value);
+      RegCache.ByteMasks = (RegCache.ByteMasks & ~(1U << XMM)) | (uint32_t(ByteMask) << XMM);
+      RegCache.ByteMaskSince[XMM] = DualListData.ListSize() / sizeof(OrderedNode);
     }
   }
 
@@ -2666,6 +2751,9 @@ private:
 
   fextl::vector<std::pair<uint64_t, Ref>> CachedIndexedNamedVectorConstants;
 
+  // The index mask of PSHUFB for the current block, by log2 of the vector size.
+  Ref CachedPSHUFBMask[NamedVectorConstantSizeSlots] {};
+
   // Load and cache a named vector constant.
   Ref LoadAndCacheNamedVectorConstant(IR::OpSize Size, FEXCore::IR::NamedVectorConstant NamedConstant) {
     const auto log2_size_bytes = FEXCore::ilog2(IR::OpSizeToSize(Size));
@@ -2720,6 +2808,7 @@ private:
     }
     NumDirtyNamedVectorSlots = 0;
     CachedIndexedNamedVectorConstants.clear();
+    std::fill(std::begin(CachedPSHUFBMask), std::end(CachedPSHUFBMask), nullptr);
   }
 
   std::optional<CondClass> DecodeNZCVCondition(uint8_t OP);
@@ -3046,7 +3135,8 @@ private:
 
   Ref VZeroExtendOperand(OpSize Size, X86Tables::DecodedOperand Op, Ref Value) {
     bool IsMMX = Op.IsGPR() && Op.Data.GPR.GPR >= X86State::REG_MM_0;
-    bool AlreadyExtended = Op.IsGPRDirect() || Op.IsGPRIndirect() || IsMMX;
+    // Every load to a vector register clears the bits above the loaded size, whatever the addressing mode.
+    bool AlreadyExtended = !Op.IsGPR() || IsMMX;
 
     return AlreadyExtended ? Value : _VMov(Size, Value);
   }

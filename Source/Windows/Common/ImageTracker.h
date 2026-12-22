@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <mutex>
 #include <map>
+#include <optional>
 #include <shared_mutex>
 #include <string_view>
 
@@ -39,7 +40,7 @@ FEXCore::CodeMapFileId ComputeCodeMapId(std::string_view FileName, uint32_t Time
 class ImageTracker : public FEXCore::CodeMapOpener {
 public:
   ImageTracker(FEXCore::Context::Context& CTX, bool IsGeneratingCache);
-  FEXCore::ExecutableFileSectionInfo HandleImageMap(std::string_view Path, uint64_t Address, bool MainImage);
+  std::optional<FEXCore::ExecutableFileSectionInfo> HandleImageMap(std::string_view Path, uint64_t Address, bool MainImage);
   void HandleImageUnmap(uint64_t Address, uint64_t Size);
 
   std::optional<FEXCore::ExecutableFileSectionInfo> LookupExecutableFileSection(uint64_t Address);

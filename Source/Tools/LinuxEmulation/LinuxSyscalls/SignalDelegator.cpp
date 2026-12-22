@@ -135,6 +135,36 @@ void SignalDelegator::FillSRAFPRs(FEXCore::Core::InternalThreadState* Thread, vo
 #endif
 }
 
+// Compares the registers from the guest's signal frame with those that the interrupted JIT code had.
+bool SignalDelegator::HandlerChangedRegisters(FEXCore::Core::InternalThreadState* Thread,
+                                              const ArchHelpers::Context::ContextBackup* Context, void* ucontext) const {
+#ifdef ARCHITECTURE_arm64
+  const auto& State = Thread->CurrentFrame->State;
+  const size_t GuestRegs = Is64BitMode ? 16 : 8;
+  const uint64_t GPRMask = Is64BitMode ? ~0ULL : ~0U;
+  const bool ConvergedRegisters = SupportsAVX && SupportsSVE256;
+
+  for (size_t i = 0; i < std::min<size_t>(Config.SRAGPRCount, GuestRegs); i++) {
+    if ((State.gregs[i] ^ ArchHelpers::Context::GetArmReg(ucontext, Config.SRAGPRMapping[i])) & GPRMask) {
+      return true;
+    }
+  }
+
+  if (!ConvergedRegisters && memcmp(State.avx_high, Context->GuestState.avx_high, sizeof(State.avx_high)) != 0) {
+    return true;
+  }
+
+  const auto* FPRs = ArchHelpers::Context::GetArmFPRs(ucontext);
+  for (size_t i = 0; i < std::min<size_t>(Config.SRAFPRCount, GuestRegs); i++) {
+    const void* XMM = ConvergedRegisters ? &State.xmm.avx.data[i][0] : &State.xmm.sse.data[i][0];
+    if (memcmp(&FPRs[Config.SRAFPRMapping[i]], XMM, sizeof(__uint128_t)) != 0) {
+      return true;
+    }
+  }
+#endif
+  return false;
+}
+
 void SignalDelegator::SpillSRA(FEXCore::Core::InternalThreadState* Thread, void* ucontext, uint32_t IgnoreMask) {
 #ifdef ARCHITECTURE_arm64
   Thread->CurrentFrame->State.rip = CTX->RestoreRIPFromHostPC(Thread, ArchHelpers::Context::GetPc(ucontext));
@@ -150,8 +180,8 @@ void SignalDelegator::SpillSRA(FEXCore::Core::InternalThreadState* Thread, void*
 
   SpillSRAFPRs(Thread, ucontext);
 
-  uint32_t EFlags =
-    CTX->ReconstructCompactedEFLAGS(Thread, true, ArchHelpers::Context::GetArmGPRs(ucontext), ArchHelpers::Context::GetArmPState(ucontext));
+  uint32_t EFlags = CTX->ReconstructCompactedEFLAGS(Thread, ArchHelpers::Context::GetPc(ucontext),
+                                                    ArchHelpers::Context::GetArmGPRs(ucontext), ArchHelpers::Context::GetArmPState(ucontext));
   CTX->SetFlagsFromCompactedEFLAGS(Thread, EFlags);
 #endif
 }
@@ -214,6 +244,7 @@ SignalDelegator::StoreThreadState(FEXCore::Core::InternalThreadState* Thread, in
   Context->FPStateLocation = 0;
   Context->UContextLocation = 0;
   Context->SigInfoLocation = 0;
+  Context->BlockStackSize = 0;
   Context->InSyscallInfo = Thread->CurrentFrame->InSyscallInfo;
 
   auto ThreadObject = FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread);
@@ -356,11 +387,26 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
       }
     }
 
+#ifdef ARCHITECTURE_arm64
+    // The host context has rounding and flush-to-zero of the interrupted code, and entering the code again doesn't set them.
+    if (Frame->State.mxcsr != Context->GuestState.mxcsr) {
+      ArchHelpers::Context::SetArmFPCRFromMXCSR(ucontext, Frame->State.mxcsr);
+    }
+#endif
+
     const bool IsSyscallTrap = (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_SYSCALL_TRAP) != 0;
-    if (!IsSyscallTrap && (Context->OriginalRIP != Frame->State.rip || Context->FaultToTopAndGeneratedException)) {
-      // The guest moved RIP, go back to the top of the dispatcher to run from there
+    // JIT code relies on what earlier instructions left in a register, like an upper half that has been zero since before a loop, or a
+    // byte that is zero-extended. After a change by the handler it must not go on with that, so enter it again, like after a change of
+    // RIP. After a fault in the middle of a block that isn't possible: x87 values and upper halves of YMM registers aren't in the
+    // context before its end.
+    const bool ChangedRegisters = (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_EXACT_STATE) &&
+                                  Context->InSyscallInfo == 0 && HandlerChangedRegisters(Thread, Context, ucontext);
+    if (!IsSyscallTrap && (Context->OriginalRIP != Frame->State.rip || Context->FaultToTopAndGeneratedException || ChangedRegisters)) {
+      // Go back to the top of the dispatcher to run from the frame's RIP.
       // The dispatcher will run a different guest instruction, so the interrupted syscall won't clear its spill mask.
       Frame->InSyscallInfo = 0;
+      // The interrupted block doesn't reach its exit, which would release its spill slots.
+      ArchHelpers::Context::SetSp(ucontext, ArchHelpers::Context::GetSp(ucontext) + Context->BlockStackSize);
       ArchHelpers::Context::SetPc(ucontext, Config.AbsoluteLoopTopAddressFillSRA);
       ArchHelpers::Context::SetFillSRASingleInst(ucontext, false);
       // Set our state register to point to our guest thread data
@@ -369,7 +415,7 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
                (ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_INJIT | ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_INDISPATCHER)) {
       // The interrupted code resumes with the static registers it holds in host registers, put the frame's values there.
       // Flags only get the handler's changes: the JIT may hold them in a different form at this point.
-      const uint32_t ChangedEFLAGS = Context->OriginalEFLAGS ^ CTX->ReconstructCompactedEFLAGS(Thread, false, nullptr, 0);
+      const uint32_t ChangedEFLAGS = Context->OriginalEFLAGS ^ CTX->ReconstructCompactedEFLAGS(Thread, 0, nullptr, 0);
       FillSRA(Thread, ucontext, Context->InSyscallInfo & 0xFFFF, ChangedEFLAGS);
     } else if (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_FPR_IN_UCONTEXT) {
       // The interrupted NoFP leaf thunk or fast syscall resumes without reloading static FPRs from
@@ -388,6 +434,8 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
     memcpy(&ArchHelpers::Context::GetUContext(ucontext)->uc_sigmask, &RestoredHostMask, sizeof(uint64_t));
   }
 }
+
+static bool IsAsyncSignal(const siginfo_t* Info, int Signal);
 
 bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadState* Thread, int Signal, void* info, void* ucontext,
                                                   GuestSigAction* GuestAction, stack_t* GuestStack) {
@@ -432,6 +480,10 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
     SpillSRA(Thread, ucontext, IgnoreMask);
 
     ContextBackup->Flags |= ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_INJIT;
+    ContextBackup->BlockStackSize = CTX->GetBlockStackSize(Thread, OldPC);
+    if (IgnoreMask == 0 && IsAsyncSignal(static_cast<const siginfo_t*>(info), Signal)) {
+      ContextBackup->Flags |= ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_EXACT_STATE;
+    }
   } else if (WasInJIT && InThunkCall) {
     // Reconstruct the thunk instruction RIP without touching the already-spilled static GPRs.
     Frame->State.rip = CTX->RestoreRIPFromHostPC(Thread, OldPC);
@@ -495,7 +547,7 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
   siginfo_t* HostSigInfo = reinterpret_cast<siginfo_t*>(info);
 
   ContextBackup->OriginalRIP = Thread->CurrentFrame->State.rip;
-  uint32_t eflags = CTX->ReconstructCompactedEFLAGS(Thread, false, nullptr, 0);
+  uint32_t eflags = CTX->ReconstructCompactedEFLAGS(Thread, 0, nullptr, 0);
   ContextBackup->OriginalEFLAGS = eflags;
 
   if (Is64BitMode) {

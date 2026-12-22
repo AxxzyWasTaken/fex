@@ -23,6 +23,8 @@ enum ContextFlags : uint32_t {
   CONTEXT_FLAG_INDISPATCHER = (1U << 1),
   CONTEXT_FLAG_FPR_IN_UCONTEXT = (1U << 2),
   CONTEXT_FLAG_SYSCALL_TRAP = (1U << 3),
+  // Interrupted by an asynchronous signal, which JIT code only takes where all guest state is in its registers and the context.
+  CONTEXT_FLAG_EXACT_STATE = (1U << 4),
 };
 
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
@@ -51,6 +53,9 @@ struct X86ContextBackup {
   uint32_t Flags;
   uint64_t OriginalRIP;
   uint32_t OriginalEFLAGS;
+
+  // How far the interrupted JIT code had lowered the stack pointer.
+  uint32_t BlockStackSize;
   uint64_t FPStateLocation;
   uint64_t UContextLocation;
   uint64_t SigInfoLocation;
@@ -80,6 +85,9 @@ struct ArmContextBackup {
   uint32_t Flags;
   uint64_t OriginalRIP;
   uint32_t OriginalEFLAGS;
+
+  // How far the interrupted JIT code had lowered the stack pointer.
+  uint32_t BlockStackSize;
   uint64_t FPStateLocation;
   uint64_t UContextLocation;
   uint64_t SigInfoLocation;
@@ -198,6 +206,25 @@ static inline void ClearArmAFP(void* ucontext) {
   // Clear FPCR.NEP (bit 2), FPCR.AH (bit 1), and FPCR.FIZ (bit 0) before returning to host C++.
   constexpr uint32_t AFPBits = (1U << 2) | (1U << 1) | (1U << 0);
   HostState->FPCR &= ~AFPBits;
+}
+
+// What the JIT does with FPCR for LDMXCSR.
+static inline void SetArmFPCRFromMXCSR(void* ucontext, uint32_t MXCSR) {
+  auto MContext = GetMContext(ucontext);
+  HostFPRState* HostState = reinterpret_cast<HostFPRState*>(&MContext->__reserved[0]);
+  LOGMAN_THROW_A_FMT(HostState->Head.Magic == FPR_MAGIC, "Wrong FPR Magic: 0x{:08x}", HostState->Head.Magic);
+
+  constexpr uint32_t FIZ = 1U << 0, NEP = 1U << 2, RModeMinus = 1U << 23, RModePlus = 1U << 22, FZ = 1U << 24;
+  uint32_t FPCR = HostState->FPCR & ~(RModeMinus | RModePlus | FZ);
+  // Rounding control has the bits for down and up in the other order.
+  FPCR |= (MXCSR & (1U << 13)) ? RModeMinus : 0;
+  FPCR |= (MXCSR & (1U << 14)) ? RModePlus : 0;
+  FPCR |= (MXCSR & (1U << 15)) ? FZ : 0;
+  if (FPCR & NEP) {
+    // DAZ only while the AFP bits of the JIT are set. Otherwise it gets set together with them.
+    FPCR = (FPCR & ~FIZ) | ((MXCSR & (1U << 6)) ? FIZ : 0);
+  }
+  HostState->FPCR = FPCR;
 }
 
 static inline uint64_t GetArmESR(void* ucontext) {
