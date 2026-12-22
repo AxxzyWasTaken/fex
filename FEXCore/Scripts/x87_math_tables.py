@@ -142,12 +142,21 @@ def constants(comment, name, polynomials, values):
     out.append("};\n")
 
 
+def alternating(polynomial):
+    return [c if n % 2 == 0 else -c for n, c in enumerate(polynomial)]
+
+
 def table(comment, kind, name, entries, columns=1):
     out.append(f"// {comment}")
     out.append(f"inline constexpr {kind} {name}[{len(entries)}] = {{")
     for i in range(0, len(entries), columns):
         out.append("  " + ", ".join(entries[i:i + columns]) + ",")
     out.append("};\n")
+
+
+def constant(comment, kind, name, value):
+    out.append(f"// {comment}")
+    out.append(f"inline constexpr {kind} {name} = {value};\n")
 
 
 # Logarithm. For each 128th of [1, 2) a factor of 9 bits that takes it close to 1. The first and last ones have to be 1 and 1/2, so that
@@ -186,6 +195,17 @@ constants("Power of two", "ExpConstants", [
           ], [
               ("Ln2", "ln(2), 128 fractional bits", u128(LN2, 128)),
               ("C3", "1 / 6, 128 fractional bits", u128(ONE // 6, 128)),
+          ])
+
+# Arc tangent
+table("atan(i / 64), 127 fractional bits", "Uint128", "AtanOf64th", [u128(atan(i, 64) if i else 0, 127) for i in range(65)])
+constant("pi / 2, 126 fractional bits", "Uint128", "HalfPi", u128(PI // 2, 126))
+constant("pi, 126 fractional bits", "Uint128", "Pi", u128(PI, 126))
+constants("Arc tangent", "AtanConstants", [
+              ("Poly", "(atan(t) / t - 1 + t^2 / 3) / t^4 in terms of t^2 <= 2^-14, 64 fractional bits. The signs alternate.", "uint64_t", 64,
+               alternating(fit([(-1) ** n * ONE // (2 * n + 5) for n in range(60)], 0, ONE >> 14, 3))),
+          ], [
+              ("C3", "1 / 3, 128 fractional bits", u128(ONE // 3, 128)),
           ])
 
 print("""// SPDX-License-Identifier: MIT

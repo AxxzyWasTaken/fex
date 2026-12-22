@@ -12,6 +12,7 @@
 #include "Common/SoftFloat.h"
 #include "Common/X87MathTables.h"
 
+#include <algorithm>
 #include <bit>
 #include <cstdint>
 #include <utility>
@@ -30,6 +31,7 @@ struct Unrounded {
 // The largest errors of the mantissas. The sums behind them are next to the polynomials, a relative error of 2^-n is up to 2^(128 - n) here.
 constexpr uint64_t LogError = 1ULL << 45;  // The sum is 2^44.6, the largest error found was 2^42.3.
 constexpr uint64_t ExpError = 1ULL << 43;  // 2^39.8, found 2^39.1
+constexpr uint64_t AtanError = 1ULL << 41; // 2^38.3, found 2^37.8
 
 // Loads need fewer instructions than the up to four moves that the compiler takes for a constant that it knows.
 template<typename T>
@@ -345,6 +347,142 @@ inline bool F2XM1(Unrounded* Result, const X80SoftFloat& ST0) {
   return true;
 }
 
+// Numerator / Denominator in Q127, too small by less than 2^12 or too large by up to 2. Both have their highest bit set.
+[[gnu::always_inline]]
+inline Uint128 Divide(Uint128 Numerator, Uint128 Denominator) {
+  const uint64_t D = High(Denominator);
+  // 2^127 / D, never too large. First with 30 bits, then with one step of Newton's method.
+  const uint64_t Estimate = (~0ULL / ((D >> 32) + 1)) << 31;
+  // 1 - D * Estimate / 2^127 in Q93, and its product with the estimate
+  const uint64_t Missing = static_cast<uint64_t>(((Uint128 {1} << 127) - Uint128 {D} * Estimate) >> 34);
+  const uint64_t Reciprocal = Estimate + (High(Uint128 {Estimate} * Missing) >> 29);
+
+  // As in long division with digits of 64 bits. The second one is calculated with 53 bits, which is where nearly all of the error is from.
+  const uint64_t Quotient = High(Uint128 {High(Numerator)} * Reciprocal);                      // Q63
+  const __int128 Rest = Numerator - (MulHigh(Quotient, Denominator) << 1);                     // Same scale as the numerator
+  const int64_t Correction = MulHighSigned(static_cast<int64_t>(Rest >> 10), Reciprocal >> 1); // Q116
+  return (Uint128 {Quotient} << 64) + (static_cast<__int128>(Correction) << 11);
+}
+
+// atan(t) / t in Q127, t is in Q133 and not larger than 2^-7.
+// The error is less than 2^-89.8: q is wrong by 2^-63.7 (polynomial 2^-66.3, steps with 64 bits 2^-64) and gets multiplied by t^4. The
+// product t^2 * q has only 64 bits of t^2, that's 2^-76.3 and gets multiplied by t^2.
+[[gnu::always_inline]]
+inline Uint128 AtanRatio(Uint128 t) {
+  const Uint128 Square = MulHigh(t, t); // Q138
+  const uint64_t s = High(Square);
+  const auto& Constants = FromMemory(AtanConstants);
+  uint64_t q = Constants.Poly[3];
+  for (int i = 2; i >= 0; --i) {
+    q = Constants.Poly[i] - (High(Uint128 {q} * s) >> 10);
+  }
+  // 1 - t^2 * (1 / 3 - t^2 * q)
+  const Uint128 sq = (Uint128 {s} * q) >> 10;                               // Q138 to Q128
+  return (Uint128 {1} << 127) - (MulHigh(Square, Constants.C3 - sq) >> 11); // Q138 to Q127
+}
+
+// The arc tangent of a small quotient can be closer to a number where the rounding changes than the slow way can tell, because it's the
+// quotient less a bit: q * (1 - Change), and Change = q^2 * (1/3 - q^2 / 5 + q^4 / 7). This compares it with that number, multiplied by the
+// denominator, so that the quotient itself needs no rounding. It is for Distance > 21, so for quotients below 2^-22, and for those up to
+// 2^-21 if Small >= Large. The other ones up to 2^-21 don't need it, because q^5 / 5 is large enough for the slow way there.
+[[gnu::always_inline]]
+inline void RoundSmallAngle(Unrounded* Result, uint64_t Small, uint64_t Large, int32_t Distance, Uint128 Quotient) {
+  // The rounding changes at multiples of 2^63.
+  const Uint128 Border = ((Result->Mantissa >> 62) + 1) >> 1;
+  if (Result->Mantissa - (Border << 63) + AtanError > 2 * AtanError) {
+    return;
+  }
+
+  // q * Large - Border * Large in units of 2^63 of the mantissa. It has less than 90 bits, so it doesn't matter that the parts have more
+  // than 128.
+  const int32_t Shift = 64 - Distance - Result->Exponent; // 64 to 66
+  const auto Rest = static_cast<__int128>((Uint128 {Small} << Shift) - Border * Large);
+  // q * Large * Change, with 32 more bits. The error of the quotient makes this wrong by less than 2^5, the 64 bits of q^2 / 7 by 2^14.
+  const Uint128 Square = MulHigh(Quotient, Quotient);               // q^2 in Q(126 + 2 * Distance)
+  const Uint128 SquareFixed = ShiftRight(Square, 2 * Distance - 2); // Q128
+  const uint64_t Inner = ~0ULL / 5 - High(SquareFixed) / 7;         // Q64
+  const Uint128 Change = MulHigh(Square, FromMemory(AtanConstants).C3 - MulHigh(Inner, SquareFixed));
+  const auto Less = static_cast<__int128>(ShiftRight(MulHigh(Small, Change), 30 + 2 * Distance - Shift));
+  const __int128 Difference = Rest * (__int128 {1} << 32) - Less;
+
+  // Change isn't zero, even if nothing is left of it here.
+  const bool Below = Rest <= 0 || Difference < 0;
+  constexpr uint32_t Margin = 1U << 16;
+  if (Rest > 0 && static_cast<Uint128>(Difference + Margin) <= 2 * Margin) {
+    return;
+  }
+  Result->Error = 0;
+  Result->Mantissa = (Border << 63) + (Below ? -1 : 1);
+  if (!(Result->Mantissa >> 127)) {
+    // It crossed a power of two.
+    Result->Mantissa = Below ? ~Uint128 {0} : (Uint128 {1} << 127) + 1;
+    Result->Exponent += Below ? -1 : 1;
+  }
+}
+
+// Angle of the point (x, y)
+[[gnu::always_inline]]
+inline bool FPATAN(Unrounded* Result, const X80SoftFloat& ST1, const X80SoftFloat& ST0) {
+  Operand x, y;
+  if (!Decode(&x, ST0) || !Decode(&y, ST1)) [[unlikely]] {
+    return false;
+  }
+
+  int32_t Distance = x.Exponent - y.Exponent;
+  const bool Swap = Distance < 0 || (Distance == 0 && y.Significand > x.Significand);
+  const uint64_t Small = Swap ? x.Significand : y.Significand;
+  const uint64_t Large = Swap ? y.Significand : x.Significand;
+  Distance = Swap ? -Distance : Distance;
+
+  Result->Sign = y.Sign;
+  Result->Error = AtanError;
+
+  Uint128 Angle; // Q127, of Small / Large
+  uint32_t Index = 0;
+  if (Distance < 8) {
+    Index = (((Small >> 32 << 7) >> Distance) / (Large >> 32) + 1) >> 1;
+  }
+  if (Index) {
+    // atan(s / l) = atan(i / 64) + atan((64 * s - i * l) / (64 * l + i * s))
+    const Uint128 s = Uint128 {Small} << ((7 - Distance) & 7);
+    const Uint128 l = Uint128 {Large} << 7;
+    const __int128 Difference = (s << 6) - l * Index;
+    const Uint128 Denominator = (l << 6) + s * Index;
+    Angle = AtanOf64th[Index];
+    if (Difference != 0) {
+      const Uint128 Numerator = Difference < 0 ? -Difference : Difference;
+      const int NumeratorShift = CountLeadingZeros(Numerator), DenominatorShift = CountLeadingZeros(Denominator);
+      const Uint128 t = Divide(Numerator << NumeratorShift, Denominator << DenominatorShift) >> (NumeratorShift - DenominatorShift - 6);
+      const Uint128 Rest = MulHigh(t, AtanRatio(t)) >> 5;
+      Angle = Difference < 0 ? Angle - Rest : Angle + Rest;
+    }
+  } else {
+    const Uint128 Quotient = Divide(Uint128 {Small} << 64, Uint128 {Large} << 64);
+    const Uint128 t = ShiftRight(Quotient, Distance);
+    const Uint128 Ratio = AtanRatio(t << 6);
+    if (!Swap && !x.Sign) {
+      Result->Mantissa = MulHigh(Quotient, Ratio);
+      Result->Exponent = 1 - Distance - Normalize(&Result->Mantissa);
+      if (Distance > 21) [[unlikely]] {
+        RoundSmallAngle(Result, Small, Large, Distance, Quotient);
+      }
+      return true;
+    }
+    Angle = MulHigh(t, Ratio) << 1;
+  }
+
+  // Q126
+  Angle >>= 1;
+  if (Swap) {
+    Angle = x.Sign ? HalfPi + Angle : HalfPi - Angle;
+  } else if (x.Sign) {
+    Angle = Pi - Angle;
+  }
+  Result->Exponent = 1 - Normalize(&Angle);
+  Result->Mantissa = Angle;
+  return true;
+}
+
 // Results for operands that aren't numbers other than zero, as the CPU has them. These functions return false for other operands.
 enum class OperandClass {
   Zero,
@@ -452,6 +590,32 @@ inline bool SpecialF2XM1(X80SoftFloat* Result, softfloat_state* State, const X80
   case OperandClass::Infinity: *Result = x.Top.Sign ? X80SoftFloat(1, 0x3FFF, 1ULL << 63) : x; return true;
   default: return false;
   }
+}
+
+inline bool SpecialFPATAN(X80SoftFloat* Result, softfloat_state* State, uint16_t FCW, const X80SoftFloat& y, const X80SoftFloat& x) {
+  if (SpecialNaN(Result, State, y, x)) {
+    return true;
+  }
+  const auto X = Classify(x), Y = Classify(y);
+  Unrounded Angle {.Mantissa = Pi, .Exponent = 1, .Sign = static_cast<bool>(y.Top.Sign), .Error = 1};
+  if (X == OperandClass::Infinity && Y == OperandClass::Infinity) {
+    if (x.Top.Sign) {
+      Angle.Mantissa -= Pi / 4; // 3 / 4 * pi
+    } else {
+      Angle.Exponent = -1;
+    }
+  } else if (Y == OperandClass::Zero || X == OperandClass::Infinity) {
+    if (!x.Top.Sign) {
+      *Result = Zero(y.Top.Sign);
+      return true;
+    }
+  } else if (X == OperandClass::Zero || Y == OperandClass::Infinity) {
+    Angle.Exponent = 0;
+  } else {
+    return false;
+  }
+  Round(Result, FCW, Angle);
+  return true;
 }
 
 } // namespace FEXCore::X87Math

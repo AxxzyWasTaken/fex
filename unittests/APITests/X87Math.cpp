@@ -117,3 +117,31 @@ TEST_CASE("X87Math: F2XM1") {
     [](softfloat_state* State, const X80SoftFloat& x, const X80SoftFloat&) { return X80SoftFloat::F2XM1(State, x); },
     [] { return std::pair {Number(-8, -1), X80SoftFloat {}}; });
 }
+
+TEST_CASE("X87Math: FPATAN") {
+  Compare(true, X87Math::FPATAN, X80SoftFloat::FATAN, [] { return std::pair {Number(-6, 6), Number(-6, 6)}; });
+}
+
+TEST_CASE("X87Math: small arc tangents") {
+  // The quotient is just where the rounding changes, or above it by less than 2^-128. The arc tangent can be below it then.
+  const struct {
+    X80SoftFloat y, x;
+    uint16_t FCW;
+    X80SoftFloat Result;
+  } Cases[] = {
+    {{0, 0x2DAD, 1ULL << 63}, {0, 0x2DEF, ~0ULL}, 0x37F, {0, 0x3FBC, 0x8000000000000001ULL}},
+    {{0, 0x2851, 1ULL << 63}, {0, 0x288C, ~2ULL}, 0x37F, {0, 0x3FC3, 0x8000000000000001ULL}},
+    {{1, 0x33BA, 1ULL << 63}, {0, 0x6FAF, ~20ULL}, 0x37F, {1, 0x0409, 0x800000000000000BULL}},
+    {{0, 0x5E03, 1ULL << 63}, {0, 0x5E39, ~255ULL}, 0xF7F, {0, 0x3FC8, 0x800000000000007FULL}},
+    {{0, 0x3F00, 3ULL << 62}, {0, 0x3FFF, 1ULL << 63}, 0x37F, {0, 0x3F00, 3ULL << 62}},
+    {{0, 0x3F00, 3ULL << 62}, {0, 0x3FFF, 1ULL << 63}, 0x77F, {0, 0x3F00, (3ULL << 62) - 1}},
+    {{0, 0x3F00, 1ULL << 63}, {0, 0x3FFF, 1ULL << 63}, 0xF7F, {0, 0x3EFF, ~0ULL}},
+  };
+  for (const auto& Case : Cases) {
+    X87Math::Unrounded Value;
+    X80SoftFloat Result;
+    REQUIRE(X87Math::FPATAN(&Value, Case.y, Case.x));
+    REQUIRE(X87Math::Round(&Result, Case.FCW, Value));
+    CHECK(Same(Result, Case.Result));
+  }
+}

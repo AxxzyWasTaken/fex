@@ -382,8 +382,26 @@ template<>
 struct OpHandlers<IR::OP_F80ATAN> {
   FEXCORE_PRESERVE_ALL_ATTR static VectorRegType handle(uint16_t FCW, VectorRegType Src1, VectorRegType Src2, FEXCore::Core::CpuStateFrame* Frame) {
     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
+    X87Math::Unrounded Value;
+    X80SoftFloat Result;
+    if (X87Math::FPATAN(&Value, Src1, Src2) && X87Math::Round(&Result, FCW, Value)) [[likely]] {
+      return Result;
+    }
+    return Slow(FCW, Src1, Src2, Frame);
+  }
+
+private:
+  [[gnu::noinline]]
+  FEXCORE_PRESERVE_ALL_ATTR static VectorRegType Slow(uint16_t FCW, VectorRegType Src1, VectorRegType Src2, FEXCore::Core::CpuStateFrame* Frame) {
+    X87Math::Unrounded Value {};
+    X87Math::FPATAN(&Value, Src1, Src2); // Again. A value that is passed would cost the fast path a stack frame.
+
     ScopedSoftFloatState State {FCW, Frame, true};
-    return X80SoftFloat::FATAN(&State.State, Src1, Src2);
+    X80SoftFloat Result;
+    if (X87Math::SpecialFPATAN(&Result, &State.State, FCW, Src1, Src2)) {
+      return Result;
+    }
+    return X87Math::Choose(FCW, Value, X80SoftFloat::FATAN(&State.State, Src1, Src2));
   }
 };
 
