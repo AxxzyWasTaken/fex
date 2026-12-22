@@ -11,7 +11,7 @@
       "FLAGM",
       "FLAGM2"
     ],
-    "BinaryCacheVersion": 66
+    "BinaryCacheVersion": 70
   },
   "Instructions": {
     "xgetbv": {

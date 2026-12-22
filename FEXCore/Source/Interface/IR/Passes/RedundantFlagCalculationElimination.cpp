@@ -293,7 +293,7 @@ private:
   template<bool kDryRun>
   [[gnu::always_inline]] bool EliminateDeadCode(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp);
   template<bool kAPFLG>
-  Ref PromoteNarrowSubNZCV(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp);
+  Ref PromoteNarrowSubNZCV(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp, uint32_t LiveFlags);
   void FoldBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode);
   template<bool kAPFLG>
   void FoldNegImmAddSub(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp, uint32_t LiveFlags);
@@ -335,11 +335,13 @@ private:
   CSSCScratchData CSSCScratch;
   struct VecBitwiseScratch {
     fextl::vector<uint32_t> Stamp;
+    fextl::vector<uint32_t> RemovedStamp;
     fextl::vector<uint8_t> StoreKilled;
     fextl::vector<uint32_t> StoreReads;
     fextl::vector<Ref> CanonOf;
     fextl::vector<Ref> LoadVal;
     fextl::vector<Ref> LoadStore;
+    fextl::vector<Ref> DeferredDeadLoads;
     uint32_t Gen = 0;
   };
   VecBitwiseScratch VecScratch;
@@ -895,7 +897,8 @@ static Ref FindPairedAPFLGFromCompare(IRListView& CurrentIR, Ref CodeNode, IROp_
 }
 
 template<bool kAPFLG>
-Ref DeadFlagCalculationEliminination::PromoteNarrowSubNZCV(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp) {
+Ref DeadFlagCalculationEliminination::PromoteNarrowSubNZCV(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp,
+                                                           uint32_t LiveFlags) {
   if (IROp->Size != OpSize::i8Bit && IROp->Size != OpSize::i16Bit) {
     return nullptr;
   }
@@ -912,9 +915,46 @@ Ref DeadFlagCalculationEliminination::PromoteNarrowSubNZCV(IREmitter* IREmit, IR
 
   bool CanInlineSrc2Imm = false;
   uint64_t MaskedSrc2Imm = 0;
-  if (Src1IsRealGPR && Src2Header->Op == OP_CONSTANT) {
-    MaskedSrc2Imm = Src2Header->C<IR::IROp_Constant>()->Constant & Mask;
+  if (Src1IsRealGPR && (Src2Header->Op == OP_CONSTANT || Src2Header->Op == OP_INLINECONSTANT)) {
+    MaskedSrc2Imm =
+      (Src2Header->Op == OP_CONSTANT ? Src2Header->C<IR::IROp_Constant>()->Constant : Src2Header->C<IR::IROp_InlineConstant>()->Constant) & Mask;
     CanInlineSrc2Imm = ARMEmitter::IsImmAddSub(MaskedSrc2Imm);
+  }
+
+  if (LiveFlags & (FLAG_N | FLAG_V)) {
+    // A 32-bit compare of zero-extended values gets N and V wrong, except V of
+    // a compare with zero, which never overflows.
+    if (!CanInlineSrc2Imm || MaskedSrc2Imm != 0) {
+      return nullptr;
+    }
+
+    if (LiveFlags & FLAG_N) {
+      IREmit->SetWriteCursorBefore(CodeNode);
+
+      if (!PairedAPFLG) {
+        // Shift the sign bit in place and compare that with zero.
+        if (Src2Header->Op != OP_INLINECONSTANT) {
+          Ref Zero = IREmit->_InlineConstant(0);
+          IREmit->ReplaceNodeArgument(CodeNode, 1, Zero);
+        }
+        return nullptr;
+      }
+
+      // PF/AF are live too, and need the unshifted value. That compare has
+      // everything but N, which is the top bit of the narrow value.
+      Ref Src1Node = CurrentIR.GetNode(IROp->Args[0]);
+      if (!Src1Zext) {
+        Src1Node = IREmit->_Bfe(OpSize::i32Bit, Bits, 0, Src1Node);
+      }
+      Ref Zero = IREmit->_InlineConstant(0);
+      IROp->Size = OpSize::i32Bit;
+      IREmit->ReplaceNodeArgument(CodeNode, 0, Src1Node);
+      IREmit->ReplaceNodeArgument(CodeNode, 1, Zero);
+      IREmit->SetWriteCursor(CodeNode);
+      IREmit->_RmifNZCV(Src1Node, Bits - 4, FLAG_N);
+      IREmit->Remove(PairedAPFLG);
+      return PairedAPFLG;
+    }
   }
 
   // Case 1: Src1 is already zero-extended and Src2 is either zero-extended or
@@ -1964,6 +2004,9 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
     VecScratch.LoadVal.resize(OrigSSACount, nullptr);
     VecScratch.LoadStore.resize(OrigSSACount, nullptr);
   }
+  if (VecScratch.RemovedStamp.size() < OrigSSACount) {
+    VecScratch.RemovedStamp.resize(OrigSSACount, 0);
+  }
 
   auto IsAvxHighOffset = [](uint32_t Offset, uint32_t Bytes) -> bool {
     constexpr uint32_t AvxHighStart = offsetof(Core::CPUState, avx_high);
@@ -2019,12 +2062,6 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
     }
   };
 
-  auto TryRemoveDead = [&](Ref Node) {
-    if (Node && Node->GetUses() == 0) {
-      IREmit->Remove(Node);
-    }
-  };
-
   for (auto [Block, _] : CurrentIR.GetBlocks()) {
     auto BlockIROp = CurrentIR.GetOp<IR::IROp_CodeBlock>(Block);
     auto CodeBegin = CurrentIR.at(BlockIROp->Begin);
@@ -2033,6 +2070,7 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
 
     if (++VecScratch.Gen == 0) {
       std::fill(VecScratch.Stamp.begin(), VecScratch.Stamp.end(), 0);
+      std::fill(VecScratch.RemovedStamp.begin(), VecScratch.RemovedStamp.end(), 0);
       VecScratch.Gen = 1;
     }
     const uint32_t Gen = VecScratch.Gen;
@@ -2043,9 +2081,21 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
     bool HasCandidate = false;
     bool HasMultiply = false;
     bool HasIntAddSub = false;
+    bool HasNotConsumer = false;
+    bool HasZeroCmpConsumer = false;
     uint32_t KilledMask = 0;
     std::array<OpSize, 32> KilledSize {};
     std::array<uint32_t, 32> ReadsAfter {};
+
+    auto IsZeroVectorProducer = [](const IROp_Header* H) -> bool {
+      if (H->Op == OP_LOADNAMEDVECTORCONSTANT) {
+        return H->C<IROp_LoadNamedVectorConstant>()->Constant == NamedVectorConstant::NAMED_VECTOR_ZERO;
+      }
+      if (H->Op == OP_VECTORIMM) {
+        return H->C<IROp_VectorImm>()->Immediate == 0;
+      }
+      return false;
+    };
 
     auto Scan = CodeLast;
     while (true) {
@@ -2054,13 +2104,16 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
       const uint32_t ID = CurrentIR.GetID(CodeNode).Value;
 
       if (OpCode == OP_VOR || OpCode == OP_VXOR || (HasMultiply && OpCode == OP_VDUPELEMENT) ||
-          (HasIntAddSub && (OpCode == OP_VMUL || OpCode == OP_VMULELEMENT))) {
+          (HasIntAddSub && (OpCode == OP_VMUL || OpCode == OP_VMULELEMENT)) || (HasNotConsumer && OpCode == OP_VNOT) ||
+          (HasZeroCmpConsumer && IsZeroVectorProducer(IROp))) {
         HasCandidate = true;
       }
       HasMultiply |=
         OpCode == OP_VFMUL || OpCode == OP_VFMLA || OpCode == OP_VFNMLA || OpCode == OP_VFMLS || OpCode == OP_VFNMLS || OpCode == OP_VMUL;
       HasIntAddSub |= (OpCode == OP_VADD || OpCode == OP_VSUB) && IROp->Size == OpSize::i128Bit &&
                       (IROp->ElementSize == OpSize::i8Bit || IROp->ElementSize == OpSize::i16Bit || IROp->ElementSize == OpSize::i32Bit);
+      HasNotConsumer |= OpCode == OP_VAND || OpCode == OP_VOR || OpCode == OP_VBSL || OpCode == OP_VNOT;
+      HasZeroCmpConsumer |= (OpCode == OP_VCMPEQ || OpCode == OP_VCMPGT) && IROp->Size == OpSize::i128Bit;
 
       if (OpCode == OP_STOREREGISTER) {
         const auto Phys = PhysicalRegister(CodeNode);
@@ -2179,13 +2232,35 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
       return false;
     };
 
+    auto RemoveOnce = [&](Ref Node) -> bool {
+      if (!Node) {
+        return false;
+      }
+      const uint32_t NodeID = CurrentIR.GetID(Node).Value;
+      if (NodeID >= VecScratch.RemovedStamp.size()) {
+        VecScratch.RemovedStamp.resize(std::max<size_t>(VecScratch.RemovedStamp.size() * 2, static_cast<size_t>(NodeID) + 16), 0);
+      }
+      if (VecScratch.RemovedStamp[NodeID] == Gen) {
+        return false;
+      }
+      VecScratch.RemovedStamp[NodeID] = Gen;
+      IREmit->Remove(Node);
+      return true;
+    };
+
+    auto TryRemoveDead = [&](Ref Node) {
+      if (Node && Node->GetUses() == 0) {
+        RemoveOnce(Node);
+      }
+    };
+
     auto RemoveStore = [&](Ref StoreNode) {
       for (auto& Slot : Slots) {
         if (Slot.Store == StoreNode) {
           Slot = {};
         }
       }
-      IREmit->Remove(StoreNode);
+      RemoveOnce(StoreNode);
     };
 
     auto RemoveInner = [&](const MatchedInner& M) {
@@ -2196,6 +2271,65 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
         RemoveStore(M.StoreNode);
       }
       TryRemoveDead(M.OpNode);
+    };
+
+    auto MatchLocalZeroVector = [&](OrderedNodeWrapper Wrap, OpSize Size, MatchedInner& Out, bool& OutSingleUse) -> bool {
+      Out = {};
+      OutSingleUse = false;
+      if (Wrap.IsInvalid() || Wrap.IsImmediate()) {
+        return false;
+      }
+      const uint32_t ID = Wrap.ID().Value;
+      if (ID >= VecScratch.Stamp.size() || VecScratch.Stamp[ID] != Gen) {
+        return false;
+      }
+      Ref Node = CurrentIR.GetNode(Wrap);
+      IROp_Header* Header = CurrentIR.GetOp<IROp_Header>(Wrap);
+      if (Header->Size == Size && IsZeroVectorProducer(Header)) {
+        Out = {.OpNode = Node, .Op = Header, .LoadNode = nullptr, .StoreNode = nullptr};
+        OutSingleUse = Node->GetUses() == 1;
+        return true;
+      }
+      if (Header->Op == OP_LOADREGISTER && Header->Size == Size && VecScratch.LoadVal[ID] != nullptr) {
+        Ref ValNode = VecScratch.LoadVal[ID];
+        const uint32_t VID = CurrentIR.GetID(ValNode).Value;
+        if (VID < VecScratch.Stamp.size() && VecScratch.Stamp[VID] == Gen) {
+          IROp_Header* ValOp = CurrentIR.GetOp<IROp_Header>(ValNode);
+          if (ValOp->Size == Size && IsZeroVectorProducer(ValOp)) {
+            Ref StoreNode = VecScratch.LoadStore[ID];
+            Out = {.OpNode = ValNode, .Op = ValOp, .LoadNode = Node, .StoreNode = StoreNode};
+            if (StoreNode != nullptr && Node->GetUses() == 1 && ValNode->GetUses() == 1) {
+              const uint32_t SID = CurrentIR.GetID(StoreNode).Value;
+              OutSingleUse = SID < VecScratch.StoreKilled.size() && VecScratch.StoreKilled[SID] == 1 && VecScratch.StoreReads[SID] == 1;
+            }
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    VecScratch.DeferredDeadLoads.clear();
+    auto RemoveDeadLoads = [&](OrderedNodeWrapper A, OrderedNodeWrapper B) {
+      auto DeferCleanup = [&](OrderedNodeWrapper W) {
+        if (W.IsInvalid() || W.IsImmediate()) {
+          return;
+        }
+        Ref N = CurrentIR.GetNode(W);
+        const uint32_t NID = CurrentIR.GetID(N).Value;
+        if (NID < VecScratch.RemovedStamp.size() && VecScratch.RemovedStamp[NID] == Gen) {
+          return;
+        }
+        if (CurrentIR.GetOp<IROp_Header>(N)->Op == OP_LOADREGISTER &&
+            std::find(VecScratch.DeferredDeadLoads.begin(), VecScratch.DeferredDeadLoads.end(), N) ==
+              VecScratch.DeferredDeadLoads.end()) {
+          VecScratch.DeferredDeadLoads.push_back(N);
+        }
+      };
+      DeferCleanup(A);
+      if (B != A) {
+        DeferCleanup(B);
+      }
     };
 
     auto It = CodeBegin;
@@ -2245,8 +2379,117 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
         continue;
       }
 
-      if (OpCode == OP_VAND || OpCode == OP_VANDN || OpCode == OP_VDUPELEMENT || OpCode == OP_VMULELEMENT) {
+      if (IsZeroVectorProducer(IROp) || OpCode == OP_VANDN || OpCode == OP_VDUPELEMENT || OpCode == OP_VMULELEMENT) {
         MarkLocal(CodeNode);
+        It = Next;
+        continue;
+      }
+
+      // AdvSIMD 128-bit zero-compare folding:
+      //   VCMPEQ(A, 0) / VCMPEQ(0, A) -> VCMPEQZ(A) (cmeq Vd, Vn, #0)
+      //   VCMPGT(A, 0)                -> VCMPGTZ(A) (cmgt Vd, Vn, #0)
+      //   VCMPGT(0, A)                -> VCMPLTZ(A) (cmlt Vd, Vn, #0)
+      if ((OpCode == OP_VCMPEQ || OpCode == OP_VCMPGT) && IROp->Size == OpSize::i128Bit &&
+          (IROp->ElementSize == OpSize::i8Bit || IROp->ElementSize == OpSize::i16Bit || IROp->ElementSize == OpSize::i32Bit ||
+           IROp->ElementSize == OpSize::i64Bit)) {
+        if (OpCode == OP_VCMPEQ && SameVal(IROp->Args[0], IROp->Args[1])) {
+          // Track self-equality all-ones mask (pcmpeq x, x) for VXor -> VNot folding.
+          MarkLocal(CodeNode);
+          It = Next;
+          continue;
+        }
+        MatchedInner ZeroM {};
+        bool ZeroSingleUse = false;
+        Ref Replacement = nullptr;
+        if (OpCode == OP_VCMPEQ) {
+          if (MatchLocalZeroVector(IROp->Args[1], OpSize::i128Bit, ZeroM, ZeroSingleUse)) {
+            IREmit->SetWriteCursorBefore(CodeNode);
+            Replacement = IREmit->_VCMPEQZ(OpSize::i128Bit, IROp->ElementSize, CurrentIR.GetNode(IROp->Args[0]));
+          } else if (MatchLocalZeroVector(IROp->Args[0], OpSize::i128Bit, ZeroM, ZeroSingleUse)) {
+            IREmit->SetWriteCursorBefore(CodeNode);
+            Replacement = IREmit->_VCMPEQZ(OpSize::i128Bit, IROp->ElementSize, CurrentIR.GetNode(IROp->Args[1]));
+          }
+        } else {
+          if (MatchLocalZeroVector(IROp->Args[1], OpSize::i128Bit, ZeroM, ZeroSingleUse)) {
+            IREmit->SetWriteCursorBefore(CodeNode);
+            Replacement = IREmit->_VCMPGTZ(OpSize::i128Bit, IROp->ElementSize, CurrentIR.GetNode(IROp->Args[0]));
+          } else if (MatchLocalZeroVector(IROp->Args[0], OpSize::i128Bit, ZeroM, ZeroSingleUse)) {
+            IREmit->SetWriteCursorBefore(CodeNode);
+            Replacement = IREmit->_VCMPLTZ(OpSize::i128Bit, IROp->ElementSize, CurrentIR.GetNode(IROp->Args[1]));
+          }
+        }
+        if (Replacement) {
+          IREmit->ReplaceUsesWithAfter(CodeNode, Replacement, CurrentIR.at(CodeNode));
+          RemoveOnce(CodeNode);
+          if (ZeroSingleUse) {
+            RemoveInner(ZeroM);
+          } else if (ZeroM.LoadNode) {
+            TryRemoveDead(ZeroM.LoadNode);
+          }
+          It = Next;
+          continue;
+        }
+        It = Next;
+        continue;
+      }
+
+      if (OpCode == OP_VNOT) {
+        MatchedInner InnerNot {};
+        if (MatchLocalSingleUse(IROp->Args[0], OP_VNOT, IROp->Size, InnerNot)) {
+          Ref Orig = CurrentIR.GetNode(InnerNot.Op->Args[0]);
+          if (CurrentIR.GetOp<IROp_Header>(Orig)->Size == IROp->Size) {
+            IREmit->ReplaceUsesWithAfter(CodeNode, Orig, CurrentIR.at(CodeNode));
+            RemoveOnce(CodeNode);
+            RemoveInner(InnerNot);
+            It = Next;
+            continue;
+          }
+        }
+        MarkLocal(CodeNode);
+        It = Next;
+        continue;
+      }
+
+      if (OpCode == OP_VAND) {
+        const OpSize Size = IROp->Size;
+        if (Size == OpSize::i64Bit || Size == OpSize::i128Bit || Size == OpSize::i256Bit) {
+          auto TryFoldAndNot = [&](OrderedNodeWrapper NotWrap, OrderedNodeWrapper OtherWrap) -> bool {
+            MatchedInner NotM {};
+            if (SameVal(NotWrap, OtherWrap) || !MatchLocalSingleUse(NotWrap, OP_VNOT, Size, NotM)) {
+              return false;
+            }
+            IREmit->SetWriteCursorBefore(CodeNode);
+            Ref NewNode = IREmit->_VAndn(Size, CurrentIR.GetNode(OtherWrap), CurrentIR.GetNode(NotM.Op->Args[0]));
+            IREmit->ReplaceUsesWithAfter(CodeNode, NewNode, CurrentIR.at(CodeNode));
+            RemoveOnce(CodeNode);
+            RemoveInner(NotM);
+            MarkLocal(NewNode);
+            return true;
+          };
+          if (TryFoldAndNot(IROp->Args[0], IROp->Args[1]) || TryFoldAndNot(IROp->Args[1], IROp->Args[0])) {
+            It = Next;
+            continue;
+          }
+        }
+        MarkLocal(CodeNode);
+        It = Next;
+        continue;
+      }
+
+      if (OpCode == OP_VBSL) {
+        const OpSize Size = IROp->Size;
+        MatchedInner NotM {};
+        if ((Size == OpSize::i64Bit || Size == OpSize::i128Bit || Size == OpSize::i256Bit) &&
+            MatchLocalSingleUse(IROp->Args[0], OP_VNOT, Size, NotM)) {
+          IREmit->SetWriteCursorBefore(CodeNode);
+          Ref NewNode =
+            IREmit->_VBSL(Size, CurrentIR.GetNode(NotM.Op->Args[0]), CurrentIR.GetNode(IROp->Args[2]), CurrentIR.GetNode(IROp->Args[1]));
+          IREmit->ReplaceUsesWithAfter(CodeNode, NewNode, CurrentIR.at(CodeNode));
+          RemoveOnce(CodeNode);
+          RemoveInner(NotM);
+          It = Next;
+          continue;
+        }
         It = Next;
         continue;
       }
@@ -2286,7 +2529,7 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
             Result = IREmit->_VMulElement(Vector, Source, Index);
           }
           IREmit->ReplaceUsesWithAfter(CodeNode, Result, CurrentIR.at(CodeNode));
-          IREmit->Remove(CodeNode);
+          RemoveOnce(CodeNode);
           RemoveInner(Dup);
           FoldedNode = Result;
           return true;
@@ -2337,7 +2580,7 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
                                          IREmit->_VMLS(IROp->ElementSize, Vector1, Vector2, Addend);
           }
           IREmit->ReplaceUsesWithAfter(CodeNode, Result, CurrentIR.at(CodeNode));
-          IREmit->Remove(CodeNode);
+          RemoveOnce(CodeNode);
           RemoveInner(Mul);
           return true;
         };
@@ -2393,15 +2636,17 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
           IREmit->SetWriteCursorBefore(CodeNode);
           Ref NewNode = IREmit->_VBSL(Size, MaskNode, CurrentIR.GetNode(TrueWrap), CurrentIR.GetNode(FalseWrap));
           IREmit->ReplaceUsesWithAfter(CodeNode, NewNode, CurrentIR.at(CodeNode));
-          IREmit->Remove(CodeNode);
+          RemoveOnce(CodeNode);
           RemoveInner(AndM);
           RemoveInner(AndnM);
           auto CleanupDeadMaskLoad = [&](Ref OldMask) {
             if (OldMask == MaskNode || CurrentIR.GetOp<IROp_Header>(OldMask)->Op != OP_LOADREGISTER || OldMask->GetUses() != 0) {
               return;
             }
+            if (!RemoveOnce(OldMask)) {
+              return;
+            }
             const uint32_t OldID = CurrentIR.GetID(OldMask).Value;
-            IREmit->Remove(OldMask);
             if (OldID < OrigSSACount && VecScratch.Stamp[OldID] == Gen && VecScratch.LoadStore[OldID] != nullptr) {
               Ref CopyStore = VecScratch.LoadStore[OldID];
               const uint32_t CSID = CurrentIR.GetID(CopyStore).Value;
@@ -2462,7 +2707,7 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
             IREmit->SetWriteCursorBefore(CodeNode);
             Ref NewNode = IREmit->_VBSL(Size, CurrentIR.GetNode(MaskWrap), TrueNode, FalseNode);
             IREmit->ReplaceUsesWithAfter(CodeNode, NewNode, CurrentIR.at(CodeNode));
-            IREmit->Remove(CodeNode);
+            RemoveOnce(CodeNode);
             RemoveInner(MaskOpM);
             RemoveInner(XorM);
             if (OldBaseOuter != BaseNode && CurrentIR.GetOp<IROp_Header>(OldBaseOuter)->Op == OP_LOADREGISTER) {
@@ -2486,6 +2731,59 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
         Folded = TryMatchXorMaskXor(Arg0, Arg1) || TryMatchXorMaskXor(Arg1, Arg0);
       }
 
+      // Pattern 2b (AdvSIMD 64/128-bit): VOr(B, VNot(A)) -> VOrn(B, A) (orn)
+      if (!Folded && OpCode == OP_VOR && (Size == OpSize::i64Bit || Size == OpSize::i128Bit)) {
+        auto TryFoldOrNot = [&](OrderedNodeWrapper NotWrap, OrderedNodeWrapper OtherWrap) -> bool {
+          MatchedInner NotM {};
+          if (SameVal(NotWrap, OtherWrap) || !MatchLocalSingleUse(NotWrap, OP_VNOT, Size, NotM)) {
+            return false;
+          }
+          IREmit->SetWriteCursorBefore(CodeNode);
+          Ref NewNode = IREmit->_VOrn(Size, CurrentIR.GetNode(OtherWrap), CurrentIR.GetNode(NotM.Op->Args[0]));
+          IREmit->ReplaceUsesWithAfter(CodeNode, NewNode, CurrentIR.at(CodeNode));
+          RemoveOnce(CodeNode);
+          RemoveInner(NotM);
+          return true;
+        };
+
+        Folded = TryFoldOrNot(Arg0, Arg1) || TryFoldOrNot(Arg1, Arg0);
+      }
+
+      // Pattern 2c (AdvSIMD 128-bit): VXor(A, VCMPEQ(X, X)) -> VNot(A) (mvn)
+      if (!Folded && OpCode == OP_VXOR && Size == OpSize::i128Bit) {
+        auto TryFoldXorAllOnes = [&](OrderedNodeWrapper OnesWrap, OrderedNodeWrapper OtherWrap) -> bool {
+          MatchedInner EqM {};
+          if (SameVal(OnesWrap, OtherWrap) || !MatchLocalSingleUse(OnesWrap, OP_VCMPEQ, Size, EqM) ||
+              !SameVal(EqM.Op->Args[0], EqM.Op->Args[1])) {
+            return false;
+          }
+          const OrderedNodeWrapper EqArg0 = EqM.Op->Args[0];
+          const OrderedNodeWrapper EqArg1 = EqM.Op->Args[1];
+          MatchedInner InnerNot {};
+          if (MatchLocalSingleUse(OtherWrap, OP_VNOT, Size, InnerNot)) {
+            Ref Orig = CurrentIR.GetNode(InnerNot.Op->Args[0]);
+            if (CurrentIR.GetOp<IROp_Header>(Orig)->Size == Size) {
+              IREmit->ReplaceUsesWithAfter(CodeNode, Orig, CurrentIR.at(CodeNode));
+              RemoveOnce(CodeNode);
+              RemoveInner(EqM);
+              RemoveInner(InnerNot);
+              RemoveDeadLoads(EqArg0, EqArg1);
+              return true;
+            }
+          }
+          IREmit->SetWriteCursorBefore(CodeNode);
+          Ref NewNode = IREmit->_VNot(Size, CurrentIR.GetNode(OtherWrap));
+          IREmit->ReplaceUsesWithAfter(CodeNode, NewNode, CurrentIR.at(CodeNode));
+          RemoveOnce(CodeNode);
+          RemoveInner(EqM);
+          RemoveDeadLoads(EqArg0, EqArg1);
+          MarkLocal(NewNode);
+          return true;
+        };
+
+        Folded = TryFoldXorAllOnes(Arg0, Arg1) || TryFoldXorAllOnes(Arg1, Arg0);
+      }
+
       // Pattern 3 (FEAT_SHA3, 128-bit): VXor(A, VAndn(B, C)) -> VBcax(A, B, C)
       if (!Folded && SHA3 && OpCode == OP_VXOR && Size == OpSize::i128Bit) {
         auto TryMatchBcax = [&](OrderedNodeWrapper AndnWrap, OrderedNodeWrapper OtherWrap) -> bool {
@@ -2497,7 +2795,7 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
           Ref NewNode =
             IREmit->_VBcax(Size, CurrentIR.GetNode(OtherWrap), CurrentIR.GetNode(AndnM.Op->Args[0]), CurrentIR.GetNode(AndnM.Op->Args[1]));
           IREmit->ReplaceUsesWithAfter(CodeNode, NewNode, CurrentIR.at(CodeNode));
-          IREmit->Remove(CodeNode);
+          RemoveOnce(CodeNode);
           RemoveInner(AndnM);
           return true;
         };
@@ -2516,7 +2814,7 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
           Ref NewNode =
             IREmit->_VEor3(Size, CurrentIR.GetNode(XorM.Op->Args[0]), CurrentIR.GetNode(XorM.Op->Args[1]), CurrentIR.GetNode(OtherWrap));
           IREmit->ReplaceUsesWithAfter(CodeNode, NewNode, CurrentIR.at(CodeNode));
-          IREmit->Remove(CodeNode);
+          RemoveOnce(CodeNode);
           RemoveInner(XorM);
           return true;
         };
@@ -2532,6 +2830,10 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
       }
 
       It = Next;
+    }
+
+    for (Ref N : VecScratch.DeferredDeadLoads) {
+      TryRemoveDead(N);
     }
   }
 }
@@ -2704,8 +3006,8 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
         }
 
         if constexpr (!kDryRun) {
-          if (!Eliminated && IROp->Op == OP_SUBNZCV && IROp->Size < OpSize::i32Bit && !(PreFlagsRead & (FLAG_N | FLAG_V))) {
-            if (Ref RemovedAPFLG = PromoteNarrowSubNZCV<kAPFLG>(IREmit, CurrentIR, CodeNode, IROp)) {
+          if (!Eliminated && IROp->Op == OP_SUBNZCV && IROp->Size < OpSize::i32Bit) {
+            if (Ref RemovedAPFLG = PromoteNarrowSubNZCV<kAPFLG>(IREmit, CurrentIR, CodeNode, IROp, PreFlagsRead)) {
               LiveFlags |= (RemovedAPFLG == LastKeptAPFLG) ? LastKeptAPFLGLivePA : (FLAG_P | FLAG_A);
               if (RemovedAPFLG == LastKeptAPFLG) {
                 LastKeptAPFLG = nullptr;

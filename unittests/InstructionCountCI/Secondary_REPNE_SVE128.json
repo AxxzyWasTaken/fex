@@ -10,7 +10,7 @@
       "FCMA",
       "AFP"
     ],
-    "BinaryCacheVersion": 66
+    "BinaryCacheVersion": 70
   },
   "Instructions": {
     "cvtpd2dq xmm0, xmm1": {

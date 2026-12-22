@@ -11,6 +11,8 @@ $end_info$
 
 #include "LinuxSyscalls/x64/Syscalls.h"
 
+#include <FEXCore/Utils/X32ThreadSignalTimeHelpers.h>
+#include <errno.h>
 #include <stdint.h>
 #include <syscall.h>
 #include <sys/stat.h>
@@ -35,7 +37,7 @@ void RegisterTime(FEX::HLE::SyscallHandler* Handler) {
     time_t Host {};
     uint64_t Result = ::time(&Host);
 
-    if (tloc) {
+    if (FEXCore::Utils::X32Compat::ShouldWriteOnSyscallSuccess(Result, tloc != nullptr)) {
       FaultSafeUserMemAccess::VerifyIsWritable(tloc, sizeof(*tloc));
       // On 32-bit this truncates
       *tloc = (FEX::HLE::x32::old_time32_t)Host;
@@ -47,7 +49,7 @@ void RegisterTime(FEX::HLE::SyscallHandler* Handler) {
   REGISTER_SYSCALL_IMPL_X32(times, [](FEXCore::Core::CpuStateFrame* Frame, struct FEX::HLE::x32::compat_tms* buf) -> uint64_t {
     struct tms Host {};
     uint64_t Result = ::times(&Host);
-    if (buf) {
+    if (FEXCore::Utils::X32Compat::ShouldWriteOnSyscallSuccess(Result, buf != nullptr)) {
       FaultSafeUserMemAccess::VerifyIsWritable(buf, sizeof(*buf));
       *buf = Host;
     }
@@ -75,7 +77,7 @@ void RegisterTime(FEX::HLE::SyscallHandler* Handler) {
 
     uint64_t Result = ::gettimeofday(tv_ptr, tz);
 
-    if (tv) {
+    if (FEXCore::Utils::X32Compat::ShouldWriteOnSyscallSuccess(Result, tv != nullptr)) {
       FaultSafeUserMemAccess::VerifyIsWritable(tv, sizeof(*tv));
       *tv = tv64;
     }
@@ -97,13 +99,7 @@ void RegisterTime(FEX::HLE::SyscallHandler* Handler) {
 
   REGISTER_SYSCALL_IMPL_X32(nanosleep, [](FEXCore::Core::CpuStateFrame* Frame, const timespec32* req, timespec32* rem) -> uint64_t {
     struct timespec rem64 {};
-    struct timespec* rem64_ptr {};
-
-    if (rem) {
-      FaultSafeUserMemAccess::VerifyIsReadable(rem, sizeof(*rem));
-      rem64 = *rem;
-      rem64_ptr = &rem64;
-    }
+    struct timespec* rem64_ptr = rem ? &rem64 : nullptr;
 
     uint64_t Result = 0;
     if (req) {
@@ -114,17 +110,19 @@ void RegisterTime(FEX::HLE::SyscallHandler* Handler) {
       Result = ::nanosleep(nullptr, rem64_ptr);
     }
 
-    if (rem) {
+    const int SavedErrno = errno;
+    if (FEXCore::Utils::X32Compat::ShouldWriteSleepRemain(Result, SavedErrno, 0, rem != nullptr)) {
       FaultSafeUserMemAccess::VerifyIsWritable(rem, sizeof(*rem));
       *rem = rem64;
     }
+    errno = SavedErrno;
     SYSCALL_ERRNO();
   });
 
   REGISTER_SYSCALL_IMPL_X32(clock_gettime, [](FEXCore::Core::CpuStateFrame* Frame, clockid_t clk_id, timespec32* tp) -> uint64_t {
     struct timespec tp64 {};
-    uint64_t Result = ::clock_gettime(clk_id, &tp64);
-    if (tp) {
+    uint64_t Result = tp ? ::clock_gettime(clk_id, &tp64) : ::syscall(SYSCALL_DEF(clock_gettime), clk_id, nullptr);
+    if (FEXCore::Utils::X32Compat::ShouldWriteOnSyscallSuccess(Result, tp != nullptr)) {
       FaultSafeUserMemAccess::VerifyIsWritable(tp, sizeof(*tp));
       *tp = tp64;
     }
@@ -133,8 +131,8 @@ void RegisterTime(FEX::HLE::SyscallHandler* Handler) {
 
   REGISTER_SYSCALL_IMPL_X32(clock_getres, [](FEXCore::Core::CpuStateFrame* Frame, clockid_t clk_id, timespec32* tp) -> uint64_t {
     struct timespec tp64 {};
-    uint64_t Result = ::clock_getres(clk_id, &tp64);
-    if (tp) {
+    uint64_t Result = tp ? ::clock_getres(clk_id, &tp64) : ::syscall(SYSCALL_DEF(clock_getres), clk_id, nullptr);
+    if (FEXCore::Utils::X32Compat::ShouldWriteOnSyscallSuccess(Result, tp != nullptr)) {
       FaultSafeUserMemAccess::VerifyIsWritable(tp, sizeof(*tp));
       *tp = tp64;
     }
@@ -147,7 +145,7 @@ void RegisterTime(FEX::HLE::SyscallHandler* Handler) {
       struct timespec* req64_ptr {};
 
       struct timespec rem64 {};
-      struct timespec* rem64_ptr {};
+      struct timespec* rem64_ptr = FEXCore::Utils::X32Compat::ShouldUseSleepRemain(flags, remain != nullptr) ? &rem64 : nullptr;
 
       if (request) {
         FaultSafeUserMemAccess::VerifyIsReadable(request, sizeof(*request));
@@ -155,20 +153,16 @@ void RegisterTime(FEX::HLE::SyscallHandler* Handler) {
         req64_ptr = &req64;
       }
 
-      if (remain) {
-        FaultSafeUserMemAccess::VerifyIsReadable(remain, sizeof(*remain));
-        rem64 = *remain;
-        rem64_ptr = &rem64;
-      }
-
       // Can't use glibc helper here since it does additional validation and data munging that breaks games.
       uint64_t Result = ::syscall(SYSCALL_DEF(clock_nanosleep), clockid, flags, req64_ptr, rem64_ptr);
+      const int SavedErrno = errno;
 
-      if (remain && (flags & TIMER_ABSTIME) == 0) {
+      if (FEXCore::Utils::X32Compat::ShouldWriteSleepRemain(Result, SavedErrno, flags, remain != nullptr)) {
         FaultSafeUserMemAccess::VerifyIsWritable(remain, sizeof(*remain));
         // Remain is completely ignored if TIMER_ABSTIME is set.
         *remain = rem64;
       }
+      errno = SavedErrno;
       SYSCALL_ERRNO();
     });
 

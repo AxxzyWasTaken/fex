@@ -13,7 +13,7 @@
       "AFP",
       "MOPS"
     ],
-    "BinaryCacheVersion": 66
+    "BinaryCacheVersion": 70
   },
   "Instructions": {
     "bsf ax, bx": {
