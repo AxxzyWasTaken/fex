@@ -800,7 +800,7 @@ public:
     stat_buffer[StatLen] = '\0';
 
     FEXCore::Utils::ELFLoader::ProcStatMemFields Fields {};
-    if (!FEXCore::Utils::ELFLoader::ParseProcSelfStatMemFields(std::string_view {stat_buffer, StatLen}, Fields)) {
+    if (!FEXCore::Utils::ELFLoader::ParseProcSelfStatMemFields(stat_buffer, Fields)) {
       return false;
     }
 

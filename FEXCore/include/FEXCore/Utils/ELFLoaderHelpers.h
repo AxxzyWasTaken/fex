@@ -8,12 +8,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <elf.h>
 #include <limits>
 #include <optional>
 #include <span>
-#include <string>
-#include <string_view>
 #include <sys/types.h>
 
 namespace FEXCore::Utils::ELFLoader {
@@ -35,20 +34,18 @@ struct ProcStatMemFields {
 
 // Parse fields 26..28 and 45..51 from /proc/self/stat safely even when field 2
 // (comm) contains whitespace or nested parentheses.
-[[nodiscard]] inline bool ParseProcSelfStatMemFields(std::string_view StatText, ProcStatMemFields& Out) {
-  const size_t CloseParen = StatText.rfind(')');
-  if (CloseParen == std::string_view::npos || CloseParen + 1 >= StatText.size()) {
+// Parses in place: this runs after main() starts, where glibc allocations fault with ENABLE_GLIBC_ALLOCATOR_HOOK_FAULT.
+[[nodiscard]] inline bool ParseProcSelfStatMemFields(const char* StatText, ProcStatMemFields& Out) {
+  const char* CloseParen = std::strrchr(StatText, ')');
+  if (!CloseParen) {
     return false;
   }
-
-  // Copy the slice after the final ')' into a null-terminated string for sscanf.
-  std::string Tail(StatText.substr(CloseParen + 1));
 
   unsigned long long start_code {}, end_code {}, start_stack {}, start_data {}, end_data {};
   unsigned long long start_brk {}, arg_start {}, arg_end {}, env_start {}, env_end {};
 
   // Fields begin at field 3 (state) right after the closing ')' of field 2 (comm).
-  const int ItemsRead = std::sscanf(Tail.c_str(),
+  const int ItemsRead = std::sscanf(CloseParen + 1,
                                     " %*c %*d %*d "          // 3 to 5
                                     "%*d %*d %*d %*u %*u "   // 6 to 10
                                     "%*u %*u %*u %*u %*u "   // 11 to 15

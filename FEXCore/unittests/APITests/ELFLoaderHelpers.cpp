@@ -22,7 +22,7 @@ TEST_CASE("ELFLoader - ParseProcSelfStatMemFields handles spaces and parentheses
     "6291456 6300000 6324224 140737488349000 140737488349050 140737488349060 140737488350000 0\n";
 
   ProcStatMemFields Fields {};
-  REQUIRE(ParseProcSelfStatMemFields(StatWithSpacesAndParens, Fields));
+  REQUIRE(ParseProcSelfStatMemFields(StatWithSpacesAndParens.c_str(), Fields));
   REQUIRE(Fields.start_code == 4194304);
   REQUIRE(Fields.end_code == 4259840);
   REQUIRE(Fields.start_stack == 140737488347136);
@@ -38,8 +38,10 @@ TEST_CASE("ELFLoader - ParseProcSelfStatMemFields handles spaces and parentheses
   char LiveStat[2048];
   const ssize_t BytesRead = FEXCore::FileLoading::LoadFileToBuffer("/proc/self/stat", LiveStat);
   REQUIRE(BytesRead > 0);
+  REQUIRE(static_cast<size_t>(BytesRead) < sizeof(LiveStat));
+  LiveStat[BytesRead] = 0;
   ProcStatMemFields LiveFields {};
-  REQUIRE(ParseProcSelfStatMemFields(std::string_view {LiveStat, static_cast<size_t>(BytesRead)}, LiveFields));
+  REQUIRE(ParseProcSelfStatMemFields(LiveStat, LiveFields));
   REQUIRE(LiveFields.start_code > 0);
   REQUIRE(LiveFields.end_code >= LiveFields.start_code);
 
