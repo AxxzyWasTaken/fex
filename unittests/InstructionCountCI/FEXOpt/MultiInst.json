@@ -14,7 +14,7 @@
       "AFP",
       "CSSC"
     ],
-    "BinaryCacheVersion": 74
+    "BinaryCacheVersion": 75
   },
   "Comment": [
     "These are instruction combinations that could be more optimal if FEX optimized for them"
@@ -1557,10 +1557,10 @@
         "add x4, x4, x7",
         "str x4, [x8]",
         "ldr s2, [x9]",
-        "fmul s0, s16, s2",
-        "mov v16.s[0], v0.s[0]",
+        "fmul s2, s16, s2",
+        "mov v16.s[0], v2.s[0]",
         "mov w7, #0x0",
-        "fcmp s16, s18",
+        "fcmp s2, s18",
         "cset x26, vc",
         "axflag",
         "mov x27, x7"

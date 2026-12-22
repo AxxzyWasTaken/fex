@@ -13,7 +13,7 @@
       "I8MM",
       "DOTPROD"
     ],
-    "BinaryCacheVersion": 74
+    "BinaryCacheVersion": 75
   },
   "Comment": [
     "This file tracks the translations for the 'peephole' optimizations in FEX.",

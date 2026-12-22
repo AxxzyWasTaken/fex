@@ -13,7 +13,7 @@
       "SVE256",
       "SVE128"
     ],
-    "BinaryCacheVersion": 74
+    "BinaryCacheVersion": 75
   },
   "Instructions": {
     "vmovups xmm0, xmm0": {
@@ -2054,12 +2054,12 @@
         "Map 1 0b11 0xC2 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "mov v16.16b, v17.16b",
         "fcmge d0, d17, d18",
         "fcmgt d1, d18, d17",
         "orr v0.8b, v0.8b, v1.8b",
         "mvn v0.8b, v0.8b",
         "mov v16.d[0], v0.d[0]",
+        "mov v16.d[1], v17.d[1]",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
@@ -2069,10 +2069,10 @@
         "Map 1 0b11 0xC2 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "mov v16.16b, v17.16b",
         "fcmeq d0, d18, d17",
         "mvn v0.8b, v0.8b",
         "mov v16.d[0], v0.d[0]",
+        "mov v16.d[1], v17.d[1]",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
@@ -2108,11 +2108,11 @@
         "Map 1 0b11 0xC2 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "mov v16.16b, v17.16b",
         "fcmge d0, d17, d18",
         "fcmgt d1, d18, d17",
         "orr v0.8b, v0.8b, v1.8b",
         "mov v16.d[0], v0.d[0]",
+        "mov v16.d[1], v17.d[1]",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
