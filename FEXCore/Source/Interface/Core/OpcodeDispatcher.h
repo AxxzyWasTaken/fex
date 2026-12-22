@@ -1266,12 +1266,6 @@ public:
       CalculateDeferredFlags(KeepLazyPFAF);
     }
 
-    const auto GPRSize = GetGPROpSize();
-    const auto VectorSize = GetGuestVectorLength();
-
-    // Write backwards. This is a heuristic to improve coalescing, since we
-    // often copy from (low) fixed GPRs to (high) PF/AF for celebrity
-    // instructions like "add rax, 1". This hack will go away with clauses.
     uint64_t Bits = RegCache.Written;
 
     // We have an SRA only mode that exists as a hack to make register caching
@@ -1296,6 +1290,24 @@ public:
       Bits &= Mask;
     }
 
+    // This function runs in front of every instruction, and half of the time there is nothing to write.
+    if (Bits != 0) {
+      WriteRegisterCache(Bits);
+    }
+
+    RegCache.Written &= ~Mask;
+    RegCache.Cached &= ~Mask;
+    RegCache.Partial &= ~Mask;
+  }
+
+  // Stores the cached registers in Bits. Only for FlushRegisterCache, as they still count as written.
+  [[gnu::noinline]] void WriteRegisterCache(uint64_t Bits) {
+    const auto GPRSize = GetGPROpSize();
+    const auto VectorSize = GetGuestVectorLength();
+
+    // Write backwards. This is a heuristic to improve coalescing, since we
+    // often copy from (low) fixed GPRs to (high) PF/AF for celebrity
+    // instructions like "add rax, 1". This hack will go away with clauses.
     while (Bits != 0) {
       uint32_t Index = 63 - std::countl_zero(Bits);
       Ref Value = RegCache.Value[Index];
@@ -1343,10 +1355,6 @@ public:
 
       Bits &= ~(1ull << Index);
     }
-
-    RegCache.Written &= ~Mask;
-    RegCache.Cached &= ~Mask;
-    RegCache.Partial &= ~Mask;
   }
 
   IR::OpSize GetGPROpSize() const {
@@ -2819,7 +2827,18 @@ private:
    */
   // KeepLazyPFAF: the caller only needs host N/Z/C/V, so pending APFLG PF/AF
   // may stay out of NZCV.
-  void CalculateDeferredFlags(bool KeepLazyPFAF = false);
+  void CalculateDeferredFlags(bool KeepLazyPFAF = false) {
+    if (NZCVDirty && CachedNZCV) {
+      _StoreNZCV(CachedNZCV);
+    }
+
+    CachedNZCV = nullptr;
+    NZCVDirty = false;
+
+    if (!KeepLazyPFAF) {
+      StoreLazyPFAF();
+    }
+  }
 
   void ZeroShiftResult(FEXCore::X86Tables::DecodedOp Op) {
     // In the case of zero-rotate, we need to store the destination still to deal with 32-bit semantics.

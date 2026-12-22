@@ -321,6 +321,7 @@ private:
   // Size: Returns Size if able to decode all bytes.
   // Negative: Number of bytes that failed to decode.
   int32_t CheckRangeExecutable(uint64_t Address, uint64_t Size);
+  int32_t CheckRangeExecutableSlow(uint64_t Address, uint64_t Size);
 
   void ProtectCodePage(uint64_t Page);
   void RecordCodePage(uint64_t Page);

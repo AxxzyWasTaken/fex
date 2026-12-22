@@ -4807,10 +4807,7 @@ AddressMode OpDispatchBuilder::DecodeAddress(const X86Tables::DecodedOp& Op, con
 Ref OpDispatchBuilder::LoadSource_WithOpSize(RegClass Class, const X86Tables::DecodedOp& Op, const X86Tables::DecodedOperand& Operand,
                                              IR::OpSize OpSize, uint32_t Flags, const LoadSourceOptions& Options) {
   auto [Align, LoadData, ForceLoad, AccessType, AllowUpperGarbage] = Options;
-  AddressMode A = DecodeAddress(Op, Operand, AccessType, true /* IsLoad */);
-
-  Ref Result {};
-  if (Operand.IsGPR()) {
+  auto LoadRegister = [&]() -> Ref {
     const auto gpr = Operand.Data.GPR.GPR;
     const auto highIndex = Operand.Data.GPR.HighBits ? 1 : 0;
 
@@ -4821,22 +4818,42 @@ Ref OpDispatchBuilder::LoadSource_WithOpSize(RegClass Class, const X86Tables::De
         ChgStateX87_MMX();
       }
 
-      A.Base = LoadContext(OpSize::i64Bit, MM0Index + gpr - FEXCore::X86State::REG_MM_0);
+      return LoadContext(OpSize::i64Bit, MM0Index + gpr - FEXCore::X86State::REG_MM_0);
     } else if (gpr >= FEXCore::X86State::REG_XMM_0) {
       const auto gprIndex = gpr - X86State::REG_XMM_0;
 
       // Load the full register size if it is a XMM register source.
-      A.Base = LoadXMMRegister(gprIndex);
+      Ref Reg = LoadXMMRegister(gprIndex);
 
       // Now extract the subregister if it was a partial load /smaller/ than SSE size
       // TODO: Instead of doing the VMov implicitly on load, hunt down all use cases that require partial loads and do it after load.
       // We don't have information here to know if the operation needs zero upper bits or can contain data.
       if (!AllowUpperGarbage && OpSize < OpSize::i128Bit) {
-        A.Base = _VMov(OpSize, A.Base);
+        Reg = _VMov(OpSize, Reg);
       }
+      return Reg;
     } else {
-      A.Base = LoadGPRRegister(gpr, OpSize, highIndex ? 8 : 0, AllowUpperGarbage);
+      return LoadGPRRegister(gpr, OpSize, highIndex ? 8 : 0, AllowUpperGarbage);
     }
+  };
+
+  // Most sources are registers and immediates, which don't need the way through the address code. It still handles the prefixes for them.
+  if (!ForceLoad && !(Op->Flags & (X86Tables::DecodeFlags::FLAG_SEGMENTS | X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE))) {
+    if (Operand.IsGPR()) {
+      return LoadRegister();
+    }
+    if (Operand.IsLiteral()) {
+      // zero extend
+      const uint64_t Width = Operand.Data.Literal.Size * 8;
+      return Constant(Width == 64 ? Operand.Literal() : Operand.Literal() & ((1ULL << Width) - 1));
+    }
+  }
+
+  AddressMode A = DecodeAddress(Op, Operand, AccessType, true /* IsLoad */);
+
+  Ref Result {};
+  if (Operand.IsGPR()) {
+    A.Base = LoadRegister();
   }
 
   const bool ShouldLoad = (IsOperandMem(Operand, true) && LoadData) || ForceLoad;

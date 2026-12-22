@@ -90,7 +90,18 @@ Decoder::Decoder(FEXCore::Core::InternalThreadState* Thread)
   }
 }
 
-int32_t Decoder::CheckRangeExecutable(uint64_t Address, uint64_t Size) {
+inline int32_t Decoder::CheckRangeExecutable(uint64_t Address, uint64_t Size) {
+  // This runs for every byte that gets decoded, and nearly all of them are inside of the range the previous byte was in.
+  const bool InKnownRange = Address >= ExecutableRangeBase && Address < ExecutableRangeEnd && Size <= ExecutableRangeEnd - Address;
+  if (InKnownRange && !HitNonExecutableRange && !Thread->CurrentFrame->State.Dr7) [[likely]] {
+    HitInlineSMCCheckRange |= ExecutableRangeNeedsInlineSMCChecks;
+    return Size;
+  }
+
+  return CheckRangeExecutableSlow(Address, Size);
+}
+
+int32_t Decoder::CheckRangeExecutableSlow(uint64_t Address, uint64_t Size) {
   // The instruction already hit a non-executable byte and is rolled back. Its later bytes stay non-executable even if
   // the frontend has learnt their range since, or the instruction would partially decode past a byte that faulted.
   if (HitNonExecutableRange) {

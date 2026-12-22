@@ -336,19 +336,6 @@ void OpDispatchBuilder::CalculateAF(Ref Src1, Ref Src2) {
   SetRFLAG<FEXCore::X86State::RFLAG_AF_RAW_LOC>(XorRes);
 }
 
-void OpDispatchBuilder::CalculateDeferredFlags(bool KeepLazyPFAF) {
-  if (NZCVDirty && CachedNZCV) {
-    _StoreNZCV(CachedNZCV);
-  }
-
-  CachedNZCV = nullptr;
-  NZCVDirty = false;
-
-  if (!KeepLazyPFAF) {
-    StoreLazyPFAF();
-  }
-}
-
 Ref OpDispatchBuilder::IncrementByCarry(OpSize OpSize, Ref Src) {
   // If CF not inverted, we use .cc since the increment happens when the
   // condition is false. If CF inverted, invert to use .cs. A bit mindbendy.
