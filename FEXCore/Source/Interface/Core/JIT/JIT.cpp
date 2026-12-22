@@ -1474,6 +1474,8 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   //   // How much to offset the RIP from the previous entry.
   //   FEXCore::Utils::vl64 GuestRIPOffset;
   // };
+  //
+  // The bits at OffsetToCarryNotInverted follow.
 
   const auto JITRIPEntriesBegin = JITBlockTailLocation + sizeof(JITBlockTail);
   auto JITRIPEntriesLocation = JITRIPEntriesBegin;
@@ -1484,6 +1486,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     JITBlockTail.OffsetToRIPEntries = JITRIPEntriesBegin - JITBlockTailLocation;
     uintptr_t CurrentRIPOffset = 0;
     uint64_t CurrentPCOffset = 0;
+    bool AllInverted = true;
 
     for (size_t i = 0; i < DebugData->GuestOpcodes.size(); i++) {
       const auto& GuestOpcode = DebugData->GuestOpcodes[i];
@@ -1494,6 +1497,19 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 
       CurrentPCOffset = GuestOpcode.HostEntryOffset;
       CurrentRIPOffset = GuestOpcode.GuestEntryOffset;
+      AllInverted &= GuestOpcode.CarryInverted;
+    }
+
+    if (!AllInverted) {
+      JITBlockTail.OffsetToCarryNotInverted = JITRIPEntriesLocation - JITBlockTailLocation;
+      for (size_t i = 0; i < DebugData->GuestOpcodes.size(); i++) {
+        const uint8_t Bit = !DebugData->GuestOpcodes[i].CarryInverted << (i % 8);
+        if (i % 8 == 0) {
+          *JITRIPEntriesLocation++ = Bit;
+        } else {
+          JITRIPEntriesLocation[-1] |= Bit;
+        }
+      }
     }
   }
 

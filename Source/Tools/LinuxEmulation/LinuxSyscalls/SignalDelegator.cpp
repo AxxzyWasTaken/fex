@@ -180,8 +180,8 @@ void SignalDelegator::SpillSRA(FEXCore::Core::InternalThreadState* Thread, void*
 
   SpillSRAFPRs(Thread, ucontext);
 
-  uint32_t EFlags =
-    CTX->ReconstructCompactedEFLAGS(Thread, true, ArchHelpers::Context::GetArmGPRs(ucontext), ArchHelpers::Context::GetArmPState(ucontext));
+  uint32_t EFlags = CTX->ReconstructCompactedEFLAGS(Thread, ArchHelpers::Context::GetPc(ucontext),
+                                                    ArchHelpers::Context::GetArmGPRs(ucontext), ArchHelpers::Context::GetArmPState(ucontext));
   CTX->SetFlagsFromCompactedEFLAGS(Thread, EFlags);
 #endif
 }
@@ -415,7 +415,7 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
                (ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_INJIT | ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_INDISPATCHER)) {
       // The interrupted code resumes with the static registers it holds in host registers, put the frame's values there.
       // Flags only get the handler's changes: the JIT may hold them in a different form at this point.
-      const uint32_t ChangedEFLAGS = Context->OriginalEFLAGS ^ CTX->ReconstructCompactedEFLAGS(Thread, false, nullptr, 0);
+      const uint32_t ChangedEFLAGS = Context->OriginalEFLAGS ^ CTX->ReconstructCompactedEFLAGS(Thread, 0, nullptr, 0);
       FillSRA(Thread, ucontext, Context->InSyscallInfo & 0xFFFF, ChangedEFLAGS);
     } else if (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_FPR_IN_UCONTEXT) {
       // The interrupted NoFP leaf thunk or fast syscall resumes without reloading static FPRs from
@@ -547,7 +547,7 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
   siginfo_t* HostSigInfo = reinterpret_cast<siginfo_t*>(info);
 
   ContextBackup->OriginalRIP = Thread->CurrentFrame->State.rip;
-  uint32_t eflags = CTX->ReconstructCompactedEFLAGS(Thread, false, nullptr, 0);
+  uint32_t eflags = CTX->ReconstructCompactedEFLAGS(Thread, 0, nullptr, 0);
   ContextBackup->OriginalEFLAGS = eflags;
 
   if (Is64BitMode) {

@@ -93,17 +93,17 @@ public:
    * @brief Reconstructs a compacted EFLAGS from FEX's internal EFLAG representation.
    *
    * @param Thread The thread getting the state reconstructed
-   * @param WasInJIT If the code was in the JIT at the time.
-   * @param HostGPRs The host Arm64 GPRs at the point of state inside the JIT.
+   * @param HostPC The host PC if the code was in the JIT at the time. The JIT keeps the carry in different forms, depending on the PC.
+   * @param HostGPRs The host Arm64 GPRs at the point of state inside the JIT, or nullptr.
    * @param PSTATE The Arm64 PState value.
    *
-   * If WasInJIT is false then HostGPRs and PSTATE is ignored, with the assumption that the FEX JIT has already stored all state in to the
+   * If HostGPRs is nullptr then HostPC and PSTATE are ignored, with the assumption that the FEX JIT has already stored all state in to the
    * ThreadState object.
    *
    * @return x86 EFLAGS reconstructed
    */
   FEX_DEFAULT_VISIBILITY virtual uint32_t
-  ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, bool WasInJIT, const uint64_t* HostGPRs, uint64_t PSTATE) = 0;
+  ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, const uint64_t* HostGPRs, uint64_t PSTATE) = 0;
   ///< Sets FEX's internal EFLAGS representation to the passed in compacted form.
   FEX_DEFAULT_VISIBILITY virtual void SetFlagsFromCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, uint32_t EFLAGS) = 0;
   /**

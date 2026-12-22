@@ -42,7 +42,8 @@ DEF_OP(WFET) {
 DEF_OP(GuestOpcode) {
   auto Op = IROp->C<IR::IROp_GuestOpcode>();
   // metadata
-  DebugData->GuestOpcodes.push_back({static_cast<uint64_t>(Op->GuestEntryOffset), GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
+  DebugData->GuestOpcodes.push_back(
+    {static_cast<uint64_t>(Op->GuestEntryOffset), GetCursorAddress<uint8_t*>() - CodeData.BlockBegin, Op->CarryInverted});
 }
 
 DEF_OP(Fence) {

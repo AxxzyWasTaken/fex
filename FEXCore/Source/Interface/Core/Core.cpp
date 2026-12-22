@@ -168,40 +168,53 @@ uint32_t ContextImpl::GetBlockStackSize(FEXCore::Core::InternalThreadState* Thre
   return InlineTail ? InlineTail->StackSize : 0;
 }
 
-uint64_t ContextImpl::RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
-  const auto Frame = Thread->CurrentFrame;
+ContextImpl::GuestInstructionInfo ContextImpl::GetGuestInstructionFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) const {
   auto [InlineHeader, InlineTail] = GetBlockInfoFromHostPC(Thread, HostPC);
-
-  if (InlineHeader && InlineTail) {
-    const uint64_t BlockBegin = reinterpret_cast<uint64_t>(InlineHeader);
-    // Reconstruct RIP from JIT entries for this block.
-    auto RIPEntry = reinterpret_cast<const uint8_t*>(BlockBegin + InlineHeader->OffsetToBlockTail + InlineTail->OffsetToRIPEntries);
-
-    uint64_t StartingHostPC = BlockBegin;
-    uint64_t StartingGuestRIP = InlineTail->RIP;
-
-    for (uint32_t i = 0; i < InlineTail->NumberOfRIPEntries; ++i) {
-      auto Offset = FEXCore::Utils::vl64pair::Decode(RIPEntry);
-      RIPEntry += Offset.Size;
-      if (HostPC >= (StartingHostPC + Offset.IntegerARMPC)) {
-        // We are beyond this entry, keep going forward.
-        StartingHostPC += Offset.IntegerARMPC;
-        StartingGuestRIP += Offset.IntegerX86RIP;
-      } else {
-        // Passed where the Host PC is at. Break now.
-        break;
-      }
-    }
-    return StartingGuestRIP;
+  if (!InlineTail) {
+    return {};
   }
 
-  // Fallback to what is stored in the RIP currently.
-  return Frame->State.rip;
+  const uint64_t BlockBegin = reinterpret_cast<uint64_t>(InlineHeader);
+  const uint64_t Tail = BlockBegin + InlineHeader->OffsetToBlockTail;
+  // Reconstruct RIP from JIT entries for this block.
+  auto RIPEntry = reinterpret_cast<const uint8_t*>(Tail + InlineTail->OffsetToRIPEntries);
+
+  uint64_t StartingHostPC = BlockBegin;
+  GuestInstructionInfo Info {.InlineTail = InlineTail, .RIP = InlineTail->RIP};
+
+  uint32_t i = 0;
+  for (; i < InlineTail->NumberOfRIPEntries; ++i) {
+    auto Offset = FEXCore::Utils::vl64pair::Decode(RIPEntry);
+    RIPEntry += Offset.Size;
+    if (HostPC >= (StartingHostPC + Offset.IntegerARMPC)) {
+      // We are beyond this entry, keep going forward.
+      StartingHostPC += Offset.IntegerARMPC;
+      Info.RIP += Offset.IntegerX86RIP;
+    } else {
+      // Passed where the Host PC is at. Break now.
+      break;
+    }
+  }
+
+  if (i != 0 && InlineTail->OffsetToCarryNotInverted != 0) {
+    const uint32_t Entry = i - 1;
+    const auto Bits = reinterpret_cast<const uint8_t*>(Tail + InlineTail->OffsetToCarryNotInverted);
+    Info.CarryInverted = !((Bits[Entry / 8] >> (Entry % 8)) & 1);
+  }
+  return Info;
 }
 
-uint32_t ContextImpl::ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, bool WasInJIT, const uint64_t* HostGPRs,
+uint64_t ContextImpl::RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
+  const auto Info = GetGuestInstructionFromHostPC(Thread, HostPC);
+
+  // Fallback to what is stored in the RIP currently.
+  return Info.InlineTail ? Info.RIP : Thread->CurrentFrame->State.rip;
+}
+
+uint32_t ContextImpl::ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, const uint64_t* HostGPRs,
                                                  uint64_t PSTATE) {
   const auto Frame = Thread->CurrentFrame;
+  const bool WasInJIT = HostGPRs != nullptr;
   uint32_t EFLAGS {};
 
   // Currently these flags just map 1:1 inside of the resulting value.
@@ -246,8 +259,10 @@ uint32_t ContextImpl::ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadSt
   uint32_t ZF = (Packed_NZCV >> IR::OpDispatchBuilder::IndexNZCV(X86State::RFLAG_ZF_RAW_LOC)) & 1;
   uint32_t SF = (Packed_NZCV >> IR::OpDispatchBuilder::IndexNZCV(X86State::RFLAG_SF_RAW_LOC)) & 1;
 
-  // CF is inverted in our representation, undo the invert here.
-  CF ^= 1;
+  // CF is inverted in our representation, undo the invert here. Inside of a block that depends on the instruction that set it.
+  if (!WasInJIT || GetGuestInstructionFromHostPC(Thread, HostPC).CarryInverted) {
+    CF ^= 1;
+  }
 
   // Pack in to EFLAGS
   EFLAGS |= OF << X86State::RFLAG_OF_RAW_LOC;
@@ -736,9 +751,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
         const bool SideEffects = Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo);
         Thread->OpDispatcher->FlushRegisterCache(true, false, !SideEffects);
 
-        if (ExtendedDebugInfo || SideEffects) {
-          Thread->OpDispatcher->_GuestOpcode(InstAddress - GuestRIP);
-        }
+        Thread->OpDispatcher->StartGuestInstruction(InstAddress - GuestRIP, ExtendedDebugInfo || SideEffects);
 
         const uint8_t ValidateSize = DecodedInfo->ValidateSize;
         const bool CheckInstruction = Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection;
@@ -811,9 +824,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
               const auto* LeafTableInfo = LeafInst->TableInfo;
               const bool LeafSideEffects = Leaf.HasMemoryAccess || Thread->OpDispatcher->CanHaveSideEffects(LeafTableInfo, LeafInst);
               Thread->OpDispatcher->FlushRegisterCache(true, false, !LeafSideEffects);
-              if (ExtendedDebugInfo || LeafSideEffects) {
-                Thread->OpDispatcher->_GuestOpcode(LeafInst->PC - GuestRIP);
-              }
+              Thread->OpDispatcher->StartGuestInstruction(LeafInst->PC - GuestRIP, ExtendedDebugInfo || LeafSideEffects);
 
               Thread->OpDispatcher->ResetHandledLock();
               Thread->OpDispatcher->ResetDecodeFailure();

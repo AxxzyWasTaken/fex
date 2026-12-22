@@ -730,6 +730,10 @@ def print_ir_allocator_helpers():
             if op.CodeMayChange:
                 output_file.write("\t\tRecordCodeMayChange();\n")
 
+            # Lets the dispatcher record the state that a fault finds. This is after SaveNZCV, which can move the flags.
+            if op.AccessesGuestMemory:
+                output_file.write("\t\tRecordGuestMemoryAccess();\n")
+
             output_file.write("\t\tauto _Op = AllocateOp<IROp_{}, IROps::OP_{}>();\n".format(op.Name, op.Name.upper()))
 
             if op.SSAArgNum != 0:
