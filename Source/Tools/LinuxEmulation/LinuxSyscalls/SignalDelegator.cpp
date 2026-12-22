@@ -387,6 +387,13 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
       }
     }
 
+#ifdef ARCHITECTURE_arm64
+    // The host context has rounding and flush-to-zero of the interrupted code, and entering the code again doesn't set them.
+    if (Frame->State.mxcsr != Context->GuestState.mxcsr) {
+      ArchHelpers::Context::SetArmFPCRFromMXCSR(ucontext, Frame->State.mxcsr);
+    }
+#endif
+
     const bool IsSyscallTrap = (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_SYSCALL_TRAP) != 0;
     // JIT code relies on what earlier instructions left in a register, like an upper half that has been zero since before a loop, or a
     // byte that is zero-extended. After a change by the handler it must not go on with that, so enter it again, like after a change of
