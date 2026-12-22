@@ -299,6 +299,7 @@ private:
   void FoldNegImmAddSub(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp, uint32_t LiveFlags);
   void SinkCarryInvert(IREmitter* IREmit, IRListView& CurrentIR, ControlFlowGraph& CFG);
   void FoldCSSC(IREmitter* IREmit, IRListView& CurrentIR, ControlFlowGraph& CFG);
+  void FindFoldCandidates(IRListView& CurrentIR);
   void FoldVectorBitwise(IREmitter* IREmit, IRListView& CurrentIR);
   void FoldScalarZeroInsert(IREmitter* IREmit, IRListView& CurrentIR);
   void FoldBitwiseExtrAndBitfield(IREmitter* IREmit, IRListView& CurrentIR);
@@ -325,6 +326,8 @@ private:
 
   ControlFlowGraph CFG;
   WorklistRing Worklist;
+  // FoldCandidate bits per block ID, see FindFoldCandidates
+  fextl::vector<uint8_t> BlockCandidates;
   APFLGScratch Scratch;
   struct CSSCScratchData {
     fextl::vector<uint32_t> DeadStamp;
@@ -2009,6 +2012,67 @@ void DeadFlagCalculationEliminination::FoldCSSC(IREmitter* IREmit, IRListView& C
   }
 }
 
+// The folds below each walk all IR, but most blocks have nothing for them to change. One walk finds the blocks that do.
+// Each bit stands for ops that its fold can't do anything without. All values are local to a block, so an op in another block
+// never counts. A fold that learns a new pattern has to add the ops that the pattern needs here.
+enum FoldCandidate : uint8_t {
+  // FoldVectorBitwise: an or/xor, a broadcast element to multiply by, a multiply to accumulate, an inversion, or a compare that
+  // may be with zero.
+  FOLD_VECTOR_BITWISE = 1U << 0,
+  // FoldScalarZeroInsert: an insert into a vector, or a zero vector whose store can die.
+  FOLD_SCALAR_ZERO_INSERT = 1U << 1,
+  // FoldBitwiseExtrAndBitfield: a left or logical right shift, or an inversion, that feeds another op.
+  FOLD_BITFIELD = 1U << 2,
+  // FoldShiftedALU: a shift, or an addition of a value to itself, that feeds another op.
+  FOLD_SHIFTED_ALU = 1U << 3,
+  // FoldSignExtendAndNarrowBfe: a bitfield extract.
+  FOLD_BFE = 1U << 4,
+};
+
+constexpr auto FoldCandidates = [] {
+  std::array<uint8_t, OP_LAST + 1> Ret {};
+  for (auto Op : {OP_VOR, OP_VXOR, OP_VDUPELEMENT, OP_VMUL, OP_VMULELEMENT, OP_VNOT, OP_VCMPEQ, OP_VCMPGT}) {
+    Ret[Op] |= FOLD_VECTOR_BITWISE;
+  }
+  for (auto Op : {OP_LOADNAMEDVECTORCONSTANT, OP_VECTORIMM, OP_VINSELEMENT, OP_VSTOFGPRINSERT, OP_VSTOFVECTORINSERT, OP_VFADDSCALARINSERT,
+                  OP_VFSUBSCALARINSERT, OP_VFMULSCALARINSERT, OP_VFDIVSCALARINSERT, OP_VFSQRTSCALARINSERT, OP_VFTOFSCALARINSERT}) {
+    Ret[Op] |= FOLD_SCALAR_ZERO_INSERT;
+  }
+  for (auto Op : {OP_LSHL, OP_LSHR, OP_NOT}) {
+    // FoldBitwiseExtrAndBitfield makes bitfield extracts, which FoldSignExtendAndNarrowBfe then looks at.
+    Ret[Op] |= FOLD_BITFIELD | FOLD_BFE;
+  }
+  for (auto Op : {OP_LSHL, OP_LSHR, OP_ASHR, OP_ROR}) {
+    Ret[Op] |= FOLD_SHIFTED_ALU;
+  }
+  for (auto Op : {OP_BFE, OP_SBFE}) {
+    Ret[Op] |= FOLD_BFE;
+  }
+  return Ret;
+}();
+
+void DeadFlagCalculationEliminination::FindFoldCandidates(IRListView& CurrentIR) {
+  BlockCandidates.assign(CurrentIR.GetHeader()->BlockCount, 0);
+
+  for (auto [Block, BlockHeader] : CurrentIR.GetBlocks()) {
+    uint8_t Found = 0;
+    for (auto [CodeNode, IROp] : CurrentIR.GetCode(Block)) {
+      Found |= FoldCandidates[IROp->Op];
+
+      if (IROp->Op == OP_ADD && !(Found & FOLD_SHIFTED_ALU)) {
+        // x + x is x << 1. MatchShiftOp takes the same value twice, or two loads of one register.
+        const auto Src1 = IROp->Args[0];
+        const auto Src2 = IROp->Args[1];
+        if (Src1 == Src2 ||
+            (CurrentIR.GetOp<IROp_Header>(Src2)->Op == OP_LOADREGISTER && CurrentIR.GetOp<IROp_Header>(Src1)->Op == OP_LOADREGISTER)) {
+          Found |= FOLD_SHIFTED_ALU;
+        }
+      }
+    }
+    BlockCandidates[BlockHeader->C<IROp_CodeBlock>()->ID] = Found;
+  }
+}
+
 void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRListView& CurrentIR) {
   const uint32_t OrigSSACount = CurrentIR.GetSSACount();
   if (VecScratch.Stamp.size() < OrigSSACount) {
@@ -2079,6 +2143,10 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
 
   for (auto [Block, _] : CurrentIR.GetBlocks()) {
     auto BlockIROp = CurrentIR.GetOp<IR::IROp_CodeBlock>(Block);
+    if (!(BlockCandidates[BlockIROp->ID] & FOLD_VECTOR_BITWISE)) {
+      continue;
+    }
+
     auto CodeBegin = CurrentIR.at(BlockIROp->Begin);
     auto CodeLast = CurrentIR.at(BlockIROp->Last);
     --CodeLast;
@@ -3301,25 +3369,25 @@ void DeadFlagCalculationEliminination::FoldBitwiseExtrAndBitfield(IREmitter* IRE
   };
 
   for (auto [Block, BlockHeader] : CurrentIR.GetBlocks()) {
+    if (!(BlockCandidates[BlockHeader->C<IROp_CodeBlock>()->ID] & FOLD_BITFIELD)) {
+      continue;
+    }
+
     const OrderedNodeWrapper BlockLast = BlockHeader->C<IROp_CodeBlock>()->Last;
-    std::array<Ref, 32> RegStore {};
-    std::array<uint32_t, 32> RegStoreReads {};
-    std::array<Ref, 32> RegStoreLoad {};
-    std::array<uint8_t, 32> RegStoreSrcReg {};
-    RegStoreSrcReg.fill(0xFF);
+    // Bit R is set while RegStore[R] is a candidate. The arrays below are only valid for those registers, which makes dropping
+    // all of them cheap: that happens at every instruction that can fault.
+    uint32_t PendingStores = 0;
+    std::array<Ref, 32> RegStore;
+    std::array<uint32_t, 32> RegStoreReads;
+    std::array<Ref, 32> RegStoreLoad;
+    std::array<uint8_t, 32> RegStoreSrcReg;
 
     auto ClearRegStore = [&](uint8_t R) {
-      RegStore[R] = nullptr;
-      RegStoreReads[R] = 0;
-      RegStoreLoad[R] = nullptr;
-      RegStoreSrcReg[R] = 0xFF;
+      PendingStores &= ~(1U << R);
     };
 
     auto InvalidateAllRegStores = [&]() {
-      RegStore.fill(nullptr);
-      RegStoreReads.fill(0);
-      RegStoreLoad.fill(nullptr);
-      RegStoreSrcReg.fill(0xFF);
+      PendingStores = 0;
     };
 
     struct ResolvedProducer {
@@ -3346,10 +3414,10 @@ void DeadFlagCalculationEliminination::FoldBitwiseExtrAndBitfield(IREmitter* IRE
         return false;
       }
       const uint8_t R = LoadOp->Reg;
-      Ref St1 = RegStore[R];
-      if (!St1 || RegStoreReads[R] != 1 || RegStoreLoad[R] != CandNode) {
+      if (!(PendingStores & (1U << R)) || RegStoreReads[R] != 1 || RegStoreLoad[R] != CandNode) {
         return false;
       }
+      Ref St1 = RegStore[R];
       const auto* St1Header = CurrentIR.GetOp<IROp_Header>(St1);
       if (!IsGPRClass(PhysicalRegister(St1).AsRegClass())) {
         return false;
@@ -3396,7 +3464,7 @@ void DeadFlagCalculationEliminination::FoldBitwiseExtrAndBitfield(IREmitter* IRE
       if (Op == OP_LOADREGISTER) {
         const auto* LoadOp = IROp->C<IROp_LoadRegister>();
         if (IsGPRClass(LoadOp->Class) && LoadOp->Reg < 32) {
-          if (RegStore[LoadOp->Reg] != nullptr) {
+          if (PendingStores & (1U << LoadOp->Reg)) {
             if (++RegStoreReads[LoadOp->Reg] == 1) {
               RegStoreLoad[LoadOp->Reg] = CodeNode;
             } else {
@@ -3411,12 +3479,14 @@ void DeadFlagCalculationEliminination::FoldBitwiseExtrAndBitfield(IREmitter* IRE
         const auto Phys = PhysicalRegister(CodeNode);
         if (IsGPRClass(Phys.AsRegClass()) && Phys.Reg < 32) {
           const uint8_t W = Phys.Reg;
-          for (uint8_t r = 0; r < 32; ++r) {
-            if (r != W && RegStoreSrcReg[r] == W) {
+          for (uint32_t Pending = PendingStores; Pending; Pending &= Pending - 1) {
+            const uint8_t r = static_cast<uint8_t>(std::countr_zero(Pending));
+            if (RegStoreSrcReg[r] == W) {
               ClearRegStore(r);
             }
           }
 
+          PendingStores |= 1U << W;
           RegStore[W] = CodeNode;
           RegStoreReads[W] = 0;
           RegStoreLoad[W] = nullptr;
@@ -3781,7 +3851,11 @@ void DeadFlagCalculationEliminination::FoldScalarZeroInsert(IREmitter* IREmit, I
     }
   };
 
-  for (auto [Block, _] : CurrentIR.GetBlocks()) {
+  for (auto [Block, BlockHeader] : CurrentIR.GetBlocks()) {
+    if (!(BlockCandidates[BlockHeader->C<IROp_CodeBlock>()->ID] & FOLD_SCALAR_ZERO_INSERT)) {
+      continue;
+    }
+
     if (++ScalarZeroScratch.Gen == 0) {
       std::fill(ScalarZeroScratch.Stamp.begin(), ScalarZeroScratch.Stamp.end(), 0);
       ScalarZeroScratch.Gen = 1;
@@ -4232,18 +4306,24 @@ void DeadFlagCalculationEliminination::FoldShiftedALU(IREmitter* IREmit, IRListV
     return true;
   };
 
-  for (auto [Block, _] : CurrentIR.GetBlocks()) {
+  for (auto [Block, BlockHeader] : CurrentIR.GetBlocks()) {
+    if (!(BlockCandidates[BlockHeader->C<IROp_CodeBlock>()->ID] & FOLD_SHIFTED_ALU)) {
+      continue;
+    }
+
     if (++ShiftLoadScratch.Gen == 0) {
       std::fill(ShiftLoadScratch.Stamp.begin(), ShiftLoadScratch.Stamp.end(), 0);
       ShiftLoadScratch.Gen = 1;
     }
     ShiftLoadGen = ShiftLoadScratch.Gen;
 
-    std::array<Ref, 32> RegStore {};
-    std::array<uint32_t, 32> RegStoreReads {};
-    std::array<Ref, 32> RegStoreLoad {};
-    std::array<uint8_t, 32> RegStoreSrcReg {};
-    RegStoreSrcReg.fill(0xFF);
+    // Bit R is set while RegStore[R] is a candidate. The arrays below are only valid for those registers, which makes dropping
+    // all of them cheap: that happens at every instruction that can fault.
+    uint32_t PendingStores = 0;
+    std::array<Ref, 32> RegStore;
+    std::array<uint32_t, 32> RegStoreReads;
+    std::array<Ref, 32> RegStoreLoad;
+    std::array<uint8_t, 32> RegStoreSrcReg;
     std::array<uint32_t, 32> CurRegVersion {};
     uint32_t NextRegVersion = 1;
 
@@ -4253,10 +4333,7 @@ void DeadFlagCalculationEliminination::FoldShiftedALU(IREmitter* IREmit, IRListV
     };
 
     auto InvalidateAllRegStores = [&]() {
-      RegStore.fill(nullptr);
-      RegStoreReads.fill(0);
-      RegStoreLoad.fill(nullptr);
-      RegStoreSrcReg.fill(0xFF);
+      PendingStores = 0;
     };
 
     auto Code = CurrentIR.GetCode(Block);
@@ -4289,7 +4366,7 @@ void DeadFlagCalculationEliminination::FoldShiftedALU(IREmitter* IREmit, IRListV
           }
           ShiftLoadScratch.Stamp[ID] = ShiftLoadGen;
           ShiftLoadScratch.RegVersion[ID] = CurRegVersion[LoadOp->Reg];
-          if (RegStore[LoadOp->Reg] != nullptr) {
+          if (PendingStores & (1U << LoadOp->Reg)) {
             if (++RegStoreReads[LoadOp->Reg] == 1) {
               RegStoreLoad[LoadOp->Reg] = CodeNode;
             } else {
@@ -4308,15 +4385,14 @@ void DeadFlagCalculationEliminination::FoldShiftedALU(IREmitter* IREmit, IRListV
           // Invalidate any pending shift store whose input register is now
           // overwritten so folding cannot extend that input past this store
           // and introduce an extra SRA copy.
-          for (uint8_t r = 0; r < 32; ++r) {
-            if (r != W && RegStoreSrcReg[r] == W) {
-              RegStore[r] = nullptr;
-              RegStoreReads[r] = 0;
-              RegStoreLoad[r] = nullptr;
-              RegStoreSrcReg[r] = 0xFF;
+          for (uint32_t Pending = PendingStores; Pending; Pending &= Pending - 1) {
+            const uint32_t r = std::countr_zero(Pending);
+            if (RegStoreSrcReg[r] == W) {
+              PendingStores &= ~(1U << r);
             }
           }
 
+          PendingStores |= 1U << W;
           RegStore[W] = CodeNode;
           RegStoreReads[W] = 0;
           RegStoreLoad[W] = nullptr;
@@ -4383,10 +4459,10 @@ void DeadFlagCalculationEliminination::FoldShiftedALU(IREmitter* IREmit, IRListV
                 return false;
               }
               const uint8_t R = LoadOp->Reg;
-              Ref St1 = RegStore[R];
-              if (!St1 || RegStoreReads[R] != 1 || RegStoreLoad[R] != CandNode) {
+              if (!(PendingStores & (1U << R)) || RegStoreReads[R] != 1 || RegStoreLoad[R] != CandNode) {
                 return false;
               }
+              Ref St1 = RegStore[R];
               const auto* St1Header = CurrentIR.GetOp<IROp_Header>(St1);
               const auto St1Phys = PhysicalRegister(St1);
               if (!IsGPRClass(St1Phys.AsRegClass())) {
@@ -4471,10 +4547,7 @@ void DeadFlagCalculationEliminination::FoldShiftedALU(IREmitter* IREmit, IRListV
               if (DeadLoad) {
                 IREmit->Remove(DeadLoad);
                 IREmit->Remove(DeadStore);
-                RegStore[DeadReg] = nullptr;
-                RegStoreReads[DeadReg] = 0;
-                RegStoreLoad[DeadReg] = nullptr;
-                RegStoreSrcReg[DeadReg] = 0xFF;
+                PendingStores &= ~(1U << DeadReg);
               }
               IREmit->Remove(ShiftNode);
               if (ExtraDeadLoad && ExtraDeadLoad->GetUses() == 0) {
@@ -4606,7 +4679,11 @@ void DeadFlagCalculationEliminination::FoldSignExtendAndNarrowBfe(IREmitter* IRE
     }
   };
 
-  for (auto [Block, _] : CurrentIR.GetBlocks()) {
+  for (auto [Block, BlockHeader] : CurrentIR.GetBlocks()) {
+    if (!(BlockCandidates[BlockHeader->C<IROp_CodeBlock>()->ID] & FOLD_BFE)) {
+      continue;
+    }
+
     auto Code = CurrentIR.GetCode(Block);
     for (auto It = Code.begin(); It != Code.end();) {
       auto [CodeNode, IROp] = It();
@@ -4787,6 +4864,7 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
     FoldCSSC(IREmit, CurrentIR, CFG);
   }
 
+  FindFoldCandidates(CurrentIR);
   FoldVectorBitwise(IREmit, CurrentIR);
   if (!SVE256) {
     FoldScalarZeroInsert(IREmit, CurrentIR);
