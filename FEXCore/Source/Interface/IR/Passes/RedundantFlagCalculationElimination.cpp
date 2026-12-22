@@ -2168,6 +2168,7 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
     bool HasNotConsumer = false;
     bool HasZeroCmpConsumer = false;
     uint32_t NumHalfZips = 0;
+    bool HasWordZip = false;
     uint32_t KilledMask = 0;
     std::array<OpSize, 32> KilledSize {};
     std::array<uint32_t, 32> ReadsAfter {};
@@ -2196,6 +2197,8 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
       NumHalfZips += (OpCode == OP_VZIP || OpCode == OP_VZIP2) && IROp->Size == OpSize::i128Bit && IROp->ElementSize == OpSize::i16Bit;
       HasCandidate |= NumHalfZips != 0 && (OpCode == OP_VSMULH || OpCode == OP_VUMULH);
       HasCandidate |= NumHalfZips >= 5;
+      HasCandidate |= HasWordZip && (OpCode == OP_VUMULL || OpCode == OP_VSMULL);
+      HasWordZip |= OpCode == OP_VZIP && IROp->Size == OpSize::i128Bit && IROp->ElementSize == OpSize::i32Bit;
       HasMultiply |=
         OpCode == OP_VFMUL || OpCode == OP_VFMLA || OpCode == OP_VFNMLA || OpCode == OP_VFMLS || OpCode == OP_VFNMLS || OpCode == OP_VMUL;
       HasIntAddSub |= (OpCode == OP_VADD || OpCode == OP_VSUB) && IROp->Size == OpSize::i128Bit &&
@@ -2451,7 +2454,13 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
       case OP_VUMULH:
       case OP_VUQSUB:
       case OP_VZIP:
-      case OP_VZIP2: {
+      case OP_VZIP2:
+      case OP_VUMULL:
+      case OP_VSMULL:
+      case OP_VUNZIP:
+      case OP_VTRN2:
+      case OP_VINSELEMENT:
+      case OP_VTBL1: {
         Ref Vector1 = CurrentIR.GetNode(Header->Args[0]);
         Ref Vector2 = CurrentIR.GetNode(Header->Args[1]);
         if (RemoveOnce(Node)) {
@@ -2462,6 +2471,15 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
         }
         return;
       }
+      case OP_VUSHRI:
+      case OP_VSSHRI: {
+        Ref Vector = CurrentIR.GetNode(Header->Args[0]);
+        if (RemoveOnce(Node)) {
+          Self(Self, Vector);
+        }
+        return;
+      }
+      case OP_LOADNAMEDVECTORINDEXEDCONSTANT: RemoveOnce(Node); return;
       default: return;
       }
     };
@@ -2481,6 +2499,49 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
       }
       const uint32_t StoreID = CurrentIR.GetID(Store).Value;
       return StoreID < OrigSSACount && VecScratch.StoreKilled[StoreID] == 1 && VecScratch.StoreReads[StoreID] == 1;
+    };
+
+    auto CanonOp = [&](OrderedNodeWrapper Arg) -> const IROp_Header* {
+      return CurrentIR.GetOp<IROp_Header>(LookupCanon(CurrentIR.GetNode(Arg)));
+    };
+
+    // Returns x for a vector that starts with elements 0 and 2 of x.
+    auto EvenWords = [&](OrderedNodeWrapper Arg) -> Ref {
+      const auto* Header = CanonOp(Arg);
+      if (Header->Size != OpSize::i128Bit) {
+        return nullptr;
+      }
+      bool Match = false;
+      switch (Header->Op) {
+      case OP_VUNZIP: Match = Header->ElementSize == OpSize::i32Bit && SameVal(Header->Args[0], Header->Args[1]); break;
+      case OP_VINSELEMENT: {
+        // PSHUFD 0xE8.
+        const auto* Insert = Header->C<IROp_VInsElement>();
+        Match = Header->ElementSize == OpSize::i32Bit && Insert->DestIdx == 1 && Insert->SrcIdx == 2 && SameVal(Insert->DestVector, Insert->SrcVector);
+        break;
+      }
+      case OP_VTBL1: {
+        // Any other PSHUFD with 0b1000 for the low elements. There are 16 bytes per immediate in the table.
+        const auto* Indices = CanonOp(Header->Args[1]);
+        if (Indices->Op == OP_LOADNAMEDVECTORINDEXEDCONSTANT) {
+          const auto* Load = Indices->C<IROp_LoadNamedVectorIndexedConstant>();
+          Match = Load->Constant == INDEXED_NAMED_VECTOR_PSHUFD && ((Load->Index / 16) & 0b1111) == 0b1000;
+        }
+        break;
+      }
+      default: break;
+      }
+      return Match ? LookupCanon(CurrentIR.GetNode(Header->Args[0])) : nullptr;
+    };
+
+    // Returns x for a vector with elements 1 and 3 of x in elements 0 and 2.
+    auto OddWordsInPlace = [&](Ref Node) -> Ref {
+      const auto* Header = CurrentIR.GetOp<IROp_Header>(Node);
+      const bool Match = Header->Size == OpSize::i128Bit &&
+                         ((Header->Op == OP_VUSHRI && Header->ElementSize == OpSize::i64Bit && Header->C<IROp_VUShrI>()->BitShift == 32) ||
+                          (Header->Op == OP_VSSHRI && Header->ElementSize == OpSize::i64Bit && Header->C<IROp_VSShrI>()->BitShift == 32) ||
+                          (Header->Op == OP_VTRN2 && Header->ElementSize == OpSize::i32Bit && SameVal(Header->Args[0], Header->Args[1])));
+      return Match ? LookupCanon(CurrentIR.GetNode(Header->Args[0])) : nullptr;
     };
 
     // Replaces a node that joins two values, and removes what that leaves without a reader.
@@ -2540,7 +2601,39 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
         continue;
       }
 
-      if (OpCode == OP_VUQSUB || OpCode == OP_VSMULH || OpCode == OP_VUMULH) {
+      // SSE2 multiplies 32-bit elements with one PMULUDQ for elements 0 and 2 and one for elements 1 and 3. PSHUFD and
+      // PUNPCKLDQ then join the low halves of the products. One MUL returns the same value.
+      if (OpCode == OP_VZIP && IROp->Size == OpSize::i128Bit && IROp->ElementSize == OpSize::i32Bit) {
+        Ref EvenNode = CurrentIR.GetNode(IROp->Args[0]);
+        Ref OddNode = CurrentIR.GetNode(IROp->Args[1]);
+        const auto IsWideProduct = [&](Ref Node) {
+          const auto* Header = Node ? CurrentIR.GetOp<IROp_Header>(Node) : nullptr;
+          return Header && (Header->Op == OP_VUMULL || Header->Op == OP_VSMULL) && Header->Size == OpSize::i128Bit &&
+                 Header->ElementSize == OpSize::i64Bit;
+        };
+        Ref Even = EvenWords(IROp->Args[0]);
+        Ref Odd = EvenWords(IROp->Args[1]);
+        if (IsWideProduct(Even) && IsWideProduct(Odd) && (DiesWithReader(EvenNode) || DiesWithReader(OddNode))) {
+          const auto* EvenOp = CurrentIR.GetOp<IROp_Header>(Even);
+          const auto* OddOp = CurrentIR.GetOp<IROp_Header>(Odd);
+          Ref Vector1 = EvenWords(EvenOp->Args[0]);
+          Ref Vector2 = EvenWords(EvenOp->Args[1]);
+          Ref Odd1 = EvenWords(OddOp->Args[0]);
+          Ref Odd2 = EvenWords(OddOp->Args[1]);
+          Odd1 = Odd1 ? OddWordsInPlace(Odd1) : nullptr;
+          Odd2 = Odd2 ? OddWordsInPlace(Odd2) : nullptr;
+          if (Vector1 && Vector2 && ((Vector1 == Odd1 && Vector2 == Odd2) || (Vector1 == Odd2 && Vector2 == Odd1))) {
+            IREmit->SetWriteCursorBefore(CodeNode);
+            ReplaceJoin(CodeNode, IREmit->_VMul(OpSize::i128Bit, OpSize::i32Bit, Vector1, Vector2), EvenNode, OddNode);
+          }
+        }
+        It = Next;
+        continue;
+      }
+
+      if (OpCode == OP_VUQSUB || OpCode == OP_VSMULH || OpCode == OP_VUMULH || OpCode == OP_VUMULL || OpCode == OP_VSMULL ||
+          OpCode == OP_VUNZIP || OpCode == OP_VTRN2 || OpCode == OP_VINSELEMENT || OpCode == OP_VTBL1 || OpCode == OP_VUSHRI ||
+          OpCode == OP_VSSHRI || OpCode == OP_LOADNAMEDVECTORINDEXEDCONSTANT) {
         MarkLocal(CodeNode);
         It = Next;
         continue;
