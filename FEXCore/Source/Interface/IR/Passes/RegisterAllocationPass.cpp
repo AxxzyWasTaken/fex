@@ -606,6 +606,25 @@ private:
     return GetTiedSourceForCoalesce(IROp);
   }
 
+  // Assigns the preferred register if it's free, which settles most of the destinations.
+  [[gnu::always_inline]] bool AssignPreferredReg(Ref Node, uint32_t ID, PhysicalRegister Reg) {
+    if (Reg.IsInvalid()) {
+      return false;
+    }
+
+    RegisterClassData* Class = GetClass(Reg);
+    const uint32_t RegBits = GetRegBits(Reg);
+    if (!(Class->Available & RegBits)) {
+      return false;
+    }
+
+    Class->Available &= ~RegBits;
+    Class->RegToSSA[Reg.Reg] = Node;
+    SSAToReg[ID] = Reg;
+    Node->Reg = Reg.Raw;
+    return true;
+  }
+
   // Assign a register for a given Node, spilling if necessary.
   // Returns true if a spill instruction was inserted before CodeNode.
   bool AssignReg(IROp_Header* IROp, IROp_CodeBlock* Block, Ref CodeNode, IROp_Header* Pivot) {
@@ -1345,7 +1364,8 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
 
       // Assign destinations.
       if (GetHasDest(IROp->Op) && PhysicalRegister(CodeNode).IsInvalid()) {
-        if (AssignReg(IROp, BlockIROp, CodeNode, IROp)) {
+        const uint32_t CodeID = View.GetID(CodeNode).Value;
+        if (!AssignPreferredReg(CodeNode, CodeID, Preferred[CodeID]) && AssignReg(IROp, BlockIROp, CodeNode, IROp)) {
           LastNode = nullptr;
           LastNodeSameGuestOpcode = false;
         }

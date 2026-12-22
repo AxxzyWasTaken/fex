@@ -409,7 +409,9 @@ public:
   void ReplaceNodeArgument(Ref Node, uint8_t Arg, Ref NewArg);
 
   void Remove(Ref Node);
-  void RemovePostRA(Ref Node);
+  void RemovePostRA(Ref Node) {
+    Node->Unlink(DualListData.ListBegin());
+  }
 
   void CopyData(const IREmitter& rhs) {
     LOGMAN_THROW_A_FMT(rhs.DualListData.DataBackingSize() <= DualListData.DataBackingSize(), "Trying to take ownership of data that is too "
