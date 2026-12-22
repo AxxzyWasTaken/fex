@@ -131,10 +131,8 @@ FEX::HLE::ThreadStateObject* CreateNewThread(FEXCore::Context::Context* CTX, FEX
     .Thread = NewThread,
     .SignalMask = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame)->SignalInfo.CurrentSignalMask.Val,
   };
-  // The new thread can't handle a signal before it has called RegisterTLSState, so it starts with all of them blocked.
-  const uint64_t HostSignalMask = FEX::HLE::ThreadManager::SetSignalMask(~0ULL);
-  NewThread->ExecutionThread = FEXCore::Threads::Thread::Create(ThreadHandler, &Arg);
-  FEX::HLE::ThreadManager::SetSignalMask(HostSignalMask);
+  // The new thread can't handle a signal before it has called RegisterTLSState. Like an internal one, it starts with all of them blocked.
+  NewThread->ExecutionThread = FEXCore::Threads::Thread::Create(ThreadHandler, &Arg, {.Internal = true});
 
   // Wait for the thread to have started.
   Arg.ThreadWaiting.Wait();

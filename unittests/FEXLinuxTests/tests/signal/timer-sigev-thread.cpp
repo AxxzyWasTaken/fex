@@ -21,8 +21,7 @@ void timer_handler(union sigval sv) {
   printf("timer_handler called, ok = %d\n", *sigval_ack);
 }
 
-// These sometimes crash FEX with SIGSEGV
-TEST_CASE("timer_create and SIGEV_THREAD", "[!mayfail]") {
+TEST_CASE("timer_create and SIGEV_THREAD") {
   timer_t timer;
   sigevent sige;
   itimerspec spec;
