@@ -498,23 +498,39 @@ private:
   }
 };
 
-template<>
-struct OpHandlers<IR::OP_F80FPREM1> {
+template<bool Nearest>
+struct FPREMHandler {
   FEXCORE_PRESERVE_ALL_ATTR static VectorRegType handle(uint16_t FCW, VectorRegType Src1, VectorRegType Src2, FEXCore::Core::CpuStateFrame* Frame) {
     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
+    X80SoftFloat Result;
+    uint64_t Quotient = 0;
+    if (!X87Math::FPREM(&Result, &Quotient, Src1, Src2, Nearest)) [[unlikely]] {
+      Result = Slow(FCW, Src1, Src2, Frame);
+      if (X87Math::Classify(Result) == X87Math::OperandClass::NaN) {
+        // There is no quotient then. C0 and C3 keep their values, but C1 is always cleared.
+        Frame->State.flags[FEXCore::X86State::X87FLAG_C1_LOC] = 0;
+        return Result;
+      }
+    }
+    Frame->State.flags[FEXCore::X86State::X87FLAG_C0_LOC] = (Quotient >> 2) & 1;
+    Frame->State.flags[FEXCore::X86State::X87FLAG_C3_LOC] = (Quotient >> 1) & 1;
+    Frame->State.flags[FEXCore::X86State::X87FLAG_C1_LOC] = Quotient & 1;
+    return Result;
+  }
+
+private:
+  [[gnu::noinline]]
+  FEXCORE_PRESERVE_ALL_ATTR static VectorRegType Slow(uint16_t FCW, VectorRegType Src1, VectorRegType Src2, FEXCore::Core::CpuStateFrame* Frame) {
     ScopedSoftFloatState State {FCW, Frame, true};
-    return X80SoftFloat::FREM1(&State.State, Src1, Src2);
+    return X87Math::SpecialFPREM(&State.State, Src1, Src2);
   }
 };
 
 template<>
-struct OpHandlers<IR::OP_F80FPREM> {
-  FEXCORE_PRESERVE_ALL_ATTR static VectorRegType handle(uint16_t FCW, VectorRegType Src1, VectorRegType Src2, FEXCore::Core::CpuStateFrame* Frame) {
-    FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
-    ScopedSoftFloatState State {FCW, Frame, true};
-    return X80SoftFloat::FREM(&State.State, Src1, Src2);
-  }
-};
+struct OpHandlers<IR::OP_F80FPREM1> : FPREMHandler<true> { };
+
+template<>
+struct OpHandlers<IR::OP_F80FPREM> : FPREMHandler<false> { };
 
 template<>
 struct OpHandlers<IR::OP_F80SCALE> {

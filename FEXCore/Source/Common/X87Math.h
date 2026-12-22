@@ -816,6 +816,63 @@ inline bool FSCALE(X80SoftFloat* Result, uint16_t FCW, const X80SoftFloat& ST0, 
                {.Mantissa = Uint128 {x.Significand} << 64, .Exponent = x.Exponent + (y.Sign ? -Shift : Shift), .Sign = x.Sign, .Error = 0});
 }
 
+// x - y * Quotient, which is always exact. The quotient is x / y rounded to the nearest integer or towards zero. Only its lowest 64 bits
+// are kept. The CPU needs several operations if the quotient has more than 63 bits, this doesn't.
+[[gnu::always_inline]]
+inline bool FPREM(X80SoftFloat* Result, uint64_t* Quotient, const X80SoftFloat& ST0, const X80SoftFloat& ST1, bool Nearest) {
+  Operand x, y;
+  if (!Decode(&x, ST0) || !Decode(&y, ST1)) [[unlikely]] {
+    return false;
+  }
+
+  int32_t Distance = x.Exponent - y.Exponent;
+  uint64_t Rest = x.Significand;
+  uint64_t Digits = 0;
+  if (Distance >= 0) {
+    Digits = Rest >= y.Significand;
+    Rest -= Digits ? y.Significand : 0;
+    while (Distance > 0) {
+      // Long division with digits of up to 32 bits. The estimate is at most 2 too large.
+      const int32_t Bits = std::min(Distance, 32);
+      uint64_t Digit = (Rest >> (32 - Bits)) / (y.Significand >> 32);
+      __int128 Difference = (Uint128 {Rest} << Bits) - Uint128 {Digit} * y.Significand;
+      for (int i = 0; i < 2; ++i) {
+        const bool Negative = Difference < 0;
+        Digit -= Negative;
+        Difference += Negative ? y.Significand : 0;
+      }
+      Rest = static_cast<uint64_t>(Difference);
+      Digits = (Digits << Bits) + Digit;
+      Distance -= Bits;
+    }
+    x.Exponent = y.Exponent;
+    if (Nearest) {
+      const uint64_t Other = y.Significand - Rest;
+      if (Rest > Other || (Rest == Other && (Digits & 1))) {
+        Rest = Other;
+        ++Digits;
+        x.Sign = !x.Sign;
+      }
+    }
+    if (Rest == 0) {
+      // Zero has the sign of x. It can't have been changed because y isn't zero.
+      *Result = X80SoftFloat(x.Sign, 0, 0);
+      *Quotient = Digits;
+      return true;
+    }
+  } else if (Nearest && Distance == -1 && Rest > y.Significand) {
+    // More than y / 2
+    Rest = y.Significand - (Rest - y.Significand);
+    Digits = 1;
+    x.Sign = !x.Sign;
+  }
+
+  const int Shift = std::countl_zero(Rest);
+  Round(Result, 0, {.Mantissa = Uint128 {Rest << Shift} << 64, .Exponent = x.Exponent - Shift, .Sign = x.Sign, .Error = 0});
+  *Quotient = Digits;
+  return true;
+}
+
 // Results for operands that aren't numbers other than zero, as the CPU has them. These functions return false for other operands.
 enum class OperandClass {
   Zero,
@@ -949,6 +1006,18 @@ inline bool SpecialFPATAN(X80SoftFloat* Result, softfloat_state* State, uint16_t
   }
   Round(Result, FCW, Angle);
   return true;
+}
+
+inline X80SoftFloat SpecialFPREM(softfloat_state* State, const X80SoftFloat& x, const X80SoftFloat& y) {
+  X80SoftFloat Result;
+  if (SpecialNaN(&Result, State, x, y)) {
+    return Result;
+  }
+  if (Classify(x) == OperandClass::Infinity || Classify(y) == OperandClass::Zero) {
+    return Invalid(State);
+  }
+  // Zero, or a number that is divided by infinity.
+  return X80SoftFloat(x.Top.Sign, x.Top.Exponent | (x.Top.Exponent == 0 && x.Significand >> 63), x.Significand);
 }
 
 inline X80SoftFloat SpecialFSCALE(softfloat_state* State, const X80SoftFloat& x, const X80SoftFloat& y) {
