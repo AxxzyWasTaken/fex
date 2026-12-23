@@ -4,7 +4,8 @@
     "EnabledHostFeatures": [
       "SVE256",
       "SVE128",
-      "BF16"
+      "BF16",
+      "CRYPTO"
     ],
     "DisabledHostFeatures": [
       "AFP",

@@ -2,7 +2,8 @@
   "Features": {
     "Bitness": 64,
     "EnabledHostFeatures": [
-      "BF16"
+      "BF16",
+      "CRYPTO"
     ],
     "DisabledHostFeatures": [
       "AFP",
