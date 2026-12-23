@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -25,6 +26,7 @@
 #include <optional>
 #include <shared_mutex>
 #include <sys/mman.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -291,6 +293,30 @@ TEST_CASE("ParkedThread - only keeps a small call-return stack") {
     // A new thread finds what a normal one leaves.
     CHECK(Top[-2] == (Depth > 4096 ? 0 : 0x10010));
   }
+}
+
+TEST_CASE("ParkedThread - a thread whose L1 cache was large once isn't kept") {
+  ParkedThreadEnv Env;
+  auto& Cache = *Env.Thread->LookupCache;
+  const auto SmallMask = Cache.GetScaledL1PointerMask();
+  CHECK(Cache.IsSmall());
+
+  // The size depends on how often something isn't in the L1. This is checked at every 32nd time, if the last check was a second ago.
+  const auto MissL1 = [&](size_t Times) {
+    for (size_t i = 0; i < Times; ++i) {
+      Cache.UpdateDynamicL1Stats(Env.Thread);
+    }
+  };
+  MissL1(32 * 1024);
+  std::this_thread::sleep_for(std::chrono::milliseconds {1100});
+  MissL1(32);
+  REQUIRE(Cache.GetScaledL1PointerMask() > SmallMask);
+  std::this_thread::sleep_for(std::chrono::milliseconds {1100});
+  MissL1(32);
+  REQUIRE(Cache.GetScaledL1PointerMask() == SmallMask);
+
+  // The part that it no longer uses is still writable, so it counts against RLIMIT_DATA.
+  CHECK(!Env.CTX->ParkThread(Env.Thread));
 }
 
 TEST_CASE("ParkedThread - gets the same state as a new thread") {

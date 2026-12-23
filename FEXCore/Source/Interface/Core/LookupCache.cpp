@@ -86,6 +86,7 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
                       strerror(errno));
   }
   PageMemoryCommitted = MIN_PAGE_MEMORY_COMMIT;
+  L1Committed = L1Size;
   PagePointerCommitted.resize(FEXCore::AlignUp(PageMemory - PagePointer, PAGE_POINTER_COMMIT) / PAGE_POINTER_COMMIT);
 
 #ifdef ARCHITECTURE_arm64
@@ -238,6 +239,7 @@ void LookupCache::UpdateDynamicL1Stats(FEXCore::Core::InternalThreadState* Threa
       GrowL1Table(reinterpret_cast<L1Set*>(L1Pointer), CurrentL1Entries / L1_WAYS);
 
       CurrentL1Entries <<= 1;
+      L1Committed = std::max(L1Committed, CurrentL1Size * 2);
       L1PointerMask = (CurrentL1Entries / L1_WAYS) - 1;
 
       // Update the thread's L1 pointer mask to increase how much cache it uses.
