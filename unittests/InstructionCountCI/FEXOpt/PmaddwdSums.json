@@ -58,6 +58,18 @@
         "paddd xmm2, xmm1"
       ],
       "ExpectedArm64ASM": []
+    },
+    "Sum and difference": {
+      "x86InstructionCount": 5,
+      "ExpectedInstructionCount": 0,
+      "x86Insts": [
+        "pmaddwd xmm0, xmm4",
+        "pmaddwd xmm1, xmm5",
+        "movdqa xmm2, xmm0",
+        "psubd xmm0, xmm1",
+        "paddd xmm2, xmm1"
+      ],
+      "ExpectedArm64ASM": []
     }
   }
 }

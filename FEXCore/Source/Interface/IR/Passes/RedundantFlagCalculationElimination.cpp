@@ -2930,6 +2930,17 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
       return StoreID < OrigSSACount && VecScratch.StoreKilled[StoreID] == 1 && VecScratch.StoreReads[StoreID] == 1;
     };
 
+    // The same for the operation behind it. A copy in another register can go away while the original stays.
+    auto SourceDiesWithReader = [&](Ref Node) -> bool {
+      while (DiesWithReader(Node)) {
+        if (CurrentIR.GetOp<IROp_Header>(Node)->Op != OP_LOADREGISTER) {
+          return true;
+        }
+        Node = VecScratch.LoadVal[CurrentIR.GetID(Node).Value];
+      }
+      return false;
+    };
+
     auto CanonOp = [&](OrderedNodeWrapper Arg) -> const IROp_Header* {
       return CurrentIR.GetOp<IROp_Header>(LookupCanon(CurrentIR.GetNode(Arg)));
     };
@@ -3311,7 +3322,7 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
           Ref SumNode = CurrentIR.GetNode(IROp->Args[1 - ProductArg]);
           const auto* Product = CurrentIR.GetOp<IROp_Header>(LookupCanon(ProductNode));
           const auto* Sum = CurrentIR.GetOp<IROp_Header>(LookupCanon(SumNode));
-          if (!IsWordOp(Product, OP_VADDP) || !IsWordOp(Sum, OP_VADDP) || !DiesWithReader(ProductNode)) {
+          if (!IsWordOp(Product, OP_VADDP) || !IsWordOp(Sum, OP_VADDP) || !SourceDiesWithReader(ProductNode)) {
             return false;
           }
 
@@ -3321,6 +3332,11 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
           const auto* SumHigh = CurrentIR.GetOp<IROp_Header>(Sum->Args[1]);
           if (!IsWordOp(Low, OP_VSMULL) || !IsWordOp(High, OP_VSMULL2) || Low->Args[0] != High->Args[0] || Low->Args[1] != High->Args[1] ||
               !(IsWordOp(SumLow, OP_VSMULL) || IsWordOp(SumLow, OP_VSMLAL)) || !(IsWordOp(SumHigh, OP_VSMULL2) || IsWordOp(SumHigh, OP_VSMLAL2))) {
+            return false;
+          }
+
+          // An earlier sum can still need the products.
+          if (CurrentIR.GetNode(Product->Args[0])->GetUses() != 1 || CurrentIR.GetNode(Product->Args[1])->GetUses() != 1) {
             return false;
           }
 
