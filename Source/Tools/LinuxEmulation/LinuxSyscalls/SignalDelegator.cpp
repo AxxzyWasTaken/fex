@@ -404,9 +404,18 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
     // byte that is zero-extended. After a change by the handler it must not go on with that, so enter it again, like after a change of
     // RIP. The same goes if it can be old. After a fault in the middle of a block that isn't possible: x87 values and upper halves of
     // YMM registers aren't in the context before its end.
-    const bool EnterAgain = (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_EXACT_STATE) &&
-                            Context->InSyscallInfo == 0 && (CodeDropped || HandlerChangedRegisters(Thread, Context, ucontext));
-    if (!IsSyscallTrap && (Context->OriginalRIP != Frame->State.rip || Context->FaultToTopAndGeneratedException || EnterAgain)) {
+    const bool ExactState = (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_EXACT_STATE) && Context->InSyscallInfo == 0;
+    // The dispatcher takes signals between two blocks, when it has already looked up or translated the next one. That can be old, too.
+    const bool BetweenBlocks = (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_INDISPATCHER) && Context->InSyscallInfo == 0;
+    const bool EnterAgain = (ExactState && (CodeDropped || HandlerChangedRegisters(Thread, Context, ucontext))) || (BetweenBlocks && CodeDropped);
+    const bool LookUpBlock =
+      !IsSyscallTrap && (Context->OriginalRIP != Frame->State.rip || Context->FaultToTopAndGeneratedException || EnterAgain);
+    if (!LookUpBlock) {
+      // The thread goes on where it was. That can be dropped code, so it has to notice the drop again the next time it serializes.
+      Frame->SeenCodeDrops = Context->SeenCodeDrops;
+    }
+
+    if (LookUpBlock) {
       // Go back to the top of the dispatcher to run from the frame's RIP.
       // The dispatcher will run a different guest instruction, so the interrupted syscall won't clear its spill mask.
       Frame->InSyscallInfo = 0;
