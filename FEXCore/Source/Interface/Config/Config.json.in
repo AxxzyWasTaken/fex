@@ -20,7 +20,7 @@
       },
       "HotCount": {
         "Type": "int32",
-        "Default": "0",
+        "Default": "300",
         "AffectsCodeGen": "false",
         "Desc": [
           "Translates new code in two steps, which makes programs start faster: first only the block that runs next.",
