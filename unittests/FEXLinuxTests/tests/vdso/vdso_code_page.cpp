@@ -198,6 +198,15 @@ TEST_CASE("vDSO: clock_gettime64 next to code") {
     }
   }
 }
+
+TEST_CASE("vDSO: clock_getres_time64 next to code") {
+  if (const auto Function = Find<int (*)(clockid_t, Time64*)>("__vdso_clock_getres_time64")) {
+    for (const auto Clock : Clocks) {
+      CAPTURE(Clock);
+      CheckResultNextToCode<Time64>([&](Time64* Result) { return Function(Clock, Result); });
+    }
+  }
+}
 #endif
 
 TEST_CASE("vDSO: Memory that can't be written") {

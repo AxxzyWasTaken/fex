@@ -190,9 +190,11 @@ namespace {
 
     void AddVDSOFunction(std::string_view Name, uint32_t Offset) {
       AddFunction(Name, Offset);
-      // The kernel also has the names of the C library, as weak symbols.
-      Name.remove_prefix(std::string_view {"__vdso_"}.size());
-      Symbols.push_back({Name, Offset, Image.Size() - Offset, STB_WEAK, VERSION_LINUX_2_6});
+      if constexpr (ELF::Is64Bit) {
+        // Here the kernel also has the names of the C library, as weak symbols.
+        Name.remove_prefix(std::string_view {"__vdso_"}.size());
+        Symbols.push_back({Name, Offset, Image.Size() - Offset, STB_WEAK, VERSION_LINUX_2_6});
+      }
     }
 
     void EmitText(std::span<const ThunkedFunction> Functions, VDSOImage* Result) {

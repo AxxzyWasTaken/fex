@@ -11,7 +11,7 @@
 namespace FEX::VDSO {
 // A function of the vDSO that runs on the host.
 struct ThunkedFunction {
-  // Starts with "__vdso_". The guest finds it without that prefix too.
+  // Starts with "__vdso_". 64-bit guests find it without that prefix too.
   std::string_view Name;
   uint32_t NumArgs;
   // The code hands its arguments over in an array of registers of the guest's size. The result of a 64-bit function goes behind the last

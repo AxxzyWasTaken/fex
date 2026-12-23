@@ -49,6 +49,8 @@ struct timespec64 {
 
 using gettime64_type = int (*)(clockid_t, struct timespec64*);
 gettime64_type gettime64_vdso = nullptr;
+
+using getres64_type = int (*)(clockid_t, struct timespec64*);
 #endif
 
 class VDSOParser {
@@ -406,6 +408,8 @@ constexpr const char* FunctionNames[] = {
   "__vdso_getrandom",
 #else
   "__vdso_clock_gettime64",
+  // Since Linux 7.0
+  "__vdso_clock_getres_time64",
 #endif
 };
 
@@ -425,6 +429,11 @@ TEST_CASE("vDSO: Symbols") {
   }
   CHECK(Tables.FindWithHash("__vdso_none") == 0);
   CHECK(Tables.FindWithGNUHash("__vdso_none") == 0);
+
+  // Only in 64 bit the kernel also has the names of the C library.
+  const bool Is64Bit = __SIZEOF_POINTER__ == 8;
+  CHECK((Tables.FindWithHash("clock_gettime") != 0) == Is64Bit);
+  CHECK((Tables.FindWithGNUHash("getcpu") != 0) == Is64Bit);
 #if __SIZEOF_POINTER__ == 4
   CHECK(Tables.VersionOf(Tables.FindWithGNUHash("__kernel_vsyscall")) == "LINUX_2.5");
 #endif
@@ -502,6 +511,16 @@ TEST_CASE("vDSO: Same results as system calls") {
     CHECK(Resolution.tv_sec == Expected.tv_sec);
     CHECK(Resolution.tv_nsec == Expected.tv_nsec);
     CHECK(GetRes(Clock, nullptr) == 0);
+#if __SIZEOF_POINTER__ == 4
+    const auto GetRes64 = Function<getres64_type>("__vdso_clock_getres_time64");
+    REQUIRE(GetRes64 != nullptr);
+    timespec64 Expected64 {}, Resolution64 {};
+    REQUIRE(::syscall(SYS_clock_getres_time64, Clock, &Expected64) == 0);
+    REQUIRE(GetRes64(Clock, &Resolution64) == 0);
+    CHECK(Resolution64.tv_sec == Expected64.tv_sec);
+    CHECK(Resolution64.tv_nsec == Expected64.tv_nsec);
+    CHECK(GetRes64(Clock, nullptr) == 0);
+#endif
   }
 
   // The error comes back directly, not in errno.
@@ -512,6 +531,9 @@ TEST_CASE("vDSO: Same results as system calls") {
   // The clock is checked before the address.
   CHECK(GetTime(1234, nullptr) == -EINVAL);
   CHECK(GetTime(CLOCK_PROCESS_CPUTIME_ID, nullptr) == -EFAULT);
+#if __SIZEOF_POINTER__ == 4
+  CHECK(Function<getres64_type>("__vdso_clock_getres_time64")(1234, nullptr) == -EINVAL);
+#endif
   CHECK(errno == 0);
 
   const auto GetTimeOfDay = Function<gettimeofday_type>("__vdso_gettimeofday");

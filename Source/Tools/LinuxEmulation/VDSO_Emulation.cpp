@@ -17,6 +17,7 @@
 #include <cerrno>
 #include <cstring>
 #include <elf.h>
+#include <span>
 #include <string_view>
 #include <sys/auxv.h>
 #include <sys/mman.h>
@@ -283,6 +284,15 @@ namespace x32 {
         *tp = tp64;
       }
     }
+
+    static void clock_getres_time64(void* Data) {
+      auto Args = reinterpret_cast<uint32_t*>(Data);
+      const auto Clock = static_cast<clockid_t>(Args[0]);
+      SetResult(Args, ::clock_getres(Clock, Pointer<struct timespec>(Args[1])));
+      if (static_cast<int>(Args[0]) == -EFAULT && MakeWritable(Args[1], sizeof(struct timespec))) {
+        SetResult(Args, ::clock_getres(Clock, Pointer<struct timespec>(Args[1])));
+      }
+    }
   } // namespace glibc
 
   namespace VDSO {
@@ -347,6 +357,15 @@ namespace x32 {
       if (Result == 0 && tp) {
         tp->tv_sec = tp64.tv_sec;
         tp->tv_nsec = tp64.tv_nsec;
+      }
+    }
+
+    FEX_VDSO_NOFP_ATTR static void clock_getres_time64(void* Data) {
+      auto Args = reinterpret_cast<uint32_t*>(Data);
+      const auto Clock = static_cast<clockid_t>(Args[0]);
+      Args[0] = VDSOHandlers::ClockGetResPtr(Clock, Pointer<struct timespec>(Args[1]));
+      if (static_cast<int>(Args[0]) == -EFAULT && MakeWritable(Args[1], sizeof(struct timespec))) {
+        Args[0] = VDSOHandlers::ClockGetResPtr(Clock, Pointer<struct timespec>(Args[1]));
       }
     }
   } // namespace VDSO
@@ -464,7 +483,7 @@ constexpr static std::array<ThunkedFunction, 5> Functions64 {{
                             0x8a, 0x50, 0xd3, 0x4a, 0x1f, 0xb3, 0x4b, 0x7e, 0x32, 0xcb, 0x1e, 0x18, 0x3b, 0x7c, 0xeb, 0x4b}}},
 }};
 
-constexpr static std::array<ThunkedFunction, 5> Functions32 {{
+constexpr static std::array<ThunkedFunction, 6> Functions32 {{
   // sha256(libVDSO:time)
   {"__vdso_time", 1, {{0x37, 0x63, 0x46, 0xb0, 0x79, 0x06, 0x5f, 0x9d, 0x00, 0xb6, 0x8d, 0xfd, 0x9e, 0x4a, 0x62, 0xcd,
                        0x1e, 0x6c, 0xcc, 0x22, 0xcd, 0xb2, 0xc0, 0x17, 0x7d, 0x42, 0x6a, 0x40, 0xd1, 0xeb, 0xfa, 0xe0}}},
@@ -480,9 +499,17 @@ constexpr static std::array<ThunkedFunction, 5> Functions32 {{
   // sha256(libVDSO:clock_gettime64)
   {"__vdso_clock_gettime64", 2, {{0xba, 0xe9, 0x6d, 0x30, 0xc0, 0x68, 0xc6, 0xd7, 0x59, 0x04, 0xf7, 0x10, 0x06, 0x72, 0x88, 0xfd,
                                   0x4c, 0x57, 0x0f, 0x31, 0xa5, 0xea, 0xa9, 0xb9, 0xd3, 0x8d, 0x03, 0x81, 0x50, 0x16, 0x22, 0x71}}},
+  // sha256(libVDSO:clock_getres_time64)
+  {"__vdso_clock_getres_time64", 2, {{0x99, 0xd0, 0x78, 0x96, 0xea, 0xa8, 0x74, 0x56, 0x89, 0xe9, 0xfc, 0x1e, 0xb4, 0x98, 0xfc, 0x8d,
+                                      0x37, 0x30, 0x56, 0x48, 0x2a, 0xca, 0x08, 0x2e, 0xf6, 0xf8, 0xcb, 0xb1, 0x6d, 0x67, 0x92, 0xaa}}},
 }};
 
-static std::array<FEXCore::IR::ThunkDefinition, 5> VDSODefinitions;
+static std::span<const ThunkedFunction> GetFunctions(bool Is64Bit) {
+  return Is64Bit ? std::span<const ThunkedFunction> {Functions64} : std::span<const ThunkedFunction> {Functions32};
+}
+
+static std::array<FEXCore::IR::ThunkDefinition, std::max(Functions64.size(), Functions32.size())> VDSODefinitions;
+static size_t NumVDSODefinitions {};
 
 static void SetThunks(bool Is64Bit) {
   // Linux ARM64 kernel vDSO timekeeping helpers are built with -mgeneral-regs-only,
@@ -494,9 +521,11 @@ static void SetThunks(bool Is64Bit) {
 #else
   constexpr bool KernelIsNoFPLeaf = false;
 #endif
-  const auto Set = [Is64Bit](size_t Index, bool InKernel, bool IsNoFPLeaf, HandlerPtr Kernel, HandlerPtr Libc) {
+  const auto Functions = GetFunctions(Is64Bit);
+  NumVDSODefinitions = Functions.size();
+  const auto Set = [Functions](size_t Index, bool InKernel, bool IsNoFPLeaf, HandlerPtr Kernel, HandlerPtr Libc) {
     VDSODefinitions[Index] = {
-      .Sum = (Is64Bit ? Functions64 : Functions32)[Index].Thunk,
+      .Sum = Functions[Index].Thunk,
       .ThunkFunction = InKernel ? Kernel : Libc,
       .IsNoFPLeaf = InKernel && IsNoFPLeaf,
     };
@@ -517,6 +546,7 @@ static void SetThunks(bool Is64Bit) {
     Set(2, HasClockGetTime, KernelIsNoFPLeaf, x32::VDSO::clock_gettime, x32::glibc::clock_gettime);
     Set(3, HasClockGetRes, KernelIsNoFPLeaf, x32::VDSO::clock_getres, x32::glibc::clock_getres);
     Set(4, HasClockGetTime, KernelIsNoFPLeaf, x32::VDSO::clock_gettime64, x32::glibc::clock_gettime64);
+    Set(5, HasClockGetRes, KernelIsNoFPLeaf, x32::VDSO::clock_getres_time64, x32::glibc::clock_getres_time64);
   }
 }
 
@@ -530,7 +560,7 @@ VDSOMapping LoadVDSO(FEXCore::Core::InternalThreadState* Thread, bool Is64Bit, F
   LoadHostVDSO();
   SetThunks(Is64Bit);
 
-  const auto Image = BuildVDSOImage(Is64Bit, Is64Bit ? Functions64 : Functions32);
+  const auto Image = BuildVDSOImage(Is64Bit, GetFunctions(Is64Bit));
 
   // Scan top down and try to allocate a host-page-aligned location. The code for returning from a signal has to be in the lower 32 bits of
   // the memory space for 32-bit guests.
@@ -566,7 +596,7 @@ uint64_t GetVSyscallEntry(const void* VDSOBase) {
 }
 
 std::span<const FEXCore::IR::ThunkDefinition> GetVDSOThunkDefinitions() {
-  return VDSODefinitions;
+  return std::span {VDSODefinitions}.first(NumVDSODefinitions);
 }
 
 const VDSOEntrypoints& GetVDSOSymbols() {
