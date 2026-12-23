@@ -1187,7 +1187,9 @@ namespace DiskCache {
           GuestPages = PagesOfExtents(GuestRIP, StartPage, Entry.GuestSize, GuestExtents, MultiplePages);
           // Before the bytes are read: a write between the two wouldn't fault, and the block would run although its code has changed.
           // A write after this faults, and its invalidation waits until the block is in the lookup tables.
-          CTX->ProtectCodePages(Thread, GuestPages);
+          for (const uint64_t Page : GuestPages) {
+            Thread->FrontendDecoder->ProtectCodePage(Page);
+          }
 
           XXH3_state_t HashState;
           XXH3_128bits_reset(&HashState);

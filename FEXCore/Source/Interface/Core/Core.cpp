@@ -1335,34 +1335,6 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
   return (uintptr_t)CodePtr;
 }
 
-void ContextImpl::ProtectCodePages(FEXCore::Core::InternalThreadState* Thread, std::span<const uint64_t> Pages) {
-  while (!Pages.empty()) {
-    const auto Batch = Pages.first(std::min<size_t>(Pages.size(), 64));
-    Pages = Pages.subspan(Batch.size());
-
-    uint64_t Unprotected = 0;
-    {
-      auto lk = Thread->LookupCache->Shared->AcquireReadLock();
-      for (size_t i = 0; i < Batch.size(); ++i) {
-        // Pages with code are protected already, see Decoder::ProtectCodePage.
-        Unprotected |= uint64_t {!Thread->LookupCache->Shared->HasCodePage(Batch[i], lk)} << i;
-      }
-    }
-    for (size_t i = 0; i < Batch.size(); ++i) {
-      if (!((Unprotected >> i) & 1)) {
-        continue;
-      }
-      // Pages next to each other in one call
-      const uint64_t Start = Batch[i];
-      uint64_t End = Start + FEXCore::Utils::FEX_PAGE_SIZE;
-      for (; i + 1 < Batch.size() && ((Unprotected >> (i + 1)) & 1) && Batch[i + 1] == End; ++i) {
-        End += FEXCore::Utils::FEX_PAGE_SIZE;
-      }
-      SyscallHandler->MarkGuestExecutableRange(Thread, Start, End - Start);
-    }
-  }
-}
-
 uintptr_t ContextImpl::ReuseRetiredBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP) {
   // The caller holds CodeInvalidationMutex shared, so ReuseSource and its blocks can't change or go away here, even if the copy
   // below starts a new generation. Once a retired generation's blocks are delinked (TakeReusableBlock returns

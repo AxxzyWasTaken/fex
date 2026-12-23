@@ -1127,23 +1127,32 @@ TEST_CASE("DiskCache - all pages of a block are protected before they are compar
     P.SyscallHandler.FileBegin = P.RIP(0);
     P.SyscallHandler.FileEnd = P.RIP(0) + Process::CodeSize;
     const auto RIP = P.RIP(0) + Start;
-    if (IsHit) {
+    const FEXCore::ExecutableFileSectionInfo Region {File, P.RIP(0), P.RIP(0), P.RIP(0) + Process::CodeSize};
+    // As in CompileBlock
+    const auto IsStored = [&] {
       std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
-      const FEXCore::ExecutableFileSectionInfo Region {File, P.RIP(0), P.RIP(0), P.RIP(0) + Process::CodeSize};
+      P.Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(P.Thread, RIP, 0, true, true);
       std::optional<uint64_t> Key;
+      return P.Impl->DiskCache.Lookup(P.Thread, Region, RIP, Key).has_value();
+    };
+    if (IsHit) {
       Ranges Protected;
       P.SyscallHandler.OnProtect = [&](uint64_t Base, uint64_t Length) {
         Protected.emplace_back(Base, Length);
       };
-      REQUIRE(P.Impl->DiskCache.Lookup(P.Thread, Region, RIP, Key));
-      CHECK(Protected == Ranges {{P.RIP(0), 2 * PageSize}});
+      REQUIRE(IsStored());
+      // Each page once
+      CHECK(Protected == Ranges {{P.RIP(0), PageSize}, {P.RIP(0) + PageSize, PageSize}});
       // Changed at the last moment, on each of the two pages
       for (const uint64_t Offset : {1, 4}) {
         CAPTURE(Offset);
-        P.SyscallHandler.OnProtect = [&](uint64_t, uint64_t) {
-          P.Code[Start + Offset] = 7;
+        P.SyscallHandler.OnProtect = [&](uint64_t Base, uint64_t Length) {
+          if (RIP + Offset >= Base && RIP + Offset < Base + Length) {
+            P.Code[Start + Offset] = 7;
+          }
         };
-        CHECK_FALSE(P.Impl->DiskCache.Lookup(P.Thread, Region, RIP, Key));
+        CHECK_FALSE(IsStored());
+        CHECK(P.Code[Start + Offset] == 7);
         P.Code[Start + Offset] = GuestCode[Offset];
       }
     }
@@ -1151,14 +1160,11 @@ TEST_CASE("DiskCache - all pages of a block are protected before they are compar
     REQUIRE(P.Impl->CompileBlock(P.Thread->CurrentFrame, RIP) != 0);
     if (IsHit) {
       // Pages with code are protected already.
-      std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
-      const FEXCore::ExecutableFileSectionInfo Region {File, P.RIP(0), P.RIP(0), P.RIP(0) + Process::CodeSize};
-      std::optional<uint64_t> Key;
       uint32_t Calls = 0;
       P.SyscallHandler.OnProtect = [&](uint64_t, uint64_t) {
         ++Calls;
       };
-      CHECK(P.Impl->DiskCache.Lookup(P.Thread, Region, RIP, Key));
+      CHECK(IsStored());
       CHECK(Calls == 0);
     }
   }

@@ -248,10 +248,6 @@ public:
   FEXCore::Utils::WritePriorityMutex::Mutex& GetCodeInvalidationMutex() override {
     return CodeInvalidationMutex;
   }
-  // Write-protects those of these guest pages that have no code yet. For code that comes from a cache: before it is compared with the
-  // guest's, as Decoder::ProtectCodePage does for code that is compiled. Requires CodeInvalidationMutex to be held until the block is in
-  // the lookup tables. Pages are in ascending order.
-  void ProtectCodePages(FEXCore::Core::InternalThreadState* Thread, std::span<const uint64_t> Pages);
 
   void ConfigureAOTGen(FEXCore::Core::InternalThreadState* Thread, fextl::set<uint64_t>* ExternalBranches, uint64_t SectionMaxAddress) override;
 
