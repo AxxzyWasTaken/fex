@@ -180,6 +180,12 @@ private:
     bool CarryInverted;
   };
   fextl::vector<PendingDivideErrorStub> PendingDivideErrorStubs;
+  struct PendingCodeChangedStub {
+    ARMEmitter::ForwardLabel ColdLabel;
+    // The guest instruction that has to be translated again
+    uint64_t GuestEntryOffset;
+  };
+  fextl::vector<PendingCodeChangedStub> PendingCodeChangedStubs;
 
 #ifdef _WIN32
   struct PendingExternalEntryStub {
@@ -738,6 +744,7 @@ private:
   // Adds code that raises #DE for the guest instruction that is being compiled, and returns the label to branch to. The next call can
   // invalidate the pointer.
   ARMEmitter::ForwardLabel* AddDivideErrorStub();
+  void EmitCodeChangedStubs();
 
   void EmitPendingInterruptFaultCheck();
   void EmitSuspendInterruptCheck();
