@@ -875,25 +875,21 @@ bool SignalDelegator::HandleFrontendSIGSEGV(FEXCore::Core::InternalThreadState* 
 
   if (Signal == SIGSEGV && (SigInfo.si_code == SEGV_MAPERR || SigInfo.si_code == SEGV_ACCERR)) {
     const auto Kind = FaultSafeUserMemAccess::ClassifyFaultLocation(ArchHelpers::Context::GetPc(UContext));
-    if (Kind != FaultSafeUserMemAccess::FaultKind::None) {
+    if (Kind != FaultSafeUserMemAccess::FaultKind::None && SigInfo.si_code == SEGV_ACCERR) {
       const auto FaultAddr = reinterpret_cast<uintptr_t>(SigInfo.si_addr);
-      if (SigInfo.si_code == SEGV_ACCERR) {
-        if (FEXCore::Allocator::TryGrowMainThreadStack(FaultAddr)) {
-          return true;
-        }
-        // Let SMC write-tracking unprotect writable guest pages holding translated code and
-        // retry the store before treating the fault as EFAULT or a verification failure.
-        if ((Kind == FaultSafeUserMemAccess::FaultKind::CopyToUser || Kind == FaultSafeUserMemAccess::FaultKind::VerifyWrite) &&
-            FEX::HLE::_SyscallHandler && FEX::HLE::_SyscallHandler->TryHandleSMCWriteFault(Thread, FaultAddr)) {
-          return true;
-        }
+      if (FEXCore::Allocator::TryGrowMainThreadStack(FaultAddr)) {
+        return true;
       }
-
-      if (Kind == FaultSafeUserMemAccess::FaultKind::CopyFromUser || Kind == FaultSafeUserMemAccess::FaultKind::CopyToUser) {
-        return FaultSafeUserMemAccess::RedirectFaultToEFAULT(UContext, Kind);
+      // Let SMC write-tracking unprotect writable guest pages holding translated code and
+      // retry the store before treating the fault as EFAULT or a verification failure.
+      if ((Kind == FaultSafeUserMemAccess::FaultKind::CopyToUser || Kind == FaultSafeUserMemAccess::FaultKind::VerifyWrite) &&
+          FEX::HLE::_SyscallHandler && FEX::HLE::_SyscallHandler->TryHandleSMCWriteFault(Thread, FaultAddr)) {
+        return true;
       }
+    }
 
-      ERROR_AND_DIE_FMT("Received invalid data to syscall. Crashing now!");
+    if (FaultSafeUserMemAccess::TryHandleFault(UContext)) {
+      return true;
     }
   }
 
@@ -1385,8 +1381,12 @@ SignalDelegator::SignalDelegator(FEXCore::Context::Context* _CTX, const std::str
     siginfo_t* info = reinterpret_cast<siginfo_t*>(_info);
     auto* GPRs = ArchHelpers::Context::GetArmGPRs(ucontext);
     auto* PC = ArchHelpers::Context::GetArmPc(ucontext);
-    if (info->si_code == BUS_ADRERR || info->si_code == BUS_OBJERR || info->si_code == BUS_ADRALN) {
+    if (info->si_code == BUS_ADRERR || info->si_code == BUS_OBJERR || info->si_code == BUS_ADRALN || info->si_code == BUS_MCEERR_AR) {
       if (FEXCore::FaultSafeGuestRead::TryHandleFault(*PC, GPRs[0], GPRs[30])) {
+        return true;
+      }
+      // For example memory behind the end of a mapped file, or a userfaultfd range with UFFD_FEATURE_SIGBUS. The kernel returns EFAULT.
+      if (FaultSafeUserMemAccess::TryHandleFault(ucontext)) {
         return true;
       }
     }
