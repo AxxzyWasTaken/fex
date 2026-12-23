@@ -20,7 +20,8 @@ x64SyscallHandler::x64SyscallHandler(FEXCore::Context::Context* ctx, FEX::HLE::S
 }
 
 bool x64SyscallHandler::HasStoppableOutputs(int Number) {
-  // futex stays direct. It is called often, and all it writes is the word of a lock, for priority inheritance and FUTEX_WAKE_OP only.
+  // futex stays direct. It is called often, and needs memory that can be written only for priority inheritance, for FUTEX_WAKE_OP, and if
+  // the futex isn't marked as private.
   return Number != SYSCALL_x64_futex && HasSyscallOutputs<true>(Number);
 }
 

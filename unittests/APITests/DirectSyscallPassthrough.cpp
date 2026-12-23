@@ -125,10 +125,35 @@ TEST_CASE("SyscallOutputs_64Bit") {
   // These only read guest memory
   CHECK(GetOutputs<true>({SYSCALL_x64_write, 3, 0x1000, 100}).empty());
   CHECK(GetOutputs<true>({SYSCALL_x64_sendto, 3, 0x1000, 100}).empty());
-  CHECK(GetOutputs<true>({SYSCALL_x64_futex, 0x1000, 0, 0, 0x2000, 0x3000}).empty());
-  CHECK(GetOutputs<true>({SYSCALL_x64_futex, 0x1000, 128 | 6}) == Outputs {{0x1000, 4, true}});
   CHECK(GetOutputs<true>({SYSCALL_x64_madvise, 0x1000, 0x2000, 4}).empty());
   CHECK(GetOutputs<true>({SYSCALL_x64_madvise, 0x1000, 0x2000, 23}) == Outputs {{0x1000, 0x2000, true}});
+
+  // The kernel ignores the upper half of these commands
+  constexpr uint64_t UPPER_HALF = 0x1234'5678'0000'0000;
+  CHECK(GetOutputs<true>({SYSCALL_x64_madvise, 0x1000, 0x2000, UPPER_HALF | 23}) == Outputs {{0x1000, 0x2000, true}});
+  CHECK(GetOutputs<true>({SYSCALL_x64_fcntl, 3, UPPER_HALF | 5, 0x1000}) == Outputs {{0x1000, 32, true}});
+  CHECK(GetOutputs<true>({SYSCALL_x64_prctl, UPPER_HALF | 16, 0x1000}) == Outputs {{0x1000, 16, true}});
+  CHECK(GetOutputs<true>({SYSCALL_x64_keyctl, UPPER_HALF | 11, 1, 0x1000, 100}) == Outputs {{0x1000, 100, true}});
+
+  // The second futex is at 0x3000. Without the flag for private futexes the kernel needs memory that it can write for each command.
+  constexpr uint64_t PRIVATE = 128;
+  constexpr uint64_t WAIT = 0, REQUEUE = 3, WAKE_OP = 5, LOCK_PI = 6;
+  CHECK(GetOutputs<true>({SYSCALL_x64_futex, 0x1000, PRIVATE | WAIT, 0, 0x2000, 0x3000}).empty());
+  CHECK(GetOutputs<true>({SYSCALL_x64_futex, 0x1000, PRIVATE | REQUEUE, 0, 0x2000, 0x3000}).empty());
+  CHECK(GetOutputs<true>({SYSCALL_x64_futex, 0x1000, PRIVATE | WAKE_OP, 0, 0x2000, 0x3000}) == Outputs {{0x3000, 4, true}});
+  CHECK(GetOutputs<true>({SYSCALL_x64_futex, 0x1000, PRIVATE | LOCK_PI, 0, 0x2000, 0x3000}) == Outputs {{0x1000, 4, true}});
+  CHECK(GetOutputs<true>({SYSCALL_x64_futex, 0x1000, WAIT, 0, 0x2000, 0x3000}) == Outputs {{0x1000, 4, true}});
+  CHECK(GetOutputs<true>({SYSCALL_x64_futex, 0x1000, REQUEUE, 0, 0x2000, 0x3000}) == Outputs {{0x1000, 4, true}, {0x3000, 4, true}});
+  CHECK(GetOutputs<true>({SYSCALL_x64_futex, 0x1000, WAKE_OP, 0, 0x2000, 0x3000}) == Outputs {{0x1000, 4, true}, {0x3000, 4, true}});
+
+  // The size of the futex is 2, which means 32 bits. With 4 a node follows it.
+  CHECK(GetOutputs<true>({SYSCALL_x64_futex_wake, 0x1000, 0xFFFF'FFFF, 1, 2}) == Outputs {{0x1000, 4, true}});
+  CHECK(GetOutputs<true>({SYSCALL_x64_futex_wake, 0x1000, 0xFFFF'FFFF, 1, PRIVATE | 2}).empty());
+  CHECK(GetOutputs<true>({SYSCALL_x64_futex_wait, 0x1000, 0, 0xFFFF'FFFF, 2}) == Outputs {{0x1000, 4, true}});
+  // Value, address and flags of each
+  const uint64_t Waiters[] = {0, 0x1000, 2, 0, 0x2000, PRIVATE | 2, 0, 0x3000, PRIVATE | 4 | 2};
+  CHECK(GetOutputs<true>({SYSCALL_x64_futex_waitv, AddressOf(Waiters), 3}) == Outputs {{0x1000, 4, true}, {0x3000, 8, true}});
+  CHECK(GetOutputs<true>({SYSCALL_x64_futex_requeue, AddressOf(Waiters), 0, 1, 1}) == Outputs {{0x1000, 4, true}});
 
   // No such call
   CHECK(GetOutputs<true>({511, 0x1000, 0x1000, 0x1000}).empty());
@@ -137,16 +162,32 @@ TEST_CASE("SyscallOutputs_64Bit") {
 
   const uint32_t Size = 28;
   CHECK(GetOutputs<true>({SYSCALL_x64_accept, 3, 0x1000, AddressOf(Size)}) == Outputs {{0x1000, 28, true}, {AddressOf(Size), 4, true}});
+  // For SO_GET_FILTER of SOL_SOCKET that is a number of instructions
+  CHECK(GetOutputs<true>({SYSCALL_x64_getsockopt, 3, 1, 26, 0x1000, AddressOf(Size)}) ==
+        Outputs {{0x1000, 28 * 8, true}, {AddressOf(Size), 4, true}});
+  CHECK(GetOutputs<true>({SYSCALL_x64_getsockopt, 3, 6, 26, 0x1000, AddressOf(Size)}) == Outputs {{0x1000, 28, true}, {AddressOf(Size), 4, true}});
 
   const uint64_t Vectors[] = {0x1000, 10, 0x2000, 20};
   CHECK(GetOutputs<true>({SYSCALL_x64_readv, 3, AddressOf(Vectors), 2}) == Outputs {{0x1000, 10, true}, {0x2000, 20, true}});
   CHECK(GetOutputs<true>({SYSCALL_x64_preadv2, 3, AddressOf(Vectors), 1}) == Outputs {{0x1000, 10, true}});
+  CHECK(GetOutputs<true>({SYSCALL_x64_process_madvise, 3, AddressOf(Vectors), 2, 23}) == Outputs {{0x1000, 10, true}, {0x2000, 20, true}});
+  CHECK(GetOutputs<true>({SYSCALL_x64_process_madvise, 3, AddressOf(Vectors), 2, 4}).empty());
+
+  // The key in each request
+  const uint64_t Requests[] = {0x1000, 0x2000};
+  CHECK(GetOutputs<true>({SYSCALL_x64_io_submit, 1, 2, AddressOf(Requests)}) == Outputs {{0x1008, 4, true}, {0x2008, 4, true}});
 
   // Name, size of the name, vectors, number of vectors, control data and its size, flags, and the size of the message
   const uint64_t Messages[] = {0x3000, 16, AddressOf(Vectors), 1, 0x4000, 24, 0, 0};
   CHECK(GetOutputs<true>({SYSCALL_x64_recvmsg, 3, AddressOf(Messages)}) ==
         Outputs {{AddressOf(Messages), 56, true}, {0x3000, 16, true}, {0x4000, 24, true}, {0x1000, 10, true}});
   CHECK(GetOutputs<true>({SYSCALL_x64_sendmsg, 3, AddressOf(Messages)}).empty());
+  // Sizes without an address don't count, and no name is longer than 128 bytes
+  const uint64_t WithoutName[] = {0, 0x7FFF'FFFF, AddressOf(Vectors), 1, 0, ~0ULL, 0};
+  CHECK(GetOutputs<true>({SYSCALL_x64_recvmsg, 3, AddressOf(WithoutName)}) == Outputs {{AddressOf(WithoutName), 56, true}, {0x1000, 10, true}});
+  const uint64_t LongName[] = {0x3000, 0x7FFF'FFFF, AddressOf(Vectors), 1, 0, 0, 0};
+  CHECK(GetOutputs<true>({SYSCALL_x64_recvmsg, 3, AddressOf(LongName)}) ==
+        Outputs {{AddressOf(LongName), 56, true}, {0x3000, 128, true}, {0x1000, 10, true}});
   const auto Received = GetOutputs<true>({SYSCALL_x64_recvmmsg, 3, AddressOf(Messages), 1, 0, 0x5000});
   for (const auto& Expected : Outputs {{AddressOf(Messages), 64, true}, {0x3000, 16, true}, {0x1000, 10, true}, {0x5000, 16, true}}) {
     CHECK(std::find(Received.begin(), Received.end(), Expected) != Received.end());
@@ -163,6 +204,12 @@ TEST_CASE("SyscallOutputs_64Bit") {
   CHECK(Reaches(0x1234'5000, 4096));
   // A number, not an address
   CHECK(GetOutputs<true>({SYSCALL_x64_ioctl, 3, _IO('d', 1), 5}).empty());
+
+  // Buffers to register
+  const auto Registered = GetOutputs<true>({SYSCALL_x64_io_uring_register, 3, 0, AddressOf(Vectors), 2});
+  for (const uint64_t Address : {AddressOf(Vectors), uint64_t {0x1000}, uint64_t {0x2000}}) {
+    CHECK(std::any_of(Registered.begin(), Registered.end(), [&](const Output& Entry) { return Entry.Address == Address; }));
+  }
 }
 
 TEST_CASE("SyscallOutputs_32Bit") {
@@ -176,6 +223,17 @@ TEST_CASE("SyscallOutputs_32Bit") {
   CHECK(GetOutputs<false>({SYSCALL_x86_clock_gettime64, 0, 0x1000}) == Outputs {{0x1000, 16, true}});
   CHECK(GetOutputs<false>({SYSCALL_x86__newselect, 33, 0x1000, 0x2000, 0x3000, 0x4000}) ==
         Outputs {{0x1000, 8, true}, {0x2000, 8, true}, {0x3000, 8, true}, {0x4000, 8, true}});
+
+  // These are the host's calls, which have other sizes than a 32-bit kernel
+  CHECK(GetOutputs<false>({SYSCALL_x86_getgroups, 10, 0x1000}) == Outputs {{0x1000, 40, true}});
+  CHECK(GetOutputs<false>({SYSCALL_x86_io_setup, 1, 0x1000}) == Outputs {{0x1000, 8, true}});
+  CHECK(GetOutputs<false>({SYSCALL_x86_msgrcv, 3, 0x1000, 100}) == Outputs {{0x1000, 100, true}, {0x1064, 8, true}});
+  CHECK(GetOutputs<false>({SYSCALL_x86_get_mempolicy, 0x1000, 0x2000, 65}) == Outputs {{0x1000, 4, true}, {0x2000, 16, true}});
+
+  // Not marked as private, and the same with the flag
+  CHECK(GetOutputs<false>({SYSCALL_x86_futex, 0x1000, 0}) == Outputs {{0x1000, 4, true}});
+  CHECK(GetOutputs<false>({SYSCALL_x86_futex_time64, 0x1000, 0}) == Outputs {{0x1000, 4, true}});
+  CHECK(GetOutputs<false>({SYSCALL_x86_futex, 0x1000, 128}).empty());
 
   // Two vectors
   Memory.Words[0] = 0x1000;
@@ -191,7 +249,7 @@ TEST_CASE("SyscallOutputs_32Bit") {
   CHECK(GetOutputs<false>({SYSCALL_x86_recvmsg, 3, Memory.Address(10)}) == Message);
 
   // The arguments of these are in memory
-  constexpr uint64_t RECV = 10, RECVFROM = 12, SENDMSG = 16, RECVMSG = 17;
+  constexpr uint64_t RECV = 10, RECVFROM = 12, GETSOCKOPT = 15, SENDMSG = 16, RECVMSG = 17;
   Memory.Words[20] = 3;
   Memory.Words[21] = Memory.Address(10);
   CHECK(GetOutputs<false>({SYSCALL_x86_socketcall, RECVMSG, Memory.Address(20)}) == Message);
@@ -205,6 +263,12 @@ TEST_CASE("SyscallOutputs_32Bit") {
   CHECK(GetOutputs<false>({SYSCALL_x86_socketcall, RECV, Memory.Address(20)}) == Outputs {{0x1000, 100, true}});
   CHECK(GetOutputs<false>({SYSCALL_x86_socketcall, RECVFROM, Memory.Address(20)}) ==
         Outputs {{0x1000, 100, true}, {0x2000, 28, true}, {Memory.Address(30), 4, true}});
+  Memory.Words[21] = 1;
+  Memory.Words[22] = 26;
+  Memory.Words[23] = 0x1000;
+  Memory.Words[24] = Memory.Address(30);
+  CHECK(GetOutputs<false>({SYSCALL_x86_socketcall, GETSOCKOPT, Memory.Address(20)}) ==
+        Outputs {{0x1000, 28 * 8, true}, {Memory.Address(30), 4, true}});
 }
 
 TEST_CASE("DirectSyscallPassthroughTable") {

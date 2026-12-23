@@ -19,12 +19,15 @@
 #include <vector>
 
 #include <fcntl.h>
+#include <linux/aio_abi.h>
+#include <linux/futex.h>
 #include <net/if.h>
 #include <poll.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/select.h>
 #include <sys/socket.h>
@@ -411,6 +414,23 @@ static bool ReceiveHeader(uint8_t* Memory, const RunCode& Run) {
   return Result;
 }
 
+static bool ReceiveWithoutName(uint8_t* Memory, const RunCode& Run) {
+  int FDs[2];
+  REQUIRE(socketpair(AF_UNIX, SOCK_DGRAM, 0, FDs) == 0);
+  REQUIRE(write(FDs[1], "text", 4) == 4);
+  struct iovec Vector {Memory, 4};
+  struct msghdr Header {};
+  // Doesn't count without an address
+  Header.msg_namelen = 0x7FFFFFFF;
+  Header.msg_iov = &Vector;
+  Header.msg_iovlen = 1;
+  Run();
+  const bool Result = recvmsg(FDs[0], &Header, 0) == 4 && memcmp(Memory, "text", 4) == 0;
+  close(FDs[0]);
+  close(FDs[1]);
+  return Result;
+}
+
 static bool WaitForChild(uint8_t* Memory, const RunCode& Run) {
   const auto Child = fork();
   if (Child == 0) {
@@ -453,6 +473,129 @@ static bool Populate(uint8_t* Memory, const RunCode& Run) {
   return !Known || madvise(Page, PageSize, POPULATE_WRITE) == 0;
 }
 
+// The size that the kernel knows is stored if the one in the structure is wrong
+static bool SetSchedulerWithWrongSize(uint8_t* Memory, const RunCode& Run) {
+  const uint32_t Size = 8;
+  memcpy(Memory, &Size, sizeof(Size));
+  Run();
+  return syscall(SYS_sched_setattr, 0, Memory, 0) == -1 && errno == E2BIG && Load<uint32_t>(Memory) > Size;
+}
+
+static bool SetCapabilitiesWithWrongVersion(uint8_t* Memory, const RunCode& Run) {
+  constexpr uint32_t VERSION_3 = 0x20080522;
+  const uint32_t Header[2] = {1, 0};
+  memcpy(Memory, Header, sizeof(Header));
+  Run();
+  return syscall(SYS_capset, Memory, nullptr) == -1 && errno == EINVAL && Load<uint32_t>(Memory) == VERSION_3;
+}
+
+// None of these futexes is marked as private. The kernel needs a page that it can write then, though it writes nothing here. The value is
+// never the expected one, so nothing waits.
+constexpr uint32_t FutexValue = 1;
+constexpr long OtherValue = 2;
+
+#ifdef __i386__
+// In 64 bit FEX doesn't look at the arguments of futex
+static bool SharedFutex(uint8_t* Memory, const RunCode& Run) {
+  memcpy(Memory, &FutexValue, sizeof(FutexValue));
+  Run();
+  bool Result = syscall(SYS_futex, Memory, FUTEX_WAIT, OtherValue, nullptr, nullptr, 0) == -1 && errno == EAGAIN;
+  Run();
+  Result &= syscall(SYS_futex, Memory, FUTEX_WAKE, 1, nullptr, nullptr, 0) == 0;
+  Run();
+  Result &= syscall(SYS_futex, Memory, FUTEX_REQUEUE, 1, 1, Memory + 8, 0) == 0;
+  return Result;
+}
+#endif
+
+// Not every kernel has these calls
+constexpr int SYS_FUTEX_WAITV = 449;
+constexpr int SYS_FUTEX_WAKE = 454;
+constexpr int SYS_FUTEX_WAIT = 455;
+constexpr long FUTEX_SIZE_32 = 2;
+
+static bool SharedFutexVector(uint8_t* Memory, const RunCode& Run) {
+  struct {
+    uint64_t Value;
+    uint64_t Address;
+    uint32_t Flags;
+    uint32_t Reserved;
+  } Waiter {OtherValue, reinterpret_cast<uintptr_t>(Memory), FUTEX_SIZE_32, 0};
+  memcpy(Memory, &FutexValue, sizeof(FutexValue));
+  Run();
+  return syscall(SYS_FUTEX_WAITV, &Waiter, 1, 0, nullptr, 0) == -1 && (errno == EAGAIN || errno == ENOSYS);
+}
+
+static bool SharedFutex2(uint8_t* Memory, const RunCode& Run) {
+  constexpr long MASK = static_cast<long>(0xFFFFFFFFUL);
+  memcpy(Memory, &FutexValue, sizeof(FutexValue));
+  Run();
+  const bool Waited = syscall(SYS_FUTEX_WAIT, Memory, OtherValue, MASK, FUTEX_SIZE_32, nullptr, 0) == -1 && (errno == EAGAIN || errno == ENOSYS);
+  Run();
+  const long Woken = syscall(SYS_FUTEX_WAKE, Memory, MASK, 1, FUTEX_SIZE_32);
+  return Waited && (Woken == 0 || (Woken == -1 && errno == ENOSYS));
+}
+
+#ifdef __x86_64__
+// The kernel stores a key in the request. In 32 bit FEX doesn't convert the array of requests.
+static bool SubmitRequest(uint8_t* Memory, const RunCode& Run) {
+  aio_context_t Context {};
+  if (syscall(SYS_io_setup, 1, &Context) != 0) {
+    WARN("io_submit isn't tested, as there is no aio");
+    return true;
+  }
+  const int FD = memfd_create("smc-syscall-write", 0);
+  REQUIRE(write(FD, "text", 4) == 4);
+  char Text[4] {};
+  struct iocb Request {};
+  Request.aio_key = 5;
+  Request.aio_lio_opcode = IOCB_CMD_PREAD;
+  Request.aio_fildes = FD;
+  Request.aio_buf = reinterpret_cast<uintptr_t>(Text);
+  Request.aio_nbytes = sizeof(Text);
+  memcpy(Memory, &Request, sizeof(Request));
+  auto Requests = reinterpret_cast<struct iocb*>(Memory);
+  Run();
+  bool Result = syscall(SYS_io_submit, Context, 1, &Requests) == 1 && Load<struct iocb>(Memory).aio_key == 0;
+  if (Result) {
+    struct io_event Event {};
+    Result = syscall(SYS_io_getevents, Context, 1, 1, &Event, nullptr) == 1 && memcmp(Text, "text", 4) == 0;
+  }
+  syscall(SYS_io_destroy, Context);
+  close(FD);
+  return Result;
+}
+
+// The kernel takes the commands of these calls as 32-bit numbers and ignores the upper half of the register
+constexpr long UpperHalf = 0x12345678L << 32;
+
+static bool GetLockWithUpperHalf(uint8_t* Memory, const RunCode& Run) {
+  const int FD = memfd_create("smc-syscall-write", 0);
+  struct flock Lock {};
+  Lock.l_type = F_WRLCK;
+  memcpy(Memory, &Lock, sizeof(Lock));
+  Run();
+  const bool Result = syscall(SYS_fcntl, FD, UpperHalf | F_GETLK, Memory) == 0 && Load<struct flock>(Memory).l_type == F_UNLCK;
+  close(FD);
+  return Result;
+}
+
+static bool GetNameWithUpperHalf(uint8_t* Memory, const RunCode& Run) {
+  char Name[16] {};
+  REQUIRE(prctl(PR_GET_NAME, Name) == 0);
+  Run();
+  return syscall(SYS_prctl, UpperHalf | PR_GET_NAME, Memory) == 0 && memcmp(Memory, Name, sizeof(Name)) == 0;
+}
+
+static bool PopulateWithUpperHalf(uint8_t* Memory, const RunCode& Run) {
+  constexpr long POPULATE_WRITE = 23;
+  auto Page = reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(Memory) & ~(PageSize - 1));
+  const bool Known = madvise(Page, PageSize, POPULATE_WRITE) == 0;
+  Run();
+  return !Known || syscall(SYS_madvise, Page, PageSize, UpperHalf | POPULATE_WRITE) == 0;
+}
+#endif
+
 static const StoringCall StoringCalls[] = {
   // The first ones do something that can't be done twice
   {"eventfd",
@@ -477,6 +620,7 @@ static const StoringCall StoringCalls[] = {
   {"accept", AcceptWithAddress},
   {"wait4", WaitForChild},
   {"recvmsg", ReceiveHeader},
+  {"recvmsg without a name", ReceiveWithoutName},
   {"sendmmsg", SendMessages},
   {"pipe",
    [](uint8_t* Memory, const RunCode& Run) {
@@ -610,6 +754,18 @@ static const StoringCall StoringCalls[] = {
      return mincore(Page, PageSize, Memory) == 0 && (Memory[0] & 1) != 0;
    }},
   {"MADV_POPULATE_WRITE", Populate},
+  {"sched_setattr", SetSchedulerWithWrongSize},
+  {"capset", SetCapabilitiesWithWrongVersion},
+  {"futex_waitv", SharedFutexVector},
+  {"futex_wait and futex_wake", SharedFutex2},
+#ifdef __i386__
+  {"futex", SharedFutex},
+#else
+  {"io_submit", SubmitRequest},
+  {"F_GETLK with an upper half", GetLockWithUpperHalf},
+  {"PR_GET_NAME with an upper half", GetNameWithUpperHalf},
+  {"MADV_POPULATE_WRITE with an upper half", PopulateWithUpperHalf},
+#endif
 };
 
 TEST_CASE("SMC system call: other calls") {
