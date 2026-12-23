@@ -281,10 +281,10 @@ SignalDelegator::StoreThreadState(FEXCore::Core::InternalThreadState* Thread, in
     Context->GuestSigMask = ThreadObject->SignalInfo.CurrentSignalMask.Val;
   }
 
-  // The interrupted code still has to leave its block when it goes on.
+  // The interrupted code still has to leave its block when it goes on. A guest handler can go on with it without telling us, by a jump.
   if (ThreadObject->SignalInfo.LeaveBlock) {
     Context->Flags |= ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_LEAVE_BLOCK;
-    ThreadObject->SignalInfo.LeaveBlock = false;
+    ResetLeaveBlock(ThreadObject);
   }
 
   // Store fault to top status and then reset it

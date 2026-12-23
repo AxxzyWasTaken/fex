@@ -20,12 +20,20 @@
 #ifdef __x86_64__
 #define REG "r"
 #define PTR "qword ptr "
+#define GET_UCONTEXT
+#define UCONTEXT_SI "rdx + 112"
+#define UCONTEXT_SP "rdx + 160"
+#define UCONTEXT_IP "rdx + 168"
 #define FORK "  mov eax, 57\n  syscall\n"
 #define FORK_CLOBBERS , "r11"
 #define MOV_DX_1 "  .byte 0x48, 0xBA, 1, 0, 0, 0, 0, 0, 0, 0\n"
 #else
 #define REG "e"
 #define PTR "dword ptr "
+#define GET_UCONTEXT "  mov ecx, [esp + 12]\n"
+#define UCONTEXT_SI "ecx + 40"
+#define UCONTEXT_SP "ecx + 48"
+#define UCONTEXT_IP "ecx + 76"
 #define FORK "  mov eax, 2\n  int 0x80\n"
 #define FORK_CLOBBERS
 #define MOV_DX_1 "  .byte 0xBA, 1, 0, 0, 0\n"
@@ -317,6 +325,26 @@ static void TestCode() {
       "  .byte 0xBA, 1, 0, 0, 0\n"
       "StoreCallStoreEnd:\n"
 
+      // The same, but the function begins with a signal handler that doesn't return. The load from bx fails, and that handler sends the
+      // signal, which is blocked until it returns.
+      "StoreSignalCallStore:\n"
+      "  fld1\n"
+      "  mov dword ptr [" REG "di], 7\n"
+      "  add edx, dword ptr [" REG "bx]\n"
+      "  call " PTR "[" REG "bx + 32]\n"
+      "  mov byte ptr [" REG "si], 2\n"
+      "StoreSignalCallStoreChanged:\n"
+      "  .byte 0xBA, 1, 0, 0, 0\n"
+      "  fninit\n"
+      "  ret\n"
+      "StoreSignalCallStoreEnd:\n"
+
+      // A signal handler that goes on with the interrupted code by itself. That only needs these registers from the signal frame.
+      "JumpBack:\n" GET_UCONTEXT "  mov " REG "si, [" UCONTEXT_SI "]\n"
+      "  mov " REG "sp, [" UCONTEXT_SP "]\n"
+      "  jmp " PTR "[" UCONTEXT_IP "]\n"
+      "JumpBackEnd:\n"
+
       "ReleaseNone:\n"
       "  ret\n"
       "ReleaseNoneEnd:\n"
@@ -373,6 +401,10 @@ extern const uint8_t StoreInNextBlock[] __attribute__((visibility("hidden"))), S
 extern const uint8_t StoreSometimes[] __attribute__((visibility("hidden"))), StoreSometimesEnd[] __attribute__((visibility("hidden")));
 extern const uint8_t StoreBeforeLoop[] __attribute__((visibility("hidden"))), StoreBeforeLoopEnd[] __attribute__((visibility("hidden")));
 extern const uint8_t StoreCallStore[] __attribute__((visibility("hidden"))), StoreCallStoreEnd[] __attribute__((visibility("hidden")));
+extern const uint8_t StoreSignalCallStore[] __attribute__((visibility("hidden")));
+extern const uint8_t StoreSignalCallStoreChanged[] __attribute__((visibility("hidden")));
+extern const uint8_t StoreSignalCallStoreEnd[] __attribute__((visibility("hidden")));
+extern const uint8_t JumpBack[] __attribute__((visibility("hidden"))), JumpBackEnd[] __attribute__((visibility("hidden")));
 extern const uint8_t ReleaseNone[] __attribute__((visibility("hidden"))), ReleaseNoneEnd[] __attribute__((visibility("hidden")));
 extern const uint8_t ReleaseX87[] __attribute__((visibility("hidden"))), ReleaseX87End[] __attribute__((visibility("hidden")));
 extern const uint8_t ReleaseMMX[] __attribute__((visibility("hidden"))), ReleaseMMXEnd[] __attribute__((visibility("hidden")));
@@ -430,6 +462,17 @@ uint8_t* ProtectedPage;
 
 void Unprotect(int, siginfo_t*, void*) {
   mprotect(ProtectedPage, PageSize, PROT_READ | PROT_WRITE);
+}
+
+void UnprotectAndRaise(int, siginfo_t*, void*) {
+  mprotect(ProtectedPage, PageSize, PROT_READ | PROT_WRITE);
+  raise(SIGUSR1);
+}
+
+// Not inlined, because XMM registers lose their values if a signal handler doesn't return.
+[[gnu::noinline]]
+uint32_t RunWithSignal(CodePage& Code, const void* In, const void* Other) {
+  return Code.Run(In, Other);
 }
 
 void TestChangeInLoop(int Protection) {
@@ -696,6 +739,35 @@ TEST_CASE("SMC: store next to the code, then a change of the last instruction be
 // The function mustn't return to the old translation, which doesn't notice the second store.
 TEST_CASE("SMC: store next to the code, then a call of a function on another page and a change of the next instruction") {
   TestTwoStores({StoreCallStore, StoreCallStoreEnd}, 0, 2);
+}
+
+TEST_CASE("SMC: store next to the code, then a call, a signal handler that doesn't return, and a change of the next instruction") {
+  ProtectedPage = static_cast<uint8_t*>(mmap(nullptr, PageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  REQUIRE(ProtectedPage != MAP_FAILED);
+  CodePage Handler(JumpBack, JumpBackEnd);
+
+  struct sigaction Action {}, OldSEGV {}, OldUSR1 {};
+  Action.sa_sigaction = UnprotectAndRaise;
+  Action.sa_flags = SA_SIGINFO;
+  sigaddset(&Action.sa_mask, SIGUSR1);
+  REQUIRE(sigaction(SIGSEGV, &Action, &OldSEGV) == 0);
+  Action = {};
+  memcpy(&Action.sa_sigaction, &Handler.Page, sizeof(Handler.Page));
+  Action.sa_flags = SA_SIGINFO | SA_NODEFER; // As nothing restores the signal mask
+  REQUIRE(sigaction(SIGUSR1, &Action, &OldUSR1) == 0);
+
+  for (int i = 0; i < Pages; ++i) {
+    CodePage Called(ReleaseNone, ReleaseNoneEnd);
+    memcpy(ProtectedPage + 32, &Called.Page, sizeof(Called.Page));
+    REQUIRE(mprotect(ProtectedPage, PageSize, PROT_NONE) == 0);
+
+    CodePage Code(StoreSignalCallStore, StoreSignalCallStoreEnd);
+    CHECK(RunWithSignal(Code, Code.Page + (StoreSignalCallStoreChanged - StoreSignalCallStore) + 1, ProtectedPage) == 2);
+  }
+
+  REQUIRE(sigaction(SIGUSR1, &OldUSR1, nullptr) == 0);
+  REQUIRE(sigaction(SIGSEGV, &OldSEGV, nullptr) == 0);
+  munmap(ProtectedPage, PageSize);
 }
 
 // The child of a fork frees what the emulator has for the other threads, with all signals blocked. That mustn't fault, whatever the
