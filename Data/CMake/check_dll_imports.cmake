@@ -1,5 +1,9 @@
 # Fails if a DLL imports from other DLLs than the allowed ones.
 # Usage: cmake -DOBJDUMP=<llvm-objdump> -DDLL=<file> "-DALLOWED=<name>,<name>" -P check_dll_imports.cmake
+
+# "cmake -P" does not get the policies of the project. IN_LIST needs one before CMake 4.
+cmake_policy(VERSION 3.14)
+
 execute_process(COMMAND "${OBJDUMP}" -p "${DLL}"
   OUTPUT_VARIABLE HEADERS
   RESULT_VARIABLE RESULT)
