@@ -64,6 +64,7 @@ namespace DiskCache {
   bool FOZFile::Open(const fextl::string& FOZFileName, bool ReadOnly) {
     FileName = FOZFileName;
     this->ReadOnly = ReadOnly;
+    Damaged = false;
 
     File::FileModes Modes = File::FileModes::READ;
     if (!ReadOnly) {
@@ -90,14 +91,16 @@ namespace DiskCache {
       Size = FD->Size();
     }
 
-    if (Size == 0 && !ReadOnly) {
+    if (Size >= 0 && Size < FOZ_REF_MAGIC_SIZE && !ReadOnly) {
+      // New, or a full disk or a killed process cut the header off. Nothing else is in the file then.
       Valid = FD->PWrite(MesaFOZ::stream_reference_magic_and_version, FOZ_REF_MAGIC_SIZE, 0) == FOZ_REF_MAGIC_SIZE;
     } else {
       uint8_t magic[FOZ_REF_MAGIC_SIZE];
-      if (FD->PRead(magic, FOZ_REF_MAGIC_SIZE, 0) == FOZ_REF_MAGIC_SIZE &&
-          memcmp(magic, MesaFOZ::stream_reference_magic_and_version, FOZ_REF_MAGIC_SIZE - 1) == 0) {
+      if (FD->PRead(magic, FOZ_REF_MAGIC_SIZE, 0) == FOZ_REF_MAGIC_SIZE) {
         int version = magic[FOZ_REF_MAGIC_SIZE - 1];
-        Valid = version <= MesaFOZ::FOSSILIZE_FORMAT_VERSION && version >= MesaFOZ::FOSSILIZE_FORMAT_MIN_COMPAT_VERSION;
+        Valid = memcmp(magic, MesaFOZ::stream_reference_magic_and_version, FOZ_REF_MAGIC_SIZE - 1) == 0 &&
+                version <= MesaFOZ::FOSSILIZE_FORMAT_VERSION && version >= MesaFOZ::FOSSILIZE_FORMAT_MIN_COMPAT_VERSION;
+        Damaged = !Valid;
       }
     }
 
@@ -172,6 +175,11 @@ namespace DiskCache {
       return false;
     }
     if (!IndexFOZ.Open(CacheDBName + "_idx.foz", ReadOnly)) {
+      return false;
+    }
+    // Blobs are written before their index records. So if only the index has something in it, it belongs to a file that is gone.
+    if (!ReadOnly && IndexFOZ.Size() > FOZ_REF_MAGIC_SIZE && CacheFOZ.Size() == FOZ_REF_MAGIC_SIZE) {
+      OnlyIndex = true;
       return false;
     }
 
@@ -576,9 +584,20 @@ namespace DiskCache {
   }
 
   bool DiskCache::OpenRWGeneration(uint32_t Generation) {
+    const auto Path = RWGenerationPath(RWDBBasePath, Generation);
     auto DB = fextl::make_unique<IndexedDB>();
-    if (!DB->Open(RWGenerationPath(RWDBBasePath, Generation), false, !!MapDiskCacheFiles)) {
-      return false;
+    if (!DB->Open(Path, false, !!MapDiskCacheFiles)) {
+      if (!DB->IsDamaged()) {
+        return false;
+      }
+      // Otherwise this cache would stay off until someone deletes the files. New ones take their place, because a process that has
+      // the old ones open may still read them. If another process does the same, one of the two stores to files that nobody finds.
+      LogMan::Msg::IFmt("Disk Cache: {} is damaged, so it starts anew", Path);
+      RemoveRWGeneration(RWDBBasePath, Generation);
+      DB = fextl::make_unique<IndexedDB>();
+      if (!DB->Open(Path, false, !!MapDiskCacheFiles)) {
+        return false;
+      }
     }
 
     bool FoundMetadata = false;

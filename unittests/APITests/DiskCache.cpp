@@ -2301,3 +2301,38 @@ TEST_CASE("DiskCache - a forked child can compile new blocks and reopen the cach
   }
   FEXCore::Config::Shutdown();
 }
+
+TEST_CASE("DiskCache - a cache with a damaged header starts anew") {
+  const std::string Ending = GENERATE(".foz", "_idx.foz");
+  // The header is cut off, or something else is there.
+  const bool Cut = GENERATE(false, true);
+  CAPTURE(Ending, Cut);
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  {
+    Process P;
+    P.Compile(0);
+    P.Reopen();
+    REQUIRE(P.Hits(0));
+
+    const auto Name = CacheFiles(Dir).begin()->substr(0, CacheFiles(Dir).begin()->size() - 4);
+    const auto File = BucketDir(Dir) / (Name + Ending);
+    const auto IndexFile = BucketDir(Dir) / (Name + "_idx.foz");
+    const auto IndexSize = std::filesystem::file_size(IndexFile);
+    if (Cut) {
+      std::filesystem::resize_file(File, 5);
+    } else {
+      std::fstream(File, std::ios::binary | std::ios::in | std::ios::out).write("damaged", 7);
+    }
+    P.Reopen();
+    CHECK(P.Impl->DiskCache.IsWritingDiskCache());
+    CHECK_FALSE(P.Hits(0));
+    P.Compile(1);
+    P.Reopen();
+    CHECK(P.Hits(1));
+    CHECK(CacheFiles(Dir).size() == 1);
+    // Nothing in the index refers to what was in the old file.
+    CHECK(std::filesystem::file_size(IndexFile) == IndexSize);
+  }
+  FEXCore::Config::Shutdown();
+}
