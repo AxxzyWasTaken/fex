@@ -2,6 +2,7 @@
 // A thread that ended can be parked, and a new one then runs with its state. The new thread must get nothing else from the old one, and no
 // code that was invalidated in between.
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "Interface/Context/Context.h"
 #include "Interface/Core/CPUBackend.h"
@@ -190,6 +191,74 @@ TEST_CASE("ParkedThread - nothing leads to a code buffer that the old thread kep
 
   CHECK(Cache.FindBlock(Env.Thread, 0x10010) == 0);
   CHECK(Env.CallRetStack[0] == 0);
+}
+
+TEST_CASE("ParkedThread - code of the first step that gets replaced") {
+  ParkedThreadEnv Env {GENERATE(false, true)};
+  auto& Cache = *Env.Thread->LookupCache;
+  const std::array<uint64_t, 1> Entries {0x10010};
+  const std::array<uint64_t, 1> Pages {0x10000};
+  const std::array<uint64_t, 2> FunctionPages {0x10000, 0x11000};
+
+  // The old thread has run code that counts its entries.
+  {
+    auto lk = Cache.AcquireWriteLock();
+    Cache.AddBlockExecutableRange(Entries, Pages[0], 0x1000, lk);
+    REQUIRE(Cache.AddBlockMapping(Entries[0], Pages, reinterpret_cast<void*>(0x5000'0000), lk, 0, true) == 0x5000'0000);
+  }
+  REQUIRE(Cache.FindSharedBlock(0x10010).Counted);
+  REQUIRE(Env.CTX->ParkThread(Env.Thread));
+
+  // Meanwhile another thread has used up the count and made the second step, which has code from one more page.
+  {
+    auto lk = Cache.AcquireWriteLock();
+    for (const auto Page : FunctionPages) {
+      Cache.Shared->AddBlockExecutableRange(Entries, Page, 0x1000, lk);
+    }
+    Cache.Shared->AddBlockMapping(Entries[0], FunctionPages, reinterpret_cast<void*>(0x5000'1000), lk, 0x5000'1000);
+  }
+
+  const auto StartNewThread = [&] {
+    Env.CTX->ResetParkedThread(Env.Thread, FEXCore::Core::CPUState {});
+    Env.CTX->UnparkThread(Env.Thread);
+  };
+  const auto CheckIsGone = [&] {
+    CHECK(Cache.FindBlock(Env.Thread, 0x10010) == 0);
+    CHECK(Cache.FindSharedBlock(0x10010).HostCode == 0);
+  };
+
+  SECTION("a new thread gets the second step") {
+    StartNewThread();
+    // It can still enter the old code. That goes here once its count is used up.
+    const auto Block = Cache.FindSharedBlock(0x10010);
+    CHECK(Block.HostCode == 0x5000'1000);
+    CHECK(!Block.Counted);
+    CHECK(Cache.FindBlock(Env.Thread, 0x10010) == 0x5000'1000);
+
+    // The cache must know both pages of the new code.
+    Env.Invalidate(0x11000, 0x1000);
+    CheckIsGone();
+  }
+  SECTION("the code changes") {
+    Env.Invalidate(0x10000, 0x1000);
+    StartNewThread();
+    CheckIsGone();
+  }
+  SECTION("only code that the first step didn't have changes") {
+    Env.Invalidate(0x11000, 0x1000);
+    StartNewThread();
+    // The old code is still right. Once its count is used up, nothing leads to it anymore.
+    CHECK(Cache.FindSharedBlock(0x10010).HostCode == 0);
+    CheckIsGone();
+  }
+  SECTION("first other code changes, then this one") {
+    Env.Invalidate(0x11000, 0x1000);
+    Env.CallRetStack[0] = 0x10010;
+    Env.Invalidate(0x10000, 0x1000);
+    StartNewThread();
+    CheckIsGone();
+    CHECK(Env.CallRetStack[0] == 0);
+  }
 }
 
 TEST_CASE("ParkedThread - only keeps a small call-return stack") {
