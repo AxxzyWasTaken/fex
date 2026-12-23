@@ -2,6 +2,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators_range.hpp>
 
+#include "Utils/Allocator.h"
 #include "Utils/Allocator/HostAllocator.h"
 #include <FEXCore/Utils/Allocator.h>
 #include <FEXCore/Utils/AllocatorHooks.h>
@@ -311,6 +312,8 @@ TEST_CASE("Allocator - calloc clears memory that was locked when it was freed") 
   // Enough for several of the allocator's pages of 4 MB, so that it gives some of them back.
   constexpr size_t NumBlocks = 240, BlockSize = 256 * 1024;
   const size_t PageSize = sysconf(_SC_PAGESIZE);
+  // Like at the start of FEX. Without this, rpmalloc gives memory back with a function of its own.
+  FEXCore::Allocator::InitializeAllocator(PageSize);
   std::array<uint8_t*, NumBlocks> Blocks {};
   // The host page in the middle of a block
   const auto LockedPage = [&](uint8_t* Block) {
