@@ -86,7 +86,7 @@ struct ThreadStateObject : public FEXCore::Allocator::FEXAllocOperators {
 
     // Queue of thread local signal frames that have been deferred.
     // Fixed-capacity inline storage avoids heap allocation inside a signal handler.
-    // Async signals aren't guaranteed to be delivered in any particular order, but FEX treats them as FILO.
+    // The oldest one comes first and is handled first. The host sends signals in the order in which Linux starts their handlers.
     std::array<DeferredSignalState, MAX_DEFERRED_SIGNALS> DeferredSignalFrames {};
     size_t DeferredSignalFrameCount {};
   } SignalInfo {};
