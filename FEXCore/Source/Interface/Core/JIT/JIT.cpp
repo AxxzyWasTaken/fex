@@ -1029,6 +1029,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 #endif
   PendingRetMissStubs.clear();
   PendingL1ColdStubs.clear();
+  PendingDivideErrorStubs.clear();
 #ifdef _WIN32
   PendingExternalEntryStubs.clear();
 #endif
@@ -1386,6 +1387,21 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
       str(RipReg.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
       br(TMP2);
     }
+  }
+
+  for (auto& Stub : PendingDivideErrorStubs) {
+    BindOrRestart(&Stub.Label);
+    // The frontend gets the guest state at this HLT the same way as at a fault of a memory access.
+    DebugData->GuestOpcodes.push_back({Stub.GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin, Stub.CarryInverted});
+    StoreSynchronousFaultData(
+      {
+        .ErrorRegister = 0,
+        .Signal = Core::FAULT_SIGFPE,
+        .TrapNumber = X86State::X86_TRAPNO_DE,
+        .si_code = 1, // FPE_INTDIV
+      },
+      ARMEmitter::Reg::zr);
+    hlt(0);
   }
 
 #ifdef _WIN32

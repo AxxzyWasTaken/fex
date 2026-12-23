@@ -43,9 +43,10 @@
     "* DestSize",
     "  * The size of the destination type",
     "* CanFault",
-    "  * The op accesses guest memory, and the signal handler of the guest sees the state at that point",
+    "  * The op accesses guest memory or can raise a divide error, and the signal handler of the guest sees the state at that point",
     "  * Flags can be missing if later instructions overwrite them in any case",
-    "  * x87 and MMX registers and the upper halves of YMM registers can be missing as well, because they can still be cached at that point",
+    "  * If an access of guest memory faults, x87 and MMX registers and the upper halves of YMM registers can be missing as well, because",
+    "    they can still be cached at that point. A division stores them first",
     "  * RecordCanFault is called before the op is emitted",
     "* KeepUnused",
     "  * The op also sets the invalid flag of the x87 status word, so it stays even if nothing uses its result",
@@ -1750,21 +1751,37 @@
       },
 
       "GPR:$Quotient, GPR:$Remainder = Div OpSize:#Size, GPR:$Lower, GPR:$Upper, GPR:$Divisor": {
+        "CanFault": true,
         "Desc": ["Integer long signed division returning lower bits",
                  "The Lower and Upper registers will be concated together to generate a dividend twice the size",
                  "Then the divisor divides the temporary dividend and returns the results in the original sized register",
-                 "If Upper is invalid, this is a non-long division."
+                 "If Upper is invalid, this is a non-long division. Only for 32-bit and 64-bit.",
+                 "An 8-bit division has no Upper, its dividend is the low 16 bits of Lower.",
+                 "Results up to 32-bit are zero-extended from 32 bits. The bits above Size of an 8-bit or 16-bit result are copies of its sign.",
+                 "Raises #DE if the divisor is zero or the quotient doesn't fit. Quotient and Remainder aren't written then."
                 ],
         "DestSize": "Size",
+        "EmitValidation": [
+          "#Size != IR::OpSize::i8Bit || GetOpRegClass($Upper) == RegClass::Invalid",
+          "#Size != IR::OpSize::i16Bit || GetOpRegClass($Upper) != RegClass::Invalid"
+        ],
         "HasSideEffects": true
       },
       "GPR:$Quotient, GPR:$Remainder = UDiv OpSize:#Size, GPR:$Lower, GPR:$Upper, GPR:$Divisor": {
+        "CanFault": true,
         "Desc": ["Integer long unsigned division returning lower bits",
                  "The Lower and Upper registers will be concated together to generate a dividend twice the size",
                  "Then the divisor divides the temporary dividend and returns the results in the original sized register",
-                 "If Upper is invalid, this is a non-long division."
+                 "If Upper is invalid, this is a non-long division. Only for 32-bit and 64-bit.",
+                 "An 8-bit division has no Upper, its dividend is the low 16 bits of Lower.",
+                 "Results are zero-extended.",
+                 "Raises #DE if the divisor is zero or the quotient doesn't fit. Quotient and Remainder aren't written then."
                 ],
         "DestSize": "Size",
+        "EmitValidation": [
+          "#Size != IR::OpSize::i8Bit || GetOpRegClass($Upper) == RegClass::Invalid",
+          "#Size != IR::OpSize::i16Bit || GetOpRegClass($Upper) != RegClass::Invalid"
+        ],
         "HasSideEffects": true
       },
 
