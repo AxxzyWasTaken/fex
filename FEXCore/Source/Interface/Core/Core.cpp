@@ -1417,10 +1417,8 @@ ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t Gu
     }
   }
   if (!Counted) {
-    // L2 may have the code of the first step.
-    const bool L1Only = Config.HotCount() <= 0;
     for (auto [GuestAddr, HostAddr] : CompiledCode.EntryPoints) {
-      Thread->LookupCache->CacheBlockMappingNoLock(GuestAddr, CodePages, reinterpret_cast<uintptr_t>(HostAddr), L1Only);
+      Thread->LookupCache->CacheBlockMappingNoLock(GuestAddr, CodePages, reinterpret_cast<uintptr_t>(HostAddr), true);
     }
   }
 

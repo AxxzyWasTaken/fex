@@ -100,7 +100,7 @@ struct Process {
   DummySyscallHandler SyscallHandler;
   uint8_t* Code {};
 
-  explicit Process(int32_t HotCount = 30) {
+  explicit Process(int32_t HotCount = 30, bool L2 = false) {
     FEXCore::Config::Shutdown();
     FEXCore::Config::Initialize();
     FEXCore::Config::AddLayer(fextl::make_unique<EmptyLayer>());
@@ -110,6 +110,7 @@ struct Process {
     FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLETELEMETRY, "1");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHE, "0");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_MONOHACKS, "1");
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLEL2CACHE, L2 ? "0" : "1");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_HOTCOUNT, std::to_string(HotCount).c_str());
     CTX = FEXCore::Context::Context::CreateNewContext(FEX::FetchHostFeatures(true));
     CTX->SetSignalDelegator(&SignalDelegation);
@@ -157,6 +158,37 @@ TEST_CASE("TwoSteps - a block that is entered often is translated again with the
   // A thread that still had the old code gets here later. Nothing is translated once more.
   CHECK(T.CompileHot(Zero) == HotZero);
   CHECK(T.CompileHot(Start) == T.Find(Start).HostCode);
+}
+
+TEST_CASE("TwoSteps - the second step replaces code in L2, but adds none") {
+  using FEXCore::LookupCache;
+  Process P {30, true};
+  Process::GuestThread T {P.CTX.get()};
+  auto& Cache = *T.Thread->LookupCache;
+  const auto L2Page = [&](uint64_t RIP) {
+    const auto Pages = reinterpret_cast<const LookupCache::LookupCacheEntry* const*>(Cache.GetPagePointer());
+    return Pages[(RIP & (Cache.GetVirtualMemorySize() - 1)) >> 12];
+  };
+  const auto RIP = P.RIP(0);
+  CHECK(T.CompilesCounted(RIP));
+  CHECK(L2Page(RIP) == nullptr);
+  const auto Other = P.RIP(1);
+  CHECK(T.CompilesCounted(Other));
+  CHECK(T.CompileHot(Other) != 0);
+  CHECK(L2Page(RIP) == nullptr);
+
+  // A lookup that misses in L1 puts the code of the first step into L2.
+  Cache.ClearThreadLocalCaches(Cache.AcquireWriteLock());
+  const auto Old = Cache.FindBlock(T.Thread, RIP);
+  REQUIRE(L2Page(RIP) != nullptr);
+  const auto& Entry = L2Page(RIP)[RIP & 0xFFF];
+  CHECK(Entry.GuestCode == RIP);
+  CHECK(Entry.HostCode == Old);
+
+  const auto New = T.CompileHot(RIP);
+  CHECK(New != Old);
+  CHECK(Entry.GuestCode == RIP);
+  CHECK(Entry.HostCode == New);
 }
 
 TEST_CASE("TwoSteps - code that is gone when its count is used up starts again with the first step") {

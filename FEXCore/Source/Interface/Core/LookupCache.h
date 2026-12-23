@@ -1208,11 +1208,12 @@ private:
   }
 
   // The L1/L2 part of CacheBlockMapping (thread-local; protected against cross-thread invalidation by CodeInvalidationMutex).
+  // With L1Only, nothing is added to L2. But if it has code for this address already, for example from the first step, that is replaced.
   void CacheHostCodeNoLock(uint64_t Address, uint64_t HostCode, bool L1Only) {
     // Do L1
     AddL1Entry(Address, HostCode);
 
-    if (!DisableL2Cache() && !L1Only) {
+    if (!DisableL2Cache()) {
       // Do ful map
       auto FullAddress = Address;
       Address = Address & (VirtualMemSize - 1);
@@ -1223,6 +1224,9 @@ private:
       uintptr_t* Pointers = reinterpret_cast<uintptr_t*>(PagePointer);
       uint64_t LocalPagePointer = Pointers[Address];
       if (!LocalPagePointer) {
+        if (L1Only) {
+          return;
+        }
         // We don't have a page pointer for this address
         // Allocate one now if we can
         uintptr_t NewPageBacking = AllocateBackingForPage();
@@ -1238,6 +1242,9 @@ private:
 
       // Add the new pointer to the page block
       auto BlockPointers = reinterpret_cast<LookupCacheEntry*>(LocalPagePointer);
+      if (L1Only && BlockPointers[PageOffset].GuestCode != FullAddress) {
+        return;
+      }
 
       // This silently replaces existing mappings
       BlockPointers[PageOffset].GuestCode = FullAddress;
