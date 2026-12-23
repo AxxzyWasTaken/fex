@@ -127,6 +127,9 @@ void SyscallHandler::UnprotectSMCPageLocked(FEXCore::Core::InternalThreadState* 
     // Only now, or a system call could take the page as writable too early.
     std::unique_lock InlineLock(InlineSMCMutex);
     TrappedPages.Remove({Start, Start + Length});
+    if (InlineSMCIntervals.Query(Start).Enclosed) {
+      PagesWithCode.Remove({Start, Start + Length});
+    }
   };
 
   if (VMAEntry.Flags.Shared) {
@@ -423,14 +426,18 @@ SyscallHandler::ClipToInlineSMCIntervalsLocked(uint64_t Address, FEXCore::HLE::E
 }
 
 void SyscallHandler::AddTrappedPagesLocked(uint64_t Begin, uint64_t End) {
-  // The list doesn't join neighbours by itself, and guest JITs have code on many pages in a row.
-  if (const auto Before = TrappedPages.Query(Begin - 1); Before.Enclosed) {
-    Begin = Before.Interval.Offset;
-  }
-  if (const auto After = TrappedPages.Query(End); After.Enclosed) {
-    End = After.Interval.End;
-  }
-  TrappedPages.Insert({Begin, End});
+  // The lists don't join neighbours by themselves, and guest JITs have code on many pages in a row.
+  auto Insert = [](FEXCore::IntervalList<uint64_t>& Pages, uint64_t Begin, uint64_t End) {
+    if (const auto Before = Pages.Query(Begin - 1); Before.Enclosed) {
+      Begin = Before.Interval.Offset;
+    }
+    if (const auto After = Pages.Query(End); After.Enclosed) {
+      End = After.Interval.End;
+    }
+    Pages.Insert({Begin, End});
+  };
+  Insert(TrappedPages, Begin, End);
+  Insert(PagesWithCode, Begin, End);
 
   const bool First = TrappedPagesEnd == 0;
   TrappedPagesBegin = std::min(TrappedPagesBegin.load(), Begin);
@@ -462,8 +469,9 @@ void SyscallHandler::ClearInlineSMCState(uintptr_t Base, uintptr_t Size) {
   if (!InlineSMCIntervals.Empty()) {
     InlineSMCIntervals.Remove({Range.Base, Range.End});
   }
-  if (!TrappedPages.Empty()) {
+  if (!PagesWithCode.Empty()) {
     TrappedPages.Remove({Range.Base, Range.End});
+    PagesWithCode.Remove({Range.Base, Range.End});
   }
   if (ActiveSMCFaultEntries != 0) {
     const uint64_t NumPages = Range.Size() / SMCPageSize;
@@ -607,12 +615,13 @@ void SyscallHandler::ProtectNewWritableAliases(FEXCore::Core::InternalThreadStat
   }
 }
 
-// The first page from Begin on that is trapped, or Begin itself if it is on such a page
-std::optional<uint64_t> SyscallHandler::FindTrappedPageLocked(uint64_t Begin, uint64_t End) const {
+// The first page from Begin on that is trapped, or Begin itself if it is on such a page. If a system call is known to write there, and
+// another thread can run code meanwhile, this also finds pages that are writable only until their code runs.
+std::optional<uint64_t> SyscallHandler::FindTrappedPageLocked(uint64_t Begin, uint64_t End, bool EndKnown) const {
   if (Begin >= End) {
     return std::nullopt;
   }
-  const auto Trapped = TrappedPages.Query(Begin);
+  const auto Trapped = (EndKnown && TM.HasSeveralThreads() ? PagesWithCode : TrappedPages).Query(Begin);
   if (Trapped.Enclosed) {
     return Begin;
   }
@@ -661,9 +670,9 @@ void SyscallHandler::ForEachSyscallOutput(FEXCore::Core::CpuStateFrame* Frame, a
 // isn't possible in general. A datagram is lost by then, an eventfd is reset, a child is reaped, and a short count can also mean that there
 // is no more data. So do here what a store by the guest would do, before the call.
 //
-// If there are other threads, the pages get inline SMC checks, so they stay writable while the call waits. That doesn't help a page that
-// isn't protected now, as it has run no code yet or the guest has just stored something there. If another thread runs code from it while
-// the call waits, FEX protects it and the call still fails.
+// If there are other threads, the pages get inline SMC checks, so they stay writable while the call waits. That is also done for pages that
+// aren't protected now because the guest has stored something there since their code ran. It doesn't help a page that has run no code yet.
+// If another thread runs code from it while the call waits, FEX protects it and the call still fails.
 //
 // Pages that the guest can't write stay as they are, so the results are those of Linux for them.
 void SyscallHandler::MakeSyscallOutputsWritable(FEXCore::Core::CpuStateFrame* Frame) {
@@ -683,7 +692,7 @@ void SyscallHandler::MakeSyscallOutputsWritable(FEXCore::Core::CpuStateFrame* Fr
   auto MakeWritable = [&](const Output& Entry) {
     auto FindTrappedPage = [&](uint64_t Begin, uint64_t End) {
       auto InlineLock = FEXCore::GuardSignalDeferringSection<std::shared_lock>(InlineSMCMutex, Thread);
-      return FindTrappedPageLocked(Begin, End);
+      return FindTrappedPageLocked(Begin, End, Entry.EndKnown);
     };
 
     // The kernel stops at the first page that it can't write, and programs can pass a size that is much larger than the buffer. If the end
@@ -705,7 +714,7 @@ void SyscallHandler::MakeSyscallOutputsWritable(FEXCore::Core::CpuStateFrame* Fr
     if (NumOutputs != 0) {
       auto InlineLock = FEXCore::GuardSignalDeferringSection<std::shared_lock>(InlineSMCMutex, Thread);
       for (size_t i = 0; i < NumOutputs; ++i) {
-        if (FindTrappedPageLocked(std::max(Outputs[i].Address, PagesBegin), Outputs[i].End)) {
+        if (FindTrappedPageLocked(std::max(Outputs[i].Address, PagesBegin), Outputs[i].End, Outputs[i].EndKnown)) {
           Outputs[NumTrapped++] = Outputs[i];
         }
       }

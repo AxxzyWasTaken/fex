@@ -272,61 +272,71 @@ TEST_CASE("SMC system call: new code in a child process") {
   close(FD);
 }
 
+static void RunCodeWhileCallWaits(const Source& From, bool TwoViews, bool StoresFirst) {
+  const int FD = memfd_create("smc-syscall-write", 0);
+  REQUIRE(FD != -1);
+  REQUIRE(ftruncate(FD, PageSize) == 0);
+  auto Page = TwoViews ? Map(PageSize, PROT_READ | PROT_WRITE, MAP_SHARED, FD) : Map(PageSize);
+  auto Run = TwoViews ? Map(PageSize, PROT_READ | PROT_EXEC, MAP_SHARED, FD) : Page;
+  close(FD);
+  WriteCode(Page + CodeOffset, 1);
+  int FDs[2];
+  OpenPair(From.Type, FDs);
+
+  for (uint32_t Value = 2; Value < 5; ++Value) {
+    INFO("New value: " << Value);
+    std::vector<uint8_t> Message(200);
+    WriteCode(&Message[100], Value);
+    REQUIRE(Call(Run) == Value - 1);
+
+    // No checks as long as the thread runs, they can throw
+    std::atomic<bool> Started {};
+    ssize_t Result {};
+    int Error {};
+    uint32_t ReceiverValue {};
+    std::thread Receiver([&] {
+      if (StoresFirst) {
+        // Until the code runs the next time, FEX has no reason to protect the page
+        Page[0] = Value;
+      }
+      errno = 0;
+      Started = true;
+      Result = From.Read(FDs[0], Page + CodeOffset - 100, Message.size());
+      Error = errno;
+      ReceiverValue = Call(Run);
+    });
+    while (!Started) {
+      std::this_thread::yield();
+    }
+    // Until it waits
+    usleep(20'000);
+    const uint32_t OldValue = Call(Run);
+    const ssize_t Sent = write(FDs[1], Message.data(), Message.size());
+    Receiver.join();
+
+    REQUIRE(Sent == static_cast<ssize_t>(Message.size()));
+    CHECK(OldValue == Value - 1);
+    CHECK(Result == static_cast<ssize_t>(Message.size()));
+    CHECK(Error == 0);
+    CHECK(memcmp(Page + CodeOffset - 100, Message.data(), Message.size()) == 0);
+    CHECK(ReceiverValue == Value);
+    REQUIRE(Call(Run) == Value);
+  }
+  close(FDs[0]);
+  close(FDs[1]);
+}
+
 TEST_CASE("SMC system call: another thread runs the code while the call waits") {
-  for (const bool TwoViews : {false, true}) {
-    for (const auto& From : Sources) {
-      if (From.Type == 0) {
-        // There is nothing to wait for
-        continue;
-      }
-      INFO(From.Name << ", two views: " << TwoViews);
-      const int FD = memfd_create("smc-syscall-write", 0);
-      REQUIRE(FD != -1);
-      REQUIRE(ftruncate(FD, PageSize) == 0);
-      auto Page = TwoViews ? Map(PageSize, PROT_READ | PROT_WRITE, MAP_SHARED, FD) : Map(PageSize);
-      auto Run = TwoViews ? Map(PageSize, PROT_READ | PROT_EXEC, MAP_SHARED, FD) : Page;
-      close(FD);
-      WriteCode(Page + CodeOffset, 1);
-      int FDs[2];
-      OpenPair(From.Type, FDs);
-
-      for (uint32_t Value = 2; Value < 5; ++Value) {
-        INFO("New value: " << Value);
-        std::vector<uint8_t> Message(200);
-        WriteCode(&Message[100], Value);
-        REQUIRE(Call(Run) == Value - 1);
-
-        // No checks as long as the thread runs, they can throw
-        std::atomic<bool> Started {};
-        ssize_t Result {};
-        int Error {};
-        uint32_t ReceiverValue {};
-        std::thread Receiver([&] {
-          errno = 0;
-          Started = true;
-          Result = From.Read(FDs[0], Page + CodeOffset - 100, Message.size());
-          Error = errno;
-          ReceiverValue = Call(Run);
-        });
-        while (!Started) {
-          std::this_thread::yield();
+  for (const bool StoresFirst : {false, true}) {
+    for (const bool TwoViews : {false, true}) {
+      for (const auto& From : Sources) {
+        if (From.Type == 0) {
+          // There is nothing to wait for
+          continue;
         }
-        // Until it waits
-        usleep(20'000);
-        const uint32_t OldValue = Call(Run);
-        const ssize_t Sent = write(FDs[1], Message.data(), Message.size());
-        Receiver.join();
-
-        REQUIRE(Sent == static_cast<ssize_t>(Message.size()));
-        CHECK(OldValue == Value - 1);
-        CHECK(Result == static_cast<ssize_t>(Message.size()));
-        CHECK(Error == 0);
-        CHECK(memcmp(Page + CodeOffset - 100, Message.data(), Message.size()) == 0);
-        CHECK(ReceiverValue == Value);
-        REQUIRE(Call(Run) == Value);
+        INFO(From.Name << ", two views: " << TwoViews << ", stores something first: " << StoresFirst);
+        RunCodeWhileCallWaits(From, TwoViews, StoresFirst);
       }
-      close(FDs[0]);
-      close(FDs[1]);
     }
   }
 }

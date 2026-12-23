@@ -209,6 +209,7 @@ public:
     // TrackThread is called from the parent thread in CreateNewThread and before RegisterTLSState.
     auto lk = FEXCore::MaskSignalsAndLockMutex(ThreadCreationMutex);
     Threads.emplace_back(Thread);
+    NumThreads = Threads.size();
   }
 
   void DestroyThread(FEX::HLE::ThreadStateObject* Thread, bool NeedsTLSUninstall = false);
@@ -267,6 +268,11 @@ public:
     return &Threads;
   }
 
+  // Unlike with GetThreads, no lock is needed.
+  bool HasSeveralThreads() const {
+    return NumThreads.load(std::memory_order_relaxed) > 1;
+  }
+
 private:
   StatAlloc Stat;
   FEXCore::Context::Context* CTX;
@@ -275,6 +281,7 @@ private:
   FEXCore::ForkableUniqueMutex ThreadCreationMutex;
   FEXCore::ForkableUniqueMutex LDTMutex;
   fextl::vector<FEX::HLE::ThreadStateObject*> Threads;
+  std::atomic<size_t> NumThreads {};
 
   // Thread idling support.
   bool Running {};

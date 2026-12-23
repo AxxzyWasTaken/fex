@@ -412,12 +412,15 @@ private:
   // store by the guest or by FEX faults, but a store by the kernel makes the system call fail. So a system call that can write such a page
   // makes it writable first. A page can stay here for longer than it is protected, which only costs time. Guarded by InlineSMCMutex.
   FEXCore::IntervalList<uint64_t> TrappedPages;
+  // The same pages, but they stay here when a store makes them writable. FEX protects them again as soon as their code runs. Pages with
+  // inline SMC checks aren't here, as they are never protected. Guarded by InlineSMCMutex.
+  FEXCore::IntervalList<uint64_t> PagesWithCode;
   // All that were ever trapped are between these. The end is 0 as long as there was none, which is so for most programs.
   std::atomic<uint64_t> TrappedPagesBegin {~0ULL};
   std::atomic<uint64_t> TrappedPagesEnd {};
 
   void AddTrappedPagesLocked(uint64_t Begin, uint64_t End);
-  std::optional<uint64_t> FindTrappedPageLocked(uint64_t Begin, uint64_t End) const;
+  std::optional<uint64_t> FindTrappedPageLocked(uint64_t Begin, uint64_t End, bool EndKnown) const;
   uint64_t FindEndOfWritableMemory(FEXCore::Core::InternalThreadState* Thread, uint64_t Begin, uint64_t End, bool FirstMappingOnly);
   void ForEachSyscallOutput(FEXCore::Core::CpuStateFrame* Frame, auto&& Fn) const;
   void MakeSyscallOutputsWritable(FEXCore::Core::CpuStateFrame* Frame);
