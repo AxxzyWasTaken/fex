@@ -10,6 +10,7 @@
 #include "Common/FEXServerClient.h"
 
 #include <FEXCore/Utils/FEXServerHelpers.h>
+#include <FEXHeaderUtils/Filesystem.h>
 #include <fmt/color.h>
 
 #include <chrono>
@@ -163,6 +164,21 @@ static void ReleaseStdio() {
 
   ::close(Null);
 }
+
+/**
+ * @brief Leaves the working directory of the program that started FEXServer, which couldn't be unmounted otherwise
+ */
+static void ReleaseWorkingDirectory() {
+  // These come from environment variables, which can be relative to the working directory. The RootFS image can be in the data or config
+  // directory, and FEXServer reads it again before it unmounts it.
+  for (const auto& Path : {FEX::Config::GetCacheDirectory(), FEXCore::Config::GetDataDirectory(false),
+                           FEXCore::Config::GetConfigDirectory(false), SquashFS::GetMountFolder()}) {
+    if (!Path.empty() && FHU::Filesystem::IsRelative(Path)) {
+      return;
+    }
+  }
+  [[maybe_unused]] const int Ignored = ::chdir("/");
+}
 } // namespace
 
 int main(int argc, char** argv, char** const envp) {
@@ -274,6 +290,7 @@ int main(int argc, char** argv, char** const envp) {
 
   if (Options.StartedByProgram) {
     ReleaseStdio();
+    ReleaseWorkingDirectory();
   }
 
   // Close the pipes we found at the start

@@ -462,3 +462,21 @@ TEST_CASE("FEXServerStart - the pipe that FEXServer watches has the number of st
   Watched.CloseWrite();
   CHECK(Test.WaitForServerToEnd());
 }
+
+TEST_CASE("FEXServerStart - FEXServer doesn't stay in the working directory of the program") {
+  ServerTest Test;
+  Test.StartProgram([&] { [[maybe_unused]] const int Ignored = chdir(Test.Root.c_str()); });
+  CHECK(Test.ServerLink("cwd") == "/");
+}
+
+TEST_CASE("FEXServerStart - FEXServer stays in the working directory if one of its paths is relative") {
+  const auto Variable = GENERATE(as<std::string> {}, "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME");
+  CAPTURE(Variable);
+
+  ServerTest Test;
+  Test.StartProgram([&] {
+    [[maybe_unused]] const int Ignored = chdir(Test.Root.c_str());
+    setenv(Variable.c_str(), "relative", 1);
+  });
+  CHECK(Test.ServerLink("cwd") == std::filesystem::canonical(Test.Root).string());
+}
