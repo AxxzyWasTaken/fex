@@ -557,6 +557,12 @@ struct CpuStateFrame {
   // Per-thread 1-bit rotating victim byte offset (0 or sizeof(LookupCacheEntry) = 16)
   // for lockless 2-way L1 refills in the dispatcher.
   uint8_t L1VictimOffset {};
+
+  // Only for counted units. They aren't in Pointers, because that would move the fields behind it, which translated code can use as well.
+  // Where a counted unit goes once its count is used up, with its address in State.rip.
+  uint64_t CompileHotBlock {};
+  // How a counted unit leaves for an address that it stored in State.rip and TMP1.
+  uint64_t UnlinkedExit {};
 };
 static_assert(offsetof(CpuStateFrame, AFPActive) <= 4095, "AFPActive must fit 12-bit unsigned byte offset");
 static_assert(offsetof(CpuStateFrame, L1VictimOffset) <= 4095, "L1VictimOffset must fit 12-bit unsigned byte offset");

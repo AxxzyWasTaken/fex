@@ -56,7 +56,7 @@ public:
 
   [[nodiscard]]
   CPUBackend::CompiledCode EmitJITCode(uint64_t Entry, uint64_t Size, bool SingleInst, const FEXCore::IR::IRListView* IR,
-                                       FEXCore::Core::DebugData* DebugData, bool CheckTF) override;
+                                       FEXCore::Core::DebugData* DebugData, bool CheckTF, uint32_t HotCount) override;
 
   [[nodiscard]]
   FEXCore::Core::DebugData& GetDebugData() override {
@@ -432,7 +432,24 @@ private:
     uint32_t End;
   };
 
+  // Leaves a unit that counts to the guest address in TMP1. It won't run often enough to make up for linking its exits, or for the
+  // time that it takes to emit a lookup.
+  void EmitUnlinkedExit(bool Call) {
+    str(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
+    ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, UnlinkedExit));
+    if (Call) {
+      blr(TMP2);
+    } else {
+      br(TMP2);
+    }
+  }
+
   void EmitLinkedBranch(uint64_t GuestRIP, bool Call, uint64_t PatchSiteAddress = 0, uint8_t PatchSiteSize = 0) {
+    if (HotCount) {
+      InsertGuestRIPMove(TMP1, GuestRIP);
+      EmitUnlinkedExit(Call);
+      return;
+    }
     PendingJumpThunks.push_back({GetCursorAddress<uint64_t>(), GuestRIP, {}, PatchSiteAddress, PatchSiteSize});
     auto& Thunk = PendingJumpThunks.back();
     BindOrRestart(&Thunk.Label);
@@ -733,6 +750,11 @@ private:
 
   void EmitPendingInterruptFaultCheck();
   void EmitSuspendInterruptCheck();
+
+  // Not 0 while a unit is compiled that counts its entries. The count is in front of its code.
+  uint32_t HotCount {};
+  ARMEmitter::BackwardLabel EntryCount {};
+  ARMEmitter::ForwardLabel CountUsedUp {};
 
   // ARM64EC lazy FEAT_AFP: emit a 2-instruction (3 under far jumps) fast-path guard (ldrb + cbz to cold stub)
   // before the first AFP-dependent op in a basic block so FPCR.NEP|AH are only enabled on demand.

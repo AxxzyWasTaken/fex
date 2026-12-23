@@ -702,6 +702,16 @@ void OpDispatchBuilder::CondJUMPOp(OpcodeArgs) {
     Target &= 0xFFFFFFFFU;
   }
 
+  if (AlwaysLeave) {
+    // Both ways are exits. Choosing the address needs no blocks for them.
+    if (const auto Cond = DecodeNZCVCondition(Op->OP & 0xF)) {
+      const auto TakenPC = GetRelocatedPC(Op, TargetOffset);
+      const auto NextPC = GetRelocatedPC(Op);
+      ExitFunction(_NZCVSelect(GetGPROpSize(), *Cond, TakenPC, NextPC));
+      return;
+    }
+  }
+
   FlushRegisterCache();
   auto TrueBlock = JumpTargets.find(Target);
   auto FalseBlock = JumpTargets.find(Op->PC + Op->InstSize);
@@ -4331,7 +4341,7 @@ void OpDispatchBuilder::CreateJumpBlocks(const fextl::vector<FEXCore::Frontend::
 }
 
 void OpDispatchBuilder::BeginFunction(uint64_t RIP, const fextl::vector<FEXCore::Frontend::Decoder::DecodedBlocks>* Blocks,
-                                      uint32_t NumInstructions, bool _Is64BitMode, bool MonoBackpatcherBlock) {
+                                      uint32_t NumInstructions, bool _Is64BitMode, bool MonoBackpatcherBlock, bool AlwaysLeave) {
   Entry = RIP;
   Is64BitMode = _Is64BitMode;
   LOGMAN_THROW_A_FMT(Is64BitMode == CTX->Config.Is64BitMode, "Expected operating mode to not change at runtime!");
@@ -4343,6 +4353,12 @@ void OpDispatchBuilder::BeginFunction(uint64_t RIP, const fextl::vector<FEXCore:
   SetCurrentCodeBlock(Block);
   IRHeader.first->Blocks = Block->Wrapped(DualListData.ListBegin());
   CurrentHeader = IRHeader.first;
+  this->AlwaysLeave = AlwaysLeave;
+  if (AlwaysLeave) {
+    // A branch to the start is an exit as well.
+    LOGMAN_THROW_A_FMT(Blocks->size() == 1, "Only for a single block");
+    JumpTargets.clear();
+  }
 }
 
 void OpDispatchBuilder::Finalize() {

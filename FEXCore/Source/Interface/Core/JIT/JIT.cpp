@@ -679,6 +679,10 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
         BlockIt->second.HostCode != HostCode) {
       return Frame->Pointers.DispatcherLoopTop;
     }
+    // The code of the second step replaces it soon, and is linked then.
+    if (BlockIt->second.Counted) {
+      return HostCode;
+    }
 
     std::lock_guard LinksLk(SharedMap->BlockLinksLock);
     // The blocks of this generation are being copied into the next one (see ContextImpl::CarrySurvivingBlocks), which needs to know
@@ -902,6 +906,15 @@ void Arm64JITCore::EnsureAFPForTarget(IR::OrderedNodeWrapper TargetBlock) {
 }
 
 void Arm64JITCore::EmitEntryPoint(bool CheckTF, bool EmitSuspendCheck) {
+  if (HotCount) {
+    // Threads that enter at the same time can lose a count, which doesn't matter. Has to preserve the flags.
+    adr_OrRestart(TMP1, &EntryCount);
+    ldr(TMP2.W(), TMP1, 0);
+    cbz_OrRestart(ARMEmitter::Size::i32Bit, TMP2, &CountUsedUp);
+    sub(ARMEmitter::Size::i32Bit, TMP2, TMP2, 1);
+    str(TMP2.W(), TMP1, 0);
+  }
+
   if (CheckTF) {
     EmitTFCheck();
   }
@@ -946,8 +959,9 @@ CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(s
 }
 
 CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size, bool SingleInst, const FEXCore::IR::IRListView* IR,
-                                                   FEXCore::Core::DebugData* DebugData, bool CheckTF) {
+                                                   FEXCore::Core::DebugData* DebugData, bool CheckTF, uint32_t HotCount) {
   FEXCORE_PROFILE_SCOPED("Arm64::EmitJITCode");
+  this->HotCount = HotCount;
   CompilingCheckTF = CheckTF;
 
   const auto PrevNumAllocations = Relocations.size();
@@ -1041,6 +1055,8 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 #ifdef _WIN32
   PendingExternalEntryStubs.clear();
 #endif
+  EntryCount = {};
+  CountUsedUp = {};
   BlockAFPEnsured = false;
   BlockHasArm64ECFastLeaf = false;
   BlockSkipDiskCache = false;
@@ -1075,6 +1091,11 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   CursorIncrement(sizeof(JITCodeHeader));
 
   auto CodeBegin = GetCursorAddress<uint8_t*>();
+
+  if (HotCount) {
+    (void)Bind(&EntryCount);
+    dc32(HotCount);
+  }
 
   // AAPCS64
   // r30      = LR
@@ -1409,6 +1430,16 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   }
 #endif
 
+  if (HotCount) {
+    BindOrRestart(&CountUsedUp);
+    // No guest instruction has run yet.
+    DebugData->GuestOpcodes.push_back({0, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
+    InsertGuestRIPMove(TMP1, Entry);
+    str(TMP1, STATE_PTR(CpuStateFrame, State.rip));
+    ldr(TMP2, STATE_PTR(CpuStateFrame, CompileHotBlock));
+    br(TMP2);
+  }
+
   ARMEmitter::ForwardLabel l_ExitLink;
   for (auto& PendingJumpThunk : PendingJumpThunks) {
     // Align as 64-bit atomics are used on the HostCode field.
@@ -1435,8 +1466,10 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     dc64(PendingJumpThunk.CallerAddress - ThunkAddress); // CallerOffset
   }
 
-  BindOrRestart(&l_ExitLink);
-  PlaceNamedSymbolLiteral(InsertNamedSymbolLiteral(RelocNamedSymbolLiteral::NamedSymbol::SYMBOL_LITERAL_EXITFUNCTION_LINKER));
+  if (!HotCount) {
+    BindOrRestart(&l_ExitLink);
+    PlaceNamedSymbolLiteral(InsertNamedSymbolLiteral(RelocNamedSymbolLiteral::NamedSymbol::SYMBOL_LITERAL_EXITFUNCTION_LINKER));
+  }
 
   // CodeSize not including the header or tail data.
   const uint64_t CodeOnlySize = GetCursorAddress<uint8_t*>() - CodeBegin;
@@ -1524,8 +1557,10 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   JITBlockTail.Size = CodeData.Size;
   {
     memcpy(JITBlockTailLocation, &JITBlockTail, sizeof(JITBlockTail));
-    SetCursorOffset(JITBlockTailLocation - CodeData.BlockBegin + offsetof(JITCodeTail, RIP));
-    PlaceNamedSymbolLiteral(InsertGuestRIPLiteral(JITBlockTail.RIP));
+    if (!HotCount) {
+      SetCursorOffset(JITBlockTailLocation - CodeData.BlockBegin + offsetof(JITCodeTail, RIP));
+      PlaceNamedSymbolLiteral(InsertGuestRIPLiteral(JITBlockTail.RIP));
+    }
 
     // Emitter buffer is no longer used, guard against misuse by setting to nullptr.
     SetBuffer(nullptr, 0);

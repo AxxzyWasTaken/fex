@@ -135,12 +135,13 @@ namespace CPU {
      * @param IR -  IR that maps to the IR for this RIP
      * @param DebugData - Debug data that is available for this IR indirectly
      * @param CheckTF - If EFLAGS.TF checks should be emitted at the start of the block
+     * @param HotCount - After this many entries the code goes to CompileHotBlock. 0 if it doesn't count.
      *
      * @return Information about the compiled code block.
      */
     [[nodiscard]]
     virtual CompiledCode EmitJITCode(uint64_t Entry, uint64_t Size, bool SingleInst, const FEXCore::IR::IRListView* IR,
-                                     FEXCore::Core::DebugData* DebugData, bool CheckTF) = 0;
+                                     FEXCore::Core::DebugData* DebugData, bool CheckTF, uint32_t HotCount = 0) = 0;
 
     // For EmitJITCode. Used again for each unit, so that its lists keep their memory.
     [[nodiscard]]

@@ -379,6 +379,7 @@ public:
     FEX_CONFIG_OPT(MemcpySetTSOEnabled, MEMCPYSETTSOENABLED);
     FEX_CONFIG_OPT(SMCChecks, SMCCHECKS);
     FEX_CONFIG_OPT(MaxInstPerBlock, MAXINST);
+    FEX_CONFIG_OPT(HotCount, HOTCOUNT);
     FEX_CONFIG_OPT(RootFSPath, ROOTFS);
     FEX_CONFIG_OPT(GlobalJITNaming, GLOBALJITNAMING);
     FEX_CONFIG_OPT(LibraryJITNaming, LIBRARYJITNAMING);
@@ -463,6 +464,8 @@ public:
 #endif
 #endif
   uintptr_t CompileSingleStep(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP);
+  // For a counted unit that was entered often enough: translates its code again, see Frontend::Decoder::UnitKind.
+  uintptr_t CompileHotBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP);
 
   // Copies the blocks likely to run again into the latest CodeBuffer generation (see CarrySurvivingBlocks), then drops lookup data
   // of every generation older than the latest one and clears the thread-local caches of all threads still executing from those
@@ -600,7 +603,18 @@ private:
   FEXCore::ForkableUniqueMutex ThreadListLock;
   fextl::vector<FEXCore::Core::InternalThreadState*> ThreadList;
 
-  uintptr_t CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst);
+  enum class CompileReason : uint8_t {
+    // Code that is about to run has no translation.
+    Miss,
+    // Somebody asked for the translation, ahead of running the code or without ever running it. So this doesn't start with a unit that
+    // counts.
+    Request,
+    // The count of a counted unit is used up.
+    Hot,
+  };
+  uintptr_t CompileUnit(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst, CompileReason Reason);
+  // Alone: don't look for the function around the code.
+  uintptr_t CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst, CompileReason Reason, bool Alone);
 
   // See QueueRetireOldCodeBuffers. Started at the first code buffer turnover. Last, so that it finishes its work before anything it
   // uses is destroyed.
