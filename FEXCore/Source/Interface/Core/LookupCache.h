@@ -591,6 +591,8 @@ public:
   static void GrowL1Table(L1Set* Sets, size_t NumSets);
   // ShrinkL1Table moves the entries of the upper half of a table of 2 * NumSets sets into the free ways of the lower half.
   static void ShrinkL1Table(L1Set* Sets, size_t NumSets);
+  // Removes all entries. HostCode stays, as in DropCacheEntry.
+  static void ClearL1Table(L1Set* Sets, size_t NumSets);
 
   LookupCache(FEXCore::Context::ContextImpl* CTX);
   ~LookupCache();
@@ -1089,6 +1091,16 @@ public:
   void ClearCache(const LookupCacheWriteLockToken&);
   void ClearL2Cache(const LookupCacheBaseLockToken&);
   void ClearThreadLocalCaches(const LookupCacheWriteLockToken&);
+
+  // Clears L1 if there is an L2 cache. The dispatcher copies entries from there to L1 without a lock. So it can have read one right before
+  // another thread invalidated it, and have written it to L1 right after that. Everything else that adds entries to L1 holds a lock that
+  // keeps invalidation away.
+  // Only for the thread that this belongs to. Needs no lock, as other threads only remove entries.
+  void DropUnlockedL1Entries() {
+    if (!DisableL2Cache()) {
+      ClearL1Table(reinterpret_cast<L1Set*>(L1Pointer), L1PointerMask + 1);
+    }
+  }
 
   uintptr_t GetL1Pointer() const {
     return L1Pointer;

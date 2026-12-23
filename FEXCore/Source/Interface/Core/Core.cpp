@@ -1761,22 +1761,26 @@ void ContextImpl::CountCodeDrop() {
 
 // On x86, a thread can go on with old code after another thread changed it, but only up to its next serializing instruction.
 //
-// Dropping code removes the links and lookup entries that lead to it, and empties all call-return stacks. A thread that is in that code
-// goes on there, and if it then makes a call, it has a return address into the dropped code on its stack again.
+// Dropping code removes the links and lookup entries that lead to it, and empties all call-return stacks. But a thread can bring back two
+// things afterwards:
+// - If it is in that code, it goes on there. If it then makes a call, it has a return address into the dropped code on its stack again.
+// - If it was about to copy the entry from its L2 to its L1 cache, the entry is in L1 again. See LookupCache::DropUnlockedL1Entries.
 //
 // So blocks end at serializing instructions, and the thread compares the number of drops with that of the last time there. If they
-// differ, it empties its own stack. It has left its block at that point, so nothing leads to the dropped code anymore.
+// differ, it empties its own stack and, if it has an L2 cache, L1. It has left its block at that point, so nothing leads to the dropped
+// code anymore.
 //
 // A drop is counted when the caches of all threads are clear, and before the guest code can change. Earlier, a thread could take the new
 // number and then still enter the dropped code through its own cache. Later, it could know of the change and not see the new number.
 bool ContextImpl::SerializeThread(FEXCore::Core::InternalThreadState* Thread, uint64_t SeenCodeDrops) {
-  // Read before the stack is emptied: if there is another drop meanwhile, the next time finds it.
+  // Read before anything is emptied: if there is another drop meanwhile, the next time finds it.
   const auto Current = CodeDrops.load(std::memory_order_acquire);
   if (Current == SeenCodeDrops) {
     return false;
   }
 
   Thread->CurrentFrame->SeenCodeDrops = Current;
+  Thread->LookupCache->DropUnlockedL1Entries();
   Allocator::VirtualDontNeed(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
   return true;
 }

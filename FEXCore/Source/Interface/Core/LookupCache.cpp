@@ -129,6 +129,17 @@ void LookupCache::ShrinkL1Table(L1Set* Sets, size_t NumSets) {
   }
 }
 
+void LookupCache::ClearL1Table(L1Set* Sets, size_t NumSets) {
+  for (size_t i = 0; i < NumSets; ++i) {
+    for (auto& Way : Sets[i].Ways) {
+      // Most of a large table was never used. Writing to it would allocate its memory.
+      if (Way.GuestCode) {
+        Way.GuestCode = 0;
+      }
+    }
+  }
+}
+
 void LookupCache::UpdateDynamicL1Stats(FEXCore::Core::InternalThreadState* Thread) {
   // If host pointer was found in L2 or L3, then add it to the counter.
   // Keeping track not L1 misses, but specifically L2/L3 hits.
