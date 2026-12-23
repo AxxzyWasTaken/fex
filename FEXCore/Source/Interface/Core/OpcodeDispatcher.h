@@ -387,7 +387,7 @@ public:
   }
 
   void BeginFunction(uint64_t RIP, const fextl::vector<FEXCore::Frontend::Decoder::DecodedBlocks>* Blocks, uint32_t NumInstructions,
-                     bool Is64BitMode, bool MonoBackpatcherBlock);
+                     bool Is64BitMode, bool MonoBackpatcherBlock, bool AlwaysLeave = false);
   void Finalize();
 
   // Dispatch builder functions
@@ -1573,6 +1573,8 @@ private:
   const bool CFInvertedABI {true};
 
   FlatJumpTargetMap JumpTargets;
+  // Every branch leaves the unit, so JumpTargets is empty.
+  bool AlwaysLeave {};
   bool HandledLock {false};
   bool MayHaveChangedCode {false};
   bool DecodeFailure {false};
