@@ -50,7 +50,7 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
       // Pass nfds and user fd_set pointers directly to raw SYS_pselect6 so the kernel
       // clamps nfds against fdt->max_fds and returns -EFAULT safely without over-probing
       // up to 256 MiB for callers like select(INT_MAX, &small_fd_set, ...).
-      const long Result = ::syscall(SYSCALL_DEF(pselect6), nfds, readfds, writefds, exceptfds, ts_ptr, nullptr);
+      const long Result = LastSyscall(Frame, SYSCALL_DEF(pselect6), nfds, readfds, writefds, exceptfds, ts_ptr, nullptr);
       if (Result == -1) {
         const int SavedErrno = errno;
         if (timeout && SavedErrno == EINTR) {
@@ -159,7 +159,7 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
       // Check for and hide the RootFS FD
       for (size_t i = 0; i < Result;) {
         linux_dirent_64* Incoming = (linux_dirent_64*)(reinterpret_cast<uint64_t>(dirp) + i);
-        if (FEX::HLE::_SyscallHandler->FM.IsProtectedFile(fd, Incoming->d_ino)) {
+        if (FEX::HLE::_SyscallHandler->FM.IsProtectedFile(fd, Incoming->d_name)) {
           Result -= Incoming->d_reclen;
           memmove(Incoming, (linux_dirent_64*)(reinterpret_cast<uint64_t>(Incoming) + Incoming->d_reclen), Result - i);
           continue;
@@ -171,10 +171,7 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
   });
 
   REGISTER_SYSCALL_IMPL_X64(dup2, [](FEXCore::Core::CpuStateFrame* Frame, int oldfd, int newfd) -> uint64_t {
-    uint64_t Result = ::dup2(oldfd, newfd);
-    if (Result != -1ULL) {
-      FEX::HLE::_SyscallHandler->FM.OnDupFD(oldfd, newfd);
-    }
+    uint64_t Result = FEX::HLE::_SyscallHandler->FM.Dup2(oldfd, newfd);
     SYSCALL_ERRNO();
   });
 

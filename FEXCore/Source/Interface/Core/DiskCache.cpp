@@ -74,6 +74,7 @@ namespace DiskCache {
       FD.reset();
       return false;
     }
+    FD->KeepFromGuest();
 
     bool Valid = false;
     bool TookLock = false;
@@ -465,11 +466,7 @@ namespace DiskCache {
     const auto Path = RWGenerationPath(RWDBBasePath, Generation);
     // Processes that still have it open keep using it.
     for (const auto& File : {Path + "_idx.foz", Path + ".foz"}) {
-#ifdef _WIN32
-      DeleteFileA(File.c_str());
-#else
-      unlink(File.c_str());
-#endif
+      FEXCore::FileUtils::RemoveFile(File);
     }
   }
 
@@ -634,7 +631,81 @@ namespace DiskCache {
     FileUnmapper = Release;
   }
 
-  static inline void PruneStaleEntries(std::string_view CacheBase, std::string_view MachineBucketHash) {
+  static bool IsHash(std::string_view Name) {
+    return Name.size() == 16 && Name.find_first_not_of("0123456789abcdef") == std::string_view::npos;
+  }
+
+  // The files FEX itself creates in a bucket: RWCacheDB_<ProcessBucketHash>[.<Generation>], then .foz or _idx.foz
+  static bool IsRWCacheFile(std::string_view Name) {
+    constexpr std::string_view Prefix = "RWCacheDB_";
+    constexpr size_t HashSize = 16;
+    if (!Name.starts_with(Prefix) || !IsHash(Name.substr(Prefix.size(), HashSize))) {
+      return false;
+    }
+    Name.remove_prefix(Prefix.size() + HashSize);
+    if (Name.starts_with('.')) {
+      const auto Digits = Name.find_first_not_of("0123456789", 1);
+      if (Digits != std::string_view::npos && Digits > 1) {
+        Name.remove_prefix(Digits);
+      }
+    }
+    return Name == ".foz" || Name == "_idx.foz";
+  }
+
+  // Another version of FEX may still use its bucket, also right now. Neither the access time (noatime) nor the write time (a full
+  // cache isn't written) tells, so each process sets the write time of its cache at the start, see MarkUsed.
+  static constexpr int64_t SECONDS_PER_DAY = 24 * 60 * 60;
+  static constexpr int64_t UNUSED_BUCKET_SECONDS = 14 * SECONDS_PER_DAY;
+
+  static void MarkUsed(const fextl::string& CacheFile) {
+    const auto Info = FEXCore::FileUtils::GetPathInfo(CacheFile);
+    if (Info && Info->SecondsSinceWrite >= SECONDS_PER_DAY) {
+      FEXCore::FileUtils::SetWriteTimeToNow(CacheFile);
+    }
+  }
+
+  static bool IsUnused(const fextl::string& Path, FEXCore::FileUtils::PathInfo::PathType Type) {
+    const auto Info = FEXCore::FileUtils::GetPathInfo(Path);
+    return Info && Info->Type == Type && Info->SecondsSinceWrite >= UNUSED_BUCKET_SECONDS;
+  }
+
+  // Removes nothing unless the folder is old and has only old files of FEX in it. The folder itself goes only if it is empty then.
+  static void RemoveUnusedBucket(const fextl::string& Bucket) {
+    using PathType = FEXCore::FileUtils::PathInfo::PathType;
+    if (!IsUnused(Bucket, PathType::Directory)) {
+      return;
+    }
+
+    struct Contents {
+      const fextl::string& Bucket;
+      fextl::vector<fextl::string> Files;
+      bool Keep;
+    } Contents {Bucket, {}, false};
+    FEXCore::FileUtils::WalkDirectory(
+      Bucket,
+      [](std::string_view Name, bool IsDir, const void* UserData) {
+        auto* Contents = const_cast<struct Contents*>(static_cast<const struct Contents*>(UserData));
+        auto File = fextl::fmt::format("{}/{}", Contents->Bucket, Name);
+        if (IsDir || !IsRWCacheFile(Name) || !IsUnused(File, PathType::Regular)) {
+          Contents->Keep = true;
+        } else {
+          Contents->Files.push_back(std::move(File));
+        }
+      },
+      &Contents);
+    if (Contents.Keep) {
+      return;
+    }
+
+    // A process that has the files open keeps using them.
+    for (const auto& File : Contents.Files) {
+      FEXCore::FileUtils::RemoveFile(File);
+    }
+    FEXCore::FileUtils::RemoveEmptyDirectory(Bucket);
+  }
+
+  // The path can be set by the user, so it may have other things in it than caches.
+  static void PruneStaleEntries(std::string_view CacheBase, std::string_view MachineBucketHash) {
     FEXCORE_PROFILE_SCOPED("DiskCache::PruneStaleEntries");
     FEX_CONFIG_OPT(DiskCachePruneStaleEntries, DISKCACHEPRUNESTALEENTRIES);
 
@@ -652,16 +723,11 @@ namespace DiskCache {
     FEXCore::FileUtils::WalkDirectory(
       CacheBase,
       [](std::string_view name, bool is_dir, const void* user_data) {
-        if (!is_dir) {
-          return;
-        }
-
         auto capture = reinterpret_cast<const struct SimpleCapture*>(user_data);
 
-        // Current behaviour is to remove entries that no longer match the MachineBucketHash.
-        // This means that if the Disk Cache version no longer matches, or the FEXCore::HostFeatures differ, then they get removed.
-        if (name != capture->MachineBucketHash) {
-          FEXCore::FileUtils::RecursiveRemoveDirectory(fextl::fmt::format("{}/{}", capture->CacheBase, name));
+        // The MachineBucketHash of another version of the Disk Cache, or of other FEXCore::HostFeatures.
+        if (is_dir && IsHash(name) && name != capture->MachineBucketHash) {
+          RemoveUnusedBucket(fextl::fmt::format("{}{}", capture->CacheBase, name));
         }
       },
       &SimpleCapture);
@@ -718,17 +784,21 @@ namespace DiskCache {
     }
 
     fextl::string SerializedConfig = FEXCore::Config::SerializeForCache();
+    // RDTSC shifts the counter by this number. It depends on the counter's frequency, which isn't one of the HostFeatures.
+    SerializedConfig += fextl::fmt::format("TSCScale={}", CTX->Config.TSCScale);
 
     const auto HostFeatureHash = CTX->HostFeatures.HashForCaching();
 
+    const uint64_t FormatVersion = GetFormatVersion();
     struct __attribute__((packed)) {
-      uint16_t FormatVersion;
+      uint64_t FormatVersion;
       uint64_t HostFeaturesHash;
     } MachineBucketData = {FormatVersion, HostFeatureHash.HostFeaturesHash};
 
     uint8_t ProcessFeaturesHash {};
     memcpy(&ProcessFeaturesHash, &HostFeatureHash.ProcessFeaturesHash, sizeof(ProcessFeaturesHash));
     LogMan::Msg::IFmt("Disk Cache features:");
+    LogMan::Msg::IFmt("Version: 0x{:016x}", FormatVersion);
     LogMan::Msg::IFmt("HostFeatures Hash: 0x{:016x}", HostFeatureHash.HostFeaturesHash);
     LogMan::Msg::IFmt("ProcessFeaturesHash: 0x{:02x}", ProcessFeaturesHash);
 
@@ -750,6 +820,8 @@ namespace DiskCache {
     fextl::string BasePath = BasePathOverride();
     if (BasePath.empty()) {
       BasePath = FEXCore::Config::GetCacheDirectory() + "DiskCache/";
+    } else if (!BasePath.ends_with('/') && !BasePath.ends_with('\\')) {
+      BasePath += '/';
     }
 
     const auto MachineBucketHashAsString = fextl::fmt::format("{:016x}", MachineBucketHash);
@@ -762,6 +834,7 @@ namespace DiskCache {
     MetadataBlob = std::move(BucketBytes);
     const auto Newest = NewestRWGeneration(RWDBBasePath);
     OpenRWGeneration(Newest);
+    MarkUsed(RWGenerationPath(RWDBBasePath, Newest) + "_idx.foz");
     if (Newest > 0) {
       OpenCacheDB(RWGenerationPath(RWDBBasePath, Newest - 1), true);
     }
@@ -885,6 +958,35 @@ namespace DiskCache {
     return true;
   }
 
+  // The pages with code of a block, in order. StartPage is the one of its entry point.
+  static std::span<const uint64_t> PagesOfExtents(uint64_t GuestRIP, const uint64_t& StartPage, uint64_t GuestSize,
+                                                  std::span<const uint32_t> Extents, fextl::vector<uint64_t>& Buffer) {
+    if (GuestSize <= Utils::FEX_PAGE_SIZE - (GuestRIP - StartPage)) {
+      return {&StartPage, 1};
+    }
+    Buffer.clear();
+    for (size_t i = 0; i < Extents.size(); i += 2) {
+      const uint64_t ExtLen = Extents[i + 1];
+      if (ExtLen == 0) {
+        continue;
+      }
+      // Up to 8 bytes behind it can be left out, like the target of a branch: a relocation reads them.
+      const uint64_t LastByte = std::min(Extents[i] + ExtLen + 7, GuestSize - 1);
+      const uint64_t FirstPage = (Extents[i] + GuestRIP) & Utils::FEX_PAGE_MASK;
+      const uint64_t LastPage = (LastByte + GuestRIP) & Utils::FEX_PAGE_MASK;
+      for (uint64_t Page = FirstPage; Page <= LastPage; Page += Utils::FEX_PAGE_SIZE) {
+        if (Buffer.empty() || Page > Buffer.back()) {
+          Buffer.push_back(Page);
+        }
+      }
+    }
+    if (Buffer.empty()) {
+      // Without a page, nothing could drop the block.
+      return {&StartPage, 1};
+    }
+    return Buffer;
+  }
+
   std::optional<CodeHitData> DiskCache::Lookup(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region,
                                                uint64_t GuestRIP, std::optional<uint64_t>& GuestCodeKey) {
     if (!IsReadingDiskCache()) {
@@ -944,6 +1046,7 @@ namespace DiskCache {
 
     XXH128_hash_t LiveGuestHash;
     uint64_t LastFootprintHashed = 0;
+    uint32_t LastGuestSize = 0;
     bool FirstHash = true; // 0 is probably a valid footprint hash so we need an extra bit there
     bool TriedMainEntry = false;
     struct CandidateSnapshot {
@@ -1005,6 +1108,9 @@ namespace DiskCache {
       }
     }
     // found a lookup key match, check for guest hash match now
+    const uint64_t StartPage = GuestRIP & Utils::FEX_PAGE_MASK;
+    fextl::vector<uint64_t> MultiplePages;
+    std::span<const uint64_t> GuestPages;
     std::array<uint32_t, 2> WholeBlock;
     std::span<const uint32_t> GuestExtents;
     bool FoundMatchingHash = false;
@@ -1081,8 +1187,15 @@ namespace DiskCache {
 
       {
         const CandidateSnapshot& Entry = Candidate;
-        // only renew the hash if the candidate footprint is different than previous
-        if (FirstHash || LastFootprintHashed != CurrentFootprint) {
+        // only renew the hash and the pages if the candidate footprint or size is different than previous
+        if (FirstHash || LastFootprintHashed != CurrentFootprint || LastGuestSize != Entry.GuestSize) {
+          GuestPages = PagesOfExtents(GuestRIP, StartPage, Entry.GuestSize, GuestExtents, MultiplePages);
+          // Before the bytes are read: a write between the two wouldn't fault, and the block would run although its code has changed.
+          // A write after this faults, and its invalidation waits until the block is in the lookup tables.
+          for (const uint64_t Page : GuestPages) {
+            Thread->FrontendDecoder->ProtectCodePage(Page);
+          }
+
           XXH3_state_t HashState;
           XXH3_128bits_reset(&HashState);
           for (uint32_t i = 0; i < GuestExtents.size(); i += 2) {
@@ -1092,6 +1205,7 @@ namespace DiskCache {
           }
           LiveGuestHash = XXH3_128bits_digest(&HashState);
           LastFootprintHashed = CurrentFootprint;
+          LastGuestSize = Entry.GuestSize;
           FirstHash = false;
         }
 
@@ -1156,32 +1270,6 @@ namespace DiskCache {
     }
 
     const CandidateSnapshot& Entry = Candidate;
-
-    const uint64_t StartPage = GuestRIP & Utils::FEX_PAGE_MASK;
-    fextl::vector<uint64_t> MultiplePages;
-    std::span<const uint64_t> GuestPages;
-    if (Entry.GuestSize <= Utils::FEX_PAGE_SIZE - (GuestRIP - StartPage)) {
-      GuestPages = {&StartPage, 1};
-    } else {
-      for (size_t i = 0; i < GuestExtents.size(); i += 2) {
-        const uint64_t ExtLen = GuestExtents[i + 1];
-        if (ExtLen == 0) {
-          continue;
-        }
-        const uint64_t FirstPage = (GuestExtents[i] + GuestRIP) & Utils::FEX_PAGE_MASK;
-        const uint64_t LastPage = (GuestExtents[i] + GuestRIP + ExtLen - 1) & Utils::FEX_PAGE_MASK;
-        for (uint64_t Page = FirstPage; Page <= LastPage; Page += Utils::FEX_PAGE_SIZE) {
-          if (MultiplePages.empty() || Page != MultiplePages.back()) {
-            MultiplePages.push_back(Page);
-          }
-        }
-      }
-      if (MultiplePages.empty()) {
-        GuestPages = {&StartPage, 1};
-      } else {
-        GuestPages = MultiplePages;
-      }
-    }
 
     if (Entry.Size < Entry.GuestSize) {
       return std::nullopt;
@@ -1738,10 +1826,6 @@ namespace DiskCache {
     // hand the rest off to the writer thread
     Writer->QueueWork(fextl::make_unique<CacheStoreWorkItem>(this, Key, LookupKey, std::move(BlobRef), std::move(IndexBlob)));
     return true;
-  }
-
-  uint16_t GetFormatVersion() {
-    return FormatVersion;
   }
 } // namespace DiskCache
 

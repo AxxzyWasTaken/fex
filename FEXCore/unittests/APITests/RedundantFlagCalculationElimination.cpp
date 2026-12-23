@@ -11,6 +11,7 @@
 #include <FEXCore/fextl/vector.h>
 
 #include <cstdint>
+#include <utility>
 
 namespace {
 using namespace FEXCore::IR;
@@ -1126,4 +1127,369 @@ TEST_CASE("RFCE FoldVectorBitwise - a deferred dead load that is also a dead sel
     return Op == OP_BEGINBLOCK || Op == OP_ENDBLOCK;
   });
   CHECK(Forward == Backward);
+}
+
+TEST_CASE("RFCE - FoldShiftedALU finds an addition that only gets there by dropping dead flags") {
+  FEXCore::Utils::PooledAllocatorMalloc Allocator;
+  IREmitter IREmit(Allocator, false);
+  IREmit.ReownOrClaimBuffer();
+
+  auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x64000, 0, 1, 0, 0);
+  auto Block = IREmit.CreateCodeNode();
+  IREmit.SetCurrentCodeBlock(Block);
+  Header.first->Blocks = IREmit.WrapNode(Block);
+
+  Ref X = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+  Ref Y = IREmit._LoadRegister(1, RegClass::GPR, OpSize::i64Bit);
+  // The block has no shift. This becomes an Add once its flags are known to be dead, and x + x is x << 1.
+  Ref Twice = IREmit._AddWithFlags(OpSize::i64Bit, X, X);
+  Ref Store = IREmit._StoreRegister(IREmit._Xor(OpSize::i64Bit, Y, Twice), OpSize::i64Bit);
+  Store->Reg = PhysicalRegister(RegClass::GPRFixed, 2).Raw;
+  IREmit._InvalidateFlags(~0U);
+  IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                       IREmit.Invalid());
+
+  CreateDeadFlagCalculationEliminination(/*APFLG=*/false)->Run(&IREmit);
+
+  auto IR = IREmit.ViewIR();
+  bool HasXorShift = false;
+  for (auto [CodeNode, IROp] : IR.GetCode(Block)) {
+    CHECK(IROp->Op != OP_ADDWITHFLAGS);
+    CHECK(IROp->Op != OP_ADD);
+    if (IROp->Op == OP_XORSHIFT) {
+      HasXorShift = true;
+      const auto* Op = IROp->C<IROp_XorShift>();
+      CHECK(Op->Shift == ShiftType::LSL);
+      CHECK(Op->ShiftAmount == 1);
+    }
+  }
+  CHECK(HasXorShift);
+}
+
+TEST_CASE("RFCE - FoldCSSC finds a selection in a block after one without") {
+  FEXCore::Utils::PooledAllocatorMalloc Allocator;
+  IREmitter IREmit(Allocator, false);
+  IREmit.ReownOrClaimBuffer();
+
+  auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x65000, 0, 1, 0, 0);
+  auto First = IREmit.CreateCodeNode();
+  auto Second = IREmit.CreateCodeNode();
+  Header.first->Blocks = IREmit.WrapNode(First);
+  IREmit.LinkCodeBlocks(First, Second);
+
+  IREmit.SetCurrentCodeBlock(First);
+  Ref Copied = IREmit._StoreRegister(IREmit._LoadRegister(3, RegClass::GPR, OpSize::i64Bit), OpSize::i64Bit);
+  Copied->Reg = PhysicalRegister(RegClass::GPRFixed, 4).Raw;
+  IREmit._Jump(Second);
+
+  IREmit.SetCurrentCodeBlock(Second);
+  Ref X = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+  Ref Y = IREmit._LoadRegister(1, RegClass::GPR, OpSize::i64Bit);
+  IREmit._SubNZCV(OpSize::i64Bit, X, Y);
+  Ref Min = IREmit._NZCVSelect(OpSize::i64Bit, CondClass::SLT, X, Y);
+  Ref Store = IREmit._StoreRegister(Min, OpSize::i64Bit);
+  Store->Reg = PhysicalRegister(RegClass::GPRFixed, 2).Raw;
+  IREmit._InvalidateFlags(~0U);
+  IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                       IREmit.Invalid());
+
+  CreateDeadFlagCalculationEliminination(/*APFLG=*/false, /*CSSC=*/true)->Run(&IREmit);
+
+  auto IR = IREmit.ViewIR();
+  bool HasMin = false;
+  for (auto [CodeNode, IROp] : IR.GetCode(Second)) {
+    CHECK(IROp->Op != OP_NZCVSELECT);
+    CHECK(IROp->Op != OP_SUBNZCV);
+    HasMin |= IROp->Op == OP_SMIN;
+  }
+  CHECK(HasMin);
+}
+
+TEST_CASE("RFCE - AtomicConstantFoldPass learns whether there are atomic operations") {
+  for (bool HasAtomic : {false, true}) {
+    FEXCore::Utils::PooledAllocatorMalloc Allocator;
+    IREmitter IREmit(Allocator, false);
+    IREmit.ReownOrClaimBuffer();
+
+    auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x66000, 0, 1, 0, 0);
+    auto Block = IREmit.CreateCodeNode();
+    IREmit.SetCurrentCodeBlock(Block);
+    Header.first->Blocks = IREmit.WrapNode(Block);
+
+    // Without the other pass, AtomicConstantFoldPass has to look for itself.
+    CHECK(IREmit.ViewIR().GetHeader()->HasAtomicFetch);
+
+    Ref Value = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+    if (HasAtomic) {
+      Value = IREmit._AtomicFetchSub(OpSize::i32Bit, IREmit._Constant(1), Value);
+    }
+    Ref Store = IREmit._StoreRegister(Value, OpSize::i64Bit);
+    Store->Reg = PhysicalRegister(RegClass::GPRFixed, 1).Raw;
+    IREmit._InvalidateFlags(~0U);
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                         IREmit.Invalid());
+
+    CreateDeadFlagCalculationEliminination(/*APFLG=*/false)->Run(&IREmit);
+    CHECK(IREmit.ViewIR().GetHeader()->HasAtomicFetch == HasAtomic);
+
+    CreateAtomicConstantFoldPass()->Run(&IREmit);
+
+    auto IR = IREmit.ViewIR();
+    bool HasFetchAdd = false;
+    for (auto [CodeNode, IROp] : IR.GetCode(Block)) {
+      // Subtracting a constant is adding the negative one, which saves a neg.
+      CHECK(IROp->Op != OP_ATOMICFETCHSUB);
+      HasFetchAdd |= IROp->Op == OP_ATOMICFETCHADD;
+    }
+    CHECK(HasFetchAdd == HasAtomic);
+  }
+}
+
+TEST_CASE("RFCE - SinkCarryInvert moves an inversion on through a block that only jumps") {
+  FEXCore::Utils::PooledAllocatorMalloc Allocator;
+  IREmitter IREmit(Allocator, false);
+  IREmit.ReownOrClaimBuffer();
+
+  auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x67000, 0, 1, 0, 0);
+  auto Compare = IREmit.CreateCodeNode(true);
+  auto Between = IREmit.CreateCodeNode();
+  auto UsesCarry = IREmit.CreateCodeNode();
+  auto Other1 = IREmit.CreateCodeNode();
+  auto Other2 = IREmit.CreateCodeNode();
+  Header.first->Blocks = IREmit.WrapNode(Compare);
+  IREmit.LinkCodeBlocks(Compare, Between);
+  IREmit.LinkCodeBlocks(Between, UsesCarry);
+  IREmit.LinkCodeBlocks(UsesCarry, Other1);
+  IREmit.LinkCodeBlocks(Other1, Other2);
+
+  auto Exit = [&] {
+    IREmit._InvalidateFlags(~0U);
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                         IREmit.Invalid());
+  };
+
+  IREmit.SetCurrentCodeBlock(Compare);
+  Ref X = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+  Ref Y = IREmit._LoadRegister(1, RegClass::GPR, OpSize::i64Bit);
+  IREmit._AddNZCV(OpSize::i64Bit, X, Y);
+  IREmit._CarryInvert();
+  IREmit._CondJump(IREmit.Invalid(), IREmit.Invalid(), Between, Other1, CondClass::NEQ, OpSize::i64Bit, true);
+
+  // ProcessBlock sees no inversion here. SinkCarryInvert puts one here first.
+  IREmit.SetCurrentCodeBlock(Between);
+  IREmit._CondJump(IREmit.Invalid(), IREmit.Invalid(), UsesCarry, Other2, CondClass::MI, OpSize::i64Bit, true);
+
+  IREmit.SetCurrentCodeBlock(UsesCarry);
+  Ref A = IREmit._LoadRegister(2, RegClass::GPR, OpSize::i64Bit);
+  Ref B = IREmit._LoadRegister(3, RegClass::GPR, OpSize::i64Bit);
+  Ref Store = IREmit._StoreRegister(IREmit._NZCVSelect(OpSize::i64Bit, CondClass::ULT, A, B), OpSize::i64Bit);
+  Store->Reg = PhysicalRegister(RegClass::GPRFixed, 2).Raw;
+  Exit();
+
+  IREmit.SetCurrentCodeBlock(Other1);
+  Exit();
+  IREmit.SetCurrentCodeBlock(Other2);
+  Exit();
+
+  CreateDeadFlagCalculationEliminination(/*APFLG=*/false)->Run(&IREmit);
+
+  auto IR = IREmit.ViewIR();
+  auto Count = [&](Ref Block) {
+    uint32_t Inversions = 0;
+    for (auto [CodeNode, IROp] : IR.GetCode(Block)) {
+      Inversions += IROp->Op == OP_CARRYINVERT;
+    }
+    return Inversions;
+  };
+  CHECK(Count(Compare) == 0);
+  CHECK(Count(Between) == 0);
+  CHECK(Count(UsesCarry) == 1);
+  CHECK(Count(Other1) == 0);
+  CHECK(Count(Other2) == 0);
+}
+
+TEST_CASE("RFCE - FoldBitwiseExtrAndBitfield joins two shifts in either order") {
+  for (bool LeftFirst : {false, true}) {
+    FEXCore::Utils::PooledAllocatorMalloc Allocator;
+    IREmitter IREmit(Allocator, false);
+    IREmit.ReownOrClaimBuffer();
+
+    auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x68000, 0, 1, 0, 0);
+    auto Block = IREmit.CreateCodeNode();
+    IREmit.SetCurrentCodeBlock(Block);
+    Header.first->Blocks = IREmit.WrapNode(Block);
+
+    Ref Upper = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+    Ref Lower = IREmit._LoadRegister(1, RegClass::GPR, OpSize::i64Bit);
+    Ref Left {};
+    if (LeftFirst) {
+      Left = IREmit._Lshl(OpSize::i64Bit, Upper, IREmit._InlineConstant(40));
+    }
+    Ref Right = IREmit._Lshr(OpSize::i64Bit, Lower, IREmit._InlineConstant(24));
+    if (!LeftFirst) {
+      Left = IREmit._Lshl(OpSize::i64Bit, Upper, IREmit._InlineConstant(40));
+    }
+    Ref Store = IREmit._StoreRegister(IREmit._Or(OpSize::i64Bit, Left, Right), OpSize::i64Bit);
+    Store->Reg = PhysicalRegister(RegClass::GPRFixed, 2).Raw;
+    IREmit._InvalidateFlags(~0U);
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                         IREmit.Invalid());
+
+    CreateDeadFlagCalculationEliminination(/*APFLG=*/false)->Run(&IREmit);
+
+    auto IR = IREmit.ViewIR();
+    bool HasExtr = false;
+    for (auto [CodeNode, IROp] : IR.GetCode(Block)) {
+      CHECK(IROp->Op != OP_LSHL);
+      CHECK(IROp->Op != OP_LSHR);
+      CHECK(IROp->Op != OP_OR);
+      HasExtr |= IROp->Op == OP_EXTR;
+    }
+    CHECK(HasExtr);
+  }
+}
+
+TEST_CASE("RFCE - FoldVectorBitwise finds a widening multiply of the upper halves alone") {
+  FEXCore::Utils::PooledAllocatorMalloc Allocator;
+  IREmitter IREmit(Allocator, false);
+  IREmit.ReownOrClaimBuffer();
+
+  auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x69000, 0, 1, 0, 0);
+  auto Block = IREmit.CreateCodeNode();
+  IREmit.SetCurrentCodeBlock(Block);
+  Header.first->Blocks = IREmit.WrapNode(Block);
+
+  Ref X = IREmit._LoadRegister(0, RegClass::FPR, OpSize::i128Bit);
+  Ref Y = IREmit._LoadRegister(1, RegClass::FPR, OpSize::i128Bit);
+  Ref Low = IREmit._VMul(OpSize::i128Bit, OpSize::i16Bit, X, Y);
+  Ref High = IREmit._VSMulH(OpSize::i128Bit, OpSize::i16Bit, X, Y);
+  // PUNPCKHWD. There is no PUNPCKLWD in the block.
+  Ref Store = IREmit._StoreRegister(IREmit._VZip2(OpSize::i128Bit, OpSize::i16Bit, Low, High), OpSize::i128Bit);
+  Store->Reg = PhysicalRegister(RegClass::FPRFixed, 2).Raw;
+  IREmit._InvalidateFlags(~0U);
+  IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                       IREmit.Invalid());
+
+  CreateDeadFlagCalculationEliminination(/*APFLG=*/false)->Run(&IREmit);
+
+  auto IR = IREmit.ViewIR();
+  bool HasProduct = false;
+  for (auto [CodeNode, IROp] : IR.GetCode(Block)) {
+    CHECK(IROp->Op != OP_VZIP2);
+    CHECK(IROp->Op != OP_VMUL);
+    CHECK(IROp->Op != OP_VSMULH);
+    HasProduct |= IROp->Op == OP_VSMULL2;
+  }
+  CHECK(HasProduct);
+}
+
+TEST_CASE("RFCE - FoldScalarZeroInsert knows nothing about a value that FoldVectorBitwise adds") {
+  FEXCore::Utils::PooledAllocatorMalloc Allocator;
+  IREmitter IREmit(Allocator, false);
+  // One pass for all functions, as in a guest thread. Its table of known upper bits keeps its memory between them.
+  auto Pass = CreateDeadFlagCalculationEliminination(/*APFLG=*/false, /*CSSC=*/false, /*SHA3=*/false, /*AFP=*/false, /*SVE256=*/false);
+
+  auto BeginFunction = [&](uint64_t RIP) {
+    IREmit.ReownOrClaimBuffer();
+    auto Header = IREmit._IRHeader(IREmit.Invalid(), RIP, 0, 0, 0, 0);
+    OrderedNode* First = IREmit.CreateCodeNode(true, 0);
+    OrderedNode* Second = IREmit.CreateCodeNode(false, 16);
+    Header.first->Blocks = IREmit.WrapNode(First);
+    IREmit.LinkCodeBlocks(First, Second);
+    return std::pair<OrderedNode*, OrderedNode*> {First, Second};
+  };
+  auto StoreXMM1 = [&](Ref Value) {
+    Ref Store = IREmit._StoreRegister(Value, OpSize::i128Bit);
+    Store->Reg = PhysicalRegister(RegClass::FPRFixed, 1).Raw;
+  };
+  auto Exit = [&] {
+    IREmit._InvalidateFlags(~0U);
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                         IREmit.Invalid());
+  };
+
+  // A row of 32-bit loads, so that the table says "zero above bit 32" for all IDs from FirstLoad to LastLoad.
+  uint32_t FirstLoad = 0;
+  uint32_t LastLoad = 0;
+  auto RunLoads = [&] {
+    auto [First, Second] = BeginFunction(0x70000);
+    IREmit.SetCurrentCodeBlock(First);
+    Ref Addr = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+    for (uint32_t i = 0; i < 256; ++i) {
+      Ref Load = IREmit._LoadMem(RegClass::FPR, OpSize::i32Bit, Addr, OpSize::i32Bit);
+      LastLoad = IREmit.ViewIR().GetID(Load).Value;
+      if (i == 0) {
+        FirstLoad = LastLoad;
+      }
+    }
+    REQUIRE(LastLoad == FirstLoad + 255);
+
+    // Without an insert the table isn't used.
+    Ref Dest = IREmit._LoadRegister(1, RegClass::FPR, OpSize::i128Bit);
+    Ref Src = IREmit._LoadRegister(2, RegClass::FPR, OpSize::i128Bit);
+    StoreXMM1(IREmit._VInsElement(OpSize::i128Bit, OpSize::i32Bit, 0, 0, Dest, Src));
+    IREmit._Jump(Second);
+
+    IREmit.SetCurrentCodeBlock(Second);
+    Exit();
+    Pass->Run(&IREmit);
+
+    auto IR = IREmit.ViewIR();
+    uint32_t Loads = 0;
+    for (auto [CodeNode, IROp] : IR.GetCode(First)) {
+      Loads += IROp->Op == OP_LOADMEM;
+    }
+    REQUIRE(Loads == 256);
+  };
+
+  // XMM1 is written in the first block, and the second block inserts a scalar into it. Returns if the insert is still there.
+  auto RunInsert = [&](bool Compare) {
+    auto [First, Second] = BeginFunction(0x71000);
+    IREmit.SetCurrentCodeBlock(First);
+    if (Compare) {
+      // PXOR and PCMPEQD. FoldVectorBitwise replaces the comparison with a new VCMPEQZ, which can have ones in every bit.
+      Ref Vector = IREmit._LoadRegister(1, RegClass::FPR, OpSize::i128Bit);
+      Ref Zero = IREmit._LoadNamedVectorConstant(OpSize::i128Bit, NamedVectorConstant::NAMED_VECTOR_ZERO);
+      StoreXMM1(IREmit._VCMPEQ(OpSize::i128Bit, OpSize::i32Bit, Vector, Zero));
+    } else {
+      Ref Addr = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+      StoreXMM1(IREmit._LoadMem(RegClass::FPR, OpSize::i32Bit, Addr, OpSize::i32Bit));
+    }
+    IREmit._Jump(Second);
+
+    IREmit.SetCurrentCodeBlock(Second);
+    Ref Scalar = IREmit._VCastFromGPR(OpSize::i32Bit, OpSize::i32Bit, IREmit._LoadRegister(1, RegClass::GPR, OpSize::i32Bit));
+    Ref Dest = IREmit._LoadRegister(1, RegClass::FPR, OpSize::i128Bit);
+    StoreXMM1(IREmit._VInsElement(OpSize::i128Bit, OpSize::i32Bit, 0, 0, Dest, Scalar));
+    Exit();
+
+    const uint32_t CountBefore = IREmit.ViewIR().GetSSACount();
+    Pass->Run(&IREmit);
+
+    auto IR = IREmit.ViewIR();
+    if (Compare) {
+      uint32_t CompareID = 0;
+      for (auto [CodeNode, IROp] : IR.GetCode(First)) {
+        if (IROp->Op == OP_VCMPEQZ) {
+          CompareID = IR.GetID(CodeNode).Value;
+        }
+      }
+      // Otherwise this doesn't test anything: the fold has to add a value, and the function before has to have a load with the same ID.
+      REQUIRE(CompareID >= CountBefore);
+      REQUIRE(CompareID >= FirstLoad);
+      REQUIRE(CompareID <= LastLoad);
+    }
+
+    uint32_t Inserts = 0;
+    for (auto [CodeNode, IROp] : IR.GetCode(Second)) {
+      Inserts += IROp->Op == OP_VINSELEMENT;
+    }
+    return Inserts == 1;
+  };
+
+  // The load has zeroes above bit 32, so the insert does nothing.
+  CHECK_FALSE(RunInsert(false));
+
+  RunLoads();
+  CHECK(RunInsert(true));
 }

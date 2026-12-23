@@ -13,6 +13,7 @@
 #include <FEXCore/Utils/ThreadManagerHelpers.h>
 #include <FEXCore/fextl/fmt.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <sys/mman.h>
 #include <sys/personality.h>
@@ -284,6 +285,13 @@ FEX::HLE::ThreadStateObject* ThreadManager::CreateThread(const FEXCore::Core::CP
   return ThreadStateObject;
 }
 
+bool ThreadManager::ExitThread(FEX::HLE::ThreadStateObject* Thread) {
+  auto lk = FEXCore::MaskSignalsAndLockMutex(ThreadCreationMutex);
+  // Two threads can get here at the same time, and stay in Threads until later. So the last one is the one that finds all others marked.
+  Thread->Exiting = true;
+  return std::ranges::all_of(Threads, &ThreadStateObject::Exiting);
+}
+
 void ThreadManager::DestroyThread(FEX::HLE::ThreadStateObject* Thread, bool NeedsTLSUninstall) {
   {
     // Mask signals on the calling thread rather than using Thread's deferred refcount:
@@ -328,11 +336,6 @@ void ThreadManager::HandleThreadDeletion(FEX::HLE::ThreadStateObject* Thread, bo
     FEXCore::Allocator::UninstallTLSData(Thread->Thread);
   }
 
-  // Free the call-ret stack
-  const auto CallRetStackInfo = Thread->GetCallRetStackInfo();
-  FEXCore::Allocator::munmap(reinterpret_cast<void*>(CallRetStackInfo.AllocationBase),
-                             CallRetStackInfo.AllocationEnd - CallRetStackInfo.AllocationBase);
-
   // If the LDT segment exists then deallocate it.
   if (Thread->ldt_entry_count && Thread->ldt_entries) {
     const auto LDTByteSize = FEXCore::Utils::ThreadManager::ComputeInheritedLDTByteSize(
@@ -345,7 +348,14 @@ void ThreadManager::HandleThreadDeletion(FEX::HLE::ThreadStateObject* Thread, bo
   const bool ShouldDecrementIdle =
     FEXCore::Utils::ThreadManager::ShouldDecrementIdleOnThreadDeletion(Thread->ThreadSleeping.load(std::memory_order_acquire));
 
+  const auto CallRetStackInfo = Thread->GetCallRetStackInfo();
   CTX->DestroyThread(Thread->Thread);
+
+  // Free the call-ret stack. Until DestroyThread has taken the thread off its list, replacing a code buffer clears this memory, whoever
+  // has it by then.
+  FEXCore::Allocator::munmap(reinterpret_cast<void*>(CallRetStackInfo.AllocationBase),
+                             CallRetStackInfo.AllocationEnd - CallRetStackInfo.AllocationBase);
+
   FEX::HLE::_SyscallHandler->SeccompEmulator.FreeSeccompFilters(Thread);
 
   delete Thread;

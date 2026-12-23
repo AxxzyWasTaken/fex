@@ -195,6 +195,7 @@ CodeMapWriter::CodeMapWriter(CodeMapOpener& Opener, bool OpenEagerly)
 CodeMapWriter::~CodeMapWriter() {
   if (CodeMapFD.value_or(-1) != -1) {
     Flush(BufferOffset);
+    Utils::OwnFDs::Release(*CodeMapFD);
     close(*CodeMapFD);
   }
 }
@@ -326,7 +327,8 @@ struct CodeCacheHeader {
   // 4: Reserve ARM64EC fast-leaf trampoline island at start of CodeBuffer
   // 5: Add the stack size to JITCodeTail
   // 6: Add the offset to the carry bits to JITCodeTail
-  static constexpr uint32_t CurrentFormatVersion = 6;
+  // 7: Raise the divide error of DIV and IDIV
+  static constexpr uint32_t CurrentFormatVersion = 7;
   uint32_t FormatVersion = CurrentFormatVersion;
   uint8_t FEXVersion[20] = {};
   uint32_t NumBlocks;

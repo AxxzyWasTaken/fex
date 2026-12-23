@@ -355,7 +355,7 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
                                 timed_ptr = &tp64;
                               }
 
-                              uint64_t Result = ::syscall(SYSCALL_DEF(ppoll), fds, nfds, timed_ptr, sigmask, sigsetsize);
+                              uint64_t Result = LastSyscall(Frame, SYSCALL_DEF(ppoll), fds, nfds, timed_ptr, sigmask, sigsetsize);
 
                               if (timeout_ts) {
                                 struct timespec32 timeout {};
@@ -398,7 +398,7 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
     if (auto Res = FEX::HLE::_SyscallHandler->FM.GetEmulatedFDManager().ProcMapsReadv(fd, Host_iovec.data(), iovcnt)) {
       return static_cast<uint64_t>(*Res);
     }
-    uint64_t Result = ::readv(fd, Host_iovec.data(), iovcnt);
+    uint64_t Result = LastSyscall(Frame, SYSCALL_DEF(readv), fd, Host_iovec.data(), iovcnt);
     SYSCALL_ERRNO();
   });
 
@@ -407,7 +407,7 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
     if (const int32_t Err = CopyGuestIovec32(iov, static_cast<uint32_t>(iovcnt), Host_iovec); Err != 0) {
       return static_cast<uint64_t>(Err);
     }
-    uint64_t Result = ::writev(fd, Host_iovec.data(), iovcnt);
+    uint64_t Result = LastSyscall(Frame, SYSCALL_DEF(writev), fd, Host_iovec.data(), iovcnt);
     SYSCALL_ERRNO();
   });
 
@@ -621,9 +621,8 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
   });
 
   REGISTER_SYSCALL_IMPL_X32(dup2, [](FEXCore::Core::CpuStateFrame* Frame, int oldfd, int newfd) -> uint64_t {
-    uint64_t Result = ::dup2(oldfd, newfd);
+    uint64_t Result = FEX::HLE::_SyscallHandler->FM.Dup2(oldfd, newfd);
     if (Result != -1) {
-      FEX::HLE::_SyscallHandler->FM.OnDupFD(oldfd, newfd);
       CheckAndAddFDDuplication(Frame, oldfd, newfd);
     }
     SYSCALL_ERRNO();
@@ -747,7 +746,7 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
       for (size_t i = 0, num = 0; i < Result; ++num) {
         linux_dirent_64* Incoming = (linux_dirent_64*)(reinterpret_cast<uint64_t>(dirp) + i);
         Incoming->d_off = num;
-        if (FEX::HLE::_SyscallHandler->FM.IsProtectedFile(fd, Incoming->d_ino)) {
+        if (FEX::HLE::_SyscallHandler->FM.IsProtectedFile(fd, Incoming->d_name)) {
           Result -= Incoming->d_reclen;
           memmove(Incoming, (linux_dirent_64*)(reinterpret_cast<uint64_t>(Incoming) + Incoming->d_reclen), Result - i);
           continue;

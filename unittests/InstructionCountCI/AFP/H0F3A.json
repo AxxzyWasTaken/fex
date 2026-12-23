@@ -7,8 +7,7 @@
     "DisabledHostFeatures": [
       "SVE128",
       "SVE256"
-    ],
-    "BinaryCacheVersion": 75
+    ]
   },
   "Instructions": {
     "roundss xmm0, xmm1, 00000000b": {

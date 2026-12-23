@@ -37,7 +37,10 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
       // fds is allowed to be garbage if nfds is zero.
       FaultSafeUserMemAccess::VerifyIsWritable(fds, sizeof(struct pollfd) * nfds);
     }
-    uint64_t Result = ::poll(fds, nfds, timeout);
+    struct timespec Timeout {};
+    Timeout.tv_sec = timeout / 1000;
+    Timeout.tv_nsec = timeout % 1000 * 1'000'000;
+    uint64_t Result = LastSyscall(Frame, SYSCALL_DEF(ppoll), fds, nfds, timeout >= 0 ? &Timeout : nullptr, nullptr, 0);
     SYSCALL_ERRNO();
   });
 
@@ -74,10 +77,7 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
 
   REGISTER_SYSCALL_IMPL(dup3, [](FEXCore::Core::CpuStateFrame* Frame, int oldfd, int newfd, int flags) -> uint64_t {
     flags = FEX::HLE::RemapFromX86Flags(flags);
-    uint64_t Result = ::dup3(oldfd, newfd, flags);
-    if (Result != -1ULL) {
-      FEX::HLE::_SyscallHandler->FM.OnDupFD(oldfd, newfd);
-    }
+    uint64_t Result = FEX::HLE::_SyscallHandler->FM.Dup3(oldfd, newfd, flags);
     SYSCALL_ERRNO();
   });
 

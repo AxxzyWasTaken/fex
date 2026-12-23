@@ -12,17 +12,21 @@
 
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/Context.h>
+#include <FEXCore/Core/DiskCache.h>
 #include <FEXCore/Core/DiskCacheFileMapper.h>
 #include <FEXCore/Core/CoreState.h>
 #include <FEXCore/Core/SignalDelegator.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SourcecodeResolver.h>
 #include <FEXCore/HLE/SyscallHandler.h>
+#include <FEXCore/fextl/fmt.h>
+#include <FEXCore/Utils/OwnFDs.h>
 #include <FEXCore/Utils/Threads.h>
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -30,6 +34,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <mutex>
 #include <optional>
@@ -41,8 +46,12 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
+#include <xxhash.h>
 
 namespace {
+#define CONFIG_AFFECTSCODEGEN
+#include <FEXCore/Config/ConfigOptions.inl>
+
 class EmptyLayer final : public FEXCore::Config::Layer {
 public:
   EmptyLayer()
@@ -56,11 +65,24 @@ class DummySyscallHandler final : public FEXCore::HLE::SyscallHandler {
 public:
   void HandleSyscall(FEXCore::Core::CpuStateFrame*) override {}
   std::optional<FEXCore::ExecutableFileSectionInfo> LookupExecutableFileSection(FEXCore::Core::InternalThreadState*, uint64_t) override {
-    return std::nullopt;
+    if (!File) {
+      return std::nullopt;
+    }
+    return FEXCore::ExecutableFileSectionInfo {*File, FileBegin, FileBegin, FileEnd};
   }
   FEXCore::HLE::ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState*, uint64_t) override {
     return {0, UINT64_MAX, false};
   }
+  void MarkGuestExecutableRange(FEXCore::Core::InternalThreadState*, uint64_t Start, uint64_t Length) override {
+    if (OnProtect) {
+      OnProtect(Start, Length);
+    }
+  }
+
+  // The file that all code is from, if any
+  const FEXCore::ExecutableFileInfo* File {};
+  uintptr_t FileBegin {}, FileEnd {};
+  std::function<void(uint64_t, uint64_t)> OnProtect;
 };
 
 // Exercise the mapped read path too. Closing an fd alone leaves its mapped file alive.
@@ -508,6 +530,92 @@ TEST_CASE("DiskCache - a read-only cache evicts old memory hits without a writer
   FEXCore::Config::Shutdown();
 }
 
+TEST_CASE("DiskCache - every option that changes code changes the key") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+
+  struct CodeOption {
+    FEXCore::Config::ConfigOption Option;
+    std::string Name;
+    std::string Value;
+    std::string OtherValue;
+  };
+  std::vector<CodeOption> Options;
+  const auto Add = [&](FEXCore::Config::ConfigOption Option, const char* Name, std::string Value, std::string OtherValue) {
+    if (Config_AffectsCodeGen[FEXCore::ToUnderlying(Option)]) {
+      Options.push_back({Option, Name, std::move(Value), std::move(OtherValue)});
+    }
+  };
+#define OPT_BASE(type, group, enum, json, default)                                            \
+  Add(FEXCore::Config::CONFIG_##enum, #json, std::to_string(FEXCore::Config::Get_##enum()()), \
+      std::to_string(FEXCore::Config::Get_##enum()() ^ 1));
+#define OPT_STR(group, enum, json, default)                                                                    \
+  Add(FEXCore::Config::CONFIG_##enum, #json, std::string {std::string_view {FEXCore::Config::Get_##enum()()}}, \
+      std::string {std::string_view {FEXCore::Config::Get_##enum()()}} + "x");
+// SerializeForCache() doesn't compile if one of these changes code.
+#define OPT_STRARRAY(group, enum, json, default)
+#include <FEXCore/Config/ConfigValues.inl>
+
+  // One of each type
+  for (const auto* Name : {"Multiblock", "SMCChecks", "MaxInst", "JITFeatures", "ExtendedVolatileMetadata"}) {
+    CHECK(std::ranges::count(Options, Name, &CodeOption::Name) == 1);
+  }
+
+  const auto Key = FEXCore::Config::SerializeForCache();
+  for (const auto& [Option, Name, Value, OtherValue] : Options) {
+    INFO(Name << "=" << OtherValue);
+    FEXCore::Config::Set(Option, OtherValue);
+    CHECK(FEXCore::Config::SerializeForCache() != Key);
+
+    FEXCore::Config::Set(Option, Value);
+    REQUIRE(FEXCore::Config::SerializeForCache() == Key);
+  }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - code for other JIT features has a cache of its own") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  {
+    Process P;
+    P.Compile(0);
+  }
+  {
+    Process P;
+    CHECK(P.Hits(0));
+    P.Compile(1);
+  }
+  CHECK(CacheFiles(Dir).size() == 1);
+
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_JITFEATURES, std::to_string(FEXCore::ToUnderlying(FEXCore::Config::JITFeatures::ENABLEX87FIP)));
+  {
+    Process P;
+    CHECK_FALSE(P.Hits(0));
+    P.Compile(0);
+  }
+  CHECK(CacheFiles(Dir).size() == 2);
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - code for another TSC scale has a cache of its own") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  {
+    Process P;
+    P.Compile(0);
+    P.Reopen();
+    CHECK(P.Hits(0));
+
+    // As if the counter had half the frequency
+    ++P.Impl->Config.TSCScale;
+    P.Reopen();
+    CHECK_FALSE(P.Hits(0));
+    P.Compile(1);
+  }
+  CHECK(CacheFiles(Dir).size() == 2);
+  FEXCore::Config::Shutdown();
+}
+
 TEST_CASE("DiskCache - a full generation starts the next one, keeping the newest two") {
   TempDir Dir;
   SetupConfig(Dir, 32 * 1024);
@@ -553,6 +661,261 @@ TEST_CASE("DiskCache - a full generation starts the next one, keeping the newest
     }
   }
   CHECK(MapCacheFiles::Live == 0);
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - pruning removes nothing but unused caches of FEX") {
+  namespace fs = std::filesystem;
+  constexpr auto Old = std::chrono::hours {24 * 60};
+  constexpr auto Recent = std::chrono::hours {24 * 3};
+  // Sets the write time of a folder and of the files in it. Not of what a link points to.
+  const auto SetAge = [](const fs::path& Folder, std::chrono::hours Age) {
+    const auto Time = fs::file_time_type::clock::now() - Age;
+    for (const auto& Entry : fs::recursive_directory_iterator(Folder)) {
+      if (!Entry.is_symlink()) {
+        fs::last_write_time(Entry.path(), Time);
+      }
+    }
+    fs::last_write_time(Folder, Time);
+  };
+  const auto Write = [](const fs::path& File) {
+    fs::create_directories(File.parent_path());
+    std::ofstream(File) << "content";
+    REQUIRE(fs::exists(File));
+  };
+
+  TempDir Dir;
+  SetupConfig(Dir, 1024 * 1024);
+  fs::path Current;
+  SECTION("the current folder, also after a long time without use") {
+    {
+      Process P;
+      P.Compile(0);
+    }
+    Current = BucketDir(Dir);
+    SetAge(Current, Old);
+    {
+      Process P;
+      CHECK(P.Hits(0));
+      P.Compile(1);
+    }
+    // The next version of FEX goes by this
+    bool Marked = false;
+    for (const auto& Entry : fs::directory_iterator(Current)) {
+      Marked |=
+        Entry.path().string().ends_with("_idx.foz") && fs::file_time_type::clock::now() - Entry.last_write_time() < std::chrono::hours {1};
+    }
+    CHECK(Marked);
+    Process P;
+    CHECK(P.Hits(0));
+    CHECK(P.Hits(1));
+  }
+
+  SECTION("hits alone mark a cache as used") {
+    {
+      Process P;
+      P.Compile(0);
+    }
+    Current = BucketDir(Dir);
+    SetAge(Current, Old);
+    {
+      Process P;
+      CHECK(P.Hits(0));
+    }
+    const auto Newest = [&] {
+      auto Time = fs::file_time_type::min();
+      for (const auto& Entry : fs::directory_iterator(Current)) {
+        Time = std::max(Time, Entry.last_write_time());
+      }
+      return Time;
+    };
+    CHECK(fs::file_time_type::clock::now() - Newest() < std::chrono::hours {1});
+  }
+
+  SECTION("everything else in the cache path") {
+    const std::string Hash = "0123456789abcdef";
+    const auto Cache = "RWCacheDB_" + Hash;
+    // Unused caches
+    const auto Unused = Dir.Path / "00000000000000a1";
+    for (const auto* Suffix : {".foz", "_idx.foz", ".1.foz", ".1_idx.foz", ".23.foz", ".23_idx.foz"}) {
+      Write(Unused / (Cache + Suffix));
+    }
+    const auto Empty = Dir.Path / "00000000000000a2";
+    fs::create_directories(Empty);
+    // Caches of other versions that were used lately. Versions that don't mark their cache still write to it when they add a block.
+    const auto Marked = Dir.Path / "00000000000000b1";
+    const auto Unmarked = Dir.Path / "00000000000000b2";
+    for (const auto& Used : {Marked, Unmarked}) {
+      Write(Used / (Cache + ".foz"));
+      Write(Used / (Cache + "_idx.foz"));
+    }
+
+    // Folders and files that aren't FEX's
+    std::vector<fs::path> Foreign {
+      Dir.Path / "photos" / "photo.jpg",
+      Dir.Path / "photos" / (Cache + ".foz"),
+      Dir.Path / "0123456789ABCDEF" / (Cache + ".foz"),
+      Dir.Path / "0123456789abcde" / (Cache + ".foz"),
+      Dir.Path / "0123456789abcdef0" / (Cache + ".foz"),
+      Dir.Path / "0123456789abcdeg" / (Cache + ".foz"),
+      // Named like a cache, but with something else in it
+      Dir.Path / "00000000000000c1" / (Cache + ".foz"),
+      Dir.Path / "00000000000000c1" / "notes.txt",
+      Dir.Path / "00000000000000c2" / (Cache + ".foz"),
+      Dir.Path / "00000000000000c2" / "folder" / (Cache + ".foz"),
+      Dir.Path / "00000000000000c3" / (Cache + ".backup.foz"),
+      Dir.Path / "00000000000000c4" / "RWCacheDB_backup.foz",
+      Dir.Path / "00000000000000c5" / ("Shared" + Cache + ".foz"),
+      Dir.Path / "00000000000000c6" / (Cache + "."),
+      // A read-only database that a user put there, see DiskCacheRODBNames
+      Dir.Path / "00000000000000c7" / (Cache + ".foz"),
+      Dir.Path / "00000000000000c7" / (Cache + "_idx.foz"),
+      Dir.Path / "00000000000000c7" / "Shared.foz",
+      Dir.Path / "00000000000000c7" / "Shared_idx.foz",
+    };
+    for (const auto& File : Foreign) {
+      Write(File);
+    }
+    // A file named like a cache folder
+    Foreign.push_back(Dir.Path / "00000000000000d1");
+    Write(Foreign.back());
+
+    for (const auto& Entry : fs::directory_iterator(Dir.Path)) {
+      if (Entry.is_directory()) {
+        SetAge(Entry.path(), Old);
+      } else {
+        fs::last_write_time(Entry.path(), fs::file_time_type::clock::now() - Old);
+      }
+    }
+    fs::last_write_time(Marked / (Cache + "_idx.foz"), fs::file_time_type::clock::now() - Recent);
+    fs::last_write_time(Unmarked / (Cache + ".foz"), fs::file_time_type::clock::now() - Recent);
+
+    // Links to a folder that looks like an unused cache, and to one of its files
+    TempDir Elsewhere;
+    const auto Target = Elsewhere.Path / "00000000000000e1";
+    Write(Target / (Cache + ".foz"));
+    SetAge(Target, Old);
+    fs::create_directory_symlink(Target, Dir.Path / "00000000000000e1");
+    const auto WithLink = Dir.Path / "00000000000000e2";
+    fs::create_directories(WithLink);
+    fs::create_symlink(Target / (Cache + ".foz"), WithLink / (Cache + ".foz"));
+    SetAge(WithLink, Old);
+
+    Process P;
+    CHECK_FALSE(fs::exists(Unused));
+    CHECK_FALSE(fs::exists(Empty));
+    for (const auto& Used : {Marked, Unmarked}) {
+      CHECK(fs::exists(Used / (Cache + ".foz")));
+      CHECK(fs::exists(Used / (Cache + "_idx.foz")));
+    }
+    for (const auto& File : Foreign) {
+      CAPTURE(File.string());
+      CHECK(fs::exists(File));
+    }
+    CHECK(fs::is_symlink(Dir.Path / "00000000000000e1"));
+    CHECK(fs::is_symlink(WithLink / (Cache + ".foz")));
+    CHECK(fs::exists(Target / (Cache + ".foz")));
+  }
+
+  SECTION("a cache path without a separator at the end") {
+    const auto Path = Dir.Path / "cache";
+    Write(Path / "photos" / "photo.jpg");
+    Write(Path / "00000000000000a1" / "RWCacheDB_0123456789abcdef.foz");
+    SetAge(Path, Old);
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEPATH, Path.string());
+    {
+      Process P;
+      P.Compile(0);
+    }
+    CHECK(fs::exists(Path / "photos" / "photo.jpg"));
+    CHECK_FALSE(fs::exists(Path / "00000000000000a1"));
+    // The cache is in the folder, not next to it
+    CHECK(std::distance(fs::directory_iterator(Path), fs::directory_iterator {}) == 2);
+    CHECK((BucketDir(Dir) == Path));
+  }
+
+  SECTION("pruning can be turned off") {
+    const auto File = Dir.Path / "00000000000000a1" / "RWCacheDB_0123456789abcdef.foz";
+    Write(File);
+    SetAge(File.parent_path(), Old);
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEPRUNESTALEENTRIES, "0");
+    Process P;
+    CHECK(fs::exists(File));
+  }
+}
+
+TEST_CASE("DiskCache - a cache of another version isn't used") {
+  namespace fs = std::filesystem;
+  TempDir Dir;
+  SetupConfig(Dir, 1024 * 1024);
+  uint64_t Features {};
+  {
+    Process P;
+    P.Compile(0);
+    Features = P.Impl->HostFeatures.HashForCaching().HostFeaturesHash;
+  }
+  const auto FolderOfVersion = [&](auto Version) {
+    struct __attribute__((packed)) {
+      decltype(Version) FormatVersion;
+      uint64_t HostFeaturesHash;
+    } const Key {Version, Features};
+    return Dir.Path / fextl::fmt::format("{:016x}", XXH3_64bits(&Key, sizeof(Key))).c_str();
+  };
+
+  const auto Version = FEXCore::DiskCache::GetFormatVersion();
+  static_assert(sizeof(Version) == 8);
+  const auto Current = BucketDir(Dir);
+  REQUIRE((Current == FolderOfVersion(Version)));
+
+  // The version had 16 bits before. All 64 bits count now.
+  for (const auto& Other : {FolderOfVersion(static_cast<uint16_t>(Version)), FolderOfVersion(uint16_t {85}), FolderOfVersion(Version ^ 1),
+                            FolderOfVersion(Version ^ (1ULL << 63))}) {
+    CAPTURE(Other.string());
+    fs::rename(Current, Other);
+    {
+      Process P;
+      CHECK_FALSE(P.Hits(0));
+    }
+    // Another FEX may still use it.
+    CHECK(fs::exists(Other));
+    fs::remove_all(Current);
+    fs::rename(Other, Current);
+  }
+
+  Process P;
+  CHECK(P.Hits(0));
+}
+
+TEST_CASE("DiskCache - the guest can't close the files of the cache") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  const auto CacheFDs = [&] {
+    std::vector<int> FDs;
+    for (const auto& FD : std::filesystem::directory_iterator("/proc/self/fd")) {
+      std::error_code Error;
+      if (std::filesystem::read_symlink(FD.path(), Error).parent_path() == BucketDir(Dir)) {
+        FDs.push_back(std::stoi(FD.path().filename().string()));
+      }
+    }
+    return FDs;
+  };
+
+  {
+    Process P;
+    P.Compile(0);
+    P.Reopen();
+    CHECK(P.Hits(0));
+
+    const auto FDs = CacheFDs();
+    CHECK(FDs.size() >= 2);
+    for (const int FD : FDs) {
+      CHECK(FEXCore::Utils::OwnFDs::Contains(FD));
+    }
+  }
+
+  // Nothing stays reserved for closed files.
+  CHECK(CacheFDs().empty());
+  CHECK(FEXCore::Utils::OwnFDs::FirstIn(0, ~0U) == -1);
   FEXCore::Config::Shutdown();
 }
 
@@ -821,6 +1184,172 @@ TEST_CASE("DiskCache - replay tracks exactly the guest pages and bytes covered b
   FEXCore::Config::Shutdown();
 }
 
+// The target isn't compared, because the relocation takes it from the guest's code. If the guest changes it later, that has to drop the block.
+TEST_CASE("DiskCache - the target of a branch is on a page of the block") {
+  constexpr uint64_t PageSize = FEXCore::Utils::FEX_PAGE_SIZE;
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  {
+    Process P;
+    // jmp +0x10, with a page boundary behind the opcode
+    constexpr std::array<uint8_t, 5> GuestCode {0xE9, 0x10, 0, 0, 0};
+    memcpy(P.Code + PageSize - 1, GuestCode.data(), GuestCode.size());
+    const auto RIP = P.RIP(0) + PageSize - 1;
+    REQUIRE(P.Impl->CompileBlock(P.Thread->CurrentFrame, RIP) != 0);
+    P.Reopen();
+    {
+      std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+      P.Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(P.Thread, RIP, 0, true, false);
+      std::optional<uint64_t> Key;
+      const auto Hit = P.Impl->DiskCache.Lookup(P.Thread, std::nullopt, RIP, Key);
+      REQUIRE(Hit);
+      const uint64_t Pages[] {P.RIP(0), P.RIP(0) + PageSize};
+      CHECK(std::ranges::equal(Hit->GuestPages, Pages));
+    }
+
+    // The same for a block that goes on behind the page with the target
+    using Decoder = FEXCore::Frontend::Decoder;
+    constexpr uint64_t Size = PageSize + 1 + 6;
+    FEXCore::ExecutableFileInfo File;
+    const FEXCore::ExecutableFileSectionInfo Region {File, P.RIP(0), P.RIP(0), P.RIP(0) + Process::CodeSize};
+    auto& Cache = P.Impl->DiskCache;
+    {
+      std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+      std::optional<uint64_t> Key;
+      REQUIRE_FALSE(Cache.Lookup(P.Thread, Region, RIP, Key));
+      REQUIRE(Key);
+      Decoder::DecodedBlocks Jump {.Entry = RIP, .Size = GuestCode.size(), .BlockStatus = Decoder::DecodedBlockStatus::SUCCESS};
+      // This kind isn't compared either, and needs no relocation.
+      Jump.DataMasks.push_back({.FieldAddress = RIP + 1, .Type = Decoder::DataMaskType::NOP, .ValueSize = 4});
+      Decoder::DecodedBlockInformation Info {};
+      Info.Blocks.push_back(std::move(Jump));
+      Info.Blocks.push_back({.Entry = RIP + PageSize + 1, .Size = 6, .BlockStatus = Decoder::DecodedBlockStatus::SUCCESS});
+      uint8_t HostCode[12] {};
+      FEXCore::CPU::CPUBackend::CompiledCode Compiled {.BlockBegin = HostCode, .EntryPoints = {{RIP, HostCode}}, .Size = sizeof(HostCode)};
+      REQUIRE(Cache.Store(P.Thread, Region, RIP, *Key, {reinterpret_cast<const uint8_t*>(RIP), Size}, Compiled, {}, &Info));
+    }
+    P.Reopen();
+    {
+      std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+      std::optional<uint64_t> Key;
+      const auto Hit = Cache.Lookup(P.Thread, Region, RIP, Key);
+      REQUIRE(Hit);
+      const uint64_t Pages[] {P.RIP(0), P.RIP(0) + PageSize, P.RIP(0) + 2 * PageSize};
+      CHECK(std::ranges::equal(Hit->GuestPages, Pages));
+    }
+  }
+  FEXCore::Config::Shutdown();
+}
+
+// A lookup reuses the hash of the guest's code for the next candidate if that compares the same bytes. Such a block can still end elsewhere.
+TEST_CASE("DiskCache - candidates that compare the same bytes have their own pages") {
+  constexpr uint64_t PageSize = FEXCore::Utils::FEX_PAGE_SIZE;
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  {
+    Process P;
+    const auto RIP = P.RIP(0) + PageSize - 8;
+    uint8_t& FirstByte = P.Code[PageSize - 8];
+    FEXCore::ExecutableFileInfo File;
+    const FEXCore::ExecutableFileSectionInfo Region {File, P.RIP(0), P.RIP(0), P.RIP(0) + Process::CodeSize};
+    auto& Cache = P.Impl->DiskCache;
+    using Decoder = FEXCore::Frontend::Decoder;
+    std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+
+    // The first six bytes are compared. The long block ends on the next page.
+    constexpr uint8_t LongBlock = 1, ShortBlock = 2;
+    const auto Store = [&](uint8_t Block, uint64_t Size) {
+      FirstByte = Block;
+      std::optional<uint64_t> Key;
+      REQUIRE_FALSE(Cache.Lookup(P.Thread, Region, RIP, Key));
+      REQUIRE(Key);
+      Decoder::DecodedBlockInformation Info {};
+      Info.Blocks.push_back({.Entry = RIP, .Size = 6, .BlockStatus = Decoder::DecodedBlockStatus::SUCCESS});
+      uint8_t HostCode[12] {};
+      FEXCore::CPU::CPUBackend::CompiledCode Compiled {.BlockBegin = HostCode, .EntryPoints = {{RIP, HostCode}}, .Size = sizeof(HostCode)};
+      REQUIRE(Cache.Store(P.Thread, Region, RIP, *Key, {reinterpret_cast<const uint8_t*>(RIP), Size}, Compiled, {}, &Info));
+    };
+    Store(LongBlock, 12);
+    // Later ones are tried first.
+    Store(ShortBlock, 6);
+
+    const auto PagesOf = [&](uint8_t Block) {
+      FirstByte = Block;
+      std::optional<uint64_t> Key;
+      const auto Hit = Cache.Lookup(P.Thread, Region, RIP, Key);
+      REQUIRE(Hit);
+      return std::vector<uint64_t> {Hit->GuestPages.begin(), Hit->GuestPages.end()};
+    };
+    CHECK(PagesOf(LongBlock) == std::vector {P.RIP(0), P.RIP(0) + PageSize});
+    CHECK(PagesOf(ShortBlock) == std::vector {P.RIP(0)});
+  }
+  FEXCore::Config::Shutdown();
+}
+
+// A write to a page that isn't protected yet goes unnoticed. So whatever another thread writes until the protection has to be seen by the
+// comparison that follows it.
+TEST_CASE("DiskCache - all pages of a block are protected before they are compared") {
+  constexpr uint64_t PageSize = FEXCore::Utils::FEX_PAGE_SIZE;
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  FEXCore::ExecutableFileInfo File;
+  File.FileId = 0x1234;
+  // mov eax, 1; ret, with a page boundary in the middle
+  constexpr std::array<uint8_t, 6> GuestCode {0xB8, 1, 0, 0, 0, 0xC3};
+  constexpr uint64_t Start = PageSize - 3;
+  using Ranges = std::vector<std::pair<uint64_t, uint64_t>>;
+
+  for (const bool IsHit : {false, true}) {
+    Process P;
+    memcpy(P.Code + Start, GuestCode.data(), GuestCode.size());
+    P.SyscallHandler.File = &File;
+    P.SyscallHandler.FileBegin = P.RIP(0);
+    P.SyscallHandler.FileEnd = P.RIP(0) + Process::CodeSize;
+    const auto RIP = P.RIP(0) + Start;
+    const FEXCore::ExecutableFileSectionInfo Region {File, P.RIP(0), P.RIP(0), P.RIP(0) + Process::CodeSize};
+    // As in CompileBlock
+    const auto IsStored = [&] {
+      std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+      P.Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(P.Thread, RIP, 0, true, true);
+      std::optional<uint64_t> Key;
+      return P.Impl->DiskCache.Lookup(P.Thread, Region, RIP, Key).has_value();
+    };
+    if (IsHit) {
+      Ranges Protected;
+      P.SyscallHandler.OnProtect = [&](uint64_t Base, uint64_t Length) {
+        Protected.emplace_back(Base, Length);
+      };
+      REQUIRE(IsStored());
+      // Each page once
+      CHECK(Protected == Ranges {{P.RIP(0), PageSize}, {P.RIP(0) + PageSize, PageSize}});
+      // Changed at the last moment, on each of the two pages
+      for (const uint64_t Offset : {1, 4}) {
+        CAPTURE(Offset);
+        P.SyscallHandler.OnProtect = [&](uint64_t Base, uint64_t Length) {
+          if (RIP + Offset >= Base && RIP + Offset < Base + Length) {
+            P.Code[Start + Offset] = 7;
+          }
+        };
+        CHECK_FALSE(IsStored());
+        CHECK(P.Code[Start + Offset] == 7);
+        P.Code[Start + Offset] = GuestCode[Offset];
+      }
+    }
+    P.SyscallHandler.OnProtect = {};
+    REQUIRE(P.Impl->CompileBlock(P.Thread->CurrentFrame, RIP) != 0);
+    if (IsHit) {
+      // Pages with code are protected already.
+      uint32_t Calls = 0;
+      P.SyscallHandler.OnProtect = [&](uint64_t, uint64_t) {
+        ++Calls;
+      };
+      CHECK(IsStored());
+      CHECK(Calls == 0);
+    }
+  }
+  FEXCore::Config::Shutdown();
+}
+
 TEST_CASE("DiskCache - alternating writers append small and large records at the current file end") {
   TempDir Dir;
   SetupConfig(Dir, 1ULL << 20);
@@ -1025,8 +1554,8 @@ TEST_CASE("DiskCache - rejects empty GuestSize and handles zero-length trailing 
     CHECK(Index.size() == 1);
 
     // (b) Store a multi-page block whose trailing DataMask ends at CurEndExtent, producing a valid {8, 0} extent.
-    // The 8-byte block starts 4 bytes before a page boundary; bytes [4, 8) on the next page are masked out,
-    // so Lookup must accept the block and report only the first page without corrupting GuestPages.
+    // The 8-byte block starts 4 bytes before a page boundary; bytes [4, 8) on the next page are masked out.
+    // Lookup must accept the block and report both pages, as a relocation can depend on masked bytes.
     using Decoder = FEXCore::Frontend::Decoder;
     const uint64_t Page0 = reinterpret_cast<uint64_t>(P.Code);
     const uint64_t Base = Page0 + 4096 - 4;
@@ -1059,8 +1588,9 @@ TEST_CASE("DiskCache - rejects empty GuestSize and handles zero-length trailing 
       REQUIRE(Hit);
       REQUIRE(Hit->HostCode.size() == 12);
       CHECK(Hit->HostCode[0] == 0x5A);
-      REQUIRE(Hit->GuestPages.size() == 1);
+      REQUIRE(Hit->GuestPages.size() == 2);
       CHECK(Hit->GuestPages[0] == Page0);
+      CHECK(Hit->GuestPages[1] == Page0 + 4096);
     }
   }
   FEXCore::Config::Shutdown();

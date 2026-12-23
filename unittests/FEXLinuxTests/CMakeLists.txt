@@ -61,9 +61,23 @@ function(AddTests Tests BinDirectory Bitness)
     if(TEST_NAME STREQUAL "concurrent_compile")
       set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_PROFILESTATS=1")
     endif()
+    if(TEST_NAME STREQUAL "thread_exit_mremap")
+      # The smallest size, to have code buffers get full as often as possible
+      set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_MAXCODEBUFFERSIZE=16777216")
+    endif()
+
+    if(TEST_NAME STREQUAL "code_buffer_thread")
+      # The smallest size, to have the first code buffer get full early
+      set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_INITIALCODEBUFFERSIZE=16777216")
+    endif()
 
     if(TEST_NAME STREQUAL "thunk_testlib")
       set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_THUNKCONFIG=${CMAKE_SOURCE_DIR}/Data/CI/FEXLinuxTestsThunks.json")
+    endif()
+
+    if(TEST_NAME STREQUAL "execveat_memfd")
+      # The test installs seccomp filters. Even if FEX is installed, its programs should run in the FEX under test.
+      set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_NEEDSSECCOMP=1;FEX_PORTABLE=1")
     endif()
 
     if(TEST_NAME STREQUAL "rdrand")
@@ -76,14 +90,34 @@ function(AddTests Tests BinDirectory Bitness)
       set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_DISABLEL2CACHE=0")
     endif()
 
+    if(TEST_NAME STREQUAL "syscall_exit")
+      # The disk cache has a thread in FEX, which must not keep the process alive
+      set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_DISKCACHE=1")
+    endif()
+
     if(TEST_NAME STREQUAL "diskcache-gap")
       # The test needs blocks stored in the disk cache
       set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_DISKCACHE=1")
     endif()
 
+    if(TEST_NAME STREQUAL "diskcache-mapped-file")
+      # By default, a release build of FEX doesn't read the start of the file
+      set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_DISKCACHE=1")
+    endif()
+
+    if(TEST_NAME STREQUAL "diskcache-jump-target")
+      # The test needs blocks from the disk cache, and reads FEX's count of them
+      set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_DISKCACHE=1;FEX_PROFILESTATS=1")
+    endif()
+
     if(TEST_NAME STREQUAL "call_padding")
       # The test reads FEX's compile count
       set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_PROFILESTATS=1")
+    endif()
+
+    if(TEST_NAME STREQUAL "seccomp_filter")
+      # FEX only emulates seccomp with this option
+      set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_NEEDSSECCOMP=1")
     endif()
 
     if(TEST_NAME STREQUAL "code_buffer_reuse")
@@ -94,6 +128,11 @@ function(AddTests Tests BinDirectory Bitness)
     if(TEST_NAME STREQUAL "smc-inline")
       # The test reads FEX's SMC fault count and translation size
       set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_PROFILESTATS=1")
+    endif()
+
+    if(TEST_NAME STREQUAL "l1_size_in_handler")
+      # Only the code for the L2 cache writes to the L1 cache with the size that is in the CPU state
+      set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_DISABLEL2CACHE=0")
     endif()
 
     if(TEST_NAME STREQUAL "fork_thread_exit")

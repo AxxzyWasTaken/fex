@@ -22,11 +22,13 @@ $end_info$
 #include <FEXCore/IR/IR.h>
 #include <FEXCore/Utils/Allocator.h>
 #include <FEXCore/Utils/Event.h>
+#include <FEXCore/Utils/OwnFDs.h>
 #include <FEXCore/Utils/SignalDelegatorHelpers.h>
 #include <FEXCore/Utils/X64SyscallHelpers.h>
 
 #include <FEXHeaderUtils/Syscalls.h>
 
+#include <atomic>
 #include <grp.h>
 #include <limits.h>
 #include <linux/futex.h>
@@ -167,6 +169,14 @@ static pid_t CreateNewThread(FEXCore::Core::CpuStateFrame* Frame, const clone_ar
   // The new thread can't handle a signal before it has called RegisterTLSState. Like an internal one, it starts with all of them blocked.
   NewThread->ExecutionThread = FEXCore::Threads::Thread::Create(ThreadHandler, &Arg, {.Internal = true});
 
+  if (!NewThread->ExecutionThread->joinable()) {
+    // The host couldn't create it, for example because the user has too many threads. A created one is still joinable, as it waits for us.
+    FEXCore::DeferredSignalRefCountGuard Guard {Frame->Thread};
+    FEX::HLE::_SyscallHandler->TM.TrackThread(NewThread);
+    FEX::HLE::_SyscallHandler->TM.DestroyThread(NewThread);
+    return -EAGAIN;
+  }
+
   // Wait for the thread to have started.
   Arg.ThreadWaiting.Wait();
 
@@ -220,6 +230,9 @@ static uint64_t HostCloneFlags(uint64_t Flags) {
   return Flags & ~FEXFlags;
 }
 
+// In a vfork child, the write end of the pipe that its parent waits for.
+static std::atomic<int> VForkPipe {-1};
+
 // Returns the child's PID, 0 in the child, or a negative errno.
 static pid_t CloneFork(TypeOfClone Type, const clone_args& args) {
   auto HostArgs = args;
@@ -231,6 +244,13 @@ static pid_t CloneFork(TypeOfClone Type, const clone_args& args) {
   const pid_t Result = Type == TYPE_CLONE3 ?
                          ::syscall(SYSCALL_DEF(clone3), &HostArgs, sizeof(HostArgs)) :
                          ::syscall(SYSCALL_DEF(clone), HostArgs.flags | HostArgs.exit_signal, nullptr, HostArgs.parent_tid, nullptr, nullptr);
+  if (Result == 0 && !(HostArgs.flags & CLONE_FILES)) {
+    // If a vfork child has made this process, its parent doesn't wait for this one.
+    if (const int FD = VForkPipe.exchange(-1); FD != -1) {
+      FEXCore::Utils::OwnFDs::Release(FD);
+      ::close(FD);
+    }
+  }
   return Result == -1 ? -errno : Result;
 }
 
@@ -250,9 +270,15 @@ static pid_t CloneVFork(TypeOfClone Type, const clone_args& args, int* WaitFD) {
     ::close(FDs[1]);
   }
   if (Result > 0) {
-    *WaitFD = FDs[0];
+    // Other threads of the guest still run.
+    *WaitFD = FEXCore::Utils::OwnFDs::Adopt(FDs[0]);
   } else {
     ::close(FDs[0]);
+  }
+  if (Result == 0) {
+    // Launchers close everything from 3 on before execve, which must not wake the parent.
+    VForkPipe = FDs[1];
+    FEXCore::Utils::OwnFDs::Adopt(VForkPipe);
   }
   return Result;
 }
@@ -262,6 +288,7 @@ static void WaitForVForkChild(int FD) {
   pollfd PollFD {.fd = FD, .events = POLLIN, .revents = 0};
   while (::poll(&PollFD, 1, -1) == -1 && errno == EINTR)
     ;
+  FEXCore::Utils::OwnFDs::Release(FD);
   ::close(FD);
 }
 
@@ -317,7 +344,7 @@ static uint64_t ForkGuest(FEXCore::Core::CpuStateFrame* Frame, TypeOfClone Type,
     FEX::HLE::_SyscallHandler->LockBeforeFork(Frame->Thread);
 
     // XXX: We don't currently support a real `vfork`. It behaves like a fork whose parent waits until the child exits or calls execve.
-    // It also waits for processes that the child forks before that.
+    // If the child has made a process with CLONE_FILES before that, the parent waits for that one too.
     const bool IsVFork = flags & CLONE_VFORK;
     int VForkFD {-1};
     Result = IsVFork ? CloneVFork(Type, args, &VForkFD) : CloneFork(Type, args);
@@ -491,6 +518,19 @@ static uint64_t Clone3Handler(FEXCore::Core::CpuStateFrame* Frame, clone_args* c
   return CloneHandler(Frame, TYPE_CLONE3, args);
 }
 
+[[noreturn]]
+static void ExitProcess(FEXCore::Core::CpuStateFrame* Frame, int Status) {
+  Frame->Thread->CTX->FlushAndCloseCodeMap();
+
+  // Save telemetry if we're exiting.
+  FEX::HLE::_SyscallHandler->GetSignalDelegator()->SaveTelemetry();
+  FEX::HLE::_SyscallHandler->TM.CleanupForExit();
+
+  ::syscall(SYSCALL_DEF(exit_group), Status);
+  // This will never be reached
+  std::terminate();
+}
+
 void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
   REGISTER_SYSCALL_IMPL(rt_sigreturn, [](FEXCore::Core::CpuStateFrame* Frame) -> uint64_t {
     FEX::HLE::_SyscallHandler->GetSignalDelegator()->HandleSignalHandlerReturn(true);
@@ -517,6 +557,12 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
     FEXCore::Allocator::YesIKnowImNotSupposedToUseTheGlibcAllocator::HardDisable();
     auto ThreadObject = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame);
 
+    // Linux delivers no more signals to an exiting thread. Block them before the TID is cleared: from then on a joining thread can
+    // free or reuse the guest stack, where a signal's frame would go. This is the guest's mask, so the store below can still fault
+    // on a page with translated code.
+    constexpr uint64_t AllSignals = ~0ULL;
+    FEX::HLE::_SyscallHandler->GetSignalDelegator()->GuestSigProcMask(ThreadObject, SIG_SETMASK, &AllSignals, nullptr);
+
     // Like the kernel, ignore a slot that can't be written.
     if (int32_t* Slot = ThreadObject->ThreadInfo.clear_child_tid; Slot && FaultSafeUserMemAccess::TryMakeWritable(Slot)) {
       // A joining thread can free the slot once it is 0, so this must be a single store. It isn't a store-release, as the slot can be misaligned.
@@ -527,9 +573,12 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
 
     ThreadObject->StatusCode = status;
 
-    // Mask all signals before uninstalling TLS and unmapping the signal altstack so an
+    if (FEX::HLE::_SyscallHandler->TM.ExitThread(ThreadObject)) {
+      ExitProcess(Frame, status);
+    }
+
+    // Mask all signals on the host as well before uninstalling TLS and unmapping the signal altstack so an
     // asynchronous signal cannot enter SignalHandlerThunk and fault in GetThreadFromAltStack.
-    constexpr uint64_t AllSignals = ~0ULL;
     ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &AllSignals, nullptr, sizeof(AllSignals));
 
     FEX::HLE::_SyscallHandler->UninstallTLSState(ThreadObject);
@@ -613,8 +662,17 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
                               return -EINVAL;
                             }
 
-                            return FEX::HLE::_SyscallHandler->SeccompEmulator.Handle(Frame, *Operation, 0, reinterpret_cast<void*>(arg3));
+                            // Strict mode has no argument. The seccomp system call wants a null there, but prctl ignores it.
+                            void* const Argument = *Operation == SECCOMP_SET_MODE_STRICT ? nullptr : reinterpret_cast<void*>(arg3);
+                            return FEX::HLE::_SyscallHandler->SeccompEmulator.Handle(Frame, *Operation, 0, Argument);
                           }
+                          case PR_SET_NO_NEW_PRIVS:
+                          case PR_SET_SECUREBITS:
+                          case PR_CAPBSET_DROP:
+                            // See RightsChange1 in Passthrough.cpp. FEX itself applies seccomp filters, and only to the guest's code.
+                            Frame->Thread->CTX->PrepareForRightsChange();
+                            Result = ::prctl(option, arg2, arg3, arg4, arg5);
+                            break;
                           case PR_GET_SECCOMP: return FEX::HLE::_SyscallHandler->SeccompEmulator.GetSeccomp(Frame);
                           case PR_GET_AUXV: {
                             if (arg4 || arg5) {
@@ -707,16 +765,6 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
     return ThreadObject->ThreadInfo.TID;
   });
 
-  REGISTER_SYSCALL_IMPL(exit_group, [](FEXCore::Core::CpuStateFrame* Frame, int status) -> uint64_t {
-    Frame->Thread->CTX->FlushAndCloseCodeMap();
-
-    // Save telemetry if we're exiting.
-    FEX::HLE::_SyscallHandler->GetSignalDelegator()->SaveTelemetry();
-    FEX::HLE::_SyscallHandler->TM.CleanupForExit();
-
-    syscall(SYSCALL_DEF(exit_group), status);
-    // This will never be reached
-    std::terminate();
-  });
+  REGISTER_SYSCALL_IMPL(exit_group, [](FEXCore::Core::CpuStateFrame* Frame, int status) -> uint64_t { ExitProcess(Frame, status); });
 }
 } // namespace FEX::HLE

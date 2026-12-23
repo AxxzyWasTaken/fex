@@ -3,6 +3,7 @@
 
 #include <FEXCore/Utils/SignalScopeGuards.h>
 #include <FEXCore/fextl/deque.h>
+#include <FEXCore/fextl/list.h>
 #include <FEXCore/fextl/memory.h>
 #include <FEXCore/fextl/vector.h>
 
@@ -66,7 +67,8 @@ private:
   FEXCore::ForkableUniqueMutex DeadStackPoolMutex {};
   FEXCore::ForkableUniqueMutex LiveStackPoolMutex {};
 
-  fextl::deque<DeadStackPoolItem> DeadStackPool {};
+  // A list, as a thread that exits sets ReadyToBeReaped of its item without the lock. Removing other items must not move it.
+  fextl::list<DeadStackPoolItem> DeadStackPool {};
   fextl::deque<StackPoolItem> LiveStackPool {};
 
   struct ExitingThread {

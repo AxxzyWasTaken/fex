@@ -19,6 +19,7 @@ $end_info$
 #include <cstring>
 #include <fcntl.h>
 #include <limits>
+#include <linux/filter.h>
 #include <linux/mqueue.h>
 #include <signal.h>
 #include <sys/resource.h>
@@ -708,16 +709,16 @@ static_assert(sizeof(linux_dirent_32) == 12);
 
 // There is no public definition of this struct
 // Matches the definition of `struct linux_dirent64` in include/linux/dirent.h
-struct FEX_ANNOTATE("fex-match") linux_dirent_64 {
+struct FEX_ANNOTATE("fex-match") FEX_PACKED linux_dirent_64 {
   compat_uint64_t d_ino;
   compat_uint64_t d_off;
   uint16_t d_reclen;
   uint8_t d_type;
-  uint8_t _pad[5];
   char d_name[];
 };
 static_assert(std::is_trivially_copyable_v<linux_dirent_64>);
-static_assert(sizeof(linux_dirent_64) == 24);
+static_assert(offsetof(linux_dirent_64, d_name) == 19);
+static_assert(sizeof(linux_dirent_64) == 19);
 
 // There is no public definition of this struct
 // Matches `struct compat_sigset_argpack`
@@ -1715,5 +1716,17 @@ struct FEX_ANNOTATE("fex-match") compat_select_args {
 
 static_assert(std::is_trivially_copyable_v<compat_select_args>);
 static_assert(sizeof(compat_select_args) == 20);
+
+struct FEX_ANNOTATE("alias-x86_32-sock_fprog") FEX_ANNOTATE("fex-match") sock_fprog32 {
+  uint16_t len;
+  compat_uptr_t filter;
+
+  operator sock_fprog() const {
+    return {.len = len, .filter = reinterpret_cast<sock_filter*>(static_cast<uintptr_t>(filter))};
+  }
+};
+
+static_assert(std::is_trivially_copyable_v<sock_fprog32>);
+static_assert(sizeof(sock_fprog32) == 8);
 
 } // namespace FEX::HLE::x32
