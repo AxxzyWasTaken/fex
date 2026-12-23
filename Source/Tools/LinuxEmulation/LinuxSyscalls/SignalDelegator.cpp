@@ -811,11 +811,13 @@ uint64_t SignalDelegator::GetDeferredSignalsMask(const FEX::HLE::ThreadStateObje
   return Mask;
 }
 
+static bool IsDeliverable(const FEX::HLE::ThreadStateObject* ThreadObject, const FEX::HLE::ThreadStateObject::DeferredSignalState& Deferred) {
+  return Deferred.AllowedBySyscall || (ThreadObject->SignalInfo.CurrentSignalMask.Val & (1ULL << (Deferred.Signal - 1))) == 0;
+}
+
 bool SignalDelegator::HasDeliverableDeferredSignal(const FEX::HLE::ThreadStateObject* ThreadObject) const {
-  const uint64_t BlockedMask = ThreadObject->SignalInfo.CurrentSignalMask.Val;
   for (size_t i = 0; i < ThreadObject->SignalInfo.DeferredSignalFrameCount; ++i) {
-    const int DeferredSignal = ThreadObject->SignalInfo.DeferredSignalFrames[i].Signal;
-    if ((BlockedMask & (1ULL << (DeferredSignal - 1))) == 0) {
+    if (IsDeliverable(ThreadObject, ThreadObject->SignalInfo.DeferredSignalFrames[i])) {
       return true;
     }
   }
@@ -908,11 +910,9 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
 
       mprotect(reinterpret_cast<void*>(&Thread->InterruptFaultPage), sizeof(Thread->InterruptFaultPage), PROT_READ | PROT_WRITE);
 
-      const uint64_t BlockedMask = ThreadObject->SignalInfo.CurrentSignalMask.Val;
       size_t SelectedIdx = ThreadObject->SignalInfo.DeferredSignalFrameCount;
       for (size_t i = ThreadObject->SignalInfo.DeferredSignalFrameCount; i > 0; --i) {
-        const int DeferredSignal = ThreadObject->SignalInfo.DeferredSignalFrames[i - 1].Signal;
-        if ((BlockedMask & (1ULL << (DeferredSignal - 1))) == 0) {
+        if (IsDeliverable(ThreadObject, ThreadObject->SignalInfo.DeferredSignalFrames[i - 1])) {
           SelectedIdx = i - 1;
           break;
         }
@@ -967,6 +967,12 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
              ((ThreadObject->SignalInfo.CurrentSignalMask.Val & (1ULL << (Signal - 1))) || MustDeferSignal || BetweenChecks)) {
     const bool SignalIsMasked = (ThreadObject->SignalInfo.CurrentSignalMask.Val & (1ULL << (Signal - 1))) != 0;
 
+    // ppoll, pselect6, epoll_pwait and others have a mask of their own while they wait. If a signal arrives that only this mask allows,
+    // they end with EINTR, and Linux runs the handler before the thread goes on. The host has done the same up to here. Without a mask of
+    // a syscall, it doesn't send a signal that the guest has blocked, except the ones that FEX itself needs.
+    const bool AllowedBySyscall = SignalIsMasked && !BetweenChecks && !HostHandlers[Signal].Required.load(std::memory_order_relaxed);
+    const bool SignalIsDeliverable = !SignalIsMasked || AllowedBySyscall;
+
     // If the signal is asynchronous (as determined by si_code) and either currently blocked by the
     // guest signal mask (e.g. a Required host signal like SIGSEGV/SIGILL/SIGBUS raised while masked
     // by sigprocmask or an active handler's sa_mask) or FEX must defer it to a safe boundary, queue
@@ -978,7 +984,8 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
     if (Signal < LINUX_SIGRTMIN) {
       for (size_t i = 0; i < ThreadObject->SignalInfo.DeferredSignalFrameCount; ++i) {
         if (ThreadObject->SignalInfo.DeferredSignalFrames[i].Signal == Signal) {
-          if (!SignalIsMasked) {
+          ThreadObject->SignalInfo.DeferredSignalFrames[i].AllowedBySyscall |= AllowedBySyscall;
+          if (SignalIsDeliverable) {
             mprotect(reinterpret_cast<void*>(&Thread->InterruptFaultPage), sizeof(Thread->InterruptFaultPage), PROT_NONE);
           }
           return;
@@ -1000,6 +1007,7 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
     ThreadObject->SignalInfo.DeferredSignalFrames[ThreadObject->SignalInfo.DeferredSignalFrameCount++] = ThreadStateObject::DeferredSignalState {
       .Info = SigInfo,
       .Signal = Signal,
+      .AllowedBySyscall = AllowedBySyscall,
     };
 
     // Mask only this queued signal on the host (if not Required) so it cannot re-deliver while
@@ -1009,7 +1017,7 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
     // Only arm InterruptFaultPage when this signal is currently deliverable. Signals queued
     // because CurrentSignalMask blocks them will arm InterruptFaultPage once unmasked by
     // rt_sigreturn, GuestSigProcMask, or GuestSigSuspend.
-    if (!SignalIsMasked) {
+    if (SignalIsDeliverable) {
       mprotect(reinterpret_cast<void*>(&Thread->InterruptFaultPage), sizeof(Thread->InterruptFaultPage), PROT_NONE);
     }
 

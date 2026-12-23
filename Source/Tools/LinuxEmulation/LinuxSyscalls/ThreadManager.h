@@ -53,6 +53,8 @@ struct ThreadStateObject : public FEXCore::Allocator::FEXAllocOperators {
   struct DeferredSignalState {
     siginfo_t Info;
     int Signal;
+    // The guest has blocked the signal, but the mask of the syscall that it has interrupted allows it.
+    bool AllowedBySyscall;
   };
   static constexpr size_t MAX_DEFERRED_SIGNALS = 64;
 
