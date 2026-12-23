@@ -453,13 +453,27 @@ static bool WithPipe(const std::function<bool(int FD)>& Function) {
 }
 
 static bool GetInterfaces(uint8_t* Memory, const RunCode& Run) {
-  // The address of the memory is in a structure that is elsewhere
+  struct ifreq Expected[4] {};
   struct ifconf Config {};
-  Config.ifc_len = 4 * sizeof(struct ifreq);
-  Config.ifc_buf = reinterpret_cast<char*>(Memory);
+  Config.ifc_len = sizeof(Expected);
+  Config.ifc_req = Expected;
   const int FD = socket(AF_INET, SOCK_DGRAM, 0);
+  const bool HasIPv4 = FD != -1 || errno != EAFNOSUPPORT;
+  if (HasIPv4) {
+    REQUIRE(ioctl(FD, SIOCGIFCONF, &Config) == 0);
+  }
+  const int Size = Config.ifc_len;
+  if (!HasIPv4 || Size == 0) {
+    WARN("SIOCGIFCONF isn't tested, as there is no interface with an IPv4 address");
+    close(FD);
+    return true;
+  }
+
+  // The address of the memory is in a structure that is elsewhere
+  Config.ifc_len = sizeof(Expected);
+  Config.ifc_buf = reinterpret_cast<char*>(Memory);
   Run();
-  const bool Result = ioctl(FD, SIOCGIFCONF, &Config) == 0;
+  const bool Result = ioctl(FD, SIOCGIFCONF, &Config) == 0 && Config.ifc_len == Size && memcmp(Memory, Expected, Size) == 0;
   close(FD);
   return Result;
 }

@@ -35,9 +35,17 @@ static ifconf* MakeConfig(void* Buffer, int Length) {
   return Config;
 }
 
-TEST_CASE("SIOCGIFCONF") {
+static int OpenSocket() {
   const int FD = socket(AF_INET, SOCK_DGRAM, 0);
+  if (FD == -1 && errno == EAFNOSUPPORT) {
+    SKIP("This system has no IPv4");
+  }
   REQUIRE(FD != -1);
+  return FD;
+}
+
+TEST_CASE("SIOCGIFCONF") {
+  const int FD = OpenSocket();
 
   // Without a buffer it returns the size
   auto Config = MakeConfig(nullptr, 0);
@@ -80,8 +88,7 @@ TEST_CASE("SIOCGIFCONF") {
 }
 
 TEST_CASE("SIOCGIFCONF: errors") {
-  const int FD = socket(AF_INET, SOCK_DGRAM, 0);
-  REQUIRE(FD != -1);
+  const int FD = OpenSocket();
   auto Config = MakeConfig(nullptr, 0);
   REQUIRE(ioctl(FD, SIOCGIFCONF, Config) == 0);
   const bool HasInterfaces = Config->ifc_len != 0;
