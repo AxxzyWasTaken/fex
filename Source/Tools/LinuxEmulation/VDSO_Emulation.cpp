@@ -12,6 +12,7 @@
 #include <FEXCore/Utils/VDSOLayout.h>
 #include <FEXCore/fextl/map.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstring>
@@ -48,6 +49,35 @@ namespace VDSOHandlers {
 #define FEX_VDSO_NOFP_ATTR
 #endif
 
+// A page with translated code is write-protected. A store by the vDSO faults, which makes the page writable, but if the vDSO makes a system
+// call instead, the kernel's store fails with EFAULT. So then make the memory writable with a store from here, and do the call again.
+// Returns false if the memory really can't be written. This has the attribute as handlers that have it call it.
+FEX_VDSO_NOFP_ATTR static bool MakeWritable(uint64_t Memory, size_t Size) {
+  namespace UserMem = FEX::HLE::FaultSafeUserMemAccess;
+  if (!Memory || !Size) {
+    // Not used by the call
+    return true;
+  }
+
+  const uint64_t Last = Memory + Size - 1;
+  for (uint64_t Address = Memory; Address <= Last; Address = (Address | (FEXCore::Utils::FEX_PAGE_SIZE - 1)) + 1) {
+    uint8_t Value;
+    if (UserMem::CopyFromUser(&Value, reinterpret_cast<void*>(Address), 1) != 0 ||
+        UserMem::CopyToUser(reinterpret_cast<void*>(Address), &Value, 1) != 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// getrandom() returns all bytes that were asked for if it's not more than 256. Fewer mean that the rest of the buffer is in a page that the
+// kernel couldn't write. For more bytes a short result is allowed, so it's enough to get the first ones through.
+static bool ShouldRepeatGetRandom(int64_t Result, uint64_t Buffer, size_t Size) {
+  constexpr size_t AlwaysComplete = 256;
+  const bool Stopped = Result == -EFAULT || (Size <= AlwaysComplete && Result >= 0 && static_cast<size_t>(Result) < Size);
+  return Stopped && MakeWritable(Buffer, std::min(Size, AlwaysComplete));
+}
+
 // The code in VDSO_Image.cpp calls these. It passes the guest's arguments in an array of registers of the guest's size.
 //
 // For each function there is one that uses the host's libc, and one that uses the vDSO of the host's kernel. The latter ones are compiled
@@ -62,6 +92,10 @@ namespace x64 {
     Args[NumArgs] = Result == -1 ? -errno : Result;
   }
 
+  FEX_VDSO_NOFP_ATTR static bool IsEFAULT(uint64_t Result) {
+    return static_cast<int64_t>(Result) == -EFAULT;
+  }
+
   namespace glibc {
     static void time(void* Data) {
       auto Args = reinterpret_cast<uint64_t*>(Data);
@@ -71,16 +105,25 @@ namespace x64 {
     static void gettimeofday(void* Data) {
       auto Args = reinterpret_cast<uint64_t*>(Data);
       SetResult<2>(Args, ::gettimeofday(reinterpret_cast<struct timeval*>(Args[0]), reinterpret_cast<struct timezone*>(Args[1])));
+      if (IsEFAULT(Args[2]) && MakeWritable(Args[0], sizeof(struct timeval)) && MakeWritable(Args[1], sizeof(struct timezone))) {
+        SetResult<2>(Args, ::gettimeofday(reinterpret_cast<struct timeval*>(Args[0]), reinterpret_cast<struct timezone*>(Args[1])));
+      }
     }
 
     static void clock_gettime(void* Data) {
       auto Args = reinterpret_cast<uint64_t*>(Data);
       SetResult<2>(Args, ::clock_gettime(static_cast<clockid_t>(Args[0]), reinterpret_cast<struct timespec*>(Args[1])));
+      if (IsEFAULT(Args[2]) && MakeWritable(Args[1], sizeof(struct timespec))) {
+        SetResult<2>(Args, ::clock_gettime(static_cast<clockid_t>(Args[0]), reinterpret_cast<struct timespec*>(Args[1])));
+      }
     }
 
     static void clock_getres(void* Data) {
       auto Args = reinterpret_cast<uint64_t*>(Data);
       SetResult<2>(Args, ::clock_getres(static_cast<clockid_t>(Args[0]), reinterpret_cast<struct timespec*>(Args[1])));
+      if (IsEFAULT(Args[2]) && MakeWritable(Args[1], sizeof(struct timespec))) {
+        SetResult<2>(Args, ::clock_getres(static_cast<clockid_t>(Args[0]), reinterpret_cast<struct timespec*>(Args[1])));
+      }
     }
 
     static void getrandom(void* Data) {
@@ -111,6 +154,9 @@ namespace x64 {
       }
 
       SetResult<5>(Args, ::syscall(SYS_getrandom, Buffer, Length, Flags));
+      if (ShouldRepeatGetRandom(Args[5], Args[0], Length)) {
+        SetResult<5>(Args, ::syscall(SYS_getrandom, Buffer, Length, Flags));
+      }
     }
   } // namespace glibc
 
@@ -130,22 +176,35 @@ namespace x64 {
     FEX_VDSO_NOFP_ATTR static void gettimeofday(void* Data) {
       auto Args = reinterpret_cast<uint64_t*>(Data);
       Args[2] = VDSOHandlers::GetTimeOfDayPtr(reinterpret_cast<struct timeval*>(Args[0]), reinterpret_cast<struct timezone*>(Args[1]));
+      if (IsEFAULT(Args[2]) && MakeWritable(Args[0], sizeof(struct timeval)) && MakeWritable(Args[1], sizeof(struct timezone))) {
+        Args[2] = VDSOHandlers::GetTimeOfDayPtr(reinterpret_cast<struct timeval*>(Args[0]), reinterpret_cast<struct timezone*>(Args[1]));
+      }
     }
 
     FEX_VDSO_NOFP_ATTR static void clock_gettime(void* Data) {
       auto Args = reinterpret_cast<uint64_t*>(Data);
       Args[2] = VDSOHandlers::ClockGetTimePtr(static_cast<clockid_t>(Args[0]), reinterpret_cast<struct timespec*>(Args[1]));
+      if (IsEFAULT(Args[2]) && MakeWritable(Args[1], sizeof(struct timespec))) {
+        Args[2] = VDSOHandlers::ClockGetTimePtr(static_cast<clockid_t>(Args[0]), reinterpret_cast<struct timespec*>(Args[1]));
+      }
     }
 
     FEX_VDSO_NOFP_ATTR static void clock_getres(void* Data) {
       auto Args = reinterpret_cast<uint64_t*>(Data);
       Args[2] = VDSOHandlers::ClockGetResPtr(static_cast<clockid_t>(Args[0]), reinterpret_cast<struct timespec*>(Args[1]));
+      if (IsEFAULT(Args[2]) && MakeWritable(Args[1], sizeof(struct timespec))) {
+        Args[2] = VDSOHandlers::ClockGetResPtr(static_cast<clockid_t>(Args[0]), reinterpret_cast<struct timespec*>(Args[1]));
+      }
     }
 
     static void getrandom(void* Data) {
       auto Args = reinterpret_cast<uint64_t*>(Data);
       Args[5] = VDSOHandlers::GetRandomPtr(reinterpret_cast<void*>(Args[0]), Args[1], static_cast<uint32_t>(Args[2]),
                                            reinterpret_cast<void*>(Args[3]), Args[4]);
+      if (ShouldRepeatGetRandom(Args[5], Args[0], Args[1])) {
+        Args[5] = VDSOHandlers::GetRandomPtr(reinterpret_cast<void*>(Args[0]), Args[1], static_cast<uint32_t>(Args[2]),
+                                             reinterpret_cast<void*>(Args[3]), Args[4]);
+      }
     }
   } // namespace VDSO
 } // namespace x64
@@ -205,7 +264,11 @@ namespace x32 {
 
     static void clock_gettime64(void* Data) {
       auto Args = reinterpret_cast<uint32_t*>(Data);
-      SetResult(Args, ::clock_gettime(static_cast<clockid_t>(Args[0]), Pointer<struct timespec>(Args[1])));
+      const auto Clock = static_cast<clockid_t>(Args[0]);
+      SetResult(Args, ::clock_gettime(Clock, Pointer<struct timespec>(Args[1])));
+      if (static_cast<int>(Args[0]) == -EFAULT && MakeWritable(Args[1], sizeof(struct timespec))) {
+        SetResult(Args, ::clock_gettime(Clock, Pointer<struct timespec>(Args[1])));
+      }
     }
 
     static void clock_getres(void* Data) {
@@ -265,7 +328,11 @@ namespace x32 {
 
     FEX_VDSO_NOFP_ATTR static void clock_gettime64(void* Data) {
       auto Args = reinterpret_cast<uint32_t*>(Data);
-      Args[0] = VDSOHandlers::ClockGetTimePtr(static_cast<clockid_t>(Args[0]), Pointer<struct timespec>(Args[1]));
+      const auto Clock = static_cast<clockid_t>(Args[0]);
+      Args[0] = VDSOHandlers::ClockGetTimePtr(Clock, Pointer<struct timespec>(Args[1]));
+      if (static_cast<int>(Args[0]) == -EFAULT && MakeWritable(Args[1], sizeof(struct timespec))) {
+        Args[0] = VDSOHandlers::ClockGetTimePtr(Clock, Pointer<struct timespec>(Args[1]));
+      }
     }
 
     FEX_VDSO_NOFP_ATTR static void clock_getres(void* Data) {
