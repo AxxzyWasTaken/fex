@@ -754,6 +754,8 @@ private:
   // Not 0 while a unit is compiled that counts its entries. The count is in front of its code.
   uint32_t HotCount {};
   ARMEmitter::BackwardLabel EntryCount {};
+  // Guest address of the entry, for the addresses in a unit that counts. See InsertGuestRIPMove.
+  ARMEmitter::BackwardLabel EntryRIP {};
   ARMEmitter::ForwardLabel CountUsedUp {};
 
   // ARM64EC lazy FEAT_AFP: emit a 2-instruction (3 under far jumps) fast-path guard (ldrb + cbz to cold stub)

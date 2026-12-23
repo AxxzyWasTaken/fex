@@ -1056,6 +1056,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   PendingExternalEntryStubs.clear();
 #endif
   EntryCount = {};
+  EntryRIP = {};
   CountUsedUp = {};
   BlockAFPEnsured = false;
   BlockHasArm64ECFastLeaf = false;
@@ -1095,6 +1096,8 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   if (HotCount) {
     (void)Bind(&EntryCount);
     dc32(HotCount);
+    (void)Bind(&EntryRIP);
+    dc64(Entry);
   }
 
   // AAPCS64

@@ -1018,7 +1018,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
   }
 
   // Run the passmanager over the IR from the dispatcher
-  Thread->PassManager->Run(IREmitter);
+  Thread->PassManager->Run(IREmitter, Counted);
 
   // Debug
   if (ShouldDump) {
