@@ -13,7 +13,7 @@
       "SVE256",
       "SVE128"
     ],
-    "BinaryCacheVersion": 89
+    "BinaryCacheVersion": 91
   },
   "Instructions": {
     "vmovups xmm0, xmm0": {
