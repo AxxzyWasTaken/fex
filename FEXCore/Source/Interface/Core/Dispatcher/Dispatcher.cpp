@@ -1066,8 +1066,29 @@ void Dispatcher::EmitDispatcher() {
     sub(TMP1, TMP1, TMP2);
   };
 
-  // Expects the guest state like LoopTop: static registers in place, RIP in the context.
+  // This and the next one expect the guest state like LoopTop: static registers in place, RIP in the context.
   ARMEmitter::BackwardLabel CodeWasDropped;
+  {
+    (void)Bind(&CodeWasDropped);
+
+    // Emptying the stack can free and allocate memory on Windows. The guard keeps Wine from calling back into FEX for that.
+    EmitSignalGuardedRegion([&]() {
+      SpillStaticRegs(TMP1);
+
+      mov(ARMEmitter::XReg::x0, STATE);
+      LoadConstant(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r1, reinterpret_cast<uintptr_t>(&Context::ContextImpl::SerializeThreadFromJit));
+      if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
+        GenerateIndirectRuntimeCall<void, void*>(ARMEmitter::Reg::r1);
+      } else {
+        blr(ARMEmitter::Reg::r1);
+      }
+
+      FillStaticRegs();
+    });
+
+    (void)b(&LoopTop);
+  }
+
   {
     // Blocks that end with a serializing instruction come here, except for CPUID. See ContextImpl::SerializeThread.
     SerializeHandlerAddress = GetCursorAddress<uint64_t>();
@@ -1077,21 +1098,9 @@ void Dispatcher::EmitDispatcher() {
     isb();
 
     EmitCompareCodeDrops();
-    (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &LoopTop);
+    (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &CodeWasDropped);
 
-    (void)Bind(&CodeWasDropped);
-    SpillStaticRegs(TMP1);
-
-    mov(ARMEmitter::XReg::x0, STATE);
-    LoadConstant(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r1, reinterpret_cast<uintptr_t>(&Context::ContextImpl::SerializeThreadFromJit));
-    if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
-      GenerateIndirectRuntimeCall<void, void*>(ARMEmitter::Reg::r1);
-    } else {
-      blr(ARMEmitter::Reg::r1);
-    }
-
-    FillStaticRegs();
-    (void)b(&LoopTop);
+    EmitL1Lookup();
   }
 
   {
