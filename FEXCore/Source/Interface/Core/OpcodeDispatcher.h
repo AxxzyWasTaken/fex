@@ -1376,9 +1376,9 @@ protected:
     MayHaveChangedCode = true;
   }
 
-  // An instruction can change the form of the carry before it accesses memory. Mark it again in that case.
-  void RecordGuestMemoryAccess() override {
-    // Optimization passes emit memory accesses as well.
+  // An instruction can change the form of the carry before an op that can fault. Mark it again in that case.
+  void RecordCanFault() override {
+    // Optimization passes emit such ops as well.
     if (GuestInstruction.Mark != CarryMark() && GuestInstruction.Mark != InstructionMark::NoInstruction) {
       MarkGuestInstruction();
     }
