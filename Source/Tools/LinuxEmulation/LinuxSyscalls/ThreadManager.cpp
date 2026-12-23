@@ -611,6 +611,10 @@ void ThreadManager::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThre
   for (auto& Parked : ParkedThreads) {
     if (Parked.Thread) {
       Parked.Thread->ThreadStats = nullptr;
+      if (Parked.Taken) {
+        // A signal for the thread that was starting with it may have left this protected, see ContextImpl::ParkThread.
+        mprotect(reinterpret_cast<void*>(&Parked.Thread->InterruptFaultPage), sizeof(Parked.Thread->InterruptFaultPage), PROT_READ | PROT_WRITE);
+      }
       Parked.Taken = false;
       Parked.Ready.store(true, std::memory_order_relaxed);
     }
