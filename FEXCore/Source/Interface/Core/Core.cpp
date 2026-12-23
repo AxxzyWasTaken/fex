@@ -1730,10 +1730,6 @@ bool ContextImpl::InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length
       it = CodeBufferList.erase(it);
     }
   }
-  if (Invalidated) {
-    // The page of the code is only made writable after this. So a thread that knows of a change also sees the new count.
-    CodeDrops.fetch_add(1, std::memory_order_release);
-  }
   return Invalidated;
 }
 
@@ -1756,6 +1752,14 @@ void ContextImpl::InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadS
   }
 }
 
+void ContextImpl::CountCodeDrop() {
+#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+  LOGMAN_THROW_A_FMT(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
+#endif
+
+  CodeDrops.fetch_add(1, std::memory_order_release);
+}
+
 // On x86, a thread can go on with old code after another thread changed it, but only up to its next serializing instruction.
 //
 // Dropping code removes the links and lookup entries that lead to it, and empties all call-return stacks. A thread that is in that code
@@ -1763,6 +1767,9 @@ void ContextImpl::InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadS
 //
 // So blocks end at serializing instructions, and the thread compares the number of drops with that of the last time there. If they
 // differ, it empties its own stack. It has left its block at that point, so nothing leads to the dropped code anymore.
+//
+// A drop is counted when the caches of all threads are clear, and before the guest code can change. Earlier, a thread could take the new
+// number and then still enter the dropped code through its own cache. Later, it could know of the change and not see the new number.
 bool ContextImpl::SerializeThread(FEXCore::Core::InternalThreadState* Thread, uint64_t SeenCodeDrops) {
   // Read before the stack is emptied: if there is another drop meanwhile, the next time finds it.
   const auto Current = CodeDrops.load(std::memory_order_acquire);
