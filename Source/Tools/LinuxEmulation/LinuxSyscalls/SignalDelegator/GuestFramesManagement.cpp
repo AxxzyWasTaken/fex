@@ -18,6 +18,7 @@ $end_info$
 #include <FEXCore/Utils/MathUtils.h>
 #include <FEXCore/Utils/SignalDelegatorHelpers.h>
 #include <FEXCore/Utils/SignalScopeGuards.h>
+#include <FEXCore/Utils/TypeDefines.h>
 
 #include <csignal>
 #include <cstddef>
@@ -401,9 +402,26 @@ uint64_t SignalDelegator::RestoreRTFrame_ia32(FEXCore::Core::InternalThreadState
   return guest_uctx->uc.uc_sigmask.val[0];
 }
 
+// Checks that a signal frame can be written to this part of the guest's stack. Pages with translated code are write-protected, and are made
+// writable by this. Needs SIGSEGV and SIGBUS to be unblocked.
+static bool MakeFrameWritable(uint64_t Begin, uint64_t End) {
+  // The frame overwrites this memory anyway, so writing back one byte of each page changes nothing.
+  for (uint64_t Address = Begin; Address - Begin < End - Begin;
+       Address = FEXCore::AlignDown(Address, FEXCore::Utils::FEX_PAGE_SIZE) + FEXCore::Utils::FEX_PAGE_SIZE) {
+    if (!FaultSafeUserMemAccess::TryMakeWritable(reinterpret_cast<uint8_t*>(Address))) {
+      return false;
+    }
+  }
+  return true;
+}
+
 uint64_t SignalDelegator::SetupFrame_x64(FEXCore::Core::InternalThreadState* Thread, ArchHelpers::Context::ContextBackup* ContextBackup,
                                          FEXCore::Core::CpuStateFrame* Frame, int Signal, siginfo_t* HostSigInfo, void* ucontext,
                                          GuestSigAction* GuestAction, stack_t* GuestStack, uint64_t NewGuestSP, const uint32_t eflags) {
+  if (!(GuestAction->sa_flags & X86_SA_RESTORER)) {
+    // The handler would have no address to return to. In 32-bit programs, the VDSO has one.
+    return 0;
+  }
 
   // Back up past the redzone, which is 128bytes
   // 32-bit doesn't have a redzone
@@ -440,6 +458,11 @@ uint64_t SignalDelegator::SetupFrame_x64(FEXCore::Core::InternalThreadState* Thr
   NewGuestSP -= sizeof(FEXCore::x86_64::ucontext_t);
   NewGuestSP = FEXCore::AlignDown(NewGuestSP, alignof(FEXCore::x86_64::ucontext_t));
   uint64_t UContextLocation = NewGuestSP;
+
+  // The return address goes below all of these.
+  if (!MakeFrameWritable(UContextLocation - sizeof(uint64_t), HostStackLocation + sizeof(uint64_t))) {
+    return 0;
+  }
 
   ContextBackup->FPStateLocation = FPStateLocation;
   ContextBackup->UContextLocation = UContextLocation;
@@ -544,16 +567,8 @@ uint64_t SignalDelegator::SetupFrame_x64(FEXCore::Core::InternalThreadState* Thr
   Frame->State.gregs[FEXCore::X86State::REG_RDX] = UContextLocation;
 
   // Set up the new SP for stack handling
-  // The host is required to provide us a restorer.
-  // If the guest didn't provide a restorer then the application should fail with a SIGSEGV.
-  // TODO: Emulate SIGSEGV when the guest doesn't provide a restorer.
   NewGuestSP -= 8;
-  if (GuestAction->restorer) {
-    *(uint64_t*)NewGuestSP = (uint64_t)GuestAction->restorer;
-  } else {
-    // XXX: Emulate SIGSEGV here
-    // *(uint64_t*)NewGuestSP = SignalReturn;
-  }
+  *(uint64_t*)NewGuestSP = (uint64_t)GuestAction->restorer;
 
   return NewGuestSP;
 }
@@ -582,6 +597,10 @@ uint64_t SignalDelegator::SetupFrame_ia32(FEXCore::Core::InternalThreadState* Th
   NewGuestSP -= sizeof(SigFrame_i32);
   NewGuestSP = FEXCore::AlignDown(NewGuestSP, alignof(SigFrame_i32));
   uint64_t SigFrameLocation = NewGuestSP;
+
+  if (!MakeFrameWritable(SigFrameLocation, HostStackLocation + sizeof(uint64_t))) {
+    return 0;
+  }
 
   ContextBackup->FPStateLocation = FPStateLocation;
   ContextBackup->UContextLocation = SigFrameLocation;
@@ -716,6 +735,11 @@ uint64_t SignalDelegator::SetupRTFrame_ia32(FEXCore::Core::InternalThreadState* 
   NewGuestSP = FEXCore::AlignDown(NewGuestSP, alignof(RTSigFrame_i32));
 
   uint64_t SigFrameLocation = NewGuestSP;
+
+  if (!MakeFrameWritable(SigFrameLocation, HostStackLocation + sizeof(uint64_t))) {
+    return 0;
+  }
+
   RTSigFrame_i32* guest_uctx = reinterpret_cast<RTSigFrame_i32*>(SigFrameLocation);
   // Store where the host context lives in the guest stack.
   *(uint64_t*)HostStackLocation = (uint64_t)ContextBackup;
