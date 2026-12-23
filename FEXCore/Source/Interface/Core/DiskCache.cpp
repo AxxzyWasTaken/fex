@@ -1042,6 +1042,7 @@ namespace DiskCache {
 
     XXH128_hash_t LiveGuestHash;
     uint64_t LastFootprintHashed = 0;
+    uint32_t LastGuestSize = 0;
     bool FirstHash = true; // 0 is probably a valid footprint hash so we need an extra bit there
     bool TriedMainEntry = false;
     struct CandidateSnapshot {
@@ -1182,8 +1183,8 @@ namespace DiskCache {
 
       {
         const CandidateSnapshot& Entry = Candidate;
-        // only renew the hash if the candidate footprint is different than previous
-        if (FirstHash || LastFootprintHashed != CurrentFootprint) {
+        // only renew the hash and the pages if the candidate footprint or size is different than previous
+        if (FirstHash || LastFootprintHashed != CurrentFootprint || LastGuestSize != Entry.GuestSize) {
           GuestPages = PagesOfExtents(GuestRIP, StartPage, Entry.GuestSize, GuestExtents, MultiplePages);
           // Before the bytes are read: a write between the two wouldn't fault, and the block would run although its code has changed.
           // A write after this faults, and its invalidation waits until the block is in the lookup tables.
@@ -1200,6 +1201,7 @@ namespace DiskCache {
           }
           LiveGuestHash = XXH3_128bits_digest(&HashState);
           LastFootprintHashed = CurrentFootprint;
+          LastGuestSize = Entry.GuestSize;
           FirstHash = false;
         }
 

@@ -1107,6 +1107,51 @@ TEST_CASE("DiskCache - the target of a branch is on a page of the block") {
   FEXCore::Config::Shutdown();
 }
 
+// A lookup reuses the hash of the guest's code for the next candidate if that compares the same bytes. Such a block can still end elsewhere.
+TEST_CASE("DiskCache - candidates that compare the same bytes have their own pages") {
+  constexpr uint64_t PageSize = FEXCore::Utils::FEX_PAGE_SIZE;
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  {
+    Process P;
+    const auto RIP = P.RIP(0) + PageSize - 8;
+    uint8_t& FirstByte = P.Code[PageSize - 8];
+    FEXCore::ExecutableFileInfo File;
+    const FEXCore::ExecutableFileSectionInfo Region {File, P.RIP(0), P.RIP(0), P.RIP(0) + Process::CodeSize};
+    auto& Cache = P.Impl->DiskCache;
+    using Decoder = FEXCore::Frontend::Decoder;
+    std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+
+    // The first six bytes are compared. The long block ends on the next page.
+    constexpr uint8_t LongBlock = 1, ShortBlock = 2;
+    const auto Store = [&](uint8_t Block, uint64_t Size) {
+      FirstByte = Block;
+      std::optional<uint64_t> Key;
+      REQUIRE_FALSE(Cache.Lookup(P.Thread, Region, RIP, Key));
+      REQUIRE(Key);
+      Decoder::DecodedBlockInformation Info {};
+      Info.Blocks.push_back({.Entry = RIP, .Size = 6, .BlockStatus = Decoder::DecodedBlockStatus::SUCCESS});
+      uint8_t HostCode[12] {};
+      FEXCore::CPU::CPUBackend::CompiledCode Compiled {.BlockBegin = HostCode, .EntryPoints = {{RIP, HostCode}}, .Size = sizeof(HostCode)};
+      REQUIRE(Cache.Store(P.Thread, Region, RIP, *Key, {reinterpret_cast<const uint8_t*>(RIP), Size}, Compiled, {}, &Info));
+    };
+    Store(LongBlock, 12);
+    // Later ones are tried first.
+    Store(ShortBlock, 6);
+
+    const auto PagesOf = [&](uint8_t Block) {
+      FirstByte = Block;
+      std::optional<uint64_t> Key;
+      const auto Hit = Cache.Lookup(P.Thread, Region, RIP, Key);
+      REQUIRE(Hit);
+      return std::vector<uint64_t> {Hit->GuestPages.begin(), Hit->GuestPages.end()};
+    };
+    CHECK(PagesOf(LongBlock) == std::vector {P.RIP(0), P.RIP(0) + PageSize});
+    CHECK(PagesOf(ShortBlock) == std::vector {P.RIP(0)});
+  }
+  FEXCore::Config::Shutdown();
+}
+
 // A write to a page that isn't protected yet goes unnoticed. So whatever another thread writes until the protection has to be seen by the
 // comparison that follows it.
 TEST_CASE("DiskCache - all pages of a block are protected before they are compared") {
