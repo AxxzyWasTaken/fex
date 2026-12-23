@@ -1169,13 +1169,12 @@ CondClass DeadFlagCalculationEliminination::X86ToArmFloatCond(CondClass X86) {
   // E would be "equal or unordered", no condition code.
   // G would be "greater than or less than", no condition code.
   //
-  // SF/OF conditions are trivial and therefore shouldn't actually be generated
+  // SF and OF are 0 after a compare. So LE would be ZF, the same as E.
   switch (X86) {
   case CondClass::UGE /* A  */: return CondClass::FGE /* GE */;
   case CondClass::UGT /* AE */: return CondClass::FGT /* GT */;
   case CondClass::ULT /* B  */: return CondClass::SLT /* LT */;
   case CondClass::ULE /* BE */: return CondClass::SLE /* LE */;
-  case CondClass::SLE /* LE */: return CondClass::SLE /* LE */;
   default: return CondClass::AL;
   }
 }
