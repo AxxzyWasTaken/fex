@@ -55,6 +55,8 @@ struct ThreadStateObject : public FEXCore::Allocator::FEXAllocOperators {
     int Signal;
     // The guest has blocked the signal, but the mask of the syscall that it has interrupted allows it.
     bool AllowedBySyscall;
+    // The mask of the syscall that the signal has ended, if that has one. It is only for the first handler that starts after the syscall.
+    std::optional<uint64_t> SyscallMask;
   };
   static constexpr size_t MAX_DEFERRED_SIGNALS = 64;
 

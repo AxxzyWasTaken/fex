@@ -19,11 +19,13 @@
 
 static volatile int Calls;
 static uint64_t MaskInFrame;
+static sigset_t MaskInHandler;
 
 static void Handler(int, siginfo_t*, void* Context) {
   Calls = Calls + 1;
   // The kernel only has 64 bits
   memcpy(&MaskInFrame, &static_cast<ucontext_t*>(Context)->uc_sigmask, sizeof(MaskInFrame));
+  sigprocmask(SIG_SETMASK, nullptr, &MaskInHandler);
 }
 
 template<typename F>
@@ -34,18 +36,31 @@ static void Check(F&& Wait) {
   REQUIRE(sigaction(SIGUSR1, &Action, nullptr) == 0);
   REQUIRE(sigaction(SIGALRM, &Action, nullptr) == 0);
 
-  sigset_t Blocked, Empty, Now;
+  // The mask of the call allows the two signals, and it blocks one that the thread doesn't block.
+  sigset_t Blocked, Empty, Mask, Now;
   sigemptyset(&Empty);
-  sigemptyset(&Blocked);
-  sigaddset(&Blocked, SIGUSR1);
-  sigaddset(&Blocked, SIGALRM);
-  REQUIRE(sigprocmask(SIG_SETMASK, &Blocked, nullptr) == 0);
+  sigemptyset(&Mask);
+  sigaddset(&Mask, SIGWINCH);
 
-  // One time a signal that is there already, and one time a signal that arrives during the call.
-  for (int Signal : {SIGUSR1, SIGALRM}) {
-    CAPTURE(Signal);
+  // A signal that is there already, one that arrives during the call, and one that the thread hasn't blocked either.
+  struct Case {
+    int Signal;
+    bool BlockedByThread;
+  };
+  for (const auto& C : {Case {SIGUSR1, true}, Case {SIGALRM, true}, Case {SIGALRM, false}}) {
+    const int Signal = C.Signal;
+    const bool BlockedByThread = C.BlockedByThread;
+    CAPTURE(Signal, BlockedByThread);
+    sigemptyset(&Blocked);
+    sigaddset(&Blocked, SIGUSR1);
+    if (BlockedByThread) {
+      sigaddset(&Blocked, SIGALRM);
+    }
+    REQUIRE(sigprocmask(SIG_SETMASK, &Blocked, nullptr) == 0);
+
     Calls = 0;
     MaskInFrame = 0;
+    sigemptyset(&MaskInHandler);
     if (Signal == SIGUSR1) {
       raise(Signal);
       CHECK(Calls == 0);
@@ -57,15 +72,22 @@ static void Check(F&& Wait) {
 
     const timespec Timeout {.tv_sec = 10, .tv_nsec = 0};
     errno = 0;
-    CHECK(Wait(&Timeout, &Empty) == -1);
+    CHECK(Wait(&Timeout, &Mask) == -1);
     CHECK(errno == EINTR);
     CHECK(Calls == 1);
 
+    // The handler still has the mask of the call, and its own signal.
+    CHECK(sigismember(&MaskInHandler, SIGWINCH) == 1);
+    CHECK(sigismember(&MaskInHandler, SIGUSR1) == (Signal == SIGUSR1));
+    CHECK(sigismember(&MaskInHandler, SIGALRM) == (Signal == SIGALRM));
+
     // The old mask is in the frame, and back after the handler.
-    CHECK((MaskInFrame & (1ULL << (Signal - 1))) != 0);
+    CHECK(((MaskInFrame & (1ULL << (Signal - 1))) != 0) == BlockedByThread);
+    CHECK((MaskInFrame & (1ULL << (SIGWINCH - 1))) == 0);
     REQUIRE(sigprocmask(SIG_SETMASK, nullptr, &Now) == 0);
     CHECK(sigismember(&Now, SIGUSR1) == 1);
-    CHECK(sigismember(&Now, SIGALRM) == 1);
+    CHECK(sigismember(&Now, SIGALRM) == BlockedByThread);
+    CHECK(sigismember(&Now, SIGWINCH) == 0);
     REQUIRE(sigpending(&Now) == 0);
     CHECK(sigismember(&Now, Signal) == 0);
   }

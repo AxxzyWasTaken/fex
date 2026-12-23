@@ -890,6 +890,57 @@ bool SignalDelegator::HandleFrontendSIGSEGV(FEXCore::Core::InternalThreadState* 
   return false;
 }
 
+// ppoll, pselect6, epoll_pwait and others have a signal mask of their own while they wait. If a signal ends the wait, Linux starts its
+// handler before the thread gets back its own mask: the handler's sa_mask is added to the mask of the syscall, and only the frame has the
+// mask of the thread. Returns the mask of the syscall if the signal has just ended one of them.
+static std::optional<uint64_t> GetMaskOfInterruptedSyscall(int Signal, void* UContext) {
+#ifdef ARCHITECTURE_arm64
+  // The kernel has only changed the register of the result.
+  const auto* GPRs = ArchHelpers::Context::GetArmGPRs(UContext);
+  if (GPRs[0] != static_cast<uint64_t>(-EINTR)) {
+    return std::nullopt;
+  }
+
+  auto Read = [](uint64_t Address, auto* Value) {
+    return FaultSafeUserMemAccess::CopyFromUser(Value, reinterpret_cast<const void*>(Address), sizeof(*Value)) != EFAULT;
+  };
+
+  constexpr uint32_t SVC = 0xD400'0001;
+  uint32_t Instruction {};
+  if (!Read(ArchHelpers::Context::GetPc(UContext) - 4, &Instruction) || Instruction != SVC) {
+    return std::nullopt;
+  }
+
+  uint64_t MaskAddress {};
+  switch (GPRs[8]) {
+  case SYSCALL_DEF(ppoll): MaskAddress = GPRs[3]; break;
+  case SYSCALL_DEF(epoll_pwait):
+  case SYSCALL_DEF(epoll_pwait2): MaskAddress = GPRs[4]; break;
+  case SYSCALL_DEF(pselect6):
+  case SYSCALL_DEF(io_pgetevents):
+    // A struct with the address and the size.
+    if (GPRs[5] == 0 || !Read(GPRs[5], &MaskAddress)) {
+      return std::nullopt;
+    }
+    break;
+  default: return std::nullopt;
+  }
+
+  uint64_t Mask {};
+  if (MaskAddress == 0 || !Read(MaskAddress, &Mask)) {
+    return std::nullopt;
+  }
+
+  // A signal that this mask blocks has arrived later, when the thread had its own mask again.
+  if (Mask & (1ULL << (Signal - 1))) {
+    return std::nullopt;
+  }
+  return Mask;
+#else
+  return std::nullopt;
+#endif
+}
+
 void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObject, int Signal, void* Info, void* UContext) {
   auto Thread = ThreadObject->Thread;
   ucontext_t* _context = (ucontext_t*)UContext;
@@ -910,6 +961,11 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
   // ended with EINTR at that point, so it doesn't need a signal anymore. A thunk may go on and wait again.
   const bool BehindAllowedSignal =
     (Thread->CurrentFrame->InSyscallInfo & FEXCore::Core::CpuStateFrame::IN_THUNK_CALL) == 0 && HasSignalAllowedBySyscall(ThreadObject);
+
+  std::optional<uint64_t> SyscallMask;
+  if (!BetweenChecks && IsAsyncSignal(&SigInfo, Signal)) {
+    SyscallMask = GetMaskOfInterruptedSyscall(Signal, UContext);
+  }
 
   bool FromDeferredFault = false;
   if (Signal == SIGSEGV && SigInfo.si_code == SEGV_ACCERR && SigInfo.si_addr == reinterpret_cast<void*>(&Thread->InterruptFaultPage)) {
@@ -950,6 +1006,7 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
 
       Signal = Selected.Signal;
       SigInfo = Selected.Info;
+      SyscallMask = Selected.SyscallMask;
       // Remove only the popped signal's temporary defer mask while preserving CurrentSignalMask
       // (including any enclosing synchronous signal handler's sa_mask) and remaining deferred masks.
       const uint64_t RestoredHostMask = MaskToHostSigMask(ThreadObject->SignalInfo.CurrentSignalMask.Val | GetDeferredSignalsMask(ThreadObject));
@@ -999,8 +1056,12 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
     constexpr int LINUX_SIGRTMIN = 32;
     if (Signal < LINUX_SIGRTMIN) {
       for (size_t i = 0; i < ThreadObject->SignalInfo.DeferredSignalFrameCount; ++i) {
-        if (ThreadObject->SignalInfo.DeferredSignalFrames[i].Signal == Signal) {
-          ThreadObject->SignalInfo.DeferredSignalFrames[i].AllowedBySyscall |= AllowedBySyscall;
+        auto& Deferred = ThreadObject->SignalInfo.DeferredSignalFrames[i];
+        if (Deferred.Signal == Signal) {
+          Deferred.AllowedBySyscall |= AllowedBySyscall;
+          if (SyscallMask) {
+            Deferred.SyscallMask = SyscallMask;
+          }
           if (SignalIsDeliverable) {
             mprotect(reinterpret_cast<void*>(&Thread->InterruptFaultPage), sizeof(Thread->InterruptFaultPage), PROT_NONE);
           }
@@ -1013,6 +1074,7 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
         auto& Deferred = ThreadObject->SignalInfo.DeferredSignalFrames[i];
         if (Deferred.Signal == Signal && !Deferred.AllowedBySyscall) {
           Deferred.AllowedBySyscall = true;
+          Deferred.SyscallMask = SyscallMask;
           AllowedBySyscall = false;
           break;
         }
@@ -1034,6 +1096,7 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
       .Info = SigInfo,
       .Signal = Signal,
       .AllowedBySyscall = AllowedBySyscall,
+      .SyscallMask = SyscallMask,
     };
 
     // Mask only this queued signal on the host (if not Required) so it cannot re-deliver while
@@ -1083,8 +1146,13 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
     if (Handler.GuestHandler &&
         Handler.GuestHandler(Thread, Signal, &SigInfo, UContext, &Handler.GuestAction, &ThreadObject->SignalInfo.GuestAltStack)) {
       // POSIX/Linux signal delivery ORs sa_mask (and Signal unless SA_NODEFER) into the existing blocked mask.
-      const uint64_t NewGuestMask = GetGuestSignalHandlerMask(Signal, ThreadObject->SignalInfo.CurrentSignalMask.Val);
+      const uint64_t NewGuestMask = GetGuestSignalHandlerMask(Signal, SyscallMask.value_or(ThreadObject->SignalInfo.CurrentSignalMask.Val));
       ThreadObject->SignalInfo.CurrentSignalMask.Val = NewGuestMask;
+
+      // Signals that arrived together with this one interrupt its handler, or run after it.
+      for (size_t i = 0; i < ThreadObject->SignalInfo.DeferredSignalFrameCount; ++i) {
+        ThreadObject->SignalInfo.DeferredSignalFrames[i].SyscallMask.reset();
+      }
 
       const uint64_t NewHostMask = MaskToHostSigMask(NewGuestMask | GetDeferredSignalsMask(ThreadObject));
       memcpy(&_context->uc_sigmask, &NewHostMask, sizeof(uint64_t));
