@@ -37,7 +37,9 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
       // fds is allowed to be garbage if nfds is zero.
       FaultSafeUserMemAccess::VerifyIsWritable(fds, sizeof(struct pollfd) * nfds);
     }
-    struct timespec Timeout {.tv_sec = timeout / 1000, .tv_nsec = timeout % 1000 * 1'000'000};
+    struct timespec Timeout {};
+    Timeout.tv_sec = timeout / 1000;
+    Timeout.tv_nsec = timeout % 1000 * 1'000'000;
     uint64_t Result = LastSyscall(Frame, SYSCALL_DEF(ppoll), fds, nfds, timeout >= 0 ? &Timeout : nullptr, nullptr, 0);
     SYSCALL_ERRNO();
   });
