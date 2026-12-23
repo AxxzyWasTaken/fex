@@ -22,11 +22,13 @@ $end_info$
 #include <FEXCore/IR/IR.h>
 #include <FEXCore/Utils/Allocator.h>
 #include <FEXCore/Utils/Event.h>
+#include <FEXCore/Utils/OwnFDs.h>
 #include <FEXCore/Utils/SignalDelegatorHelpers.h>
 #include <FEXCore/Utils/X64SyscallHelpers.h>
 
 #include <FEXHeaderUtils/Syscalls.h>
 
+#include <atomic>
 #include <grp.h>
 #include <limits.h>
 #include <linux/futex.h>
@@ -242,6 +244,9 @@ static pid_t CloneFork(TypeOfClone Type, const clone_args& args) {
   return Result == -1 ? -errno : Result;
 }
 
+// In a vfork child, the write end of the pipe that its parent waits for.
+static std::atomic<int> VForkPipe {-1};
+
 // Like CloneFork. The parent also gets an FD for WaitForVForkChild. It is the read end of a pipe that the child closes when it exits or calls
 // execve.
 // FEX can't use `waitpid` for this since the child process may want to use it.
@@ -258,9 +263,15 @@ static pid_t CloneVFork(TypeOfClone Type, const clone_args& args, int* WaitFD) {
     ::close(FDs[1]);
   }
   if (Result > 0) {
-    *WaitFD = FDs[0];
+    // Other threads of the guest still run.
+    *WaitFD = FEXCore::Utils::OwnFDs::Adopt(FDs[0]);
   } else {
     ::close(FDs[0]);
+  }
+  if (Result == 0) {
+    // Launchers close everything from 3 on before execve, which must not wake the parent.
+    VForkPipe = FDs[1];
+    FEXCore::Utils::OwnFDs::Adopt(VForkPipe);
   }
   return Result;
 }
@@ -270,6 +281,7 @@ static void WaitForVForkChild(int FD) {
   pollfd PollFD {.fd = FD, .events = POLLIN, .revents = 0};
   while (::poll(&PollFD, 1, -1) == -1 && errno == EINTR)
     ;
+  FEXCore::Utils::OwnFDs::Release(FD);
   ::close(FD);
 }
 

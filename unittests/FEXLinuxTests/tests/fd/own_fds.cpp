@@ -13,6 +13,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <string>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -175,6 +176,38 @@ int FillWithDecoys(const Fixture& F, int Count) {
   return 0;
 }
 } // namespace
+
+// Memory that the parent and the child share, also if vfork is a fork.
+struct SharedInt {
+  SharedInt()
+    : Value(static_cast<volatile int*>(mmap(nullptr, sizeof(int), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0))) {
+    REQUIRE(Value != MAP_FAILED);
+  }
+  ~SharedInt() {
+    munmap(const_cast<int*>(Value), sizeof(int));
+  }
+  volatile int* const Value;
+};
+
+// Returns what the child has stored by the time vfork returns in the parent, or -1.
+__attribute__((noinline)) int VForkAndClose(volatile int* Shared, bool WithDup2) {
+  const pid_t PID = vfork();
+  if (PID == 0) {
+    if (WithDup2) {
+      for (int i = 3; i < 1024; ++i) {
+        dup2(0, i);
+      }
+    } else {
+      syscall(SYS_close_range, 3, ~0U, 0);
+    }
+    usleep(300'000);
+    *Shared = 1;
+    _exit(0);
+  }
+  const int Result = *Shared;
+  int Status = -1;
+  return PID != -1 && waitpid(PID, &Status, 0) == PID && Status == 0 ? Result : -1;
+}
 
 TEST_CASE("own FDs - close_range") {
   const Fixture F;
@@ -358,4 +391,11 @@ TEST_CASE("own FDs - still guarded in children and after execve") {
             return __LINE__;
           });
         }) == 0);
+}
+
+TEST_CASE("own FDs - the parent waits for a vfork child that closes everything") {
+  const SharedInt Shared;
+  CHECK(VForkAndClose(Shared.Value, false) == 1);
+  *Shared.Value = 0;
+  CHECK(VForkAndClose(Shared.Value, true) == 1);
 }
