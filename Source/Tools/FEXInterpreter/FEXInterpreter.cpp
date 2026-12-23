@@ -234,8 +234,9 @@ static void* DiskCacheFilemapper(FEXCore::File::File::FileHandleType Handle, uin
 bool InterpreterHandler(fextl::string* Filename, const fextl::string& RootFS, fextl::vector<fextl::string>* args) {
   int FD {-1};
 
-  // Attempt to open the filename from the rootfs first.
-  FD = open(fextl::fmt::format("{}{}", RootFS, *Filename).c_str(), O_RDONLY | O_CLOEXEC);
+  // Attempt to open the filename from the rootfs first. This has to be the file that the loader will find.
+  // The kernel would follow an absolute link from the host's root instead of the rootfs.
+  FD = open(ELFCodeLoader::ResolveRootfsFile(*Filename, RootFS).c_str(), O_RDONLY | O_CLOEXEC);
   if (FD == -1) {
     // Failing that, attempt to open the filename directly.
     FD = open(Filename->c_str(), O_RDONLY | O_CLOEXEC);
