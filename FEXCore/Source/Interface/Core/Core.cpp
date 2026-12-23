@@ -1786,7 +1786,14 @@ bool ContextImpl::SerializeThread(FEXCore::Core::InternalThreadState* Thread, ui
 }
 
 void ContextImpl::SerializeThreadFromJit(FEXCore::Core::CpuStateFrame* Frame) {
-  static_cast<ContextImpl*>(Frame->Thread->CTX)->SerializeThread(Frame->Thread, Frame->SeenCodeDrops);
+  auto CTX = static_cast<ContextImpl*>(Frame->Thread->CTX);
+#ifdef _WIN32
+  // Without FEXUnixLib, VirtualDontNeed decommits the stack and commits it again with the protection that it had. A thread that drops code
+  // does the same to all stacks, with this mutex held. If both did it at once, one could find the stack decommitted, without a
+  // protection. Its commit would fail, and the stack would stay decommitted.
+  auto lk = GuardSignalDeferringSection<std::shared_lock>(CTX->CodeInvalidationMutex, Frame->Thread);
+#endif
+  CTX->SerializeThread(Frame->Thread, Frame->SeenCodeDrops);
 }
 
 void ContextImpl::ThreadRemoveCodeEntryFromJit(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP) {
