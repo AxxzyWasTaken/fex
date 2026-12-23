@@ -979,9 +979,8 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
       ERROR_AND_DIE_FMT("X86 shouldn't hit this InterruptFaultPage");
 #endif
     }
-  } else if (IsAsyncSignal(&SigInfo, Signal) &&
-             ((ThreadObject->SignalInfo.CurrentSignalMask.Val & (1ULL << (Signal - 1))) || MustDeferSignal || BetweenChecks ||
-              BehindAllowedSignal)) {
+  } else if (IsAsyncSignal(&SigInfo, Signal) && ((ThreadObject->SignalInfo.CurrentSignalMask.Val & (1ULL << (Signal - 1))) ||
+                                                 MustDeferSignal || BetweenChecks || BehindAllowedSignal)) {
     const bool SignalIsMasked = (ThreadObject->SignalInfo.CurrentSignalMask.Val & (1ULL << (Signal - 1))) != 0;
 
     // ppoll, pselect6, epoll_pwait and others have a mask of their own while they wait. If a signal arrives that only this mask allows,
