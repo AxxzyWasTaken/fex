@@ -34,6 +34,7 @@ $end_info$
 #include <FEXCore/Utils/TypeDefines.h>
 #include <FEXCore/HLE/SyscallHandler.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <optional>
@@ -1466,7 +1467,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   //   FEXCore::Utils::vl64 GuestRIPOffset;
   // };
   //
-  // The bits at OffsetToCarryNotInverted follow.
+  // The bits at OffsetToCarryNotInverted and OffsetToPendingState follow.
 
   const auto JITRIPEntriesBegin = JITBlockTailLocation + sizeof(JITBlockTail);
   auto JITRIPEntriesLocation = JITRIPEntriesBegin;
@@ -1477,7 +1478,6 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     JITBlockTail.OffsetToRIPEntries = JITRIPEntriesBegin - JITBlockTailLocation;
     uintptr_t CurrentRIPOffset = 0;
     uint64_t CurrentPCOffset = 0;
-    bool AllInverted = true;
 
     for (const auto& GuestOpcode : DebugData->GuestOpcodes) {
       int64_t HostPCOffset = GuestOpcode.HostEntryOffset - CurrentPCOffset;
@@ -1487,15 +1487,19 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 
       CurrentPCOffset = GuestOpcode.HostEntryOffset;
       CurrentRIPOffset = GuestOpcode.GuestEntryOffset;
-      AllInverted &= GuestOpcode.CarryInverted;
     }
 
-    if (!AllInverted) {
-      JITBlockTail.OffsetToCarryNotInverted = JITRIPEntriesLocation - JITBlockTailLocation;
+    // Stores one bit for each entry and returns the offset to them, or 0 if none is set.
+    auto StoreBits = [&](auto IsSet) -> uint32_t {
+      if (std::ranges::none_of(DebugData->GuestOpcodes, IsSet)) {
+        return 0;
+      }
+
+      const uint32_t Offset = JITRIPEntriesLocation - JITBlockTailLocation;
       uint32_t Bits = 0;
       uint32_t NumBits = 0;
       for (const auto& GuestOpcode : DebugData->GuestOpcodes) {
-        Bits |= uint32_t {!GuestOpcode.CarryInverted} << NumBits;
+        Bits |= uint32_t {IsSet(GuestOpcode)} << NumBits;
         if (++NumBits == 8) {
           *JITRIPEntriesLocation++ = Bits;
           Bits = 0;
@@ -1505,7 +1509,10 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
       if (NumBits != 0) {
         *JITRIPEntriesLocation++ = Bits;
       }
-    }
+      return Offset;
+    };
+    JITBlockTail.OffsetToCarryNotInverted = StoreBits([](const auto& GuestOpcode) -> bool { return !GuestOpcode.CarryInverted; });
+    JITBlockTail.OffsetToPendingState = StoreBits([](const auto& GuestOpcode) -> bool { return GuestOpcode.PendingState; });
   }
 
   SetCursorOffset(JITRIPEntriesLocation - CodeData.BlockBegin);

@@ -196,12 +196,21 @@ ContextImpl::GuestInstructionInfo ContextImpl::GetGuestInstructionFromHostPC(FEX
     }
   }
 
-  if (i != 0 && InlineTail->OffsetToCarryNotInverted != 0) {
+  auto GetBit = [&](uint32_t OffsetToBits) {
+    if (i == 0 || OffsetToBits == 0) {
+      return false;
+    }
     const uint32_t Entry = i - 1;
-    const auto Bits = reinterpret_cast<const uint8_t*>(Tail + InlineTail->OffsetToCarryNotInverted);
-    Info.CarryInverted = !((Bits[Entry / 8] >> (Entry % 8)) & 1);
-  }
+    const auto Bits = reinterpret_cast<const uint8_t*>(Tail + OffsetToBits);
+    return ((Bits[Entry / 8] >> (Entry % 8)) & 1) != 0;
+  };
+  Info.CarryInverted = !GetBit(InlineTail->OffsetToCarryNotInverted);
+  Info.PendingState = GetBit(InlineTail->OffsetToPendingState);
   return Info;
+}
+
+bool ContextImpl::HasPendingState(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
+  return GetGuestInstructionFromHostPC(Thread, HostPC).PendingState;
 }
 
 uint64_t ContextImpl::RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
@@ -766,7 +775,8 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
         const bool SideEffects = Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo);
         Thread->OpDispatcher->FlushRegisterCache(true, false, !SideEffects);
 
-        Thread->OpDispatcher->StartGuestInstruction(InstAddress - GuestRIP, ExtendedDebugInfo || SideEffects);
+        Thread->OpDispatcher->StartGuestInstruction(InstAddress - GuestRIP, ExtendedDebugInfo || SideEffects,
+                                                    InstAddress <= BlockInfo->LastFoldedBranch);
 
         const uint8_t ValidateSize = DecodedInfo->ValidateSize;
         const bool CheckInstruction = Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection;
