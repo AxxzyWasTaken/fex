@@ -111,6 +111,8 @@ public:
   // Inspect the cache after the last queued write, before Shutdown clears the index.
   static inline std::filesystem::path InspectBucket;
   static inline std::optional<unsigned> DeletedHandles;
+  static inline unsigned Created {};
+  static inline unsigned Joined {};
 
   pthread_t Handle {};
   bool Joinable = true;
@@ -122,6 +124,7 @@ public:
     if (pthread_join(Handle, Ret) != 0) {
       return false;
     }
+    ++Joined;
     if (!InspectBucket.empty()) {
       unsigned Count = 0;
       for (const auto& FD : std::filesystem::directory_iterator("/proc/self/fd")) {
@@ -148,6 +151,7 @@ public:
 fextl::unique_ptr<FEXCore::Threads::Thread> CreatePThread(FEXCore::Threads::ThreadFunc Func, void* Arg, FEXCore::Threads::Flags, const char*) {
   auto T = fextl::make_unique<PThread>();
   REQUIRE(pthread_create(&T->Handle, nullptr, Func, Arg) == 0);
+  ++PThread::Created;
   return T;
 }
 
@@ -1860,6 +1864,32 @@ TEST_CASE("DiskCache - a fork that has to retry its locks does not let another s
     Fork.join();
     CHECK(Mapper.OpensMoreThan(Opens));
     P.CTX->DestroyThread(ForkThread);
+  }
+  FEXCore::Config::Shutdown();
+}
+
+// On Windows, the last thread of a process ends the others and then still runs code.
+TEST_CASE("DiskCache - before a process ends everything is stored, and no thread comes back") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  {
+    Process P;
+    const unsigned Created = PThread::Created;
+    const unsigned Joined = PThread::Joined;
+    P.Compile(0);
+    P.CTX->PrepareForProcessEnd();
+    CHECK(PThread::Joined == Joined + 1);
+
+    // It can still compile. That isn't stored.
+    P.Compile(1);
+    P.CTX->PrepareForProcessEnd();
+    CHECK(PThread::Created == Created);
+    CHECK(PThread::Joined == Joined + 1);
+
+    // The first process still exists, so its destructor hasn't stored anything.
+    Process Next;
+    CHECK(Next.Hits(0));
+    CHECK_FALSE(Next.Hits(1));
   }
   FEXCore::Config::Shutdown();
 }

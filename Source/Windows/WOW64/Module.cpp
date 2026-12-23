@@ -703,6 +703,8 @@ void BTCpuProcessTerm(HANDLE Handle, BOOL After, ULONG Status) {
     // This isn't 100% correct since another process calling `NtTerminateProcess` on our current process will SIGQUIT without warning.
     // We need WINE patches to capture this properly.
     SuspendAllThreads();
+    // The threads of FEXCore aren't in the list above, so they get killed as well.
+    CTX->PrepareForProcessEnd();
   }
 }
 

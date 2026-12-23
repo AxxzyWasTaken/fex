@@ -577,15 +577,7 @@ void ContextImpl::ResumeAfterFork(bool Child) {
 
 bool ContextImpl::PrepareForRightsChange() {
   FEXCore::ScopedSignalMasker Masker {~0ULL};
-  fextl::unique_ptr<WorkQueueThread> Retirer;
-  {
-    std::scoped_lock lk {CodeBufferRetirerLock};
-    Retirer = std::move(CodeBufferRetirer);
-  }
-  const bool RetirerEnded = Retirer != nullptr;
-  // Not under the lock: its work needs CodeInvalidationMutex, and a thread that holds this can be waiting for the lock.
-  Retirer.reset();
-  return RetirerEnded;
+  return EndCodeBufferRetirer();
 }
 
 void ContextImpl::LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) {
@@ -1418,6 +1410,23 @@ uintptr_t ContextImpl::CompileSingleStep(FEXCore::Core::CpuStateFrame* Frame, ui
   Thread->CPUBackend->ClearRelocations();
 
   return (uintptr_t)CodePtr;
+}
+
+bool ContextImpl::EndCodeBufferRetirer() {
+  fextl::unique_ptr<WorkQueueThread> Retirer;
+  {
+    std::scoped_lock lk {CodeBufferRetirerLock};
+    Retirer = std::move(CodeBufferRetirer);
+  }
+  // Not under the lock: its work needs CodeInvalidationMutex, and a thread that holds this can be waiting for the lock.
+  const bool WasRunning = Retirer != nullptr;
+  Retirer.reset();
+  return WasRunning;
+}
+
+void ContextImpl::PrepareForProcessEnd() {
+  DiskCache.StopStoring();
+  EndCodeBufferRetirer();
 }
 
 void ContextImpl::QueueRetireOldCodeBuffers() {

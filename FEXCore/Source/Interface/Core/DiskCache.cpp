@@ -755,6 +755,10 @@ namespace DiskCache {
     Initialized = false;
   }
 
+  void DiskCache::StopStoring() {
+    Writer.reset();
+  }
+
   void DiskCache::Reinit(FEXCore::Context::ContextImpl* CTX) {
     Shutdown();
     Init(CTX);

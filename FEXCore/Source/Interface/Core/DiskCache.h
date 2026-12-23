@@ -204,6 +204,9 @@ namespace DiskCache {
 
     void PauseBeforeFork();
     void ResumeAfterFork(bool Child);
+    // Does the stores that wait for the Writer and ends it. Later ones are dropped, lookups still work. No other thread may use the cache
+    // meanwhile.
+    void StopStoring();
 
     // Callers hold the code invalidation mutex shared until the last use of the cached entry.
     std::optional<CodeHitData> Lookup(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region, uint64_t GuestRIP,
