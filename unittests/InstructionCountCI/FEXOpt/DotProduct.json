@@ -11,8 +11,7 @@
       "RPRES",
       "AFP",
       "MOPS"
-    ],
-    "BinaryCacheVersion": 77
+    ]
   },
   "Comment": [
     "PMADDUBSW and then PMADDWD with ones is one USDOT. With at least three pairs, a block checks the coefficients and the words once."

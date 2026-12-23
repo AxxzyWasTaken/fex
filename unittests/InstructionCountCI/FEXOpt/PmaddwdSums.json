@@ -8,8 +8,7 @@
       "RPRES",
       "AFP",
       "MOPS"
-    ],
-    "BinaryCacheVersion": 76
+    ]
   },
   "Comment": [
     "If PADDD adds results of PMADDWD, the products are added before their neighbors, so one ADDP is enough."

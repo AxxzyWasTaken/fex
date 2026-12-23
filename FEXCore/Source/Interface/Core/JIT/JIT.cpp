@@ -1031,6 +1031,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   PendingL1ColdStubs.clear();
   PendingVectorStubs.clear();
   PendingDivideErrorStubs.clear();
+  PendingFloatFlagsStubs.clear();
 #ifdef _WIN32
   PendingExternalEntryStubs.clear();
 #endif
@@ -1404,6 +1405,12 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     }
     // The code after the stubs keeps the guest instruction that it had without them.
     AddGuestOpcode(LastGuestOpcode);
+  }
+
+  for (auto& Stub : PendingFloatFlagsStubs) {
+    BindOrRestart(&Stub.Label);
+    EmitFloatFlags(Stub.Cond, Stub.Flags);
+    b_OrRestart(Stub.Target);
   }
 
   for (auto& Stub : PendingDivideErrorStubs) {
