@@ -1653,7 +1653,7 @@ static void CheckForPendingSignals(const FEX::HLE::ThreadStateObject* Thread) {
   }
 }
 
-uint64_t SignalDelegator::GuestSigProcMask(FEX::HLE::ThreadStateObject* Thread, int how, const uint64_t* set, uint64_t* oldset) {
+uint64_t SignalDelegator::GuestSigProcMask(FEX::HLE::ThreadStateObject* Thread, int how, const uint64_t* set, uint64_t* oldset, bool LastStep) {
   // The order in which we handle signal mask setting is important here
   // old and new can point to the same location in memory.
   // Even if the pointers are to same memory location, we must store the original signal mask
@@ -1678,6 +1678,13 @@ uint64_t SignalDelegator::GuestSigProcMask(FEX::HLE::ThreadStateObject* Thread, 
     // signal cannot race in between and leave HostMask or DeferredSignalFrames inconsistent.
     constexpr uint64_t AllSignals = ~0ULL;
     ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &AllSignals, nullptr, 8);
+
+    if (LastStep) {
+      // The next signals arrive when the new mask is set, and wait for the result. This must not be set earlier: a signal that arrives
+      // before all are masked has to run its handler at once. If it waited, the new mask could block it, and it would stay in
+      // DeferredSignalFrames. The host doesn't know about it there, so a ppoll that allows it again would wait for another one.
+      Thread->Thread->CurrentFrame->InSyscallInfo |= FEXCore::Core::CpuStateFrame::SYSCALL_LAST_STEP;
+    }
 
     OldSet = Thread->SignalInfo.CurrentSignalMask.Val;
     uint64_t NewMask = OldSet;
