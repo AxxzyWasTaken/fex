@@ -542,6 +542,8 @@ void ContextImpl::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThread
 
   Profiler::PostForkAction(Child);
   if (Child) {
+    // A child is a process of its own, and mostly a short one.
+    NumCountedUnits.store(0, std::memory_order_relaxed);
     if (CodeMapWriter) {
       CodeMapWriter->ResetAfterFork();
     }
@@ -1122,7 +1124,7 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
 
 uintptr_t ContextImpl::CompileUnit(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst, CompileReason Reason) {
   auto HostCode = CompileBlockLocked(Frame, GuestRIP, MaxInst, Reason, false);
-  if (!HostCode && Reason == CompileReason::Hot) {
+  if (!HostCode && Reason != CompileReason::Request) {
     // The unit of the function got too long before it came to this code.
     HostCode = CompileBlockLocked(Frame, GuestRIP, MaxInst, Reason, true);
   }
@@ -1180,8 +1182,14 @@ ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t Gu
   // Mostly nobody else is at it, and then one look is enough.
   // No fork can see this held: forking takes CodeInvalidationMutex exclusively.
   // The second step translates the function, so there the threads that come from different blocks of it take turns.
+  // With enough counted units, code that is missing gets a whole unit, and that has to start with the function as well. If the start is
+  // counted, a unit from here would cut the function in two, and a loop could then go from one to the other in each iteration.
+  // The hook for Mono's back-patcher is in the unit that starts at MonoBackpatcherBlock, and has to see all of its writes. A counted unit
+  // has only one block of it, so there are no new ones once Mono is loaded.
+  const bool Counting = NumCountedUnits.load(std::memory_order_relaxed) < MaxCountedUnits && !AreMonoHacksActive();
   const auto FindStart = [&]() {
-    return !Alone && Reason == CompileReason::Hot ? Thread->LookupCache->FindFunctionStart(GuestRIP) : GuestRIP;
+    const bool FromStart = !Alone && (Reason == CompileReason::Hot || (Reason == CompileReason::Miss && MaxInst == 0 && !Counting));
+    return FromStart ? Thread->LookupCache->FindFunctionStart(GuestRIP) : GuestRIP;
   };
   const auto LockRIP = FindStart();
   std::unique_lock EntryCompileLock(EntryCompileLocks[(LockRIP ^ (LockRIP >> 10) ^ (LockRIP >> 20)) % EntryCompileLocks.size()], std::try_to_lock);
@@ -1220,13 +1228,11 @@ ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t Gu
   const bool IsFileBacked = Region && Region->FileStartVA != 0;
   // Debug symbols and the code map for the offline compiler describe whole units. The disk cache stores whole units as well: the code that
   // runs only a few times is most of what a short program runs, and the next start would have to translate it again.
-  // The hook for Mono's back-patcher is in the unit that starts at MonoBackpatcherBlock, and has to see all of its writes. A counted unit
-  // has only one block of it, and the second step can start at another address.
-  const bool TwoSteps = Reason == CompileReason::Miss && Config.HotCount() > 0 && Config.Multiblock && MaxInst == 0 &&
-                        !Config.GDBSymbols() && !CodeMapWriter && !AreMonoHacksActive() && !DiskCache.CanHaveBlock(IsFileBacked);
-  const auto Kind = Reason == CompileReason::Hot ? Frontend::Decoder::UnitKind::Hot :
-                    TwoSteps                     ? Frontend::Decoder::UnitKind::Counted :
-                                                   Frontend::Decoder::UnitKind::Whole;
+  const bool TwoSteps = Reason == CompileReason::Miss && Counting && Config.HotCount() > 0 && Config.Multiblock && MaxInst == 0 &&
+                        !Config.GDBSymbols() && !CodeMapWriter && !DiskCache.CanHaveBlock(IsFileBacked);
+  const auto Kind = Reason == CompileReason::Hot || WantedRIP != GuestRIP ? Frontend::Decoder::UnitKind::Hot :
+                    TwoSteps                                              ? Frontend::Decoder::UnitKind::Counted :
+                                                                            Frontend::Decoder::UnitKind::Whole;
   Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst, true, IsFileBacked, Kind,
                                                           WantedRIP != GuestRIP ? WantedRIP : 0);
   std::optional<DiskCache::CodeHitData> Hit;
@@ -1396,6 +1402,8 @@ ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t Gu
     }
     auto* Shared = Thread->LookupCache->Shared;
     if (Counted) {
+      // Threads can only get here at the same time while the code buffer changes. A lost count doesn't matter then.
+      NumCountedUnits.store(NumCountedUnits.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
       // This caches it as well, because it can be the code of another thread, which may be from more pages than this unit.
       CodePtr = reinterpret_cast<uint8_t*>(Thread->LookupCache->AddBlockMapping(GuestRIP, CodePages, CodePtr, WriteLock, 0, true));
       const auto Start = Shared->FunctionStartOf(GuestRIP);

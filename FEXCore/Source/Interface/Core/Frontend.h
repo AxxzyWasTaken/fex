@@ -215,6 +215,7 @@ public:
     Counted,
     // The second step, once the count is used up: like Whole. It starts where the function does, as far as that is known, and has the
     // code that used up its count as a second entry, because a loop in there can run for a long time before the function is called again.
+    // Also for code that is missing in a function that began with the first step, once a process makes no more counted units.
     Hot,
   };
 

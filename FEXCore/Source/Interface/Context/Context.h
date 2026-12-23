@@ -464,6 +464,10 @@ public:
 #endif
 #endif
   uintptr_t CompileSingleStep(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP);
+  // New code gets whole units once the process has made this many counted ones. A counted unit costs about 5,000 cycles, so a program that
+  // runs a lot of different code spends 30 million at most on the first step. Programs that start, do little and exit stay below: dash
+  // makes about 3,000 units, git 3,500 and bash 5,700. A forked child counts from 0.
+  static constexpr uint32_t MaxCountedUnits = 6000;
   // For a counted unit that was entered often enough: translates its code again, see Frontend::Decoder::UnitKind.
   uintptr_t CompileHotBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP);
 
@@ -612,6 +616,9 @@ private:
     // The count of a counted unit is used up.
     Hot,
   };
+  // Written with GuestToHostMap::Lock held, see MaxCountedUnits.
+  std::atomic<uint32_t> NumCountedUnits {};
+
   uintptr_t CompileUnit(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst, CompileReason Reason);
   // Alone: don't look for the function around the code.
   uintptr_t CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst, CompileReason Reason, bool Alone);
