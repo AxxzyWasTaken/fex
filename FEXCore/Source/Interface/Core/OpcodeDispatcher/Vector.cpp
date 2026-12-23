@@ -4089,8 +4089,10 @@ bool OpDispatchBuilder::RemoveOverwrittenStore(Ref Value, int32_t XMM) {
       }
       break;
     case OP_LOADREGISTER: {
+      // The number of uses doesn't matter. The register cache can hold the load as the upper half of a YMM register or as an MMX register,
+      // and it only stores those at the end of the block.
       const auto* Load = Header->C<IR::IROp_LoadRegister>();
-      if (Store && Load->Class == RegClass::FPR && Load->Reg == static_cast<uint32_t>(XMM) && Node->GetUses() != 0) {
+      if (Store && Load->Class == RegClass::FPR && Load->Reg == static_cast<uint32_t>(XMM)) {
         return false;
       }
       break;
