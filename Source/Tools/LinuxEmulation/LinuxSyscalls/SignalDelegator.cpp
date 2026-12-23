@@ -209,6 +209,17 @@ void SignalDelegator::FillSRA(FEXCore::Core::InternalThreadState* Thread, void* 
 #endif
 }
 
+void SignalDelegator::LeaveBlock(FEXCore::Core::InternalThreadState* Thread, void* ucontext, bool SingleInst) {
+  const uint64_t PC = ArchHelpers::Context::GetPc(ucontext);
+  SpillSRA(Thread, ucontext, Thread->CurrentFrame->InSyscallInfo & 0xFFFF);
+
+  // The block doesn't reach its exit, which would release its spill slots.
+  ArchHelpers::Context::SetSp(ucontext, ArchHelpers::Context::GetSp(ucontext) + CTX->GetBlockStackSize(Thread, PC));
+  // The dispatcher loads the static registers from the thread state
+  ArchHelpers::Context::SetPc(ucontext, Config.AbsoluteLoopTopAddressFillSRA);
+  ArchHelpers::Context::SetFillSRASingleInst(ucontext, SingleInst);
+}
+
 ArchHelpers::Context::ContextBackup*
 SignalDelegator::StoreThreadState(FEXCore::Core::InternalThreadState* Thread, int Signal, void* ucontext, bool IsGuestSignal) {
   // We can end up getting a signal at any point in our host state

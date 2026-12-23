@@ -163,6 +163,13 @@ public:
   void FillSRAFPRs(FEXCore::Core::InternalThreadState* Thread, void* ucontext);
   bool HandlerChangedRegisters(FEXCore::Core::InternalThreadState* Thread, const ArchHelpers::Context::ContextBackup* Context, void* ucontext) const;
 
+  /**
+   * @brief Makes a thread that was interrupted in JIT code return to the dispatcher, to run the current guest instruction again
+   *
+   * @param SingleInst Run only this instruction, then look up the next one
+   */
+  void LeaveBlock(FEXCore::Core::InternalThreadState* Thread, void* ucontext, bool SingleInst);
+
 private:
   enum DefaultBehaviourType {
     DEFAULT_TERM,
