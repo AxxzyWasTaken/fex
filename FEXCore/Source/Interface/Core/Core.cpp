@@ -48,6 +48,7 @@ $end_info$
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/HLE/SourcecodeResolver.h>
 #include <FEXCore/Utils/Allocator.h>
+#include <FEXCore/Utils/CallRetStackLayout.h>
 #include <FEXCore/Utils/Event.h>
 #include <FEXCore/Utils/File.h>
 #include <FEXCore/Utils/LogManager.h>
@@ -537,11 +538,28 @@ void ContextImpl::DestroyThread(FEXCore::Core::InternalThreadState* Thread) {
 // SeenCodeDrops of a parked thread whose caches lead to code that is gone. CodeDrops never gets there, so UnparkThread empties them.
 static constexpr uint64_t STALE_CACHES = ~0ULL;
 
+// Frees the memory of a call-return stack that has been deep. It is up to 1 MB, and a new thread rarely needs it.
+// The stack grows down without gaps, so its entries at one depth tell whether it got there, and other threads don't pay for a system call.
+// Calls without a known return address push zeros, so this looks at a few entries.
+static void TrimCallRetStack(FEXCore::Core::InternalThreadState* Thread) {
+  constexpr size_t MaxKept = 64 * 1024;
+  constexpr size_t EntriesToCheck = 4;
+
+  const auto Layout =
+    FEXCore::Utils::ComputeCallRetStackLayoutFromBase(reinterpret_cast<uint64_t>(Thread->CallRetStackBase), Allocator::GetHostPageSize());
+  const auto Entries = reinterpret_cast<const uint64_t*>(Layout.DefaultLocation - MaxKept);
+  if (std::any_of(Entries, Entries + EntriesToCheck * 2, [](uint64_t Value) { return Value != 0; })) {
+    Allocator::VirtualDontNeed(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
+  }
+}
+
 bool ContextImpl::ParkThread(FEXCore::Core::InternalThreadState* Thread) {
   // If the thread ended in a signal handler, it can still hold code buffers for the code that the signal interrupted.
   if (Thread->CurrentFrame->SignalHandlerRefCounter != 0 || !Thread->LookupCache->IsSmall()) {
     return false;
   }
+
+  TrimCallRetStack(Thread);
 
   {
     std::shared_lock lk(CodeInvalidationMutex);

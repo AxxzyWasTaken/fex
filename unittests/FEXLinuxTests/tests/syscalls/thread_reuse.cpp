@@ -16,10 +16,10 @@
 
 namespace {
 template<typename F>
-bool Start(pthread_t* Thread, F& Fn, bool Detached = false) {
+bool Start(pthread_t* Thread, F& Fn, bool Detached = false, size_t StackSize = 256 * 1024) {
   pthread_attr_t Attr;
   pthread_attr_init(&Attr);
-  pthread_attr_setstacksize(&Attr, 256 * 1024);
+  pthread_attr_setstacksize(&Attr, StackSize);
   pthread_attr_setdetachstate(&Attr, Detached ? PTHREAD_CREATE_DETACHED : PTHREAD_CREATE_JOINABLE);
   const auto Call = [](void* Arg) -> void* {
     (*static_cast<F*>(Arg))();
@@ -89,6 +89,13 @@ uint16_t GetFCW() {
 
 void SetFCW(uint16_t Value) {
   __asm volatile("fldcw %0" : : "m"(Value));
+}
+
+__attribute__((noinline)) uint32_t CountCalls(uint32_t Depth) {
+  const uint32_t Result = Depth > 1 ? CountCalls(Depth - 1) : 0;
+  // So that the compiler doesn't make this a loop
+  __asm volatile("" : : : "memory");
+  return Result + 1;
 }
 
 constexpr uint32_t MXCSRRounding = 0x6000;
@@ -218,6 +225,22 @@ TEST_CASE("threads: end in a signal handler") {
   }
   CHECK(Failed == 0);
   signal(SIGUSR1, SIG_DFL);
+}
+
+TEST_CASE("threads: some with many nested calls") {
+  // FEX keeps track of up to 65,536 of them.
+  constexpr uint32_t Depths[] = {100'000, 10, 5'000, 10};
+  int Failed = 0;
+  for (int i = 0; i < 1000 && !Failed; ++i) {
+    const uint32_t Depth = Depths[i % 4];
+    uint32_t Result = 0;
+    auto Fn = [&] {
+      Result = CountCalls(Depth);
+    };
+    pthread_t Thread;
+    Failed += !Start(&Thread, Fn, false, 16 * 1024 * 1024) || pthread_join(Thread, nullptr) != 0 || Result != Depth;
+  }
+  CHECK(Failed == 0);
 }
 
 TEST_CASE("threads: many detached ones at once") {

@@ -15,13 +15,17 @@
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SyscallHandler.h>
 
+#include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
 #include <sys/mman.h>
+#include <unistd.h>
+#include <vector>
 
 namespace {
 class DummySignalDelegator final : public FEXCore::SignalDelegator { };
@@ -186,6 +190,38 @@ TEST_CASE("ParkedThread - nothing leads to a code buffer that the old thread kep
 
   CHECK(Cache.FindBlock(Env.Thread, 0x10010) == 0);
   CHECK(Env.CallRetStack[0] == 0);
+}
+
+TEST_CASE("ParkedThread - only keeps a small call-return stack") {
+  const size_t PageSize = sysconf(_SC_PAGESIZE);
+  for (const size_t Depth : {100, 4000, 5000, 65536}) {
+    CAPTURE(Depth);
+    ParkedThreadEnv Env;
+    // As the frontend does it
+    madvise(Env.CallRetStack, Env.CallRetStackSize, MADV_NOHUGEPAGE);
+    const auto ResidentSize = [&] {
+      std::vector<unsigned char> Pages(Env.CallRetStackSize / PageSize);
+      REQUIRE(mincore(Env.CallRetStack, Env.CallRetStackSize, Pages.data()) == 0);
+      return std::count_if(Pages.begin(), Pages.end(), [](auto Page) { return Page & 1; }) * PageSize;
+    };
+
+    // The stack starts at a quarter of its size and grows down. Some calls push zeros.
+    const auto Top = Env.CallRetStack + Env.CallRetStackSize / 4 / sizeof(uint64_t);
+    for (size_t i = 1; i <= Depth; ++i) {
+      Top[-2 * static_cast<ptrdiff_t>(i)] = i % 3 ? 0x10010 : 0;
+      Top[-2 * static_cast<ptrdiff_t>(i) + 1] = i % 3 ? 0x5000'0000 : 0;
+    }
+    REQUIRE(ResidentSize() >= Depth * 16);
+
+    REQUIRE(Env.CTX->ParkThread(Env.Thread));
+    // The page that tells how deep the stack was can count, too.
+    CHECK(ResidentSize() <= 64 * 1024 + PageSize);
+
+    Env.CTX->ResetParkedThread(Env.Thread, FEXCore::Core::CPUState {});
+    Env.CTX->UnparkThread(Env.Thread);
+    // A new thread finds what a normal one leaves.
+    CHECK(Top[-2] == (Depth > 4096 ? 0 : 0x10010));
+  }
 }
 
 TEST_CASE("ParkedThread - gets the same state as a new thread") {
