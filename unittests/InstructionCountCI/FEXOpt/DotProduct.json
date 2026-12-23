@@ -1,0 +1,110 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "EnabledHostFeatures": [
+      "I8MM",
+      "RDM"
+    ],
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "RPRES",
+      "AFP",
+      "MOPS"
+    ],
+    "BinaryCacheVersion": 77
+  },
+  "Comment": [
+    "PMADDUBSW and then PMADDWD with ones is one USDOT. With at least three pairs, a block checks the coefficients and the words once."
+  ],
+  "Instructions": {
+    "Three pairs of PMADDUBSW and PMADDWD": {
+      "x86InstructionCount": 6,
+      "ExpectedInstructionCount": 0,
+      "x86Insts": [
+        "pmaddubsw xmm0, xmm5",
+        "pmaddwd xmm0, xmm4",
+        "pmaddubsw xmm1, xmm5",
+        "pmaddwd xmm1, xmm4",
+        "pmaddubsw xmm2, xmm5",
+        "pmaddwd xmm2, xmm4"
+      ],
+      "ExpectedArm64ASM": []
+    },
+    "Three pairs of PMADDUBSW and PMADDWD, 256-bit": {
+      "x86InstructionCount": 6,
+      "ExpectedInstructionCount": 0,
+      "x86Insts": [
+        "vpmaddubsw ymm0, ymm0, ymm5",
+        "vpmaddwd ymm0, ymm0, ymm4",
+        "vpmaddubsw ymm1, ymm1, ymm5",
+        "vpmaddwd ymm1, ymm1, ymm4",
+        "vpmaddubsw ymm2, ymm2, ymm5",
+        "vpmaddwd ymm2, ymm2, ymm4"
+      ],
+      "ExpectedArm64ASM": []
+    },
+    "Four pairs of PMADDUBSW and PMADDWD in another order, 256-bit": {
+      "x86InstructionCount": 8,
+      "ExpectedInstructionCount": 0,
+      "x86Insts": [
+        "vpmaddubsw ymm0, ymm0, ymm5",
+        "vpmaddubsw ymm1, ymm1, ymm5",
+        "vpmaddwd ymm0, ymm0, ymm4",
+        "vpmaddwd ymm1, ymm1, ymm4",
+        "vpmaddubsw ymm2, ymm2, ymm5",
+        "vpmaddubsw ymm3, ymm3, ymm5",
+        "vpmaddwd ymm2, ymm4, ymm2",
+        "vpmaddwd ymm3, ymm4, ymm3"
+      ],
+      "ExpectedArm64ASM": []
+    },
+    "Three pairs and another PMADDUBSW with the same coefficients": {
+      "x86InstructionCount": 7,
+      "ExpectedInstructionCount": 0,
+      "Comment": [
+        "Both use the same check for saturation"
+      ],
+      "x86Insts": [
+        "pmaddubsw xmm0, xmm5",
+        "pmaddwd xmm0, xmm4",
+        "pmaddubsw xmm1, xmm5",
+        "pmaddwd xmm1, xmm4",
+        "pmaddubsw xmm2, xmm5",
+        "pmaddwd xmm2, xmm4",
+        "pmaddubsw xmm3, xmm5"
+      ],
+      "ExpectedArm64ASM": []
+    },
+    "Two pairs of PMADDUBSW and PMADDWD": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 0,
+      "Comment": [
+        "Too few for the checks"
+      ],
+      "x86Insts": [
+        "pmaddubsw xmm0, xmm5",
+        "pmaddwd xmm0, xmm4",
+        "pmaddubsw xmm1, xmm5",
+        "pmaddwd xmm1, xmm4"
+      ],
+      "ExpectedArm64ASM": []
+    },
+    "PMADDWD to other registers": {
+      "x86InstructionCount": 6,
+      "ExpectedInstructionCount": 0,
+      "Comment": [
+        "The results of PMADDUBSW are still needed"
+      ],
+      "x86Insts": [
+        "vpmaddubsw xmm0, xmm0, xmm5",
+        "vpmaddwd xmm6, xmm0, xmm4",
+        "vpmaddubsw xmm1, xmm1, xmm5",
+        "vpmaddwd xmm7, xmm1, xmm4",
+        "vpmaddubsw xmm2, xmm2, xmm5",
+        "vpmaddwd xmm8, xmm2, xmm4"
+      ],
+      "ExpectedArm64ASM": []
+    }
+  }
+}

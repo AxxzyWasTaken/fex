@@ -4173,8 +4173,28 @@ DEF_OP(VMAddUBS) {
   BindOrRestart(&Stub.ResumeLabel);
 }
 
+DEF_OP(VMAddUBSWD) {
+  const auto Op = IROp->C<IR::IROp_VMAddUBSWD>();
+  const auto Dst = GetVReg(Node);
+  const auto Vector = GetVReg(Op->Vector);
+  const auto Bytes = GetVReg(Op->Bytes);
+
+  PendingVectorStubs.emplace_back(PendingVectorStub {.IROp = IROp, .Node = Node, .GuestOpcode = DebugData->GuestOpcodes.back()});
+  auto& Stub = PendingVectorStubs.back();
+  cbnz_OrRestart(ARMEmitter::Size::i32Bit, GetReg(Op->NotDotProduct), &Stub.ColdLabel);
+
+  const auto Sum = Dst == Vector || Dst == Bytes ? VTMP1 : Dst;
+  movi(ARMEmitter::SubRegSize::i64Bit, Sum.Q(), 0);
+  usdot(Sum.Q(), Vector.Q(), Bytes.Q());
+  if (Sum != Dst) {
+    mov(Dst.Q(), Sum.Q());
+  }
+  BindOrRestart(&Stub.ResumeLabel);
+}
+
 void Arm64JITCore::EmitVectorStub(const PendingVectorStub& Stub) {
   constexpr auto Half = ARMEmitter::SubRegSize::i16Bit;
+  constexpr auto Word = ARMEmitter::SubRegSize::i32Bit;
   const auto Dst = GetVReg(Stub.Node);
 
   switch (Stub.IROp->Op) {
@@ -4195,6 +4215,42 @@ void Arm64JITCore::EmitVectorStub(const PendingVectorStub& Stub) {
     mul(Half, VTMP2.Q(), VTMP2.Q(), Even.Q());
 
     sqadd(Half, Dst.Q(), VTMP1.Q(), VTMP2.Q());
+    break;
+  }
+  case IR::OP_VMADDUBSWD: {
+    const auto Op = Stub.IROp->C<IR::IROp_VMAddUBSWD>();
+    const auto Vector = GetVReg(Op->Vector);
+    const auto Bytes = GetVReg(Op->Bytes);
+    const auto Words = GetVReg(Op->Words);
+
+    // PMADDUBSW needs a third temporary register. That is Dst, so keep Words elsewhere if it is in the same register.
+    if (Dst == Words) {
+      umov<ARMEmitter::SubRegSize::i64Bit>(TMP1, Words, 0);
+      umov<ARMEmitter::SubRegSize::i64Bit>(TMP2, Words, 1);
+    }
+
+    // VTMP1 = the odd products
+    ushr(Half, VTMP1.Q(), Vector.Q(), 8);
+    sshr(Half, VTMP2.Q(), Bytes.Q(), 8);
+    mul(Half, VTMP1.Q(), VTMP1.Q(), VTMP2.Q());
+
+    // VTMP2 = the even products: (2 * (u8 << 7) * (s8 << 8)) >> 16. Dst may be Vector or Bytes, which aren't needed any more after this.
+    shl(Half, VTMP2.Q(), Vector.Q(), 8);
+    ushr(Half, VTMP2.Q(), VTMP2.Q(), 1);
+    shl(Half, Dst.Q(), Bytes.Q(), 8);
+    sqdmulh(Half, VTMP2.Q(), VTMP2.Q(), Dst.Q());
+
+    sqadd(Half, VTMP1.Q(), VTMP1.Q(), VTMP2.Q());
+
+    if (Dst == Words) {
+      fmov(ARMEmitter::Size::i64Bit, Dst.D(), TMP1);
+      fmov(ARMEmitter::Size::i64Bit, Dst, TMP2, true);
+    }
+
+    // PMADDWD
+    smull2(Word, VTMP2.Q(), VTMP1.Q(), Words.Q());
+    smull(Word, VTMP1.D(), VTMP1.D(), Words.D());
+    addp(Word, Dst.Q(), VTMP1.Q(), VTMP2.Q());
     break;
   }
   default: LOGMAN_MSG_A_FMT("No stub for this operation"); break;

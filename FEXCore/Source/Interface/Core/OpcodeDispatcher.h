@@ -1628,6 +1628,20 @@ private:
 
   Ref PMADDWDOpImpl(IR::OpSize Size, Ref Src1, Ref Src2);
 
+  // PMADDWD of Products and Words, if PMADDUBSW wrote Products and the block does this often enough for a check if both are together a
+  // dot product of bytes. Returns false without emitting anything otherwise. Removes the result of PMADDUBSW, so the caller has to
+  // write Result to Products.
+  bool PMADDWDAsDotProduct(OpcodeArgs, const X86Tables::DecodedOperand& Products, const X86Tables::DecodedOperand& Words, bool Is256Bit,
+                           RefPair* Result);
+
+  // True if at least three PMADDWDs from this one on multiply Words by the result of a PMADDUBSW with these Bytes, before something
+  // writes to one of the two registers. HasProducts is a bitmask of the XMM registers that have such results now.
+  bool HasManyDotProducts(OpcodeArgs, int32_t Bytes, int32_t Words, uint32_t HasProducts) const;
+
+  // For an instruction that writes to an XMM register and can't fault: removes the block's only store of a value to that register, if
+  // nothing read the register since and no signal frame could show it. Returns false otherwise.
+  bool RemoveOverwrittenStore(Ref Value, int32_t XMM);
+
   // Checks once per block if the signed bytes of a register can make PMADDUBSW saturate, if the block uses the register often enough.
   void CheckPMADDUBSWCoefficients(OpcodeArgs, const X86Tables::DecodedOperand& Coefficients, bool Is256Bit);
 
@@ -2424,18 +2438,22 @@ private:
     EvenS8Extended, // The even bytes, sign-extended to 16 bits.
     OddMinusEvenS8, // OddS8 - EvenS8
     MaySaturate,    // A GPR. Zero if PMADDUBSW can't saturate with these signed bytes.
+    // For PMADDUBSW and then PMADDWD:
+    ProductSum, // The value of the register, if it is the result of PMADDUBSWOpImpl.
+    NotOnes,    // A GPR. Zero if all 16-bit elements are one.
     Count,
   };
 
   struct {
     // Bitmasks of VectorPart for XMM0-15 and then for the upper halves of YMM0-15.
-    uint8_t Valid[32];
+    uint16_t Valid[32];
     Ref Value[32][static_cast<size_t>(VectorPart::Count)];
   } VectorParts {};
-  static_assert(static_cast<size_t>(VectorPart::Count) <= 8);
+  static_assert(static_cast<size_t>(VectorPart::Count) <= 16);
 
   void ClearVectorParts() {
     std::fill(std::begin(VectorParts.Valid), std::end(VectorParts.Valid), 0);
+    DotProductCheck = {};
   }
 
   void InvalidateVectorParts(uint8_t Index) {
@@ -2464,6 +2482,22 @@ private:
     VectorParts.Valid[Index - FPR0Index] |= 1U << static_cast<uint8_t>(Part);
   }
 
+  // For PMADDUBSW after it wrote its result
+  void SetProductSum(const X86Tables::DecodedOperand& Dest, bool High) {
+    const int32_t Index = VectorOperandIndex(Dest, High);
+    if (Index >= 0) {
+      SetVectorPart(Index, VectorPart::ProductSum, RegCache.LastDef[Index]);
+    }
+  }
+
+  // The operands of PMADDUBSW, from the result of PMADDUBSWOpImpl. Bytes is one of the parts of the register with the signed bytes.
+  struct ProductOperands {
+    Ref Vector;
+    Ref Bytes;
+    VectorPart Part;
+  };
+  ProductOperands GetProductOperands(Ref ProductSum);
+
   // Returns a part of the vector register with this index in the register cache, and computes it if the block hasn't needed it since
   // the last write to the register. An index of -1 always computes it.
   template<typename F>
@@ -2473,13 +2507,20 @@ private:
     }
     auto& Valid = VectorParts.Valid[Index - FPR0Index];
     auto& Value = VectorParts.Value[Index - FPR0Index][static_cast<size_t>(Part)];
-    const uint8_t Bit = 1U << static_cast<uint8_t>(Part);
+    const uint16_t Bit = 1U << static_cast<uint8_t>(Part);
     if ((Valid & Bit) == 0) {
       Value = Compute();
       Valid |= Bit;
     }
     return Value;
   }
+
+  // The last combination of two checks for PMADDUBSW and then PMADDWD
+  struct {
+    Ref MaySaturate;
+    Ref NotOnes;
+    Ref Either;
+  } DotProductCheck {};
 
   std::span<const X86Tables::DecodedInst> GuestBlock {};
 
