@@ -85,6 +85,11 @@ function(AddTests Tests BinDirectory Bitness)
       set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_PROFILESTATS=1")
     endif()
 
+    if(TEST_NAME STREQUAL "seccomp_filter")
+      # FEX only emulates seccomp with this option
+      set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_NEEDSSECCOMP=1")
+    endif()
+
     if(TEST_NAME STREQUAL "code_buffer_reuse")
       # The test reads FEX's compile count and translation size
       set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_PROFILESTATS=1")
