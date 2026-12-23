@@ -921,7 +921,7 @@ FlagInfo DeadFlagCalculationEliminination::ClassifySpecial(IROp_Header* IROp) {
 template<bool kDryRun>
 bool DeadFlagCalculationEliminination::EliminateDeadCode(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp) {
   // Can't remove anything used or with side effects.
-  if (Uses<kDryRun>(CurrentIR, CodeNode) > 0 || IR::HasSideEffects(IROp->Op)) {
+  if (Uses<kDryRun>(CurrentIR, CodeNode) > 0 || IR::HasSideEffects(IROp->Op) || IR::KeepUnused(IROp->Op)) {
     return false;
   }
 

@@ -937,7 +937,7 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
       }
 
       const bool NonBarrier = IsNonBarrierOp(Op->Op);
-      const bool SideEffects = IR::HasSideEffects(Op->Op);
+      const bool SideEffects = IR::HasSideEffects(Op->Op) || IR::KeepUnused(Op->Op);
       const uint8_t NumArgs = IR::GetRAArgs(Op->Op);
 
       for (uint8_t a = 0; a < NumArgs; ++a) {
@@ -1000,7 +1000,7 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
       if (OpCode == OP_INLINECONSTANT || OpCode == OP_INLINEENTRYPOINTOFFSET) {
         return false;
       }
-      return IR::GetHasDest(OpCode) && !IR::HasSideEffects(OpCode) && Insts[Idx].Node->GetUses() == 0;
+      return IR::GetHasDest(OpCode) && !IR::HasSideEffects(OpCode) && !IR::KeepUnused(OpCode) && Insts[Idx].Node->GetUses() == 0;
     };
 
     // Eliminating a zero-offset Bfe/Sbfe/And extends SrcIdx's live range to the
