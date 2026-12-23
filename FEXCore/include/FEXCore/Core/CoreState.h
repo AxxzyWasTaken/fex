@@ -558,6 +558,12 @@ struct CpuStateFrame {
   // for lockless 2-way L1 refills in the dispatcher.
   uint8_t L1VictimOffset {};
 
+  // See ContextImpl::SerializeThread. At the end, so that the offsets of the other members stay the same.
+  uint64_t SeenCodeDrops {};
+  uint64_t CodeDropsPointer {};
+  // Where blocks that end with BranchHint::Serialize go
+  uint64_t DispatcherSerialize {};
+
   // Only for counted units. They aren't in Pointers, because that would move the fields behind it, which translated code can use as well.
   // Where a counted unit goes once its count is used up, with its address in State.rip.
   uint64_t CompileHotBlock {};

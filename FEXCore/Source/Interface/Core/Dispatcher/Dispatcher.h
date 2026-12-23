@@ -95,6 +95,7 @@ private:
   uint64_t ThreadDispatchSyscallHandler {};
   uint64_t ThreadDispatchCPUIDHandler {};
   uint64_t ThreadDispatchRemoveCodeEntry {};
+  uint64_t SerializeHandlerAddress {};
   uint64_t ExitFunctionLinkerAddress {};
   uint64_t CompileHotBlockAddress {};
   uint64_t UnlinkedExitAddress {};

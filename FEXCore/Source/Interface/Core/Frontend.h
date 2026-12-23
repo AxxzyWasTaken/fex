@@ -295,6 +295,8 @@ public:
     }
   }
   void DecodeLoop(const uint8_t* InstStream, uint64_t GuestPause = 0);
+  // If SetupDecodeInstructionsAtEntry got Protect: write-protects the page, unless that has happened since then or it has code.
+  void ProtectCodePage(uint64_t Page);
 
   const DecodedBlockInformation* GetDecodedBlockInfo() const {
     return &BlockInfo;
@@ -355,7 +357,6 @@ private:
   int32_t CheckRangeExecutable(uint64_t Address, uint64_t Size);
   int32_t CheckRangeExecutableSlow(uint64_t Address, uint64_t Size);
 
-  void ProtectCodePage(uint64_t Page);
   void RecordCodePage(uint64_t Page);
 
   uint8_t ReadByte();
