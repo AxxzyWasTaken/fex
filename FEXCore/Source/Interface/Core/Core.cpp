@@ -826,6 +826,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
 
       // Reset any block-specific state
       Thread->OpDispatcher->StartNewBlock();
+      Thread->OpDispatcher->SetGuestBlock({Block.DecodedInstructions, Block.NumInstructions});
 
       const uint64_t InstsInBlock = Block.NumInstructions;
       if (InstsInBlock == 0) {
