@@ -1177,20 +1177,6 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
     if (Hit && !DiskCache.IsValidating()) {
       auto LoadedCode = Thread->CPUBackend->LoadCachedCode(Hit->HostCode);
       if (LoadedCode.BlockBegin) {
-        fextl::vector<uint64_t> UnprotectedPages;
-        {
-          auto ReadLock = Thread->LookupCache->Shared->AcquireReadLock();
-          for (auto& CodePage : Hit->GuestPages) {
-            if (!Thread->LookupCache->Shared->HasCodePage(CodePage, ReadLock)) {
-              UnprotectedPages.push_back(CodePage);
-            }
-          }
-        }
-        for (auto CodePage : UnprotectedPages) {
-          // Protect before the page is recorded: a decoder that finds code on a page takes it as protected
-          SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
-        }
-
         LOGMAN_THROW_A_FMT(Hit->EntryPointRIPs.size() == Hit->EntryPointHostOffsets.size(), "Mismatched Disk Cache entrypoint pairs!");
 
         uintptr_t CachedHostCode = 0;
@@ -1347,6 +1333,34 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
   Thread->OpDispatcher->ValidateDisownedOrFree();
 
   return (uintptr_t)CodePtr;
+}
+
+void ContextImpl::ProtectCodePages(FEXCore::Core::InternalThreadState* Thread, std::span<const uint64_t> Pages) {
+  while (!Pages.empty()) {
+    const auto Batch = Pages.first(std::min<size_t>(Pages.size(), 64));
+    Pages = Pages.subspan(Batch.size());
+
+    uint64_t Unprotected = 0;
+    {
+      auto lk = Thread->LookupCache->Shared->AcquireReadLock();
+      for (size_t i = 0; i < Batch.size(); ++i) {
+        // Pages with code are protected already, see Decoder::ProtectCodePage.
+        Unprotected |= uint64_t {!Thread->LookupCache->Shared->HasCodePage(Batch[i], lk)} << i;
+      }
+    }
+    for (size_t i = 0; i < Batch.size(); ++i) {
+      if (!((Unprotected >> i) & 1)) {
+        continue;
+      }
+      // Pages next to each other in one call
+      const uint64_t Start = Batch[i];
+      uint64_t End = Start + FEXCore::Utils::FEX_PAGE_SIZE;
+      for (; i + 1 < Batch.size() && ((Unprotected >> (i + 1)) & 1) && Batch[i + 1] == End; ++i) {
+        End += FEXCore::Utils::FEX_PAGE_SIZE;
+      }
+      SyscallHandler->MarkGuestExecutableRange(Thread, Start, End - Start);
+    }
+  }
 }
 
 uintptr_t ContextImpl::ReuseRetiredBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP) {

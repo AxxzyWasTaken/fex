@@ -24,6 +24,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -31,6 +32,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <mutex>
 #include <optional>
@@ -57,11 +59,24 @@ class DummySyscallHandler final : public FEXCore::HLE::SyscallHandler {
 public:
   void HandleSyscall(FEXCore::Core::CpuStateFrame*) override {}
   std::optional<FEXCore::ExecutableFileSectionInfo> LookupExecutableFileSection(FEXCore::Core::InternalThreadState*, uint64_t) override {
-    return std::nullopt;
+    if (!File) {
+      return std::nullopt;
+    }
+    return FEXCore::ExecutableFileSectionInfo {*File, FileBegin, FileBegin, FileEnd};
   }
   FEXCore::HLE::ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState*, uint64_t) override {
     return {0, UINT64_MAX, false};
   }
+  void MarkGuestExecutableRange(FEXCore::Core::InternalThreadState*, uint64_t Start, uint64_t Length) override {
+    if (OnProtect) {
+      OnProtect(Start, Length);
+    }
+  }
+
+  // The file that all code is from, if any
+  const FEXCore::ExecutableFileInfo* File {};
+  uintptr_t FileBegin {}, FileEnd {};
+  std::function<void(uint64_t, uint64_t)> OnProtect;
 };
 
 // Exercise the mapped read path too. Closing an fd alone leaves its mapped file alive.
@@ -1031,6 +1046,64 @@ TEST_CASE("DiskCache - replay tracks exactly the guest pages and bytes covered b
     Check(PageSize - 6, 6, 0, OnePage);
     Check(PageSize - 3, 6, 0, BothPages);
     Check(0, 2 * PageSize + 6, 2 * PageSize, SparsePages);
+  }
+  FEXCore::Config::Shutdown();
+}
+
+// A write to a page that isn't protected yet goes unnoticed. So whatever another thread writes until the protection has to be seen by the
+// comparison that follows it.
+TEST_CASE("DiskCache - all pages of a block are protected before they are compared") {
+  constexpr uint64_t PageSize = FEXCore::Utils::FEX_PAGE_SIZE;
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  FEXCore::ExecutableFileInfo File;
+  File.FileId = 0x1234;
+  // mov eax, 1; ret, with a page boundary in the middle
+  constexpr std::array<uint8_t, 6> GuestCode {0xB8, 1, 0, 0, 0, 0xC3};
+  constexpr uint64_t Start = PageSize - 3;
+  using Ranges = std::vector<std::pair<uint64_t, uint64_t>>;
+
+  for (const bool IsHit : {false, true}) {
+    Process P;
+    memcpy(P.Code + Start, GuestCode.data(), GuestCode.size());
+    P.SyscallHandler.File = &File;
+    P.SyscallHandler.FileBegin = P.RIP(0);
+    P.SyscallHandler.FileEnd = P.RIP(0) + Process::CodeSize;
+    const auto RIP = P.RIP(0) + Start;
+    if (IsHit) {
+      std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+      const FEXCore::ExecutableFileSectionInfo Region {File, P.RIP(0), P.RIP(0), P.RIP(0) + Process::CodeSize};
+      std::optional<uint64_t> Key;
+      Ranges Protected;
+      P.SyscallHandler.OnProtect = [&](uint64_t Base, uint64_t Length) {
+        Protected.emplace_back(Base, Length);
+      };
+      REQUIRE(P.Impl->DiskCache.Lookup(P.Thread, Region, RIP, Key));
+      CHECK(Protected == Ranges {{P.RIP(0), 2 * PageSize}});
+      // Changed at the last moment, on each of the two pages
+      for (const uint64_t Offset : {1, 4}) {
+        CAPTURE(Offset);
+        P.SyscallHandler.OnProtect = [&](uint64_t, uint64_t) {
+          P.Code[Start + Offset] = 7;
+        };
+        CHECK_FALSE(P.Impl->DiskCache.Lookup(P.Thread, Region, RIP, Key));
+        P.Code[Start + Offset] = GuestCode[Offset];
+      }
+    }
+    P.SyscallHandler.OnProtect = {};
+    REQUIRE(P.Impl->CompileBlock(P.Thread->CurrentFrame, RIP) != 0);
+    if (IsHit) {
+      // Pages with code are protected already.
+      std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+      const FEXCore::ExecutableFileSectionInfo Region {File, P.RIP(0), P.RIP(0), P.RIP(0) + Process::CodeSize};
+      std::optional<uint64_t> Key;
+      uint32_t Calls = 0;
+      P.SyscallHandler.OnProtect = [&](uint64_t, uint64_t) {
+        ++Calls;
+      };
+      CHECK(P.Impl->DiskCache.Lookup(P.Thread, Region, RIP, Key));
+      CHECK(Calls == 0);
+    }
   }
   FEXCore::Config::Shutdown();
 }

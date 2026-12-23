@@ -954,6 +954,32 @@ namespace DiskCache {
     return true;
   }
 
+  // The pages that a block's extents are on, in order. StartPage is the one of its entry point.
+  static std::span<const uint64_t> PagesOfExtents(uint64_t GuestRIP, const uint64_t& StartPage, uint64_t GuestSize,
+                                                  std::span<const uint32_t> Extents, fextl::vector<uint64_t>& Buffer) {
+    if (GuestSize <= Utils::FEX_PAGE_SIZE - (GuestRIP - StartPage)) {
+      return {&StartPage, 1};
+    }
+    Buffer.clear();
+    for (size_t i = 0; i < Extents.size(); i += 2) {
+      const uint64_t ExtLen = Extents[i + 1];
+      if (ExtLen == 0) {
+        continue;
+      }
+      const uint64_t FirstPage = (Extents[i] + GuestRIP) & Utils::FEX_PAGE_MASK;
+      const uint64_t LastPage = (Extents[i] + GuestRIP + ExtLen - 1) & Utils::FEX_PAGE_MASK;
+      for (uint64_t Page = FirstPage; Page <= LastPage; Page += Utils::FEX_PAGE_SIZE) {
+        if (Buffer.empty() || Page != Buffer.back()) {
+          Buffer.push_back(Page);
+        }
+      }
+    }
+    if (Buffer.empty()) {
+      return {&StartPage, 1};
+    }
+    return Buffer;
+  }
+
   std::optional<CodeHitData> DiskCache::Lookup(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region,
                                                uint64_t GuestRIP, std::optional<uint64_t>& GuestCodeKey) {
     if (!IsReadingDiskCache()) {
@@ -1074,6 +1100,9 @@ namespace DiskCache {
       }
     }
     // found a lookup key match, check for guest hash match now
+    const uint64_t StartPage = GuestRIP & Utils::FEX_PAGE_MASK;
+    fextl::vector<uint64_t> MultiplePages;
+    std::span<const uint64_t> GuestPages;
     std::array<uint32_t, 2> WholeBlock;
     std::span<const uint32_t> GuestExtents;
     bool FoundMatchingHash = false;
@@ -1152,6 +1181,11 @@ namespace DiskCache {
         const CandidateSnapshot& Entry = Candidate;
         // only renew the hash if the candidate footprint is different than previous
         if (FirstHash || LastFootprintHashed != CurrentFootprint) {
+          GuestPages = PagesOfExtents(GuestRIP, StartPage, Entry.GuestSize, GuestExtents, MultiplePages);
+          // Before the bytes are read: a write between the two wouldn't fault, and the block would run although its code has changed.
+          // A write after this faults, and its invalidation waits until the block is in the lookup tables.
+          CTX->ProtectCodePages(Thread, GuestPages);
+
           XXH3_state_t HashState;
           XXH3_128bits_reset(&HashState);
           for (uint32_t i = 0; i < GuestExtents.size(); i += 2) {
@@ -1225,32 +1259,6 @@ namespace DiskCache {
     }
 
     const CandidateSnapshot& Entry = Candidate;
-
-    const uint64_t StartPage = GuestRIP & Utils::FEX_PAGE_MASK;
-    fextl::vector<uint64_t> MultiplePages;
-    std::span<const uint64_t> GuestPages;
-    if (Entry.GuestSize <= Utils::FEX_PAGE_SIZE - (GuestRIP - StartPage)) {
-      GuestPages = {&StartPage, 1};
-    } else {
-      for (size_t i = 0; i < GuestExtents.size(); i += 2) {
-        const uint64_t ExtLen = GuestExtents[i + 1];
-        if (ExtLen == 0) {
-          continue;
-        }
-        const uint64_t FirstPage = (GuestExtents[i] + GuestRIP) & Utils::FEX_PAGE_MASK;
-        const uint64_t LastPage = (GuestExtents[i] + GuestRIP + ExtLen - 1) & Utils::FEX_PAGE_MASK;
-        for (uint64_t Page = FirstPage; Page <= LastPage; Page += Utils::FEX_PAGE_SIZE) {
-          if (MultiplePages.empty() || Page != MultiplePages.back()) {
-            MultiplePages.push_back(Page);
-          }
-        }
-      }
-      if (MultiplePages.empty()) {
-        GuestPages = {&StartPage, 1};
-      } else {
-        GuestPages = MultiplePages;
-      }
-    }
 
     if (Entry.Size < Entry.GuestSize) {
       return std::nullopt;
