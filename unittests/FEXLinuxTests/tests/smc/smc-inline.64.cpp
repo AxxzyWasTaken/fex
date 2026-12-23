@@ -16,6 +16,7 @@
 
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -93,14 +94,17 @@ static bool MakeInlineChecked(const uint8_t* Stats, uint8_t* Page) {
   return SumStat(Stats, SMCCountOffset) == Faults;
 }
 
-// 64 register-only instructions in one block
+// 64 register-only instructions in one block. Which ones is random, so that FEX has to translate them in each run, even if its disk cache
+// has the code of earlier runs. The size of the translation stays the same.
 static size_t WriteStraightLine(uint8_t* Code) {
+  uint64_t Random {};
+  REQUIRE(getrandom(&Random, sizeof(Random), 0) == sizeof(Random));
   size_t Size = 0;
   for (int i = 0; i < 64; ++i) {
-    // add rax, rbx
+    // add rax, rcx or add rax, rbx
     Code[Size++] = 0x48;
     Code[Size++] = 0x01;
-    Code[Size++] = 0xD8;
+    Code[Size++] = (Random >> i) & 1 ? 0xC8 : 0xD8;
   }
   Code[Size++] = 0xC3;
   return Size;
@@ -292,4 +296,55 @@ TEST_CASE("SMC inline: SERIALIZE sees another thread's change") {
   Writer.join();
   munmap(Buffer, Size);
   CHECK(Result == 2);
+}
+
+TEST_CASE("SMC inline: a thread enters a function again that another thread has changed") {
+  InlinePage Inline;
+  if (!Inline.Stats) {
+    SUCCEED("Needs FEX's stats");
+    return;
+  }
+  REQUIRE(Inline.Ready);
+
+  for (uint32_t Round = 0; Round < 4; ++Round) {
+    auto Function = Inline.Page + 1024 + Round * 64;
+    auto Writer = Function + 32;
+    // call Writer; mov eax, imm32; ret
+    const uint8_t Code[] = {0xE8, 0x1B, 0x00, 0x00, 0x00, 0xB8, 0x00, 0x00, 0x00, 0x00, 0xC3};
+    memcpy(Function, Code, sizeof(Code));
+    // mov [rip - 32], edi: the imm32 above; ret
+    const uint8_t Write[] = {0x89, 0x3D, 0xE0, 0xFF, 0xFF, 0xFF, 0xC3};
+    memcpy(Writer, Write, sizeof(Write));
+
+    std::atomic<uint32_t> Step {};
+    uint64_t First {}, Last {};
+    std::thread Other([&] {
+      First = Call(Function, 1);
+      Step.store(1);
+      while (Step.load() != 2) {
+        std::this_thread::yield();
+      }
+      Last = Call(Function, 3);
+    });
+    while (Step.load() != 1) {
+      std::this_thread::yield();
+    }
+
+    // Often enough to have the function translated once more, while the other thread may still have the first translation. The change
+    // comes when this thread has left the start of the function, and it doesn't run that again.
+    uint32_t Wrong {};
+    for (uint32_t i = 0; i < 2000; ++i) {
+      Wrong += Call(Function, 1) != 1;
+    }
+    CHECK(Wrong == 0);
+    CHECK(Call(Function, 2) == 2);
+
+    // The other thread would never return if it only found its old translation again and again.
+    alarm(20);
+    Step.store(2);
+    Other.join();
+    alarm(0);
+    CHECK(First == 1);
+    CHECK(Last == 3);
+  }
 }

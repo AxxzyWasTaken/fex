@@ -72,6 +72,18 @@ DEF_OP(ExitFunction) {
 
   uint64_t NewRIP;
 
+  if (Op->Hint == IR::BranchHint::Serialize) {
+    if (IsInlineConstant(Op->NewRIP, &NewRIP) || IsInlineEntrypointOffset(Op->NewRIP, &NewRIP)) {
+      InsertGuestRIPMove(TMP1, NewRIP);
+      str(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
+    } else {
+      str(GetReg(Op->NewRIP).X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
+    }
+    ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, DispatcherSerialize));
+    br(TMP2);
+    return;
+  }
+
   if constexpr (Context::BLOCK_DEBUGGING) {
     // Skip block linking when BLOCK_DEBUGGING as it adds overhead and is unncessary.
     // This is a debug only feature and doesn't need caching help.
@@ -349,6 +361,12 @@ DEF_OP(ExitFunction) {
       return;
     }
 
+    if (HotCount && Op->Hint != IR::BranchHint::Call) {
+      mov(ARMEmitter::Size::i64Bit, TMP1, RipReg);
+      EmitUnlinkedExit(false);
+      return;
+    }
+
     // 2-way set-associative L1 Cache: probe Way 0 inline and fall straight through on hit.
     // Way 1 probe and DispatcherLoopTop miss fallback live out-of-line in PendingL1ColdStubs.
     ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
@@ -397,6 +415,31 @@ DEF_OP(Jump) {
   PendingTargetLabel = JumpTarget(Op->TargetBlock);
 }
 
+void Arm64JITCore::EmitFloatFlags(IR::CondClass Cond, uint8_t Flags) {
+  if (Flags == 1) {
+    axflag();
+    return;
+  }
+
+  // PF = unordered and AF = 0. A compare or an addition of 0 or 1 with zero sets both, as in StoreAPFLG: the result 1 has odd parity and 0
+  // has even parity. For two conditions it also sets the right NZCV, where N and V are 0 and C is the inverse of the x86 carry.
+  if (Cond == IR::CondClass::FGT) {
+    // Greater: ZF, PF and CF are 0.
+    movz(ARMEmitter::Size::i32Bit, TMP1, 1);
+    cmp(ARMEmitter::Size::i32Bit, TMP1, 0);
+  } else if (Cond == IR::CondClass::FLU) {
+    // Less or unordered: CF is 1, and ZF is the same as PF.
+    cset(ARMEmitter::Size::i32Bit, TMP1, ARMEmitter::Condition::CC_VC);
+    cmn(ARMEmitter::Size::i32Bit, TMP1, 0);
+  } else {
+    cset(ARMEmitter::Size::i32Bit, TMP2, ARMEmitter::Condition::CC_VC);
+    axflag();
+    mrs(TMP1, ARMEmitter::SystemRegister::NZCV);
+    cmp(ARMEmitter::Size::i32Bit, TMP2, 0);
+    rmif(TMP1, 28, 0xf);
+  }
+}
+
 DEF_OP(CondJump) {
   auto Op = IROp->C<IR::IROp_CondJump>();
 
@@ -404,7 +447,12 @@ DEF_OP(CondJump) {
 
   auto TrueTargetLabel = JumpTarget(Op->TrueBlock);
 
-  if (Op->FromNZCV) {
+  if (Op->TrueFloatFlags) {
+    LOGMAN_THROW_A_FMT(Op->FromNZCV, "CondJump: Float flags without a compare");
+    auto& Stub = PendingFloatFlagsStubs.emplace_back(
+      PendingFloatFlagsStub {.Label = {}, .Target = TrueTargetLabel, .Cond = Op->Cond, .Flags = Op->TrueFloatFlags});
+    b_OrRestart(MapCC(Op->Cond), &Stub.Label);
+  } else if (Op->FromNZCV) {
     b_OrRestart(MapCC(Op->Cond), TrueTargetLabel);
   } else {
     uint64_t Const;
@@ -431,6 +479,18 @@ DEF_OP(CondJump) {
     } else {
       LOGMAN_THROW_A_FMT(false, "CondJump expected simple condition");
     }
+  }
+
+  if (Op->FalseFloatFlags) {
+    IR::CondClass Inverse {};
+    switch (Op->Cond) {
+    case IR::CondClass::FGT: Inverse = IR::CondClass::FLEU; break;
+    case IR::CondClass::FGE: Inverse = IR::CondClass::FLU; break;
+    case IR::CondClass::FLU: Inverse = IR::CondClass::FGE; break;
+    case IR::CondClass::FLEU: Inverse = IR::CondClass::FGT; break;
+    default: LOGMAN_THROW_A_FMT(false, "CondJump: Float flags for another condition"); break;
+    }
+    EmitFloatFlags(Inverse, Op->FalseFloatFlags);
   }
 
   EnsureAFPForTarget(Op->FalseBlock);

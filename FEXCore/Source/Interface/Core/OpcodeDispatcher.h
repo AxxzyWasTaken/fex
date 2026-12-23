@@ -387,7 +387,7 @@ public:
   }
 
   void BeginFunction(uint64_t RIP, const fextl::vector<FEXCore::Frontend::Decoder::DecodedBlocks>* Blocks, uint32_t NumInstructions,
-                     bool Is64BitMode, bool MonoBackpatcherBlock);
+                     bool Is64BitMode, bool MonoBackpatcherBlock, bool AlwaysLeave = false);
   void Finalize();
 
   // Dispatch builder functions
@@ -991,6 +991,8 @@ public:
                                std::function<Ref(IR::OpSize ElementSize, Ref Src1, Ref Src2)> Helper);
   void AVX128_VectorShiftWideImpl(OpcodeArgs, IR::OpSize ElementSize, IROps IROp);
   void AVX128_VectorShiftImmImpl(OpcodeArgs, IR::OpSize ElementSize, IROps IROp);
+  // The same with the operands' indices in the register cache for GetVectorPart.
+  void AVX128_VectorBinaryPartsImpl(OpcodeArgs, std::function<Ref(Ref Src1, Ref Src2, int32_t Src1Index, int32_t Src2Index)> Helper);
   void AVX128_VectorTrinaryImpl(OpcodeArgs, IR::OpSize SrcSize, IR::OpSize ElementSize, Ref Src3,
                                 std::function<Ref(IR::OpSize ElementSize, Ref Src1, Ref Src2, Ref Src3)> Helper);
 
@@ -1244,13 +1246,26 @@ public:
     _StoreContext(Size, Class, Value, Offset);
   }
 
-  // Call this before each guest instruction. Mark is false if the instruction can't fault.
-  void StartGuestInstruction(uint64_t Offset, bool Mark) {
+  // Call this before each guest instruction. Mark is false if the instruction can't fault. LeaveAtOnce: see LeaveBlockAtOnce.
+  void StartGuestInstruction(uint64_t Offset, bool Mark, bool LeaveAtOnce = false) {
     GuestInstruction.Offset = Offset;
+    GuestInstruction.LeaveAtOnce = LeaveAtOnce;
+    GuestInstruction.Op = nullptr;
     if (Mark) {
       MarkGuestInstruction();
     } else {
       GuestInstruction.Mark = InstructionMark::None;
+    }
+  }
+
+  // If an instruction changes code that can run before the block ends, the block has to be left right there, even if that loses state that
+  // isn't in the context yet. The fault handler finds that out from the first address that faults. Use this for instructions where it
+  // can't: ones that store more than 32 bytes, or not from the lowest address up.
+  void LeaveBlockAtOnce() {
+    GuestInstruction.LeaveAtOnce = true;
+    if (GuestInstruction.Op) {
+      GuestInstruction.Op->LeaveAtOnce = true;
+      GuestInstruction.Op->PendingState = false;
     }
   }
 
@@ -1277,16 +1292,12 @@ public:
     uint64_t Mask = ~0ULL;
 
     if (SRAOnly) {
-      const uint64_t GPRMask = ((1ull << (AFIndex - GPR0Index + 1)) - 1) << GPR0Index;
-      const uint64_t FPRMask = ((1ull << (FPR15Index - FPR0Index + 1)) - 1) << FPR0Index;
-
-      Mask &= (GPRMask | FPRMask);
+      Mask &= StaticRegisterMask();
       Bits &= Mask;
 
       // A signal frame gets DF from the context, and if the handler changes RIP, the code after it runs with DF from the frame. Writes of DF are
       // rare, so store them at once, but keep the cached value.
       Bits |= RegCache.Written & (1ull << DFIndex);
-      RegCache.Written &= ~(1ull << DFIndex);
     }
 
     if (MMXOnly) {
@@ -1299,13 +1310,25 @@ public:
       WriteRegisterCache(Bits);
     }
 
-    RegCache.Written &= ~Mask;
     RegCache.Cached &= ~Mask;
     RegCache.Partial &= ~Mask;
   }
 
-  // Stores the cached registers in Bits. Only for FlushRegisterCache, as they still count as written.
+  // Before an instruction that can raise #DE. FEX leaves the block then, so what the signal handler sees, and the program goes on with, has
+  // to be in the context. That includes PF and AF, which have to be in NZCV with APFLG. The registers and the x87 stack stay cached.
+  void StoreStateForDivideError() {
+    CalculateDeferredFlags();
+    WriteRegisterCache(RegCache.Written);
+    // In MMX state the x87 stack is in the context already.
+    if (CurrentHeader->HasX87 && MMXState == MMXState_X87) {
+      _SyncStackToSlow();
+    }
+  }
+
+  // Stores the cached registers in Bits. They stay cached.
   [[gnu::noinline]] void WriteRegisterCache(uint64_t Bits) {
+    RegCache.Written &= ~Bits;
+
     const auto GPRSize = GetGPROpSize();
     const auto VectorSize = GetGuestVectorLength();
 
@@ -1374,9 +1397,9 @@ protected:
     MayHaveChangedCode = true;
   }
 
-  // An instruction can change the form of the carry before it accesses memory. Mark it again in that case.
-  void RecordGuestMemoryAccess() override {
-    // Optimization passes emit memory accesses as well.
+  // An instruction can change the form of the carry before an op that can fault. Mark it again in that case.
+  void RecordCanFault() override {
+    // Optimization passes emit such ops as well.
     if (GuestInstruction.Mark != CarryMark() && GuestInstruction.Mark != InstructionMark::NoInstruction) {
       MarkGuestInstruction();
     }
@@ -1438,15 +1461,30 @@ private:
   struct {
     uint64_t Offset {};
     InstructionMark Mark {InstructionMark::NoInstruction};
+    // See LeaveBlockAtOnce
+    bool LeaveAtOnce {};
+    // The last IROp_GuestOpcode of the instruction
+    IROp_GuestOpcode* Op {};
   } GuestInstruction;
 
   InstructionMark CarryMark() const {
     return CFInverted ? InstructionMark::CarryInverted : InstructionMark::CarryNotInverted;
   }
 
+  // The part of the register cache that is written back before every instruction.
+  static constexpr uint64_t StaticRegisterMask() {
+    const uint64_t GPRMask = ((1ull << (AFIndex - GPR0Index + 1)) - 1) << GPR0Index;
+    const uint64_t FPRMask = ((1ull << (FPR15Index - FPR0Index + 1)) - 1) << FPR0Index;
+    return GPRMask | FPRMask;
+  }
+
   [[gnu::noinline]] void MarkGuestInstruction() {
     GuestInstruction.Mark = CarryMark();
-    _GuestOpcode(GuestInstruction.Offset, CFInverted);
+    // Upper halves of YMM registers, MMX registers and FS and GS bases stay in the cache until the end of the block. X87StackOptimization
+    // does the same with the x87 stack, and adds that to the mark.
+    const bool PendingState = !GuestInstruction.LeaveAtOnce && (RegCache.Written & ~StaticRegisterMask()) != 0;
+    CurrentHeader->HasPendingState |= PendingState;
+    GuestInstruction.Op = _GuestOpcode(GuestInstruction.Offset, CFInverted, PendingState, GuestInstruction.LeaveAtOnce).first;
   }
 
   FEX_CONFIG_OPT(ReducedPrecisionMode, X87REDUCEDPRECISION);
@@ -1560,6 +1598,8 @@ private:
   const bool CFInvertedABI {true};
 
   FlatJumpTargetMap JumpTargets;
+  // Every branch leaves the unit, so JumpTargets is empty.
+  bool AlwaysLeave {};
   bool HandledLock {false};
   bool MayHaveChangedCode {false};
   bool DecodeFailure {false};
@@ -1620,7 +1660,8 @@ private:
 
   Ref PMADDWDOpImpl(IR::OpSize Size, Ref Src1, Ref Src2);
 
-  Ref PMADDUBSWOpImpl(IR::OpSize Size, Ref Src1, Ref Src2);
+  // Src1Index and Src2Index: see VectorPart.
+  Ref PMADDUBSWOpImpl(IR::OpSize Size, Ref Src1, Ref Src2, int32_t Src1Index, int32_t Src2Index);
 
   Ref VPDPBUSDOpImpl(IR::OpSize Size, Ref Acc, Ref Src1, Ref Src2, bool Saturating);
 
@@ -1719,6 +1760,8 @@ private:
 #undef OpcodeArgs
 
   Ref AppendSegmentOffset(Ref Value, uint32_t Flags, uint32_t DefaultPrefix = 0, bool Override = false);
+  // Writes back RCX, RSI or RDI after a repeated string instruction. Counter is the value before the instruction.
+  void StoreRepeatedStringRegister(uint32_t GPR, Ref Value, Ref Counter, IR::OpSize AddrSize);
   Ref GetSegment(uint32_t Flags, uint32_t DefaultPrefix = FEXCore::X86Tables::DecodeFlags::FLAG_NO_PREFIX, bool Override = false);
 
   void UpdatePrefixFromSegment(Ref Segment, uint32_t SegmentReg);
@@ -1831,6 +1874,13 @@ private:
     StoreResult(RegClass::FPR, Op, Src, Align, AccessType);
   }
 
+  // Size of the address calculation of an instruction, before the segment base is added.
+  [[nodiscard]]
+  IR::OpSize GetAddressSize(uint32_t Flags) const {
+    const auto GPRSize = GetGPROpSize();
+    return (Flags & X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE) != 0 ? (GPRSize >> 1) : GPRSize;
+  }
+
   // In several instances, it's desirable to get a base address with the segment offset
   // applied to it. This pulls all the common-case appending into a single set of functions.
   [[nodiscard]]
@@ -1844,7 +1894,8 @@ private:
   }
   [[nodiscard]]
   Ref MakeSegmentAddress(X86State::X86Reg Reg, uint32_t Flags, uint32_t DefaultPrefix = 0, bool Override = false) {
-    Ref Address = LoadGPRRegister(Reg);
+    // Only the lower half of the register is the address with the address size prefix.
+    Ref Address = LoadGPRRegister(Reg, GetAddressSize(Flags));
     return AppendSegmentOffset(Address, Flags, DefaultPrefix, Override);
   }
 
@@ -2394,6 +2445,59 @@ private:
     }
     RegCache.LastDefValid = 0;
     RegCache.ByteMasks = 0;
+    ClearVectorParts();
+  }
+
+  // Values that instructions compute from one whole vector register, and that code often needs again: a filter uses the same
+  // coefficients many times in a block. They are ordinary IR values of the current block, so nothing depends on them but the
+  // instructions that use them, and the register allocator spills them if it needs the registers.
+  enum class VectorPart : uint8_t {
+    OddU8,  // The odd bytes, zero-extended to 16 bits.
+    OddS8,  // The odd bytes, sign-extended to 16 bits.
+    EvenU8, // The even bytes, zero-extended to 16 bits, << 7.
+    EvenS8, // The even bytes << 8.
+    Count,
+  };
+
+  struct {
+    // Bitmasks of VectorPart for XMM0-15 and then for the upper halves of YMM0-15.
+    uint8_t Valid[32];
+    Ref Value[32][static_cast<size_t>(VectorPart::Count)];
+  } VectorParts {};
+  static_assert(static_cast<size_t>(VectorPart::Count) <= 8);
+
+  void ClearVectorParts() {
+    std::fill(std::begin(VectorParts.Valid), std::end(VectorParts.Valid), 0);
+  }
+
+  void InvalidateVectorParts(uint8_t Index) {
+    static_assert(FPR15Index + 1 == AVXHigh0Index && AVXHigh15Index - FPR0Index + 1 == std::size(decltype(VectorParts) {}.Valid));
+    VectorParts.Valid[Index - FPR0Index] = 0;
+  }
+
+  // The index in the register cache of a vector operand, or -1 if it is in memory or an MMX register.
+  static int32_t VectorOperandIndex(const X86Tables::DecodedOperand& Operand, bool High = false) {
+    if (!Operand.IsGPR() || Operand.Data.GPR.GPR < X86State::REG_XMM_0 || Operand.Data.GPR.GPR > X86State::REG_XMM_15) {
+      return -1;
+    }
+    return (High ? AVXHigh0Index : FPR0Index) + Operand.Data.GPR.GPR - X86State::REG_XMM_0;
+  }
+
+  // Returns a part of the vector register with this index in the register cache, and computes it if the block hasn't needed it since
+  // the last write to the register. An index of -1 always computes it.
+  template<typename F>
+  Ref GetVectorPart(int32_t Index, VectorPart Part, F&& Compute) {
+    if (Index < 0) {
+      return Compute();
+    }
+    auto& Valid = VectorParts.Valid[Index - FPR0Index];
+    auto& Value = VectorParts.Value[Index - FPR0Index][static_cast<size_t>(Part)];
+    const uint8_t Bit = 1U << static_cast<uint8_t>(Part);
+    if ((Valid & Bit) == 0) {
+      Value = Compute();
+      Valid |= Bit;
+    }
+    return Value;
   }
 
   AddrBaseCache AddrCache {};
@@ -2429,8 +2533,11 @@ private:
     RegCache.LastDef[Index] = nullptr;
     if (Index >= GPR0Index && Index <= GPR15Index) {
       AddrCache.InvalidateGPR(Index - GPR0Index);
-    } else if (Index >= FPR0Index && Index <= FPR15Index) {
-      RegCache.ByteMasks &= ~(1U << (Index - FPR0Index));
+    } else if (Index >= FPR0Index) {
+      InvalidateVectorParts(Index);
+      if (Index <= FPR15Index) {
+        RegCache.ByteMasks &= ~(1U << (Index - FPR0Index));
+      }
     }
   }
 
@@ -2556,11 +2663,14 @@ private:
     RegCache.LastDefIndex[Index] = RegCache.Index;
     if (Index >= GPR0Index && Index <= GPR15Index) {
       AddrCache.InvalidateGPR(Index - GPR0Index);
-    } else if (Index >= FPR0Index && Index <= FPR15Index) {
-      const uint32_t XMM = Index - FPR0Index;
-      const bool ByteMask = IsByteMask(Value);
-      RegCache.ByteMasks = (RegCache.ByteMasks & ~(1U << XMM)) | (uint32_t(ByteMask) << XMM);
-      RegCache.ByteMaskSince[XMM] = DualListData.ListSize() / sizeof(OrderedNode);
+    } else if (Index >= FPR0Index) {
+      InvalidateVectorParts(Index);
+      if (Index <= FPR15Index) {
+        const uint32_t XMM = Index - FPR0Index;
+        const bool ByteMask = IsByteMask(Value);
+        RegCache.ByteMasks = (RegCache.ByteMasks & ~(1U << XMM)) | (uint32_t(ByteMask) << XMM);
+        RegCache.ByteMaskSince[XMM] = DualListData.ListSize() / sizeof(OrderedNode);
+      }
     }
   }
 
@@ -2831,6 +2941,7 @@ private:
     NumDirtyNamedVectorSlots = 0;
     CachedIndexedNamedVectorConstants.clear();
     std::fill(std::begin(CachedPSHUFBMask), std::end(CachedPSHUFBMask), nullptr);
+    ClearVectorParts();
   }
 
   std::optional<CondClass> DecodeNZCVCondition(uint8_t OP);

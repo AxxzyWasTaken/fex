@@ -30,6 +30,13 @@
 #include <thread>
 #include <cstring>
 
+#ifndef SYS_close_range
+#define SYS_close_range 436
+#endif
+#ifndef CLOSE_RANGE_CLOEXEC
+#define CLOSE_RANGE_CLOEXEC (1U << 2)
+#endif
+
 namespace FEXServerClient {
 Logging::PacketHeader Logging::FillHeader(PacketTypes Type) {
   Logging::PacketHeader Msg {
@@ -334,6 +341,16 @@ int StartServer(std::string_view InterpreterPath, int watch_fd) {
     }
 
     argv[arg_count++] = nullptr;
+
+    // FEXServer lives longer than this program and also serves others. If it kept the program's files open, a lock or a pipe of the
+    // program would stay in use until the last x86 program ends. So it gets only the files that its arguments name, and stdio.
+    // If the kernel or a sandbox refuses this, FEXServer still starts, and keeps the files.
+    ::syscall(SYS_close_range, 3u, ~0u, CLOSE_RANGE_CLOEXEC);
+    for (int FD : {fds[1], watch_fd}) {
+      if (FD != -1) {
+        ::fcntl(FD, F_SETFD, 0);
+      }
+    }
 
     if (execvp(argv[0], (char* const*)argv) == -1) {
       // Let the parent know that we couldn't execute for some reason

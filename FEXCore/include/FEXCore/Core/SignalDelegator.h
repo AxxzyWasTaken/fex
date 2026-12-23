@@ -16,10 +16,12 @@ namespace Core {
     FAULT_SIGSEGV = SIGSEGV,
     FAULT_SIGTRAP = SIGTRAP,
     FAULT_SIGILL = SIGILL,
+    FAULT_SIGFPE = SIGFPE,
 #else
     FAULT_SIGSEGV = 11,
     FAULT_SIGTRAP = 5,
     FAULT_SIGILL = 4,
+    FAULT_SIGFPE = 8,
 #endif
   };
 } // namespace Core
@@ -549,6 +551,10 @@ struct SignalDelegatorConfig {
   // Signal return pointers.
   uint64_t SignalHandlerReturnAddress {};
   uint64_t SignalHandlerReturnAddressRT {};
+
+  // The svc instruction for syscalls that the dispatcher does without C++ code, and the one that stores the count which defers signals.
+  uint64_t DirectSyscallAddress {};
+  uint64_t DirectSyscallDeferAddress {};
 
   // Pause handlers.
   uint64_t PauseReturnInstruction {};

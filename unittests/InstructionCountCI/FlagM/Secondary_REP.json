@@ -11,8 +11,7 @@
       "RPRES",
       "AFP",
       "CSSC"
-    ],
-    "BinaryCacheVersion": 75
+    ]
   },
   "Instructions": {
     "popcnt ax, bx": {

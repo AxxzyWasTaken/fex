@@ -163,6 +163,8 @@ public:
     uint64_t RIP {};
     // The host carry is the inverse of CF.
     bool CarryInverted {true};
+    // Some guest state is only stored at the end of the block.
+    bool PendingState {false};
   };
   [[nodiscard]]
   GuestInstructionInfo GetGuestInstructionFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) const;
@@ -171,6 +173,7 @@ public:
   bool IsCurrentBlockSingleInst(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
   uint64_t GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
   uint32_t GetBlockStackSize(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
+  bool HasPendingState(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
 
   uint64_t RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
   uint32_t ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, const uint64_t* HostGPRs, uint64_t PSTATE) override;
@@ -216,6 +219,7 @@ public:
   void ResumeAfterFork(bool Child) override;
   void LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) override;
   void UnlockAfterFork(FEXCore::Core::InternalThreadState* Thread, bool Child) override;
+  bool PrepareForRightsChange() override;
 #endif
   void SetSignalDelegator(FEXCore::SignalDelegator* SignalDelegation) override;
   void SetSyscallHandler(FEXCore::HLE::SyscallHandler* Handler) override;
@@ -244,7 +248,9 @@ public:
   void OnCodeBufferAllocated(const std::shared_ptr<CPU::CodeBuffer>&) override;
   void ClearCodeCache(FEXCore::Core::InternalThreadState* Thread, bool NewCodeBuffer = true) override;
   bool InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) override;
-  void InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override;
+  void InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length, bool CodeDropped = true) override;
+  void CountCodeDrop() override;
+  bool SerializeThread(FEXCore::Core::InternalThreadState* Thread, uint64_t SeenCodeDrops) override;
   FEXCore::Utils::WritePriorityMutex::Mutex& GetCodeInvalidationMutex() override {
     return CodeInvalidationMutex;
   }
@@ -379,6 +385,7 @@ public:
     FEX_CONFIG_OPT(MemcpySetTSOEnabled, MEMCPYSETTSOENABLED);
     FEX_CONFIG_OPT(SMCChecks, SMCCHECKS);
     FEX_CONFIG_OPT(MaxInstPerBlock, MAXINST);
+    FEX_CONFIG_OPT(HotCount, HOTCOUNT);
     FEX_CONFIG_OPT(RootFSPath, ROOTFS);
     FEX_CONFIG_OPT(GlobalJITNaming, GLOBALJITNAMING);
     FEX_CONFIG_OPT(LibraryJITNaming, LIBRARYJITNAMING);
@@ -402,6 +409,9 @@ public:
   // Isolate on its own 128-byte cache line (Apple Silicon / ARM64) to avoid
   // false sharing with adjacent fields and EntryCompileLocks[0..30].
   alignas(128) FEXCore::Utils::WritePriorityMutex::Mutex CodeInvalidationMutex {};
+  // How often translated code was dropped because the guest code changed. Only written with the mutex held. See SerializeThread.
+  // Not on the cache line of the mutex, which every compile writes to: each CPUID reads this.
+  alignas(128) std::atomic<uint64_t> CodeDrops {};
   // Taken while compiling a guest entry, by hash of its RIP. See CompileBlockLocked.
   alignas(128) std::array<FEXCore::Utils::WritePriorityMutex::Mutex, 1024> EntryCompileLocks {};
 
@@ -423,6 +433,7 @@ public:
   ContextImpl(const FEXCore::HostFeatures& Features);
 
   static void ThreadRemoveCodeEntryFromJit(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP);
+  static void SerializeThreadFromJit(FEXCore::Core::CpuStateFrame* Frame);
 
   // This is used as a replacement for the SMC writes in the mono callsite backpatcher that avoids atomic operations
   // (safe as the invalidation mutex is locked) and manually invalidates the modified range. Allowing SMC to be detected
@@ -444,7 +455,8 @@ public:
 
   struct CompileCodeResult {
     CPU::CPUBackend::CompiledCode CompiledCode;
-    fextl::unique_ptr<FEXCore::Core::DebugData> DebugData;
+    // Valid until the thread compiles again
+    FEXCore::Core::DebugData* DebugData;
     uint64_t StartAddr;
     uint64_t Length;
     bool NeedsAddGuestCodeRanges;
@@ -462,6 +474,12 @@ public:
 #endif
 #endif
   uintptr_t CompileSingleStep(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP);
+  // New code gets whole units once the process has made this many counted ones. A counted unit costs about 5,000 cycles, so a program that
+  // runs a lot of different code spends 30 million at most on the first step. Programs that start, do little and exit stay below: dash
+  // makes about 3,000 units, git 3,500 and bash 5,700. A forked child counts from 0.
+  static constexpr uint32_t MaxCountedUnits = 6000;
+  // For a counted unit that was entered often enough: translates its code again, see Frontend::Decoder::UnitKind.
+  uintptr_t CompileHotBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP);
 
   // Copies the blocks likely to run again into the latest CodeBuffer generation (see CarrySurvivingBlocks), then drops lookup data
   // of every generation older than the latest one and clears the thread-local caches of all threads still executing from those
@@ -599,10 +617,24 @@ private:
   FEXCore::ForkableUniqueMutex ThreadListLock;
   fextl::vector<FEXCore::Core::InternalThreadState*> ThreadList;
 
-  uintptr_t CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst);
+  enum class CompileReason : uint8_t {
+    // Code that is about to run has no translation.
+    Miss,
+    // Somebody asked for the translation, ahead of running the code or without ever running it. So this doesn't start with a unit that
+    // counts.
+    Request,
+    // The count of a counted unit is used up.
+    Hot,
+  };
+  // Written with GuestToHostMap::Lock held, see MaxCountedUnits.
+  std::atomic<uint32_t> NumCountedUnits {};
 
-  // See QueueRetireOldCodeBuffers. Started at the first code buffer turnover. Last, so that it finishes its work before anything it
-  // uses is destroyed.
+  uintptr_t CompileUnit(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst, CompileReason Reason);
+  // Alone: don't look for the function around the code.
+  uintptr_t CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst, CompileReason Reason, bool Alone);
+
+  // See QueueRetireOldCodeBuffers. Started at the first code buffer turnover, and again at the next one after PrepareForRightsChange.
+  // Last, so that it finishes its work before anything it uses is destroyed.
   FEXCore::ForkableUniqueMutex CodeBufferRetirerLock;
   fextl::unique_ptr<WorkQueueThread> CodeBufferRetirer;
 };
