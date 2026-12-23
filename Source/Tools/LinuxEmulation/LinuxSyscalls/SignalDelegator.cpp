@@ -393,68 +393,11 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
     // Some fun introspection here.
     // We store a pointer to our host-stack on the guest stack.
     // We need to inspect the guest state coming in, so we can get our host stack back.
-    uint64_t GuestSP = Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RSP];
-
-    if (Is64BitMode) {
-      // Signal frame layout on stack needs to be as follows
-      // void* ReturnPointer
-      // ucontext_t
-      // siginfo_t
-      // FP state
-      // Host stack location
-
-      GuestSP += sizeof(FEXCore::x86_64::ucontext_t);
-      GuestSP = FEXCore::AlignUp(GuestSP, alignof(FEXCore::x86_64::ucontext_t));
-
-      GuestSP += sizeof(siginfo_t);
-      GuestSP = FEXCore::AlignUp(GuestSP, alignof(siginfo_t));
-
-      if (SupportsAVX) {
-        GuestSP += sizeof(FEXCore::x86_64::xstate);
-        GuestSP = FEXCore::AlignUp(GuestSP, alignof(FEXCore::x86_64::xstate));
-      } else {
-        GuestSP += sizeof(FEXCore::x86_64::_libc_fpstate);
-        GuestSP = FEXCore::AlignUp(GuestSP, alignof(FEXCore::x86_64::_libc_fpstate));
-      }
-    } else {
-      if (Type == RestoreType::TYPE_NONREALTIME) {
-        // Signal frame layout on stack needs to be as follows
-        // SigFrame_i32
-        // FPState
-        // Host stack location
-
-        // Remove the 4-byte pretcode /AND/ a legacy argument that is ignored.
-        GuestSP += sizeof(SigFrame_i32) - 8;
-        GuestSP = FEXCore::AlignUp(GuestSP, alignof(SigFrame_i32));
-
-        if (SupportsAVX) {
-          GuestSP += sizeof(FEXCore::x86::xstate);
-          GuestSP = FEXCore::AlignUp(GuestSP, alignof(FEXCore::x86::xstate));
-        } else {
-          GuestSP += sizeof(FEXCore::x86::_libc_fpstate);
-          GuestSP = FEXCore::AlignUp(GuestSP, alignof(FEXCore::x86::_libc_fpstate));
-        }
-      } else {
-        // Signal frame layout on stack needs to be as follows
-        // RTSigFrame_i32
-        // FPState
-        // Host stack location
-
-        // Remove the 4-byte pretcode.
-        GuestSP += sizeof(RTSigFrame_i32) - 4;
-        GuestSP = FEXCore::AlignUp(GuestSP, alignof(RTSigFrame_i32));
-
-        if (SupportsAVX) {
-          GuestSP += sizeof(FEXCore::x86::xstate);
-          GuestSP = FEXCore::AlignUp(GuestSP, alignof(FEXCore::x86::xstate));
-        } else {
-          GuestSP += sizeof(FEXCore::x86::_libc_fpstate);
-          GuestSP = FEXCore::AlignUp(GuestSP, alignof(FEXCore::x86::_libc_fpstate));
-        }
-      }
-    }
-
-    OldSP = *reinterpret_cast<uint64_t*>(GuestSP);
+    // The handler's return has already popped the return address. In a 32-bit frame without siginfo, the restorer has popped the signal
+    // number too.
+    const uint64_t Popped = Is64BitMode || Type == RestoreType::TYPE_NONREALTIME ? 8 : 4;
+    const uint64_t FrameSP = Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RSP] - Popped;
+    OldSP = *reinterpret_cast<uint64_t*>(FrameSP + GetFrameLayout(Type == RestoreType::TYPE_REALTIME).HostStack);
   }
 
   uintptr_t NewSP = OldSP;
@@ -594,7 +537,6 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
                                                   GuestSigAction* GuestAction, stack_t* GuestStack) {
   auto ThreadObject = FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread);
   const bool WasInSigSuspend = ThreadObject->SignalInfo.InSigSuspend;
-  const stack_t PreviousGuestStack = *GuestStack;
 
   auto ContextBackup = StoreThreadState(Thread, Signal, ucontext, true);
 
@@ -678,26 +620,7 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
   }
 
   uint64_t OldGuestSP = Frame->State.gregs[FEXCore::X86State::REG_RSP];
-  uint64_t NewGuestSP = OldGuestSP;
   stack_t FrameAltStack = FEXCore::Utils::SignalDelegatorHelpers::FormatGuestAltStackStatus(*GuestStack, OldGuestSP);
-
-  // altstack is only used if the signal handler was setup with SA_ONSTACK
-  if (GuestAction->sa_flags & SA_ONSTACK) {
-    // Additionally the altstack is only used if enabled (SS_DISABLE flag is not set)
-    if (!(GuestStack->ss_flags & SS_DISABLE) && GuestStack->ss_size != 0) {
-      // If our guest is already inside of the alternative stack
-      // Then that means we are hitting recursive signals and we need to walk back the stack correctly
-      if (FEXCore::Utils::SignalDelegatorHelpers::IsOnGuestAltStack(OldGuestSP, *GuestStack)) {
-        // We are already in the alt stack, the rest of the code will handle adjusting this
-      } else {
-        NewGuestSP = reinterpret_cast<uint64_t>(GuestStack->ss_sp) + GuestStack->ss_size;
-      }
-
-      if (GuestStack->ss_flags & SS_AUTODISARM) {
-        FEXCore::Utils::SignalDelegatorHelpers::DisarmGuestAltStack(*GuestStack);
-      }
-    }
-  }
 
   // siginfo_t
   siginfo_t* HostSigInfo = reinterpret_cast<siginfo_t*>(info);
@@ -713,15 +636,17 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
   // signals, because InSyscallInfo is already 0.
   BeginFaultingAccess(ThreadObject, FaultSignals);
 
-  if (Is64BitMode) {
-    NewGuestSP = SetupFrame_x64(Thread, ContextBackup, Frame, Signal, HostSigInfo, ucontext, GuestAction, &FrameAltStack, NewGuestSP, eflags);
+  const bool SigInfoFrame = (GuestAction->sa_flags & SA_SIGINFO) == SA_SIGINFO;
+  const FrameLayout Layout = GetFrameLayout(SigInfoFrame);
+  const uint64_t NewGuestSP = PlaceFrame(*GuestAction, *GuestStack, OldGuestSP, Layout);
+  if (NewGuestSP == 0) {
+    // No frame, see below
+  } else if (Is64BitMode) {
+    SetupFrame_x64(Thread, ContextBackup, Frame, Signal, HostSigInfo, ucontext, GuestAction, &FrameAltStack, NewGuestSP, Layout, eflags);
+  } else if (SigInfoFrame) {
+    SetupRTFrame_ia32(Thread, ContextBackup, Frame, Signal, HostSigInfo, ucontext, GuestAction, &FrameAltStack, NewGuestSP, Layout, eflags);
   } else {
-    const bool SigInfoFrame = (GuestAction->sa_flags & SA_SIGINFO) == SA_SIGINFO;
-    if (SigInfoFrame) {
-      NewGuestSP = SetupRTFrame_ia32(Thread, ContextBackup, Frame, Signal, HostSigInfo, ucontext, GuestAction, &FrameAltStack, NewGuestSP, eflags);
-    } else {
-      NewGuestSP = SetupFrame_ia32(Thread, ContextBackup, Frame, Signal, HostSigInfo, ucontext, GuestAction, &FrameAltStack, NewGuestSP, eflags);
-    }
+    SetupFrame_ia32(Thread, ContextBackup, Frame, Signal, HostSigInfo, ucontext, GuestAction, &FrameAltStack, NewGuestSP, Layout, eflags);
   }
 
   EndFaultingAccess(ThreadObject);
@@ -751,13 +676,16 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
     Frame->SynchronousFaultData.FaultToTopAndGeneratedException = ContextBackup->FaultToTopAndGeneratedException;
     --Frame->SignalHandlerRefCounter;
     ThreadObject->SignalInfo.InSigSuspend = WasInSigSuspend;
-    *GuestStack = PreviousGuestStack;
     if (ContextBackup->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_LEAVE_BLOCK) {
       LeaveBlockAtNextCheck(ThreadObject);
     }
     ThreadObject->SignalInfo.InterruptedSentFaultsAllowed =
       (ContextBackup->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_SENT_FAULTS_ALLOWED) != 0;
     return false;
+  }
+
+  if ((GuestAction->sa_flags & SA_ONSTACK) && (GuestStack->ss_flags & SS_AUTODISARM)) {
+    FEXCore::Utils::SignalDelegatorHelpers::DisarmGuestAltStack(*GuestStack);
   }
 
   Frame->State.rip = reinterpret_cast<uint64_t>(GuestHandler);
