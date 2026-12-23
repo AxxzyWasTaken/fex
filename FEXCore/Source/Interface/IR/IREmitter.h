@@ -494,6 +494,9 @@ public:
 #endif
 
     CodeNode->append(DualListData.ListBegin(), Next);
+    if (!LastCodeBlock || LastCodeBlock == CodeNode) {
+      LastCodeBlock = Next;
+    }
   }
 
   IRPair<IROp_CodeBlock> CreateNewCodeBlockAtEnd() {
@@ -550,6 +553,8 @@ protected:
 
   Ref InvalidNode {};
   Ref CurrentCodeBlock {};
+  // The end of the list that LinkCodeBlocks makes. Null as long as nothing is linked.
+  Ref LastCodeBlock {};
   fextl::vector<Ref> CodeBlocks;
   uint64_t Entry {};
   bool SupportsTSOImm9 {};
