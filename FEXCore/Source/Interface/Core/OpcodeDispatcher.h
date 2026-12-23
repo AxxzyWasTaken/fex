@@ -1733,6 +1733,8 @@ private:
 #undef OpcodeArgs
 
   Ref AppendSegmentOffset(Ref Value, uint32_t Flags, uint32_t DefaultPrefix = 0, bool Override = false);
+  // Writes back RCX, RSI or RDI after a repeated string instruction. Counter is the value before the instruction.
+  void StoreRepeatedStringRegister(uint32_t GPR, Ref Value, Ref Counter, IR::OpSize AddrSize);
   Ref GetSegment(uint32_t Flags, uint32_t DefaultPrefix = FEXCore::X86Tables::DecodeFlags::FLAG_NO_PREFIX, bool Override = false);
 
   void UpdatePrefixFromSegment(Ref Segment, uint32_t SegmentReg);
