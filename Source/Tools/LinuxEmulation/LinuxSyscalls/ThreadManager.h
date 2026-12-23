@@ -82,6 +82,13 @@ struct ThreadStateObject : public FEXCore::Allocator::FEXAllocOperators {
 
     uint64_t PendingSignals {};
 
+    // The thread's last fault in the form of an x86 CPU. Every signal frame has it, also one of a signal that isn't a fault.
+    struct {
+      uint32_t TrapNo {};
+      uint32_t ErrorCode {};
+      uint64_t CR2 {};
+    } LastFault {};
+
     // Queue of thread local signal frames that have been deferred.
     // Fixed-capacity inline storage avoids heap allocation inside a signal handler.
     // Async signals aren't guaranteed to be delivered in any particular order, but FEX treats them as FILO.

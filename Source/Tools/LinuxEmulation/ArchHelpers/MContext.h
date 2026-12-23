@@ -256,6 +256,7 @@ constexpr static uint64_t ESR1_WNR = 1 << 6;
 // Permissions fault - Page mapped but with incorrect permission from access.
 // The low two bits are the level of the page table walk that faulted, not an exception level.
 constexpr static uint64_t ESR1_DataAbort_DFSC = 0b111111;
+constexpr static uint64_t ESR1_DataAbort_PermissionFault = 0b001100;
 
 std::string_view GetESRName(uint64_t ESR);
 
@@ -272,7 +273,11 @@ static inline uint32_t GetProtectFlags(void* ucontext) {
     ProtectFlags |= FEXCore::X86State::X86_PF_WRITE;
   }
 
-  // PF_PROT is not returned to user on x86, so don't return the difference between permission fault and translation fault.
+  if ((ESR & ESR1_DataAbort_DFSC & ~0b11) == ESR1_DataAbort_PermissionFault) {
+    // Fault was due to the permissions of a page that is there
+    ProtectFlags |= FEXCore::X86State::X86_PF_PROT;
+  }
+
   return ProtectFlags;
 }
 
