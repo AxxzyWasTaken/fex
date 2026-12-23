@@ -246,6 +246,7 @@ SignalDelegator::StoreThreadState(FEXCore::Core::InternalThreadState* Thread, in
   Context->SigInfoLocation = 0;
   Context->BlockStackSize = 0;
   Context->InSyscallInfo = Thread->CurrentFrame->InSyscallInfo;
+  Context->SeenCodeDrops = Thread->CurrentFrame->SeenCodeDrops;
 
   auto ThreadObject = FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread);
   if (IsGuestSignal && ThreadObject->SignalInfo.InSigSuspend) {
@@ -342,8 +343,20 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
   // Restore host state
   ArchHelpers::Context::RestoreContext(ucontext, Context);
 
-  // Reset the guest state
-  memcpy(&Thread->CurrentFrame->State, &Context->GuestState, sizeof(FEXCore::Core::CPUState));
+  // Reset the guest state. A few things in there belong to the thread and not to the interrupted code. The handler can have changed them,
+  // so they stay as they are now.
+  auto& State = Thread->CurrentFrame->State;
+  // The size of the L1 cache, because LookupCache only knows the new one. With the old size, translated code would look for its targets in
+  // the wrong place. The dispatcher would also put them there, where invalidating them doesn't find them.
+  const auto L1Mask = State.L1Mask;
+  // Whether CPUID raises a signal, see ARCH_SET_CPUID. The kernel keeps this in the thread, it isn't in the signal frame.
+  const auto CoreFlags = State.CoreFlags;
+  // The LDT, because modify_ldt replaces the table and unmaps the old one.
+  auto* const LDT = State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT];
+  memcpy(&State, &Context->GuestState, sizeof(State));
+  State.L1Mask = L1Mask;
+  State.CoreFlags = CoreFlags;
+  State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT] = LDT;
 
   // Also whether the interrupted code was in a syscall. A guest handler returns through rt_sigreturn, a syscall the JIT
   // marks with every register spilled and never unmarks, because this restore resumes the interrupted code instead.
@@ -394,14 +407,27 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
     }
 #endif
 
+    // The return from a signal handler serializes. If code was dropped since the interrupted code last did that, the thread can have been
+    // in it. The handler can have serialized meanwhile, so this takes the count from before it.
+    const bool CodeDropped = CTX->SerializeThread(Thread, Context->SeenCodeDrops);
+
     const bool IsSyscallTrap = (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_SYSCALL_TRAP) != 0;
     // JIT code relies on what earlier instructions left in a register, like an upper half that has been zero since before a loop, or a
     // byte that is zero-extended. After a change by the handler it must not go on with that, so enter it again, like after a change of
-    // RIP. After a fault in the middle of a block that isn't possible: x87 values and upper halves of YMM registers aren't in the
-    // context before its end.
-    const bool ChangedRegisters = (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_EXACT_STATE) &&
-                                  Context->InSyscallInfo == 0 && HandlerChangedRegisters(Thread, Context, ucontext);
-    if (!IsSyscallTrap && (Context->OriginalRIP != Frame->State.rip || Context->FaultToTopAndGeneratedException || ChangedRegisters)) {
+    // RIP. The same goes if it can be old. After a fault in the middle of a block that isn't possible: x87 values and upper halves of
+    // YMM registers aren't in the context before its end.
+    const bool ExactState = (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_EXACT_STATE) && Context->InSyscallInfo == 0;
+    // The dispatcher takes signals between two blocks, when it has already looked up or translated the next one. That can be old, too.
+    const bool BetweenBlocks = (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_INDISPATCHER) && Context->InSyscallInfo == 0;
+    const bool EnterAgain = (ExactState && (CodeDropped || HandlerChangedRegisters(Thread, Context, ucontext))) || (BetweenBlocks && CodeDropped);
+    const bool LookUpBlock =
+      !IsSyscallTrap && (Context->OriginalRIP != Frame->State.rip || Context->FaultToTopAndGeneratedException || EnterAgain);
+    if (!LookUpBlock) {
+      // The thread goes on where it was. That can be dropped code, so it has to notice the drop again the next time it serializes.
+      Frame->SeenCodeDrops = Context->SeenCodeDrops;
+    }
+
+    if (LookUpBlock) {
       // Go back to the top of the dispatcher to run from the frame's RIP.
       // The dispatcher will run a different guest instruction, so the interrupted syscall won't clear its spill mask.
       Frame->InSyscallInfo = 0;
@@ -887,13 +913,21 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
   auto MustDeferSignal = (Thread->CurrentFrame->State.DeferredSignalRefCount.Load() != 0);
 
   // JIT and dispatcher code is only at a guest instruction boundary at its pending interrupt checks, and between them it
-  // can hold guest state the frame can't show, like a register mid-update or an address computed from one. Wait for the next
-  // check, so the guest handler sees and changes exact state. Not while the thread is marked as in a syscall: that state is
-  // exact as well, and a blocking syscall must be interrupted.
-  const auto PC = ArchHelpers::Context::GetPc(UContext);
-  const bool BetweenChecks = (CTX->IsAddressInCodeBuffer(Thread, PC) || IsAddressInDispatcher(PC)) && Thread->CurrentFrame->InSyscallInfo == 0;
+  // can hold guest state the frame can't show, like a register mid-update or an address computed from one. The same goes for
+  // the C++ code that it calls for single instructions, like x87 operations: the guest's registers are wherever that code has
+  // saved them, and the frame has old values. Wait for the next check, so the guest handler sees and changes exact state.
+  // Not while the thread is marked as in a syscall or thunk: that state is exact as well, and a blocking syscall must be
+  // interrupted. Nothing else that JIT code calls waits for something that needs a signal.
+  const bool BetweenChecks = Thread->CurrentFrame->InSyscallInfo == 0;
   bool FromDeferredFault = false;
   if (Signal == SIGSEGV && SigInfo.si_code == SEGV_ACCERR && SigInfo.si_addr == reinterpret_cast<void*>(&Thread->InterruptFaultPage)) {
+#ifdef ARCHITECTURE_arm64
+    // C++ code checks as well when it releases a lock, but only the checks in JIT and dispatcher code are at an instruction
+    // boundary. Leave the signal to the next one of those.
+    const auto PC = ArchHelpers::Context::GetPc(UContext);
+    MustDeferSignal |= BetweenChecks && !CTX->IsAddressInCodeBuffer(Thread, PC) && !IsAddressInDispatcher(PC);
+#endif
+
     if (!MustDeferSignal) {
       // We just reached the end of the outermost signal-deferring section and faulted to check for pending signals.
       // Pull the newest deliverable (unblocked) signal frame off the stack.
@@ -945,7 +979,7 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
       // rt_sigreturn will never run, so we must re-protect InterruptFaultPage before returning if more deliverable frames remain.
     } else {
 #ifdef ARCHITECTURE_arm64
-      // If RefCount != 0 then that means we hit an access with nested signal-deferring sections.
+      // If RefCount != 0 then that means we hit an access with nested signal-deferring sections, otherwise one in C++ code.
       // Increment the PC past the 4-byte InterruptFaultPage access (`str`/`ldr zr, [...]`) until we reach the outermost section.
       ArchHelpers::Context::SetPc(UContext, ArchHelpers::Context::GetPc(UContext) + 4);
       return;
@@ -1021,8 +1055,15 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
   // Remove the pending signal
   ThreadObject->SignalInfo.PendingSignals &= ~(1ULL << (Signal - 1));
 
+  // An instruction that raised a signal can't go on. If that signal is blocked or ignored, Linux ends the process and doesn't run a
+  // handler. The host doesn't do this for the signals that FEX itself needs, as those are never blocked or ignored there.
+  const bool SignalIsBlocked = (ThreadObject->SignalInfo.CurrentSignalMask.Val & (1ULL << (Signal - 1))) != 0;
+  const bool SignalIsIgnored = Handler.GuestAction.sigaction_handler.handler == SIG_IGN ||
+                               (Handler.GuestAction.sigaction_handler.handler == SIG_DFL && Handler.OldAction.handler == SIG_IGN);
+  const bool ForceDefault = (SignalIsBlocked || SignalIsIgnored) && !IsAsyncSignal(&SigInfo, Signal);
+
   // We have an emulation thread pointer, we can now modify its state
-  if (Handler.GuestAction.sigaction_handler.handler == SIG_DFL) {
+  if (ForceDefault || Handler.GuestAction.sigaction_handler.handler == SIG_DFL) {
     if (Handler.DefaultBehaviour == DEFAULT_TERM || Handler.DefaultBehaviour == DEFAULT_COREDUMP) {
       // Let the signal fall through to the unhandled path
       // This way the parent process can know it died correctly
@@ -1056,11 +1097,13 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
 
   // Unhandled crash
   // Call back in to the previous handler
-  if (Handler.OldAction.sa_flags & SA_SIGINFO) {
+  if (!ForceDefault && (Handler.OldAction.sa_flags & SA_SIGINFO)) {
     Handler.OldAction.sigaction(Signal, &SigInfo, UContext);
-  } else if (Handler.OldAction.handler == SIG_IGN || (Handler.OldAction.handler == SIG_DFL && Handler.DefaultBehaviour == DEFAULT_IGNORE)) {
+  } else if (!ForceDefault && (Handler.OldAction.handler == SIG_IGN ||
+                               (Handler.OldAction.handler == SIG_DFL && Handler.DefaultBehaviour == DEFAULT_IGNORE))) {
     // Do nothing
-  } else if (Handler.OldAction.handler == SIG_DFL && (Handler.DefaultBehaviour == DEFAULT_COREDUMP || Handler.DefaultBehaviour == DEFAULT_TERM)) {
+  } else if (ForceDefault || (Handler.OldAction.handler == SIG_DFL &&
+                              (Handler.DefaultBehaviour == DEFAULT_COREDUMP || Handler.DefaultBehaviour == DEFAULT_TERM))) {
     CTX->FlushAndCloseCodeMap();
 
 #ifndef FEX_DISABLE_TELEMETRY
@@ -1517,6 +1560,24 @@ uint64_t SignalDelegator::RegisterGuestSignalHandler(int Signal, const GuestSigA
   }
 
   return 0;
+}
+
+void SignalDelegator::ResetGuestSignalHandlers() {
+  auto lk = FEXCore::MaskSignalsAndLockMutex(GuestDelegatorMutex);
+  for (size_t Signal = 1; Signal < HostHandlers.size(); ++Signal) {
+    if (Signal == SIGKILL || Signal == SIGSTOP || !HostHandlers[Signal].Installed) {
+      // The guest can't or didn't change this one.
+      continue;
+    }
+
+    auto& Action = HostHandlers[Signal].GuestAction;
+    const bool Ignored = Action.sigaction_handler.handler == SIG_IGN;
+    Action = {};
+    if (Ignored) {
+      Action.sigaction_handler.handler = SIG_IGN;
+    }
+    UpdateHostThunk(Signal);
+  }
 }
 
 void SignalDelegator::CheckXIDHandler() {

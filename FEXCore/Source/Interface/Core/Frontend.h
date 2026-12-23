@@ -265,6 +265,8 @@ public:
   void SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC, uint64_t MaxInst, bool Protect = false,
                                       bool IsFileBacked = false);
   void DecodeLoop(const uint8_t* InstStream, uint64_t GuestPause = 0);
+  // If SetupDecodeInstructionsAtEntry got Protect: write-protects the page, unless that has happened since then or it has code.
+  void ProtectCodePage(uint64_t Page);
 
   const DecodedBlockInformation* GetDecodedBlockInfo() const {
     return &BlockInfo;
@@ -307,6 +309,8 @@ private:
   DecodedBlockStatus DecodeInstruction(uint64_t PC);
 
   void BranchTargetInMultiblockRange();
+  bool TryRewriteRetpoline(const uint8_t* BaseInstStream, uint64_t BranchPC, uint64_t TargetRIP, bool IsCall,
+                           bool WantsDataMasks, bool BlockForceFullSMC, DecodedBlocks& Block);
   bool TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t CallPC, uint64_t NextRIP, uint64_t TargetRIP,
                              bool WantsDataMasks, bool BlockForceFullSMC);
   bool IsBranchMonoTailcall(uint64_t NumInstructions) const;
@@ -323,7 +327,6 @@ private:
   int32_t CheckRangeExecutable(uint64_t Address, uint64_t Size);
   int32_t CheckRangeExecutableSlow(uint64_t Address, uint64_t Size);
 
-  void ProtectCodePage(uint64_t Page);
   void RecordCodePage(uint64_t Page);
 
   uint8_t ReadByte();

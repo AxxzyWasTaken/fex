@@ -275,10 +275,14 @@ public:
                                              size_t OldSize, size_t NewSize) {
     if (SMCChecks != FEXCore::Config::CONFIG_SMC_NONE) {
       if (OldAddress != NewAddress) {
-        if (OldSize != 0) {
-          // This also handles the MREMAP_DONTUNMAP case
-          TM.InvalidateGuestCodeRange(Thread, OldAddress, OldSize);
-        }
+        TM.InvalidateGuestCodeRanges(Thread, [&](auto&& Invalidate) {
+          if (OldSize != 0) {
+            // This also handles the MREMAP_DONTUNMAP case
+            Invalidate(OldAddress, OldSize);
+          }
+          // MREMAP_FIXED replaces what was there, which can have been code.
+          Invalidate(NewAddress, NewSize);
+        });
       } else {
         // If mapping shrunk, flush the unmapped region
         if (OldSize > NewSize) {
@@ -335,6 +339,7 @@ public:
     InjectedXkbShim = true;
   }
 
+  // 48-bits until we can query the host side VA sanely. AArch64 doesn't expose this in cpuinfo
   constexpr static uint64_t TASK_MAX_64BIT = (1ULL << 48);
   constexpr static size_t MAX_LDT_ENTRIES = 8192;
   constexpr static size_t LDT_ENTRY_SIZE = sizeof(FEXCore::Core::CPUState::gdt_segment);
@@ -511,37 +516,6 @@ struct open_how {
   uint64_t resolve;
 };
 
-struct kernel_clone3_args {
-  uint64_t flags;
-  uint64_t pidfd;
-  uint64_t child_tid;
-  uint64_t parent_tid;
-  uint64_t exit_signal;
-  uint64_t stack;
-  uint64_t stack_size;
-  uint64_t tls;
-  uint64_t set_tid;
-  uint64_t set_tid_size;
-  uint64_t cgroup;
-};
-
-enum TypeOfClone {
-  TYPE_CLONE2,
-  TYPE_CLONE3,
-};
-
-struct clone3_args {
-  TypeOfClone Type;
-  uint64_t SignalMask;
-
-  uint64_t StackSize;
-  void* NewStack;
-
-  kernel_clone3_args args;
-};
-
-uint64_t CloneHandler(FEXCore::Core::CpuStateFrame* Frame, FEX::HLE::clone3_args* args);
-
 inline static int RemapFromX86Flags(int flags) {
 #ifdef ARCHITECTURE_x86_64
   // Nothing to change here
@@ -682,6 +656,15 @@ namespace FaultSafeUserMemAccess {
       return false;
     }
     return CopyToUser(Dest, Src, Size) == 0;
+  }
+
+  // Checks that a value can be written, by writing back what it holds. Also lifts the write protection of a page with translated code.
+  // Not atomic, so a concurrent write to the value can be lost.
+  template<typename T>
+  [[nodiscard]]
+  static inline bool TryMakeWritable(T* Ptr) {
+    T Value;
+    return TryCopyFromUser(&Value, Ptr, sizeof(T)) && TryCopyToUser(Ptr, &Value, sizeof(T));
   }
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED && defined(ARCHITECTURE_arm64)
   // These helpers just check if the user pointer is readable and writable.
