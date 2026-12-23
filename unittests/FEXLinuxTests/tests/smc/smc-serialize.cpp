@@ -167,6 +167,10 @@ bool HasSERIALIZE() {
   return CPUID(0).EAX >= 7 && (CPUID(7).EDX & (1U << 14));
 }
 
+bool IsFEX() {
+  return CPUID(0x4000'0000).EBX == 0x4958'4546; // "FEXI"
+}
+
 // Waits until SharedFlags::Written is set, serializes, and returns 1
 struct WaitingCode {
   uint8_t* Function = Allocate(PAGE * 2);
@@ -289,8 +293,12 @@ TEST_CASE("SMC serialize: Return from a signal handler") {
 }
 
 TEST_CASE("SMC serialize: Signal while a function is translated") {
-  // FEX takes this signal after it has translated the function, and before it enters it. The handler changes the function then.
-  constexpr uint32_t Attempts = 100;
+  // The handler changes the function that is about to run. A signal that arrives during the translation is taken right after it, before FEX
+  // enters the function. If it arrives a few instructions later, FEX takes it inside. That is rare, so with this many changes, most of
+  // them came from the first case.
+  constexpr uint32_t WantedChanges = 20;
+  constexpr uint32_t Attempts = 2000;
+  constexpr uint32_t Stop = ~0U;
   // Enough to take longer than the signal, but still one translation
   constexpr uint32_t NumInstructions = 450;
 
@@ -311,15 +319,21 @@ TEST_CASE("SMC serialize: Signal while a function is translated") {
     const auto Runner = pthread_self();
     std::atomic<uint32_t> Started {};
     std::thread Sender([&] {
-      for (uint32_t i = 1; i <= Attempts; ++i) {
-        while (Started.load() != i) { }
-        pthread_kill(Runner, SIGUSR1);
+      for (uint32_t Last = 0;;) {
+        const auto Current = Started.load();
+        if (Current == Stop) {
+          return;
+        }
+        if (Current != Last) {
+          pthread_kill(Runner, SIGUSR1);
+          Last = Current;
+        }
       }
     });
 
     uint32_t Changed = 0;
     uint32_t Wrong = 0;
-    for (uint32_t i = 1; i <= Attempts; ++i) {
+    for (uint32_t i = 1; i <= Attempts && Changed < WantedChanges; ++i) {
       const auto Function = Pages + (i - 1) * PAGE;
       CodeWriter Code {Function};
       for (uint32_t j = 0; j < NumInstructions; ++j) {
@@ -347,12 +361,14 @@ TEST_CASE("SMC serialize: Signal while a function is translated") {
         Wrong += Result != 2;
       }
     }
+    Started.store(Stop);
     Sender.join();
 
     CAPTURE(Changed);
     CHECK(Wrong == 0);
-    if (!Changed) {
-      WARN("No signal arrived in time");
+    // A real CPU translates nothing, so signals hardly ever arrive there in time.
+    if (IsFEX()) {
+      CHECK(Changed == WantedChanges);
     }
   }
 }
