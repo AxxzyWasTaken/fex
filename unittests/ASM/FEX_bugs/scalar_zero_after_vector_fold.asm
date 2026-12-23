@@ -22,8 +22,8 @@
 %endif
 
 ; The JIT drops the insert of a scalar move if the upper bits of the destination are known to be zero. The table for that
-; didn't have room for the values that an earlier fold adds, like the compare with zero below. So their upper bits came from the
-; code that was translated before, where they often were zero.
+; didn't have room for the values that an earlier fold adds, like the comparisons with zero below. What it read for them came from
+; the code that was translated before. There is a unit test for the pass that doesn't depend on where those values end up.
 
 lea rdx, [rel .data]
 mov rsp, 0xe0001000
@@ -48,11 +48,16 @@ push rax
 ret
 
 .compare:
-pxor xmm15, xmm15
 movss xmm14, [rdx]
 %assign i 0
 %rep 14
 movss xmm %+ i, [rdx + 4 * i]
+%assign i i+1
+%endrep
+; Nothing may access memory from here to the last comparison, as the fold forgets the zero in XMM15 then.
+pxor xmm15, xmm15
+%assign i 0
+%rep 14
 pcmpeqd xmm %+ i, xmm15
 %assign i i+1
 %endrep
