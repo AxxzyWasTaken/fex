@@ -3,6 +3,7 @@
 // handler is one, too. That has to hold for a thread that is in the middle of the changed code, and for one that is about to enter it.
 
 #include <atomic>
+#include <chrono>
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
@@ -293,6 +294,11 @@ TEST_CASE("SMC serialize: Return from a signal handler") {
 }
 
 TEST_CASE("SMC serialize: Signal while a function is translated") {
+  if (std::thread::hardware_concurrency() < 2) {
+    WARN("Needs two CPUs, or every signal comes too late");
+    return;
+  }
+
   // The handler changes the function that is about to run. A signal that arrives during the translation is taken right after it, before FEX
   // enters the function. If it arrives a few instructions later, FEX takes it inside. That is rare, so with this many changes, most of
   // them came from the first case.
@@ -301,6 +307,8 @@ TEST_CASE("SMC serialize: Signal while a function is translated") {
   constexpr uint32_t Stop = ~0U;
   // Enough to take longer than the signal, but still one translation
   constexpr uint32_t NumInstructions = 450;
+  // Different in each function and in each run, as FEX could load the function from its disk cache otherwise
+  auto Constant = static_cast<uint32_t>(std::chrono::steady_clock::now().time_since_epoch().count());
 
   SignalHandler Guard(SIGUSR1, [](int, siginfo_t*, void* Context) {
     const auto PC = static_cast<uintptr_t>(static_cast<ucontext_t*>(Context)->uc_mcontext.gregs[REG_PC]);
@@ -336,6 +344,11 @@ TEST_CASE("SMC serialize: Signal while a function is translated") {
     for (uint32_t i = 1; i <= Attempts && Changed < WantedChanges; ++i) {
       const auto Function = Pages + (i - 1) * PAGE;
       CodeWriter Code {Function};
+      // In bytes, because the disk cache can ignore larger constants when it compares code
+      ++Constant;
+      for (uint32_t Shift = 0; Shift < 32; Shift += 8) {
+        Code.Add({0x83, 0xF2, static_cast<uint8_t>(Constant >> Shift)}); // xor edx, imm8
+      }
       for (uint32_t j = 0; j < NumInstructions; ++j) {
         Code.Add({0x01, 0xCA}); // add edx, ecx
       }
