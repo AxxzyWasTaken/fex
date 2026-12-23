@@ -245,6 +245,7 @@ public:
   void ClearCodeCache(FEXCore::Core::InternalThreadState* Thread, bool NewCodeBuffer = true) override;
   bool InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) override;
   void InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length, bool CodeDropped = true) override;
+  bool SerializeThread(FEXCore::Core::InternalThreadState* Thread, uint64_t SeenCodeDrops) override;
   FEXCore::Utils::WritePriorityMutex::Mutex& GetCodeInvalidationMutex() override {
     return CodeInvalidationMutex;
   }
@@ -402,6 +403,8 @@ public:
   // Isolate on its own 128-byte cache line (Apple Silicon / ARM64) to avoid
   // false sharing with adjacent fields and EntryCompileLocks[0..30].
   alignas(128) FEXCore::Utils::WritePriorityMutex::Mutex CodeInvalidationMutex {};
+  // How often translated code was dropped because the guest code changed. Only written with the mutex held. See SerializeThread.
+  std::atomic<uint64_t> CodeDrops {};
   // Taken while compiling a guest entry, by hash of its RIP. See CompileBlockLocked.
   alignas(128) std::array<FEXCore::Utils::WritePriorityMutex::Mutex, 1024> EntryCompileLocks {};
 
@@ -423,6 +426,7 @@ public:
   ContextImpl(const FEXCore::HostFeatures& Features);
 
   static void ThreadRemoveCodeEntryFromJit(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP);
+  static void SerializeThreadFromJit(FEXCore::Core::CpuStateFrame* Frame);
 
   // This is used as a replacement for the SMC writes in the mono callsite backpatcher that avoids atomic operations
   // (safe as the invalidation mutex is locked) and manually invalidates the modified range. Allowing SMC to be detected

@@ -25,12 +25,9 @@
       ]
     },
     "serialize": {
-      "ExpectedInstructionCount": 2,
+      "ExpectedInstructionCount": 0,
       "Comment": "GROUP7 0x0F 0x1 /5",
-      "ExpectedArm64ASM": [
-        "isb",
-        "dmb ishst"
-      ]
+      "ExpectedArm64ASM": []
     },
     "bt ax, 0": {
       "ExpectedInstructionCount": 4,

@@ -1730,6 +1730,10 @@ bool ContextImpl::InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length
       it = CodeBufferList.erase(it);
     }
   }
+  if (Invalidated) {
+    // The page of the code is only made writable after this. So a thread that knows of a change also sees the new count.
+    CodeDrops.fetch_add(1, std::memory_order_release);
+  }
   return Invalidated;
 }
 
@@ -1750,6 +1754,29 @@ void ContextImpl::InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadS
     // This may cause access violations in the thread on Windows as zeroing is not atomic, this is handled by the frontend
     Allocator::VirtualDontNeed(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
   }
+}
+
+// On x86, a thread can go on with old code after another thread changed it, but only up to its next serializing instruction.
+//
+// Dropping code removes the links and lookup entries that lead to it, and empties all call-return stacks. A thread that is in that code
+// goes on there, and if it then makes a call, it has a return address into the dropped code on its stack again.
+//
+// So blocks end at serializing instructions, and the thread compares the number of drops with that of the last time there. If they
+// differ, it empties its own stack. It has left its block at that point, so nothing leads to the dropped code anymore.
+bool ContextImpl::SerializeThread(FEXCore::Core::InternalThreadState* Thread, uint64_t SeenCodeDrops) {
+  // Read before the stack is emptied: if there is another drop meanwhile, the next time finds it.
+  const auto Current = CodeDrops.load(std::memory_order_acquire);
+  if (Current == SeenCodeDrops) {
+    return false;
+  }
+
+  Thread->CurrentFrame->SeenCodeDrops = Current;
+  Allocator::VirtualDontNeed(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
+  return true;
+}
+
+void ContextImpl::SerializeThreadFromJit(FEXCore::Core::CpuStateFrame* Frame) {
+  static_cast<ContextImpl*>(Frame->Thread->CTX)->SerializeThread(Frame->Thread, Frame->SeenCodeDrops);
 }
 
 void ContextImpl::ThreadRemoveCodeEntryFromJit(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP) {
