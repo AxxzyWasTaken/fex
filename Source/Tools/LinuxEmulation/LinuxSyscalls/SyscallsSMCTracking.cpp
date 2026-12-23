@@ -632,8 +632,9 @@ std::optional<uint64_t> SyscallHandler::FindTrappedPageLocked(uint64_t Begin, ui
 }
 
 // Up to where the guest can write without a gap from Begin on, or up to the end of the first mapping. Not more than End.
+// Without a thread, the lock masks signals instead of deferring them.
 uint64_t SyscallHandler::FindEndOfWritableMemory(FEXCore::Core::InternalThreadState* Thread, uint64_t Begin, uint64_t End, bool FirstMappingOnly) {
-  auto lk = FEXCore::GuardSignalDeferringSection<std::shared_lock>(VMATracking.Mutex, Thread);
+  auto lk = FEXCore::GuardSignalDeferringSectionWithFallback<std::shared_lock>(VMATracking.Mutex, Thread);
   uint64_t Top = Begin;
   for (auto Mapping = VMATracking.FindVMAEntry(Begin); Mapping != VMATracking.VMAs.end(); ++Mapping) {
     if (Mapping->first > Top || !Mapping->second.Prot.Writable) {
@@ -675,8 +676,10 @@ void SyscallHandler::ForEachSyscallOutput(FEXCore::Core::CpuStateFrame* Frame, a
 // If another thread runs code from it while the call waits, FEX protects it and the call still fails.
 //
 // Pages that the guest can't write stay as they are, so the results are those of Linux for them.
-void SyscallHandler::MakeSyscallOutputsWritable(FEXCore::Core::CpuStateFrame* Frame) {
+void SyscallHandler::MakeSyscallOutputsWritable(FEXCore::Core::CpuStateFrame* Frame, bool InSignalHandler) {
   const auto Thread = Frame->Thread;
+  // A deferred guest signal would be delivered as soon as the lock is free, but a signal handler of FEX has to end first.
+  const auto LockingThread = InSignalHandler ? nullptr : Thread;
   const uint64_t PagesBegin = TrappedPagesBegin.load(std::memory_order_relaxed);
   const uint64_t PagesEnd = TrappedPagesEnd.load(std::memory_order_relaxed);
 
@@ -691,13 +694,13 @@ void SyscallHandler::MakeSyscallOutputsWritable(FEXCore::Core::CpuStateFrame* Fr
 
   auto MakeWritable = [&](const Output& Entry) {
     auto FindTrappedPage = [&](uint64_t Begin, uint64_t End) {
-      auto InlineLock = FEXCore::GuardSignalDeferringSection<std::shared_lock>(InlineSMCMutex, Thread);
+      auto InlineLock = FEXCore::GuardSignalDeferringSectionWithFallback<std::shared_lock>(InlineSMCMutex, LockingThread);
       return FindTrappedPageLocked(Begin, End, Entry.EndKnown);
     };
 
     // The kernel stops at the first page that it can't write, and programs can pass a size that is much larger than the buffer. If the end
     // isn't known, take only the mapping of the address. What follows can be code that has nothing to do with this.
-    const uint64_t End = FindEndOfWritableMemory(Thread, Entry.Address, Entry.End, !Entry.EndKnown);
+    const uint64_t End = FindEndOfWritableMemory(LockingThread, Entry.Address, Entry.End, !Entry.EndKnown);
     const size_t SMCPageSize = GetSMCPageSize();
     auto Page = FindTrappedPage(std::max(Entry.Address, PagesBegin), End);
     while (Page) {
@@ -712,7 +715,7 @@ void SyscallHandler::MakeSyscallOutputsWritable(FEXCore::Core::CpuStateFrame* Fr
     // Most have no trapped page. Keep only the others.
     size_t NumTrapped {};
     if (NumOutputs != 0) {
-      auto InlineLock = FEXCore::GuardSignalDeferringSection<std::shared_lock>(InlineSMCMutex, Thread);
+      auto InlineLock = FEXCore::GuardSignalDeferringSectionWithFallback<std::shared_lock>(InlineSMCMutex, LockingThread);
       for (size_t i = 0; i < NumOutputs; ++i) {
         if (FindTrappedPageLocked(std::max(Outputs[i].Address, PagesBegin), Outputs[i].End, Outputs[i].EndKnown)) {
           Outputs[NumTrapped++] = Outputs[i];
@@ -736,6 +739,15 @@ void SyscallHandler::MakeSyscallOutputsWritable(FEXCore::Core::CpuStateFrame* Fr
     Outputs[NumOutputs++] = {Address, End, EndKnown};
   });
   HandleOutputs();
+}
+
+// The handler can have run code from a page that the system call writes to, and FEX protected the page again. The kernel goes on with the
+// call without a return to FEX.
+void SyscallHandler::ResumeSyscallAfterSignal(FEXCore::Core::CpuStateFrame* Frame) {
+  const bool InThunkCall = (Frame->InSyscallInfo & FEXCore::Core::CpuStateFrame::IN_THUNK_CALL) != 0;
+  if (!InThunkCall && TrappedPagesEnd.load(std::memory_order_relaxed) != 0) [[unlikely]] {
+    MakeSyscallOutputsWritable(Frame, true);
+  }
 }
 
 void SyscallHandler::InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) {

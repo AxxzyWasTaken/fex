@@ -341,6 +341,71 @@ TEST_CASE("SMC system call: another thread runs the code while the call waits") 
   }
 }
 
+static const uint8_t* HandlerCode;
+static volatile sig_atomic_t HandlerValue;
+
+static void HandlerWithCode(int) {
+  HandlerValue = Call(HandlerCode);
+}
+
+// The kernel goes on with the call when the handler returns
+TEST_CASE("SMC system call: a signal handler runs the code while the call waits") {
+  struct sigaction Action {}, OldAction {};
+  Action.sa_handler = HandlerWithCode;
+  Action.sa_flags = SA_RESTART;
+  REQUIRE(sigaction(SIGUSR1, &Action, &OldAction) == 0);
+
+  for (const auto& From : Sources) {
+    if (From.Type == 0) {
+      // There is nothing to wait for
+      continue;
+    }
+    INFO(From.Name);
+    auto Page = Map(PageSize);
+    WriteCode(Page + CodeOffset, 1);
+    HandlerCode = Page;
+    int FDs[2];
+    OpenPair(From.Type, FDs);
+
+    for (uint32_t Value = 2; Value < 4; ++Value) {
+      INFO("New value: " << Value);
+      std::vector<uint8_t> Message(200);
+      WriteCode(&Message[100], Value);
+      HandlerValue = 0;
+      REQUIRE(Call(Page) == Value - 1);
+
+      // A process, as this one must have no other threads
+      const pid_t Parent = getpid();
+      const pid_t Child = fork();
+      REQUIRE(Child != -1);
+      if (Child == 0) {
+        // Until the call waits, and until the handler has ended
+        usleep(20'000);
+        kill(Parent, SIGUSR1);
+        usleep(20'000);
+        const ssize_t Sent = write(FDs[1], Message.data(), Message.size());
+        _exit(Sent == static_cast<ssize_t>(Message.size()) ? 0 : 1);
+      }
+
+      errno = 0;
+      const ssize_t Result = From.Read(FDs[0], Page + CodeOffset - 100, Message.size());
+      const int Error = errno;
+      int Status {};
+      REQUIRE(waitpid(Child, &Status, 0) == Child);
+      REQUIRE(Status == 0);
+
+      CHECK(static_cast<uint32_t>(HandlerValue) == Value - 1);
+      CHECK(Result == static_cast<ssize_t>(Message.size()));
+      CHECK(Error == 0);
+      CHECK(memcmp(Page + CodeOffset - 100, Message.data(), Message.size()) == 0);
+      REQUIRE(Call(Page) == Value);
+    }
+    close(FDs[0]);
+    close(FDs[1]);
+  }
+  REQUIRE(sigaction(SIGUSR1, &OldAction, nullptr) == 0);
+}
+
 TEST_CASE("SMC system call: code and data on one page") {
   auto Page = Map(PageSize);
   WriteCode(Page + CodeOffset, 1);

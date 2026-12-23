@@ -299,6 +299,8 @@ public:
   // or writes through it never reach the code invalidation. Call with VMATracking.Mutex held, after tracking the change.
   void ProtectNewWritableAliases(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length);
   void InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override;
+  // Prepares guest memory for a system call that a guest signal handler had interrupted, and that goes on now. Runs in a signal handler.
+  void ResumeSyscallAfterSignal(FEXCore::Core::CpuStateFrame* Frame);
   std::optional<FEXCore::ExecutableFileSectionInfo>
   LookupExecutableFileSection(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestAddr) final override;
 
@@ -423,7 +425,7 @@ private:
   std::optional<uint64_t> FindTrappedPageLocked(uint64_t Begin, uint64_t End, bool EndKnown) const;
   uint64_t FindEndOfWritableMemory(FEXCore::Core::InternalThreadState* Thread, uint64_t Begin, uint64_t End, bool FirstMappingOnly);
   void ForEachSyscallOutput(FEXCore::Core::CpuStateFrame* Frame, auto&& Fn) const;
-  void MakeSyscallOutputsWritable(FEXCore::Core::CpuStateFrame* Frame);
+  void MakeSyscallOutputsWritable(FEXCore::Core::CpuStateFrame* Frame, bool InSignalHandler = false);
 
   bool RecordSMCFaultLocked(uint64_t PageBase, uint64_t NowTicks, uint64_t WindowTicks);
   void EraseSMCFaultPageLocked(uint64_t PageBase);
