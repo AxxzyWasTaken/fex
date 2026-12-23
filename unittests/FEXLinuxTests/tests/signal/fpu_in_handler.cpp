@@ -4,6 +4,8 @@
 #include <csetjmp>
 #include <csignal>
 #include <cstdint>
+#include <cstring>
+#include <sys/time.h>
 #include <ucontext.h>
 
 // Linux starts a signal handler with the initial state of the FPU, whatever the interrupted code has set. That code gets its state back.
@@ -20,8 +22,8 @@
 #endif
 
 constexpr uint32_t DefaultMXCSR = 0x1F80;
-// Round up and flush to zero
-constexpr uint32_t ChangedMXCSR = DefaultMXCSR | 0x4000 | 0x8000;
+// Round up, flush to zero, and denormals are zero
+constexpr uint32_t ChangedMXCSR = DefaultMXCSR | 0x4000 | 0x8000 | 0x40;
 
 constexpr uint16_t DefaultFCW = 0x37F;
 // Round up
@@ -38,6 +40,8 @@ struct FPU {
   int X87Rounded;
   // Half of the smallest normal number. This is 0 with flush-to-zero.
   float Small;
+  // Two times half of the smallest normal number. This is 0 with denormals-are-zero.
+  float FromDenormal;
 };
 
 [[gnu::always_inline]] static inline FPU GetFPU() {
@@ -52,6 +56,9 @@ struct FPU {
 
   const float Smallest = FLT_MIN, Half = 0.5f;
   __asm volatile("movss xmm0, %1; mulss xmm0, %2; movss %0, xmm0" : "=m"(Result.Small) : "m"(Smallest), "m"(Half) : "xmm0");
+
+  const float Denormal = 0x1p-127f, Two = 2.0f;
+  __asm volatile("movss xmm0, %1; mulss xmm0, %2; movss %0, xmm0" : "=m"(Result.FromDenormal) : "m"(Denormal), "m"(Two) : "xmm0");
   return Result;
 }
 
@@ -60,11 +67,34 @@ static void SetMXCSR(uint32_t MXCSR) {
 }
 
 static FPU InHandler;
-static volatile bool Leave, RemoveFPU;
+static volatile bool Leave, RemoveFPU, SaveYMM;
+static volatile int Calls;
 static sigjmp_buf LongJump;
 
+// The ones that 32-bit code has as well
+struct YMM {
+  uint8_t Data[8][32];
+};
+static YMM YMMInHandler;
+
 static void Handler(int Signal, siginfo_t*, void* Context) {
+  if (SaveYMM) {
+    __asm volatile(R"(
+      vmovups ymmword ptr [%0], ymm0;
+      vmovups ymmword ptr [%0 + 32], ymm1;
+      vmovups ymmword ptr [%0 + 64], ymm2;
+      vmovups ymmword ptr [%0 + 96], ymm3;
+      vmovups ymmword ptr [%0 + 128], ymm4;
+      vmovups ymmword ptr [%0 + 160], ymm5;
+      vmovups ymmword ptr [%0 + 192], ymm6;
+      vmovups ymmword ptr [%0 + 224], ymm7;
+    )"
+                   :
+                   : "r"(&YMMInHandler)
+                   : "memory");
+  }
   InHandler = GetFPU();
+  Calls = Calls + 1;
   if (Leave) {
     siglongjmp(LongJump, 1);
   }
@@ -84,9 +114,11 @@ static void SetHandlers() {
   Action.sa_flags = SA_SIGINFO;
   REQUIRE(sigaction(SIGSEGV, &Action, nullptr) == 0);
   REQUIRE(sigaction(SIGUSR1, &Action, nullptr) == 0);
+  REQUIRE(sigaction(SIGALRM, &Action, nullptr) == 0);
   InHandler = {};
   Leave = false;
   RemoveFPU = false;
+  SaveYMM = false;
 }
 
 static void CheckInitial(const FPU& State) {
@@ -96,6 +128,7 @@ static void CheckInitial(const FPU& State) {
   CHECK(State.Rounded == 1);
   CHECK(State.X87Rounded == 1);
   CHECK(State.Small == FLT_MIN / 2);
+  CHECK(State.FromDenormal == FLT_MIN);
 }
 
 static void CheckHandler() {
@@ -116,6 +149,7 @@ TEST_CASE("Signals: FPU in the handler of a fault") {
   CHECK(After.Rounded == 2);
   CHECK(After.X87Rounded == 2);
   CHECK(After.Small == 0);
+  CHECK(After.FromDenormal == 0);
 }
 
 TEST_CASE("Signals: FPU after a handler that removes its state from the frame") {
@@ -150,6 +184,7 @@ TEST_CASE("Signals: MXCSR in the handler of a signal during a syscall") {
   CHECK(After.MXCSR == ChangedMXCSR);
   CHECK(After.Rounded == 2);
   CHECK(After.Small == 0);
+  CHECK(After.FromDenormal == 0);
 }
 
 TEST_CASE("Signals: MXCSR after a jump out of a handler") {
@@ -168,4 +203,72 @@ TEST_CASE("Signals: MXCSR after a jump out of a handler") {
   CHECK((After.MXCSR & ~0x3F) == DefaultMXCSR);
   CHECK(After.Rounded == 1);
   CHECK(After.Small == FLT_MIN / 2);
+  CHECK(After.FromDenormal == FLT_MIN);
+}
+
+TEST_CASE("Signals: YMM registers in the handler of a fault") {
+  if (!__builtin_cpu_supports("avx")) {
+    return;
+  }
+  SetHandlers();
+  SaveYMM = true;
+
+  YMM Before, After;
+  for (int i = 0; i < 8; ++i) {
+    for (int j = 0; j < 32; ++j) {
+      Before.Data[i][j] = i * 32 + j + 1;
+    }
+  }
+  memset(&YMMInHandler, 0xFF, sizeof(YMMInHandler));
+  __asm volatile(R"(
+    vmovups ymm0, ymmword ptr [%0];
+    vmovups ymm1, ymmword ptr [%0 + 32];
+    vmovups ymm2, ymmword ptr [%0 + 64];
+    vmovups ymm3, ymmword ptr [%0 + 96];
+    vmovups ymm4, ymmword ptr [%0 + 128];
+    vmovups ymm5, ymmword ptr [%0 + 160];
+    vmovups ymm6, ymmword ptr [%0 + 192];
+    vmovups ymm7, ymmword ptr [%0 + 224];
+    hlt;
+    vmovups ymmword ptr [%1], ymm0;
+    vmovups ymmword ptr [%1 + 32], ymm1;
+    vmovups ymmword ptr [%1 + 64], ymm2;
+    vmovups ymmword ptr [%1 + 96], ymm3;
+    vmovups ymmword ptr [%1 + 128], ymm4;
+    vmovups ymmword ptr [%1 + 160], ymm5;
+    vmovups ymmword ptr [%1 + 192], ymm6;
+    vmovups ymmword ptr [%1 + 224], ymm7;
+    vzeroupper;
+  )"
+                 :
+                 : "r"(&Before), "r"(&After)
+                 : "memory", ALL_XMM);
+
+  const YMM Zero {};
+  CHECK(memcmp(&YMMInHandler, &Zero, sizeof(Zero)) == 0);
+  CHECK(memcmp(&After, &Before, sizeof(Before)) == 0);
+}
+
+TEST_CASE("Signals: MXCSR in the handler of a signal between two instructions") {
+  SetHandlers();
+
+  for (int Round = 0; Round < 20; ++Round) {
+    Calls = 0;
+    InHandler = {};
+    itimerval Timer {};
+    Timer.it_value.tv_usec = 2'000;
+    REQUIRE(setitimer(ITIMER_REAL, &Timer, nullptr) == 0);
+
+    // The loop doesn't do any system calls.
+    SetMXCSR(ChangedMXCSR);
+    while (Calls == 0) { }
+    const auto After = GetFPU();
+    SetMXCSR(DefaultMXCSR);
+
+    CheckHandler();
+    CHECK(After.MXCSR == ChangedMXCSR);
+    CHECK(After.Rounded == 2);
+    CHECK(After.Small == 0);
+    CHECK(After.FromDenormal == 0);
+  }
 }
