@@ -194,6 +194,10 @@ struct GuestToHostMap {
   // Set while the exits of the reuse blocks are still linked (see Retire): a copy would branch to a stale relative target.
   bool ReuseBlocksLinked {};
 
+  // The pages of all code that this generation had when it was retired, in ascending order. A thread can be in a loop in that code for as
+  // long as this generation exists, and nothing else here knows it any more.
+  fextl::vector<uint64_t> RetiredCodePages;
+
   struct ReusableBlock {
     uint64_t Begin;
     uint64_t Size;
@@ -248,12 +252,13 @@ struct GuestToHostMap {
     return BlockList.erase(Address) != 0;
   }
 
+  // Returns whether there was code from this range. A thread can still run it, also if this generation is retired.
   bool InvalidateRange(uint64_t Start, uint64_t Length) {
     auto lk = AcquireWriteLock();
 
     auto lower = CodePages.lower_bound(Start >> 12);
     auto upper = CodePages.upper_bound((Start + Length - 1) >> 12);
-    const bool HadEntries = lower != upper;
+    bool HadEntries = lower != upper;
 
     auto* Snap = CarriedStorage.get();
     for (auto it = lower; it != upper; it++) {
@@ -275,6 +280,11 @@ struct GuestToHostMap {
       }
     }
     ReuseCodePages.erase(lower, upper);
+
+    const auto RetiredBegin = std::ranges::lower_bound(RetiredCodePages, Start >> 12);
+    const auto RetiredEnd = std::ranges::upper_bound(RetiredBegin, RetiredCodePages.end(), (Start + Length - 1) >> 12);
+    HadEntries |= RetiredBegin != RetiredEnd;
+    RetiredCodePages.erase(RetiredBegin, RetiredEnd);
     return HadEntries;
   }
 
