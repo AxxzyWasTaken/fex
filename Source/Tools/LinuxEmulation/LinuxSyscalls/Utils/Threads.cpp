@@ -165,11 +165,9 @@ void StackTracker::DeallocateStackObjectImmediately(void* Ptr) {
 
 [[noreturn]]
 void StackTracker::DeallocateStackObjectAndExit(void* Ptr, int Status) {
-  if (Ptr) {
-    RemoveStackFromLivePool(Ptr);
-    auto ReadyToBeReaped = AddStackToDeadPool(Ptr);
-    *ReadyToBeReaped = true;
-  }
+  RemoveStackFromLivePool(Ptr);
+  auto ReadyToBeReaped = AddStackToDeadPool(Ptr);
+  *ReadyToBeReaped = true;
 
 #ifdef ARCHITECTURE_arm64
   __asm volatile("mov x8, %[SyscallNum];"
@@ -464,16 +462,6 @@ bool TryLockBeforeFork() {
 
 void UnlockAfterFork(bool Child) {
   PThreads::STracker->UnlockAfterFork(Child);
-}
-
-void* AllocateStackObject() {
-  return PThreads::STracker->AllocateStackObject();
-}
-
-[[noreturn]]
-void DeallocateStackObjectAndExit(void* Ptr, int Status) {
-  PThreads::STracker->DeallocateStackObjectAndExit(Ptr, Status);
-  FEX_UNREACHABLE;
 }
 
 [[noreturn]]

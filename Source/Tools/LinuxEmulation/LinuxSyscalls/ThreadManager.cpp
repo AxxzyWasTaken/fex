@@ -175,11 +175,9 @@ void ThreadManager::SetThreadName(const char* name) {
   pthread_setname_np(pthread_self(), name);
 }
 
-FEX::HLE::ThreadStateObject*
-ThreadManager::CreateThread(const FEXCore::Core::CPUState* NewThreadState, uint64_t ParentTID, FEX::HLE::ThreadStateObject* InheritThread) {
+FEX::HLE::ThreadStateObject* ThreadManager::CreateThread(const FEXCore::Core::CPUState* NewThreadState, FEX::HLE::ThreadStateObject* InheritThread) {
   auto ThreadStateObject = new FEX::HLE::ThreadStateObject;
 
-  ThreadStateObject->ThreadInfo.parent_tid = ParentTID;
   ThreadStateObject->ThreadInfo.PID = ::getpid();
 
   ThreadStateObject->ThreadInfo.TID = FHU::Syscalls::gettid();
@@ -288,7 +286,7 @@ ThreadManager::CreateThread(const FEXCore::Core::CPUState* NewThreadState, uint6
 void ThreadManager::DestroyThread(FEX::HLE::ThreadStateObject* Thread, bool NeedsTLSUninstall) {
   {
     // Mask signals on the calling thread rather than using Thread's deferred refcount:
-    // DestroyThread runs after UninstallTLSState on exiting threads and on the parent thread for CLONE_VFORK.
+    // DestroyThread runs after UninstallTLSState on exiting threads.
     auto lk = FEXCore::MaskSignalsAndLockMutex(ThreadCreationMutex);
     auto It = std::find(Threads.begin(), Threads.end(), Thread);
     LOGMAN_THROW_A_FMT(It != Threads.end(), "Thread wasn't in Threads");
