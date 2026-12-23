@@ -312,6 +312,7 @@ private:
   void SetFaultFields(FEXCore::Core::InternalThreadState* Thread, const ArchHelpers::Context::ContextBackup* ContextBackup, int Signal,
                       siginfo_t* SigInfo, void* ucontext);
 
+  ///< These return the stack pointer for the guest's handler, or 0 if there can't be a frame. Then they have changed nothing.
   ///< Setup the signal frame for x64.
   uint64_t SetupFrame_x64(FEXCore::Core::InternalThreadState* Thread, ArchHelpers::Context::ContextBackup* ContextBackup,
                           FEXCore::Core::CpuStateFrame* Frame, int Signal, siginfo_t* HostSigInfo, void* ucontext,
