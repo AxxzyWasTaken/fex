@@ -261,7 +261,8 @@ TEST_CASE("ParkedThread - gets the same state as a new thread") {
 
   // If this doesn't compile, CpuStateFrame has a new member. See if ResetParkedThread has to reset it, and check it here.
   const auto& [NewState, ReturningStackLocation, InSyscallInfo, SynchronousFaultData, SignalHandlerRefCounter, HasSeccompFilter, NewThread,
-               Pointers, AFPActive, SUDMode, SUDOffset, SUDLength, L1VictimOffset, SeenCodeDrops, CodeDropsPointer, DispatcherSerialize] = *NewFrame;
+               Pointers, AFPActive, SUDMode, SUDOffset, SUDLength, L1VictimOffset, SeenCodeDrops, CodeDropsPointer, DispatcherSerialize,
+               CompileHotBlock, UnlinkedExit] = *NewFrame;
 
   CHECK(NewThread == New);
   CHECK(Frame->Thread == Env.Thread);
@@ -288,6 +289,8 @@ TEST_CASE("ParkedThread - gets the same state as a new thread") {
   CHECK(Frame->SeenCodeDrops == SeenCodeDrops);
   CHECK(Frame->CodeDropsPointer == CodeDropsPointer);
   CHECK(Frame->DispatcherSerialize == DispatcherSerialize);
+  CHECK(Frame->CompileHotBlock == CompileHotBlock);
+  CHECK(Frame->UnlinkedExit == UnlinkedExit);
   CHECK(Env.Thread->ExclusiveStore.Size == New->ExclusiveStore.Size);
 
   Env.CTX->DestroyThread(New);
