@@ -187,6 +187,15 @@ private:
   };
   fextl::vector<PendingCodeChangedStub> PendingCodeChangedStubs;
 
+  // Sets the x86 flags of a COMISS after the branch on it was taken.
+  struct PendingFloatFlagsStub {
+    ARMEmitter::ForwardLabel Label;
+    ARMEmitter::BiDirectionalLabel* Target;
+    IR::CondClass Cond;
+    uint8_t Flags;
+  };
+  fextl::vector<PendingFloatFlagsStub> PendingFloatFlagsStubs;
+
 #ifdef _WIN32
   struct PendingExternalEntryStub {
     uint64_t GuestRIP;
@@ -745,6 +754,8 @@ private:
   // invalidate the pointer.
   ARMEmitter::ForwardLabel* AddDivideErrorStub();
   void EmitCodeChangedStubs();
+  // Turns the raw flags of an FCMP into those of a COMISS. Cond is a condition that is known to hold for the raw flags.
+  void EmitFloatFlags(IR::CondClass Cond, uint8_t Flags);
 
   void EmitPendingInterruptFaultCheck();
   void EmitSuspendInterruptCheck();
