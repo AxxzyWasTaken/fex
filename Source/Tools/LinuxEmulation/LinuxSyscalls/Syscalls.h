@@ -486,6 +486,27 @@ inline uint64_t LastSyscallRaw(FEXCore::Core::CpuStateFrame* Frame, int Number, 
 #endif
 }
 
+// Like ::syscall: takes arguments of any type, and returns -1 and sets errno in case of an error.
+template<typename... Args>
+uint64_t LastSyscall(FEXCore::Core::CpuStateFrame* Frame, int Number, Args... args) {
+  constexpr auto ToRegister = []<typename T>(T Arg) -> uint64_t {
+    if constexpr (std::is_null_pointer_v<T>) {
+      return 0;
+    } else if constexpr (std::is_pointer_v<T>) {
+      return reinterpret_cast<uint64_t>(Arg);
+    } else {
+      return static_cast<uint64_t>(Arg);
+    }
+  };
+
+  const uint64_t Result = LastSyscallRaw(Frame, Number, ToRegister(args)...);
+  if (Result > -4096ULL) {
+    errno = -static_cast<int>(Result);
+    return -1;
+  }
+  return Result;
+}
+
 #define SYSCALL_ERRNO()              \
   do {                               \
     if (Result == -1) return -errno; \

@@ -3,6 +3,7 @@
 #include <cerrno>
 #include <csignal>
 #include <cstdint>
+#include <ctime>
 #include <fcntl.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
@@ -117,6 +118,22 @@ TEST_CASE("Signals: Signal to the own thread") {
   CHECK(SeenAX == 0);
 }
 
+TEST_CASE("Signals: Signal that a syscall unblocks") {
+  SetHandler(SIGUSR1);
+
+  sigset_t Set;
+  sigemptyset(&Set);
+  sigaddset(&Set, SIGUSR1);
+  REQUIRE(sigprocmask(SIG_BLOCK, &Set, nullptr) == 0);
+  raise(SIGUSR1);
+
+  // The kernel's mask has 8 bytes.
+  CHECK(DoSyscall(SYS_rt_sigprocmask, SIG_UNBLOCK, reinterpret_cast<long>(&Set), 0, 8) == 0);
+  CHECK(Calls == 1);
+  CHECK(SeenIP == End);
+  CHECK(SeenAX == 0);
+}
+
 TEST_CASE("Signals: Signal by a syscall that succeeds") {
   SetHandler(SIGIO);
 
@@ -184,4 +201,26 @@ TEST_CASE("Signals: Interrupted read") {
 
   close(FDs[0]);
   close(FDs[1]);
+}
+
+TEST_CASE("Signals: Interrupted syscalls that don't start again") {
+  const timespec Time {.tv_sec = 100, .tv_nsec = 0};
+  const struct {
+    long Number, Arg1, Arg2, Arg3;
+  } Syscalls[] = {
+    {SYS_pause, 0, 0, 0},
+    {SYS_poll, 0, 0, -1},
+    {SYS_nanosleep, reinterpret_cast<long>(&Time), 0, 0},
+  };
+
+  for (const auto& Syscall : Syscalls) {
+    CAPTURE(Syscall.Number);
+    SetHandler(SIGALRM, SA_RESTART);
+    SetTimer(20);
+    CHECK(DoSyscall(Syscall.Number, Syscall.Arg1, Syscall.Arg2, Syscall.Arg3) == -EINTR);
+    SetTimer(0);
+    CHECK(Calls >= 1);
+    CHECK(SeenIP == End);
+    CHECK(SeenAX == -EINTR);
+  }
 }
