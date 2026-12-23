@@ -110,9 +110,16 @@ static void HandleSegfaultForCodeCacheFinalization(FEXCore::Core::InternalThread
 }
 
 void SyscallHandler::UnprotectSMCPageLocked(FEXCore::Core::InternalThreadState* Thread, uintptr_t MappingBase,
-                                            const VMATracking::VMAEntry& VMAEntry, uintptr_t FaultAddress) {
+                                            const VMATracking::VMAEntry& VMAEntry, uintptr_t FaultAddress, bool BySyscall) {
   const size_t SMCPageSize = GetSMCPageSize();
   const auto FaultBase = FEXCore::Utils::AlignDownSMCPage(FaultAddress, SMCPageSize);
+
+  // The kernel can write long after this, for example once data arrive. If another thread runs code from the page meanwhile, FEX would
+  // protect it again and the system call would fail. So the page has to stay writable, which it does with inline SMC checks.
+  // Only called with the locks of InvalidateGuestCodeRanges. They also guard the list of threads, and no code is compiled meanwhile.
+  auto MustStayWritable = [&] {
+    return BySyscall && TM.GetThreads()->size() > 1;
+  };
 
   auto UnprotectRegionCallback = [this](uintptr_t Start, uintptr_t Length) {
     auto rv = mprotect((void*)Start, Length, PROT_READ | PROT_WRITE);
@@ -178,7 +185,7 @@ void SyscallHandler::UnprotectSMCPageLocked(FEXCore::Core::InternalThreadState* 
         const uint64_t NowTicks = GetSMCFaultClockTicks();
         const uint64_t WindowTicks = GetSMCFaultWindowTicks();
         std::unique_lock InlineLock(InlineSMCMutex);
-        bool Promote = InlineSMCIntervals.Query(FaultBase).Enclosed;
+        bool Promote = MustStayWritable() || InlineSMCIntervals.Query(FaultBase).Enclosed;
         if (!Promote && Invalidated) {
           Promote = RecordSMCFaultLocked(FaultBase, NowTicks, WindowTicks);
         }
@@ -209,13 +216,15 @@ void SyscallHandler::UnprotectSMCPageLocked(FEXCore::Core::InternalThreadState* 
     // Pass nullptr for CallingThread for the same reason as above (inside SIGSEGV handler with signals masked).
     TM.InvalidateGuestCodeRanges(nullptr, [&](auto&& Invalidate) {
       const bool Invalidated = Invalidate(FaultBase, SMCPageSize);
+      const bool Promote = MustStayWritable();
 
-      if (Invalidated && SMCChecks == FEXCore::Config::CONFIG_SMC_MTRACK) {
+      if ((Invalidated || Promote) && SMCChecks == FEXCore::Config::CONFIG_SMC_MTRACK) {
         const uint64_t NowTicks = GetSMCFaultClockTicks();
         const uint64_t WindowTicks = GetSMCFaultWindowTicks();
         std::unique_lock InlineLock(InlineSMCMutex);
-        if (RecordSMCFaultLocked(FaultBase, NowTicks, WindowTicks)) {
+        if (Promote || RecordSMCFaultLocked(FaultBase, NowTicks, WindowTicks)) {
           InlineSMCIntervals.Insert({FaultBase, FaultBase + SMCPageSize});
+          EraseSMCFaultPageLocked(FaultBase);
         }
       }
 
@@ -226,7 +235,7 @@ void SyscallHandler::UnprotectSMCPageLocked(FEXCore::Core::InternalThreadState* 
   FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
 }
 
-bool SyscallHandler::TryHandleSMCWriteFault(FEXCore::Core::InternalThreadState* Thread, uintptr_t FaultAddress) {
+bool SyscallHandler::TryHandleSMCWriteFault(FEXCore::Core::InternalThreadState* Thread, uintptr_t FaultAddress, bool BySyscall) {
   const auto InterruptFaultPage = reinterpret_cast<uintptr_t>(&Thread->InterruptFaultPage);
   if (FaultAddress >= InterruptFaultPage && FaultAddress < InterruptFaultPage + sizeof(Thread->InterruptFaultPage)) {
     return false;
@@ -238,7 +247,7 @@ bool SyscallHandler::TryHandleSMCWriteFault(FEXCore::Core::InternalThreadState* 
     return false;
   }
 
-  UnprotectSMCPageLocked(Thread, Entry->first, Entry->second, FaultAddress);
+  UnprotectSMCPageLocked(Thread, Entry->first, Entry->second, FaultAddress, BySyscall);
   return true;
 }
 
@@ -614,6 +623,22 @@ std::optional<uint64_t> SyscallHandler::FindTrappedPage(FEXCore::Core::InternalT
   return Trapped.Interval.Offset;
 }
 
+// Up to where the guest can write without a gap from Begin on, or up to the end of the first mapping. Not more than End.
+uint64_t SyscallHandler::FindEndOfWritableMemory(FEXCore::Core::InternalThreadState* Thread, uint64_t Begin, uint64_t End, bool FirstMappingOnly) {
+  auto lk = FEXCore::GuardSignalDeferringSection<std::shared_lock>(VMATracking.Mutex, Thread);
+  uint64_t Top = Begin;
+  for (auto Mapping = VMATracking.FindVMAEntry(Begin); Mapping != VMATracking.VMAs.end(); ++Mapping) {
+    if (Mapping->first > Top || !Mapping->second.Prot.Writable) {
+      break;
+    }
+    Top = Mapping->first + Mapping->second.Length;
+    if (FirstMappingOnly || Top >= End) {
+      break;
+    }
+  }
+  return std::min(Top, End);
+}
+
 // Fn gets the address and the end of each part of guest memory that the system call of this thread can have the kernel write, and if the
 // end is known. Otherwise the kernel can write as much as that.
 void SyscallHandler::ForEachSyscallOutput(FEXCore::Core::CpuStateFrame* Frame, auto&& Fn) const {
@@ -637,6 +662,10 @@ void SyscallHandler::ForEachSyscallOutput(FEXCore::Core::CpuStateFrame* Frame, a
 // isn't possible in general. A datagram is lost by then, an eventfd is reset, a child is reaped, and a short count can also mean that there
 // is no more data. So do here what a store by the guest would do, before the call.
 //
+// If there are other threads, the pages get inline SMC checks, so they stay writable while the call waits. That doesn't help a page that
+// isn't protected now, as it has run no code yet or the guest has just stored something there. If another thread runs code from it while
+// the call waits, FEX protects it and the call still fails.
+//
 // Pages that the guest can't write stay as they are, so the results are those of Linux for them.
 void SyscallHandler::MakeSyscallOutputsWritable(FEXCore::Core::CpuStateFrame* Frame) {
   const auto Thread = Frame->Thread;
@@ -644,20 +673,21 @@ void SyscallHandler::MakeSyscallOutputsWritable(FEXCore::Core::CpuStateFrame* Fr
   const uint64_t PagesEnd = TrappedPagesEnd.load(std::memory_order_relaxed);
 
   ForEachSyscallOutput(Frame, [&](uint64_t Address, uint64_t End, bool EndKnown) {
-    const size_t SMCPageSize = GetSMCPageSize();
     End = std::min(End, PagesEnd);
-    for (auto Page = FindTrappedPage(Thread, std::max(Address, PagesBegin), End); Page;
-         Page = FindTrappedPage(Thread, FEXCore::Utils::AlignDownSMCPage(*Page, SMCPageSize) + SMCPageSize, End)) {
-      if (!EndKnown) {
-        // A buffer doesn't go on in the next mapping, and what is there can be code that has nothing to do with this.
-        auto lk = FEXCore::GuardSignalDeferringSection<std::shared_lock>(VMATracking.Mutex, Thread);
-        const auto Mapping = VMATracking.FindVMAEntry(Address);
-        if (Mapping == VMATracking.VMAs.end() || *Page >= Mapping->first + Mapping->second.Length) {
-          break;
-        }
-      }
+    auto Page = FindTrappedPage(Thread, std::max(Address, PagesBegin), End);
+    if (!Page) {
+      return;
+    }
+
+    // The kernel stops at the first page that it can't write, and programs can pass a size that is much larger than the buffer. If the end
+    // isn't known, take only the mapping of the address. What follows can be code that has nothing to do with this.
+    End = FindEndOfWritableMemory(Thread, Address, End, !EndKnown);
+    const size_t SMCPageSize = GetSMCPageSize();
+    while (Page && *Page < End) {
       // Does nothing if another thread was faster, or if the guest can't write the page.
-      TryHandleSMCWriteFault(Thread, *Page);
+      // Without a known end most of these pages aren't written. That is no reason to give them inline checks for good.
+      TryHandleSMCWriteFault(Thread, *Page, EndKnown);
+      Page = FindTrappedPage(Thread, FEXCore::Utils::AlignDownSMCPage(*Page, SMCPageSize) + SMCPageSize, End);
     }
   });
 }

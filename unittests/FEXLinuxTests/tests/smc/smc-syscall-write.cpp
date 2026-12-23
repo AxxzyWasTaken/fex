@@ -7,12 +7,14 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <atomic>
 #include <cerrno>
 #include <csignal>
 #include <cstdint>
 #include <cstring>
 #include <functional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -63,6 +65,15 @@ static T Load(const uint8_t* Memory) {
   return Value;
 }
 
+// What is written to the second one can be read from the first
+static void OpenPair(int Type, int* FDs) {
+  if (Type == 1) {
+    REQUIRE(pipe(FDs) == 0);
+  } else {
+    REQUIRE(socketpair(AF_UNIX, Type == 2 ? SOCK_STREAM : SOCK_DGRAM, 0, FDs) == 0);
+  }
+}
+
 // A file descriptor to read the message from
 static int OpenMessage(int Type, const std::vector<uint8_t>& Message) {
   int FDs[2] {-1, -1};
@@ -71,11 +82,7 @@ static int OpenMessage(int Type, const std::vector<uint8_t>& Message) {
     REQUIRE(pwrite(FDs[0], Message.data(), Message.size(), 0) == static_cast<ssize_t>(Message.size()));
     return FDs[0];
   }
-  if (Type == 1) {
-    REQUIRE(pipe(FDs) == 0);
-  } else {
-    REQUIRE(socketpair(AF_UNIX, Type == 2 ? SOCK_STREAM : SOCK_DGRAM, 0, FDs) == 0);
-  }
+  OpenPair(Type, FDs);
   REQUIRE(write(FDs[1], Message.data(), Message.size()) == static_cast<ssize_t>(Message.size()));
   // The end of the file follows. A second read doesn't wait.
   close(FDs[1]);
@@ -260,6 +267,65 @@ TEST_CASE("SMC system call: new code in a child process") {
   CHECK(Status == 0);
   CHECK(Call(Page) == 1);
   close(FD);
+}
+
+TEST_CASE("SMC system call: another thread runs the code while the call waits") {
+  for (const bool TwoViews : {false, true}) {
+    for (const auto& From : Sources) {
+      if (From.Type == 0) {
+        // There is nothing to wait for
+        continue;
+      }
+      INFO(From.Name << ", two views: " << TwoViews);
+      const int FD = memfd_create("smc-syscall-write", 0);
+      REQUIRE(FD != -1);
+      REQUIRE(ftruncate(FD, PageSize) == 0);
+      auto Page = TwoViews ? Map(PageSize, PROT_READ | PROT_WRITE, MAP_SHARED, FD) : Map(PageSize);
+      auto Run = TwoViews ? Map(PageSize, PROT_READ | PROT_EXEC, MAP_SHARED, FD) : Page;
+      close(FD);
+      WriteCode(Page + CodeOffset, 1);
+      int FDs[2];
+      OpenPair(From.Type, FDs);
+
+      for (uint32_t Value = 2; Value < 5; ++Value) {
+        INFO("New value: " << Value);
+        std::vector<uint8_t> Message(200);
+        WriteCode(&Message[100], Value);
+        REQUIRE(Call(Run) == Value - 1);
+
+        // No checks as long as the thread runs, they can throw
+        std::atomic<bool> Started {};
+        ssize_t Result {};
+        int Error {};
+        uint32_t ReceiverValue {};
+        std::thread Receiver([&] {
+          errno = 0;
+          Started = true;
+          Result = From.Read(FDs[0], Page + CodeOffset - 100, Message.size());
+          Error = errno;
+          ReceiverValue = Call(Run);
+        });
+        while (!Started) {
+          std::this_thread::yield();
+        }
+        // Until it waits
+        usleep(20'000);
+        const uint32_t OldValue = Call(Run);
+        const ssize_t Sent = write(FDs[1], Message.data(), Message.size());
+        Receiver.join();
+
+        REQUIRE(Sent == static_cast<ssize_t>(Message.size()));
+        CHECK(OldValue == Value - 1);
+        CHECK(Result == static_cast<ssize_t>(Message.size()));
+        CHECK(Error == 0);
+        CHECK(memcmp(Page + CodeOffset - 100, Message.data(), Message.size()) == 0);
+        CHECK(ReceiverValue == Value);
+        REQUIRE(Call(Run) == Value);
+      }
+      close(FDs[0]);
+      close(FDs[1]);
+    }
+  }
 }
 
 TEST_CASE("SMC system call: code and data on one page") {

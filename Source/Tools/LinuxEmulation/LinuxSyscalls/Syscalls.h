@@ -291,7 +291,8 @@ public:
 
   ///// VMA (Virtual Memory Area) tracking /////
   static bool HandleSegfault(FEXCore::Core::InternalThreadState* Thread, int Signal, void* info, void* ucontext);
-  bool TryHandleSMCWriteFault(FEXCore::Core::InternalThreadState* Thread, uintptr_t FaultAddress);
+  // BySyscall: There was no fault, but a system call is about to have the kernel write there.
+  bool TryHandleSMCWriteFault(FEXCore::Core::InternalThreadState* Thread, uintptr_t FaultAddress, bool BySyscall = false);
   void MarkGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override;
   // MarkGuestExecutableRange protects the writable views of shared memory that exist when code is compiled. A view mapped or made
   // writable later (the RW half of a W^X double mapping, as .NET uses) must be protected where it aliases an executable view too,
@@ -416,13 +417,14 @@ private:
 
   void AddTrappedPagesLocked(uint64_t Begin, uint64_t End);
   std::optional<uint64_t> FindTrappedPage(FEXCore::Core::InternalThreadState* Thread, uint64_t Begin, uint64_t End) const;
+  uint64_t FindEndOfWritableMemory(FEXCore::Core::InternalThreadState* Thread, uint64_t Begin, uint64_t End, bool FirstMappingOnly);
   void ForEachSyscallOutput(FEXCore::Core::CpuStateFrame* Frame, auto&& Fn) const;
   void MakeSyscallOutputsWritable(FEXCore::Core::CpuStateFrame* Frame);
 
   bool RecordSMCFaultLocked(uint64_t PageBase, uint64_t NowTicks, uint64_t WindowTicks);
   void EraseSMCFaultPageLocked(uint64_t PageBase);
   void UnprotectSMCPageLocked(FEXCore::Core::InternalThreadState* Thread, uintptr_t MappingBase, const VMATracking::VMAEntry& VMAEntry,
-                              uintptr_t FaultAddress);
+                              uintptr_t FaultAddress, bool BySyscall = false);
   FEXCore::HLE::ExecutableRangeInfo ClipToInlineSMCIntervalsLocked(uint64_t Address, FEXCore::HLE::ExecutableRangeInfo Range) const;
   void ProtectNonInlineRangeLocked(uintptr_t ExecBase, uintptr_t ProtBase, uintptr_t Size);
   void ClearInlineSMCState(uintptr_t Base, uintptr_t Size);
