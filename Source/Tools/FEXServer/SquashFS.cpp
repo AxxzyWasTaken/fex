@@ -179,6 +179,10 @@ static bool MountRootFSImagePath(const fextl::string& SquashFS, bool EroFS) {
   if (pid == 0) {
     // Child
     close(fds[0]); // Close read side
+
+    // erofsfuse prints its version to stdout, which may be the output of the x86 program that started FEXServer. Its errors go to stderr.
+    dup2(open("/dev/null", O_WRONLY | O_CLOEXEC), STDOUT_FILENO);
+
     const char* argv[6];
     int argc = 0;
     argv[argc++] = EroFS ? "erofsfuse" : "squashfuse";

@@ -6,6 +6,8 @@
 #include <FEXCore/Utils/LogManager.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+#include <catch2/generators/catch_generators_range.hpp>
 
 #include <chrono>
 #include <cstdlib>
@@ -338,4 +340,125 @@ TEST_CASE("FEXServerStart - FEXServer says that it can't mount the RootFS") {
   CHECK(Text.find("erofsfuse") != Text.npos);
   CHECK(Text.find("image.erofs") != Text.npos);
   CHECK(Text.find("terminate") == Text.npos);
+}
+
+TEST_CASE("FEXServerStart - FEXServer doesn't keep the files of the program") {
+  ServerTest Test;
+  // Without close-on-exec, like the files that a shell gives to its programs
+  const int File = open((Test.Root / "file").c_str(), O_RDWR | O_CREAT, 0600);
+  REQUIRE(File != -1);
+  int Pipe[2] {-1, -1};
+  REQUIRE(pipe(Pipe) == 0);
+
+  Test.StartProgram([] { });
+  CHECK_FALSE(Test.ServerHasFile(File));
+  CHECK_FALSE(Test.ServerHasFile(Pipe[1]));
+
+  close(File);
+  close(Pipe[0]);
+  close(Pipe[1]);
+}
+
+TEST_CASE("FEXServerStart - the output of the program ends with the program") {
+  const auto Kind = GENERATE(ChannelKind::Pipe, ChannelKind::Terminal);
+  CAPTURE(static_cast<int>(Kind));
+
+  ServerTest Test;
+  Channel Output {Kind};
+  Test.StartProgram([&] {
+    dup2(Output.Write, STDOUT_FILENO);
+    dup2(Output.Write, STDERR_FILENO);
+    [[maybe_unused]] ssize_t Ignored = write(STDOUT_FILENO, "hello", 5);
+  });
+  Test.EndProgram();
+
+  CHECK(Output.ReadToEnd() == "hello");
+  CHECK(Test.ServerAnswers());
+}
+
+TEST_CASE("FEXServerStart - the output of the mount helper isn't in the output of the program") {
+  ServerTest Test;
+  Test.AddHelper("erofsfuse", "echo 'erofsfuse 1.0'");
+  Test.AddHelper("fusermount3", ":");
+  Channel Output;
+  Channel Errors;
+  Test.StartProgram([&] {
+    Test.UseImage();
+    dup2(Output.Write, STDOUT_FILENO);
+    dup2(Errors.Write, STDERR_FILENO);
+  });
+  Test.EndProgram();
+
+  CHECK(Output.ReadToEnd().empty());
+  CHECK(Errors.ReadToEnd().empty());
+}
+
+namespace {
+struct StderrCase {
+  ChannelKind Kind;
+  const char* SilentLog;
+  const char* OutputLog;
+  bool Kept;
+};
+} // namespace
+
+TEST_CASE("FEXServerStart - FEXServer keeps stderr only for the log") {
+  const auto Case = GENERATE(StderrCase {ChannelKind::Pipe, "1", "server", false}, StderrCase {ChannelKind::Pipe, "0", "stderr", false},
+                             StderrCase {ChannelKind::Pipe, "0", "server", true}, StderrCase {ChannelKind::Socket, "1", "server", false},
+                             StderrCase {ChannelKind::Terminal, "1", "server", false}, StderrCase {ChannelKind::Terminal, "0", "server", true},
+                             StderrCase {ChannelKind::File, "1", "server", false}, StderrCase {ChannelKind::File, "0", "server", true});
+  CAPTURE(static_cast<int>(Case.Kind), Case.SilentLog, Case.OutputLog);
+
+  ServerTest Test;
+  Channel Errors {Case.Kind};
+  Test.StartProgram([&] {
+    setenv("FEX_SILENTLOG", Case.SilentLog, 1);
+    setenv("FEX_OUTPUTLOG", Case.OutputLog, 1);
+    dup2(Errors.Write, STDERR_FILENO);
+  });
+  CHECK(Test.ServerHasFile(Errors.Write) == Case.Kept);
+
+  // A file has nothing to wait for.
+  if (Case.Kept && Case.Kind != ChannelKind::File) {
+    const int Log = FEXServerClient::RequestLogFD(Test.Connection);
+    REQUIRE(Log != -1);
+    FEXServerClient::MsgHandler(Log, LogMan::INFO, "a message for the log");
+    CHECK(Errors.Receives("a message for the log"));
+    close(Log);
+  }
+}
+
+TEST_CASE("FEXServerStart - the program has closed some of its stdio") {
+  // One bit for each of them
+  const int Closed = GENERATE(range(1, 8));
+  CAPTURE(Closed);
+
+  ServerTest Test;
+  Test.StartProgram([&] {
+    for (int FD = STDIN_FILENO; FD <= STDERR_FILENO; ++FD) {
+      if (Closed & (1 << FD)) {
+        close(FD);
+      }
+    }
+  });
+
+  // No other file of FEXServer may have these numbers.
+  CHECK(Test.ServerLink("fd/0") == "/dev/null");
+  CHECK(Test.ServerLink("fd/1") == "/dev/null");
+  if (Closed & (1 << STDERR_FILENO)) {
+    CHECK(Test.ServerLink("fd/2") == "/dev/null");
+  }
+  CHECK(ServerTest::LockOwner() == Test.ServerPID);
+  CHECK(Test.ServerAnswers());
+}
+
+TEST_CASE("FEXServerStart - the pipe that FEXServer watches has the number of stdin") {
+  ServerTest Test;
+  Channel Watched;
+  Test.StartProgram([&] { dup2(Watched.Read, STDIN_FILENO); }, STDIN_FILENO);
+  CHECK(Test.ServerHasFile(Watched.Read));
+
+  // FEXServer ends after the last program has ended and the other end of the pipe is closed.
+  Watched.CloseWrite();
+  CHECK(Test.WaitForServerToEnd());
 }
