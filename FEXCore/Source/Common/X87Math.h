@@ -165,6 +165,9 @@ inline bool Round(X80SoftFloat* Result, uint16_t FCW, Unrounded Value) {
 // but is far off for some operands. So it may choose between these two, and doesn't count if it's neither of them. This is a guess if the
 // right value is closer to the border than the 113 bits of the other way can tell. That happens for about one of 2^49 operands of every
 // function that uses this, and is wrong by one unit then. An example is FYL2X with ST0 = 3 and ST1 = 0x403d'80cb304255e175f0, rounded down.
+// It happens more often in two ranges. F2XM1 subtracts 1 at the end, which costs small numbers up to 23 of the 113 bits. That's one of
+// about 2^25 operands next to 2^-23, like 0x3fe8'ae7274115b5fb523 rounded to nearest, and half as many each time that they double. FSIN,
+// FCOS and FPTAN have no other way above 2^55, so the estimate decides. That's wrong for about one of 2^28 operands.
 inline X80SoftFloat Choose(uint16_t FCW, const Unrounded& Value, const X80SoftFloat& Other) {
   if (!Value.Error) {
     // There is no estimate for this operand.
