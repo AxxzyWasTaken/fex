@@ -919,6 +919,48 @@ TEST_CASE("DiskCache - the guest can't close the files of the cache") {
   FEXCore::Config::Shutdown();
 }
 
+// Windows programs set breakpoints with SetThreadContext. The frontend ends a block at them, but a stored block goes on.
+TEST_CASE("DiskCache - a thread with an instruction breakpoint compiles its own code") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  {
+    Process P;
+    auto& State = P.Thread->CurrentFrame->State;
+    P.Compile(0);
+    P.Reopen();
+    REQUIRE(P.Hits(0));
+
+    for (size_t i = 0; i < FEXCore::Core::CPUState::NUM_DEBUG_ADDRESSES; ++i) {
+      State.Dr[i] = P.RIP(0);
+      // Local or global enable, one byte, stops at instructions
+      for (const uint64_t Enable : {1, 2}) {
+        State.Dr7 = Enable << (2 * i);
+        CHECK_FALSE(P.Hits(0));
+      }
+      // Stops at writes, which the frontend doesn't look at
+      State.Dr7 = (1ULL << (2 * i)) | (1ULL << (16 + 4 * i));
+      CHECK(P.Hits(0));
+      // Has an address, but isn't enabled
+      State.Dr7 = 0x400;
+      CHECK(P.Hits(0));
+      State.Dr[i] = 0;
+    }
+
+    // Nothing compiled with a breakpoint is stored.
+    State.Dr[0] = P.RIP(1);
+    State.Dr7 = 1;
+    P.Compile(1);
+    P.Compile(2);
+    State.Dr[0] = 0;
+    State.Dr7 = 0;
+    P.Reopen();
+    CHECK(P.Hits(0));
+    CHECK_FALSE(P.Hits(1));
+    CHECK_FALSE(P.Hits(2));
+  }
+  FEXCore::Config::Shutdown();
+}
+
 TEST_CASE("DiskCache - a small current generation loads alongside a larger previous one") {
   TempDir Dir;
   SetupConfig(Dir, 1ULL << 30);
