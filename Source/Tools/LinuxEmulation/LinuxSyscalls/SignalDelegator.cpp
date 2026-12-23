@@ -1075,8 +1075,15 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
   // Remove the pending signal
   ThreadObject->SignalInfo.PendingSignals &= ~(1ULL << (Signal - 1));
 
+  // An instruction that raised a signal can't go on. If that signal is blocked or ignored, Linux ends the process and doesn't run a
+  // handler. The host doesn't do this for the signals that FEX itself needs, as those are never blocked or ignored there.
+  const bool SignalIsBlocked = (ThreadObject->SignalInfo.CurrentSignalMask.Val & (1ULL << (Signal - 1))) != 0;
+  const bool SignalIsIgnored = Handler.GuestAction.sigaction_handler.handler == SIG_IGN ||
+                               (Handler.GuestAction.sigaction_handler.handler == SIG_DFL && Handler.OldAction.handler == SIG_IGN);
+  const bool ForceDefault = (SignalIsBlocked || SignalIsIgnored) && !IsAsyncSignal(&SigInfo, Signal);
+
   // We have an emulation thread pointer, we can now modify its state
-  if (Handler.GuestAction.sigaction_handler.handler == SIG_DFL) {
+  if (ForceDefault || Handler.GuestAction.sigaction_handler.handler == SIG_DFL) {
     if (Handler.DefaultBehaviour == DEFAULT_TERM || Handler.DefaultBehaviour == DEFAULT_COREDUMP) {
       // Let the signal fall through to the unhandled path
       // This way the parent process can know it died correctly
@@ -1109,11 +1116,13 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
 
   // Unhandled crash
   // Call back in to the previous handler
-  if (Handler.OldAction.sa_flags & SA_SIGINFO) {
+  if (!ForceDefault && (Handler.OldAction.sa_flags & SA_SIGINFO)) {
     Handler.OldAction.sigaction(Signal, &SigInfo, UContext);
-  } else if (Handler.OldAction.handler == SIG_IGN || (Handler.OldAction.handler == SIG_DFL && Handler.DefaultBehaviour == DEFAULT_IGNORE)) {
+  } else if (!ForceDefault && (Handler.OldAction.handler == SIG_IGN ||
+                               (Handler.OldAction.handler == SIG_DFL && Handler.DefaultBehaviour == DEFAULT_IGNORE))) {
     // Do nothing
-  } else if (Handler.OldAction.handler == SIG_DFL && (Handler.DefaultBehaviour == DEFAULT_COREDUMP || Handler.DefaultBehaviour == DEFAULT_TERM)) {
+  } else if (ForceDefault || (Handler.OldAction.handler == SIG_DFL &&
+                              (Handler.DefaultBehaviour == DEFAULT_COREDUMP || Handler.DefaultBehaviour == DEFAULT_TERM))) {
     CTX->FlushAndCloseCodeMap();
 
 #ifndef FEX_DISABLE_TELEMETRY
