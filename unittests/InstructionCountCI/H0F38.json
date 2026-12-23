@@ -10,7 +10,7 @@
       "FLAGM2",
       "CRYPTO"
     ],
-    "BinaryCacheVersion": 87
+    "BinaryCacheVersion": 89
   },
   "Instructions": {
     "pshufb mm0, mm1": {
