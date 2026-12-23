@@ -23,6 +23,7 @@
 #include <bit>
 #include <cstdint>
 #include <fmt/format.h>
+#include <span>
 #include <stddef.h>
 #include <utility>
 
@@ -171,6 +172,11 @@ public:
 
     // Need to clear any named constants that were cached.
     ClearCachedNamedConstants();
+  }
+
+  // The guest instructions of the block that is dispatched next, for decisions that depend on what follows.
+  void SetGuestBlock(std::span<const X86Tables::DecodedInst> Instructions) {
+    GuestBlock = Instructions;
   }
 
   IRPair<IROp_Jump> Jump() {
@@ -1622,6 +1628,12 @@ private:
 
   Ref PMADDWDOpImpl(IR::OpSize Size, Ref Src1, Ref Src2);
 
+  // Checks once per block if the signed bytes of a register can make PMADDUBSW saturate, if the block uses the register often enough.
+  void CheckPMADDUBSWCoefficients(OpcodeArgs, const X86Tables::DecodedOperand& Coefficients, bool Is256Bit);
+
+  // Sets VectorPart::MaySaturate for the halves of an XMM or YMM register that don't have it. CheckHigh is for the upper half.
+  void CheckPMADDUBSWSaturation(int32_t LowIndex, bool CheckHigh);
+
   // Src1Index and Src2Index: see VectorPart.
   Ref PMADDUBSWOpImpl(IR::OpSize Size, Ref Src1, Ref Src2, int32_t Src1Index, int32_t Src2Index);
 
@@ -2408,6 +2420,10 @@ private:
     OddS8,  // The odd bytes, sign-extended to 16 bits.
     EvenU8, // The even bytes, zero-extended to 16 bits, << 7.
     EvenS8, // The even bytes << 8.
+    // For VMAddUBS:
+    EvenS8Extended, // The even bytes, sign-extended to 16 bits.
+    OddMinusEvenS8, // OddS8 - EvenS8
+    MaySaturate,    // A GPR. Zero if PMADDUBSW can't saturate with these signed bytes.
     Count,
   };
 
@@ -2435,6 +2451,19 @@ private:
     return (High ? AVXHigh0Index : FPR0Index) + Operand.Data.GPR.GPR - X86State::REG_XMM_0;
   }
 
+  // Returns a part if the block has it and nothing wrote to the register since, or null.
+  Ref FindVectorPart(int32_t Index, VectorPart Part) const {
+    if (Index < 0 || ((VectorParts.Valid[Index - FPR0Index] >> static_cast<uint8_t>(Part)) & 1) == 0) {
+      return nullptr;
+    }
+    return VectorParts.Value[Index - FPR0Index][static_cast<size_t>(Part)];
+  }
+
+  void SetVectorPart(int32_t Index, VectorPart Part, Ref Value) {
+    VectorParts.Value[Index - FPR0Index][static_cast<size_t>(Part)] = Value;
+    VectorParts.Valid[Index - FPR0Index] |= 1U << static_cast<uint8_t>(Part);
+  }
+
   // Returns a part of the vector register with this index in the register cache, and computes it if the block hasn't needed it since
   // the last write to the register. An index of -1 always computes it.
   template<typename F>
@@ -2451,6 +2480,8 @@ private:
     }
     return Value;
   }
+
+  std::span<const X86Tables::DecodedInst> GuestBlock {};
 
   AddrBaseCache AddrCache {};
 

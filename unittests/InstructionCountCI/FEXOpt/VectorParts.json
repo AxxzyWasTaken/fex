@@ -83,6 +83,31 @@
         "stp q4, q5, [x28, #192]"
       ]
     },
+    "PMADDUBSW with a check for saturation": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 0,
+      "Comment": [
+        "With at least four uses in the block"
+      ],
+      "x86Insts": [
+        "pmaddubsw xmm0, xmm4",
+        "pmaddubsw xmm1, xmm4",
+        "pmaddubsw xmm2, xmm4",
+        "pmaddubsw xmm3, xmm4"
+      ],
+      "ExpectedArm64ASM": []
+    },
+    "PMADDUBSW with a check for saturation, 256-bit": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 0,
+      "x86Insts": [
+        "vpmaddubsw ymm0, ymm0, ymm4",
+        "vpmaddubsw ymm1, ymm1, ymm4",
+        "vpmaddubsw ymm2, ymm2, ymm4",
+        "vpmaddubsw ymm3, ymm3, ymm4"
+      ],
+      "ExpectedArm64ASM": []
+    },
     "PMADDUBSW with changed coefficients": {
       "x86InstructionCount": 3,
       "ExpectedInstructionCount": 15,

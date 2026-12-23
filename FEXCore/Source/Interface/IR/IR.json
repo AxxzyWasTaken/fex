@@ -2694,6 +2694,24 @@
           "RegisterSize == FEXCore::IR::OpSize::i128Bit || RegisterSize == FEXCore::IR::OpSize::i256Bit"
         ]
       },
+      "FPR = VUAddLP OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$Vector": {
+        "Desc": ["Unsigned add long pairwise. Adds adjacent pairs of elements in to elements of twice the size.",
+                 "ElementSize is the source size"
+                ],
+        "DestSize": "RegisterSize",
+        "ElementSize": "ElementSize << 1",
+        "EmitValidation": [
+          "RegisterSize == OpSize::i128Bit"
+        ]
+      },
+      "FPR = VMAddUBS FPR:$Vector, FPR:$Even, FPR:$OddMinusEven, GPR:$MaySaturate": {
+        "Desc": ["x86 PMADDUBSW: multiplies the unsigned bytes of Vector by signed bytes and adds the products of each pair to 16 bits with signed",
+                 "saturation.",
+                 "The signed bytes are split: Even has the even ones, sign-extended to 16 bits, and OddMinusEven the odd ones minus the even ones << 8.",
+                 "MaySaturate must be zero only if no pair can saturate, whatever is in Vector. Then the sum is calculated modulo 2^16."],
+        "DestSize": "OpSize::i128Bit",
+        "ElementSize": "OpSize::i16Bit"
+      },
       "FPR = VSAddLP OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$Vector": {
         "Desc": ["Signed add long pairwise. Adds adjacent pairs of elements in to elements of twice the size.",
                  "ElementSize is the source size"

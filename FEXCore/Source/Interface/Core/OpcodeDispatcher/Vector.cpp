@@ -4080,6 +4080,66 @@ void OpDispatchBuilder::VPMADDWDOp(OpcodeArgs) {
   StoreResultFPR(Op, Result);
 }
 
+void OpDispatchBuilder::CheckPMADDUBSWSaturation(int32_t LowIndex, bool CheckHigh) {
+  constexpr int32_t HighOffset = AVXHigh0Index - FPR0Index;
+  const auto Size = OpSize::i128Bit;
+  const std::array<bool, 2> Needed {!FindVectorPart(LowIndex, VectorPart::MaySaturate),
+                                    CheckHigh && !FindVectorPart(LowIndex + HighOffset, VectorPart::MaySaturate)};
+
+  // A pair can't saturate if the sum of its magnitudes is at most 128, as 255 * 128 < 32768. No sum is above 256.
+  Ref Sums {};
+  for (uint32_t i = 0; i < Needed.size(); ++i) {
+    if (Needed[i]) {
+      Ref Half = _VUAddLP(Size, OpSize::i8Bit, _VAbs(Size, OpSize::i8Bit, AVX128_LoadXMMRegister(LowIndex - FPR0Index, i != 0)));
+      Sums = Sums ? _VUMax(Size, OpSize::i16Bit, Sums, Half) : Half;
+    }
+  }
+  if (!Sums) {
+    return;
+  }
+  Ref MaxSum = _VExtractToGPR(Size, OpSize::i16Bit, _VUMaxV(Size, OpSize::i16Bit, Sums), 0);
+  Ref MaySaturate = _Lshr(OpSize::i32Bit, Add(OpSize::i32Bit, MaxSum, 127), Constant(8));
+  for (uint32_t i = 0; i < Needed.size(); ++i) {
+    if (Needed[i]) {
+      SetVectorPart(LowIndex + i * HighOffset, VectorPart::MaySaturate, MaySaturate);
+    }
+  }
+}
+
+void OpDispatchBuilder::CheckPMADDUBSWCoefficients(OpcodeArgs, const X86Tables::DecodedOperand& Coefficients, bool Is256Bit) {
+  const int32_t LowIndex = VectorOperandIndex(Coefficients);
+  if (LowIndex < 0 || (FindVectorPart(LowIndex, VectorPart::MaySaturate) &&
+                       (!Is256Bit || FindVectorPart(VectorOperandIndex(Coefficients, true), VectorPart::MaySaturate)))) {
+    return;
+  }
+
+  // An inlined function isn't part of the guest block.
+  if (GuestBlock.empty() || Op < &GuestBlock.front() || Op > &GuestBlock.back()) {
+    return;
+  }
+
+  // The check and the split take about as long as they save in three uses. So look for at least four before the next write.
+  constexpr uint32_t MinUses = 4;
+  constexpr size_t MaxDistance = 256;
+  const auto IsCoefficients = [&](const X86Tables::DecodedOperand& Operand) {
+    return Operand.IsGPR() && Operand.Data.GPR.GPR == Coefficients.Data.GPR.GPR;
+  };
+  const size_t CoefficientsSrc = &Coefficients - Op->Src;
+  const auto Following = GuestBlock.subspan(Op - &GuestBlock.front());
+  uint32_t Uses {};
+  for (const auto& Inst : Following.first(std::min(Following.size(), MaxDistance))) {
+    if (Inst.TableInfo == Op->TableInfo && IsCoefficients(Inst.Src[CoefficientsSrc])) {
+      ++Uses;
+    }
+    if (Uses == MinUses || IsCoefficients(Inst.Dest)) {
+      break;
+    }
+  }
+  if (Uses == MinUses) {
+    CheckPMADDUBSWSaturation(LowIndex, Is256Bit);
+  }
+}
+
 Ref OpDispatchBuilder::PMADDUBSWOpImpl(IR::OpSize Size, Ref Src1, Ref Src2, int32_t Src1Index, int32_t Src2Index) {
   if (Size == OpSize::i64Bit) {
     const auto MultSize = Size << 1;
@@ -4105,6 +4165,17 @@ Ref OpDispatchBuilder::PMADDUBSWOpImpl(IR::OpSize Size, Ref Src1, Ref Src2, int3
     // Src1 is unsigned and Src2 signed. Multiply the odd and the even bytes on their own. Then both products are already in the
     // 16-bit lane that the saturating add needs, and no unzip is necessary.
     const auto Half = OpSize::i16Bit;
+
+    if (Ref MaySaturate = FindVectorPart(Src2Index, VectorPart::MaySaturate)) {
+      const auto Shifted = [&] {
+        return GetVectorPart(Src2Index, VectorPart::EvenS8, [&] { return _VShlI(Size, Half, Src2, 8); });
+      };
+      Ref Even = GetVectorPart(Src2Index, VectorPart::EvenS8Extended, [&] { return _VSShrI(Size, Half, Shifted(), 8); });
+      Ref OddMinusEven =
+        GetVectorPart(Src2Index, VectorPart::OddMinusEvenS8, [&] { return _VSub(Size, Half, _VSShrI(Size, Half, Src2, 8), Shifted()); });
+      return _VMAddUBS(Src1, Even, OddMinusEven, MaySaturate);
+    }
+
     Ref OddU8 = GetVectorPart(Src1Index, VectorPart::OddU8, [&] { return _VUShrI(Size, Half, Src1, 8); });
     Ref OddS8 = GetVectorPart(Src2Index, VectorPart::OddS8, [&] { return _VSShrI(Size, Half, Src2, 8); });
     Ref EvenU8 = GetVectorPart(Src1Index, VectorPart::EvenU8, [&] { return _VUShrI(Size, Half, _VShlI(Size, Half, Src1, 8), 1); });
@@ -4141,6 +4212,9 @@ void OpDispatchBuilder::PMADDUBSW(OpcodeArgs) {
   Ref Src1 = LoadSourceFPR(Op, Op->Dest, Op->Flags);
   Ref Src2 = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
 
+  if (Size == OpSize::i128Bit) {
+    CheckPMADDUBSWCoefficients(Op, Op->Src[0], false);
+  }
   Ref Result = PMADDUBSWOpImpl(Size, Src1, Src2, VectorOperandIndex(Op->Dest), VectorOperandIndex(Op->Src[0]));
   StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, Result);
 }

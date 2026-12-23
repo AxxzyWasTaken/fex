@@ -4145,6 +4145,62 @@ DEF_OP(VSDot) {
   }
 }
 
+DEF_OP(VUAddLP) {
+  const auto Op = IROp->C<IR::IROp_VUAddLP>();
+  uaddlp(ConvertSubRegSize248(IROp), GetVReg(Node).Q(), GetVReg(Op->Vector).Q());
+}
+
+DEF_OP(VMAddUBS) {
+  const auto Op = IROp->C<IR::IROp_VMAddUBS>();
+  constexpr auto Half = ARMEmitter::SubRegSize::i16Bit;
+  const auto Dst = GetVReg(Node);
+  const auto Vector = GetVReg(Op->Vector);
+  const auto Even = GetVReg(Op->Even);
+  const auto OddMinusEven = GetVReg(Op->OddMinusEven);
+
+  PendingVectorStubs.emplace_back(PendingVectorStub {.IROp = IROp, .Node = Node, .GuestOpcode = DebugData->GuestOpcodes.back()});
+  auto& Stub = PendingVectorStubs.back();
+  cbnz_OrRestart(ARMEmitter::Size::i32Bit, GetReg(Op->MaySaturate), &Stub.ColdLabel);
+
+  // With a = a0 + (a1 << 8) in each 16-bit element, a * c0 + a1 * (c1 - (c0 << 8)) = a0 * c0 + a1 * c1.
+  const auto Sum = Dst == OddMinusEven ? VTMP2 : Dst;
+  ushr(Half, VTMP1.Q(), Vector.Q(), 8);
+  mul(Half, Sum.Q(), Vector.Q(), Even.Q());
+  mla(Half, Sum.Q(), VTMP1.Q(), OddMinusEven.Q());
+  if (Sum != Dst) {
+    mov(Dst.Q(), Sum.Q());
+  }
+  BindOrRestart(&Stub.ResumeLabel);
+}
+
+void Arm64JITCore::EmitVectorStub(const PendingVectorStub& Stub) {
+  constexpr auto Half = ARMEmitter::SubRegSize::i16Bit;
+  const auto Dst = GetVReg(Stub.Node);
+
+  switch (Stub.IROp->Op) {
+  case IR::OP_VMADDUBS: {
+    const auto Op = Stub.IROp->C<IR::IROp_VMAddUBS>();
+    const auto Vector = GetVReg(Op->Vector);
+    const auto Even = GetVReg(Op->Even);
+
+    // VTMP1 = the odd products. Each product fits in 16 bits.
+    shl(Half, VTMP1.Q(), Even.Q(), 8);
+    add(Half, VTMP1.Q(), VTMP1.Q(), GetVReg(Op->OddMinusEven).Q());
+    ushr(Half, VTMP2.Q(), Vector.Q(), 8);
+    mul(Half, VTMP1.Q(), VTMP1.Q(), VTMP2.Q());
+
+    // VTMP2 = the even products
+    shl(Half, VTMP2.Q(), Vector.Q(), 8);
+    ushr(Half, VTMP2.Q(), VTMP2.Q(), 8);
+    mul(Half, VTMP2.Q(), VTMP2.Q(), Even.Q());
+
+    sqadd(Half, Dst.Q(), VTMP1.Q(), VTMP2.Q());
+    break;
+  }
+  default: LOGMAN_MSG_A_FMT("No stub for this operation"); break;
+  }
+}
+
 DEF_OP(VSAddLP) {
   const auto Op = IROp->C<IR::IROp_VSAddLP>();
   const auto OpSize = IROp->Size;

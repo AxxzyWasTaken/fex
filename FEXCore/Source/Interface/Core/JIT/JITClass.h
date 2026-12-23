@@ -10,6 +10,7 @@ $end_info$
 #include "Interface/Core/ArchHelpers/Arm64Emitter.h"
 #include "Interface/Core/CPUBackend.h"
 #include "Interface/Core/Dispatcher/Dispatcher.h"
+#include "Interface/Core/JIT/DebugData.h"
 #include "Interface/Core/JIT/Relocations.h"
 #include "Interface/Core/JIT/LazyAFPAnalysis.h"
 #include "Interface/Core/JIT/SuspendAnalysis.h"
@@ -172,6 +173,18 @@ private:
     bool IsCall {};
   };
   fextl::vector<PendingL1ColdStub> PendingL1ColdStubs;
+
+  // The rare case of a vector operation that checks for it with a branch, behind the code of the block.
+  struct PendingVectorStub {
+    ARMEmitter::ForwardLabel ColdLabel;
+    ARMEmitter::BackwardLabel ResumeLabel;
+    const IR::IROp_Header* IROp;
+    IR::Ref Node;
+    // The guest instruction that the stub belongs to, for signals.
+    FEXCore::Core::DebugDataGuestOpcode GuestOpcode;
+  };
+  fextl::vector<PendingVectorStub> PendingVectorStubs;
+  void EmitVectorStub(const PendingVectorStub& Stub);
 
 #ifdef _WIN32
   struct PendingExternalEntryStub {

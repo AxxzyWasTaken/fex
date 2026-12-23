@@ -1592,6 +1592,7 @@ void OpDispatchBuilder::AVX128_VPHADDSW(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::AVX128_VPMADDUBSW(OpcodeArgs) {
+  CheckPMADDUBSWCoefficients(Op, Op->Src[1], OpSizeFromDst(Op) == OpSize::i256Bit);
   AVX128_VectorBinaryPartsImpl(Op, [this](Ref Src1, Ref Src2, int32_t Src1Index, int32_t Src2Index) {
     return PMADDUBSWOpImpl(OpSize::i128Bit, Src1, Src2, Src1Index, Src2Index);
   });
