@@ -274,6 +274,9 @@ private:
     ///< FP state now follows after this.
   };
 
+  ///< Sets the initial state of the FPU, including MXCSR and the vector registers.
+  static void ResetFPUState(FEXCore::Core::CpuStateFrame* Frame);
+
   uint64_t RestoreFrame_x64(FEXCore::Core::InternalThreadState* Thread, ArchHelpers::Context::ContextBackup* Context,
                             FEXCore::Core::CpuStateFrame* Frame);
   uint64_t RestoreFrame_ia32(FEXCore::Core::InternalThreadState* Thread, ArchHelpers::Context::ContextBackup* Context,
