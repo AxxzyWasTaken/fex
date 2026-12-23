@@ -1630,19 +1630,26 @@ void ContextImpl::RetireOldCodeBuffers() {
 
   // 1. Copy the blocks that keep running across generations from the one about to be retired into the newest one now,
   //    instead of having every thread come back for them one cache miss at a time. Threads keep running and compiling
-  //    meanwhile. Not while JIT symbols are registered: copies would have none.
+  //    meanwhile.
   auto Latest = GetLatest();
-  if (!Config.BlockJITNaming() && !Config.LibraryJITNaming() && !Config.GDBSymbols()) {
+  if (CanCarryBlocks()) {
     fextl::shared_ptr<CPU::CodeBuffer> Source;
-    {
-      auto lk = GuardSignalDeferringSectionWithFallback<std::shared_lock>(CodeInvalidationMutex, nullptr);
-      std::scoped_lock lk2 {CodeBufferListLock};
-      for (auto& Weak : CodeBufferList) {
-        if (auto Strong = Weak.lock(); Strong && Strong != Latest && !Strong->Retired) {
-          Source = std::move(Strong);
+    RunRetireStep([&] {
+      {
+        std::scoped_lock lk {CodeBufferListLock};
+        for (auto& Weak : CodeBufferList) {
+          if (auto Strong = Weak.lock(); Strong && Strong != Latest && !Strong->Retired) {
+            Source = std::move(Strong);
+          }
         }
       }
-    }
+      if (!Source && Latest->NearlyFull.load(std::memory_order_relaxed)) {
+        // Threads still have some space there, and go on in it until the next one has their blocks.
+        Source = std::move(Latest);
+        Latest = PrepareNextCodeBuffer(Source);
+      }
+      return false;
+    });
     if (Source) {
       CarrySurvivingBlocks(*Source, *Latest);
     }
@@ -1657,6 +1664,7 @@ void ContextImpl::RetireOldCodeBuffers() {
     // dispatcher (the same guarantees cross-thread SMC invalidation relies on).
     auto lk = GuardSignalDeferringSectionWithFallback(CodeInvalidationMutex, nullptr);
 
+    SwitchToNextCodeBuffer();
     KeepAlive = TakeReplaced();
     {
       std::scoped_lock lk2 {CodeBufferListLock};

@@ -948,6 +948,10 @@ CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(s
     }
   }
 
+  if (!CTX->CodeCache.IsGeneratingCache && CTX->CanCarryBlocks()) {
+    SharedCodeBuffers.RequestNextIfNearlyFull(*CurrentCodeBuffer);
+  }
+
   return AllocatedInfo;
 }
 

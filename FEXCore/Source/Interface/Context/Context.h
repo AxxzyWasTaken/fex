@@ -516,6 +516,10 @@ public:
   // as they were (see GuestToHostMap::SurvivorSearch), so that a code buffer turnover doesn't send every thread back for its
   // working set. Freezes the links of Source.
   void CarrySurvivingBlocks(CPU::CodeBuffer& Source, CPU::CodeBuffer& Latest);
+  // Not while JIT symbols are registered: copies would have none.
+  bool CanCarryBlocks() const {
+    return !Config.BlockJITNaming() && !Config.LibraryJITNaming() && !Config.GDBSymbols();
+  }
   // Carried blocks not in any thread's AccumulatedJITReuseCount yet
   std::atomic<uint64_t> CarriedBlocksToCount {};
 

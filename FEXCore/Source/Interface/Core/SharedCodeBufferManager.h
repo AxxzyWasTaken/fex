@@ -121,6 +121,9 @@ struct CodeBuffer {
   // (see ContextImpl::RetireOldCodeBuffers). The memory stays valid while any thread still references it.
   bool Retired {false};
 
+  // Set once the move to the next generation has been asked for, see SharedCodeBufferManager::RequestNextIfNearlyFull.
+  std::atomic<bool> NearlyFull {};
+
   CodeBuffer(size_t Size, bool ShouldBeNamed);
   CodeBuffer(const CodeBuffer&) = delete;
   CodeBuffer& operator=(const CodeBuffer&) = delete;
@@ -272,6 +275,21 @@ public:
   // If another thread already replaced ExpectedCurrent, returns that newer buffer instead of allocating another one.
   fextl::shared_ptr<CodeBuffer> StartLargerCodeBuffer(const fextl::shared_ptr<CodeBuffer>& ExpectedCurrent);
 
+  // Asks for the move to the next generation if Buffer, the latest one, is nearly full. All threads can go on in Buffer while the next one
+  // gets their blocks. Without that, the first one that finds no space left would have to compile everything it runs meanwhile.
+  void RequestNextIfNearlyFull(CodeBuffer& Buffer) {
+    if (Buffer.AllocatedSpaceUsed() >= Buffer.UsableSize() / 8 * 7 && !Buffer.NearlyFull.load(std::memory_order_relaxed) &&
+        !Buffer.NearlyFull.exchange(true, std::memory_order_relaxed)) {
+      RetirePending.store(true, std::memory_order_release);
+    }
+  }
+
+  // Allocates the generation after ExpectedCurrent, which stays the latest one until SwitchToNextCodeBuffer, or until there is no space
+  // left in it. If another thread already replaced ExpectedCurrent, returns that newer buffer instead.
+  fextl::shared_ptr<CodeBuffer> PrepareNextCodeBuffer(const fextl::shared_ptr<CodeBuffer>& ExpectedCurrent);
+  // Makes the generation from PrepareNextCodeBuffer the latest one, if there is one and it isn't yet
+  void SwitchToNextCodeBuffer();
+
   // Allocate a new CodeBuffer with maximum internal size.
   // Subsequent calls to GetLatest will point to the returned buffer.
   fextl::shared_ptr<CodeBuffer> StartMaximalCodeBuffer();
@@ -299,9 +317,16 @@ public:
 private:
   mutable FEXCore::ForkableUniqueMutex LatestMutex;
   fextl::shared_ptr<CodeBuffer> Latest;
+  // See PrepareNextCodeBuffer
+  fextl::shared_ptr<CodeBuffer> Next;
   fextl::vector<fextl::shared_ptr<CodeBuffer>> Replaced;
 
+  fextl::shared_ptr<CodeBuffer> CreateCodeBuffer(size_t Size);
   fextl::shared_ptr<CodeBuffer> AllocateNewLocked(size_t Size, std::unique_lock<FEXCore::ForkableUniqueMutex>& lk);
+
+  size_t SizeOfNext() const {
+    return std::min<size_t>(Latest->UsableSize() * 2, MaxCodeSize);
+  }
 
   size_t InitialCodeSize {};
   size_t MaxCodeSize {};
