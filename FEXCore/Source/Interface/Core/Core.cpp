@@ -719,9 +719,8 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
       // Checking every instruction before it runs costs a CRC and an exit path per instruction, which made such code about 30
       // times its normal size. Here one check covers a range of instructions: from the start of the block or the instruction
       // after one that can change code, up to and including the next one that can. That is an instruction that can write guest
-      // memory, or a fence, which is how SERIALIZE makes other threads' changes visible. So this thread's own changes are seen
-      // before the next instruction runs, as before, and other threads' changes at the next range, which every serializing
-      // instruction starts.
+      // memory, or a fence. So this thread's own changes are seen before the next instruction runs, as before, and other threads'
+      // changes at the next range. Serializing instructions end the block, so there is always a new range behind them.
       // The range grows as instructions are dispatched, so its check is patched with the size and CRC as it goes.
       IR::IROp_ValidateCode* InlineCheck {};
       IR::IROp_Constant* InlineCheckCRC {};
