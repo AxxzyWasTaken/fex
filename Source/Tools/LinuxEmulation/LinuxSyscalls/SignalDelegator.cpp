@@ -581,21 +581,10 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
   // The guest starts its signal frame with a zero initialized FPU
   // Set that up now. Little bit costly but it's a requirement
   // This state will be restored on rt_sigreturn
-  memset(Frame->State.xmm.avx.data, 0, sizeof(Frame->State.xmm));
-  memset(Frame->State.avx_high, 0, sizeof(Frame->State.avx_high));
-  memset(Frame->State.mm, 0, sizeof(Frame->State.mm));
-  Frame->State.FCW = 0x37F;
-  Frame->State.AbridgedFTW = 0;
-  for (auto Flag : {FEXCore::X86State::X87FLAG_IE_LOC, FEXCore::X86State::X87FLAG_C0_LOC, FEXCore::X86State::X87FLAG_C1_LOC,
-                    FEXCore::X86State::X87FLAG_C2_LOC, FEXCore::X86State::X87FLAG_C3_LOC, FEXCore::X86State::X87FLAG_TOP_LOC}) {
-    Frame->State.flags[Flag] = 0;
-  }
-
-  constexpr uint32_t DefaultMXCSR = 0x1F80;
-  Frame->State.mxcsr = DefaultMXCSR;
+  ResetFPUState(Frame);
 #ifdef ARCHITECTURE_arm64
   // The handler starts with the FPCR of the interrupted code. The dispatcher doesn't set rounding and flush-to-zero in it.
-  ArchHelpers::Context::SetArmFPCRFromMXCSR(ucontext, DefaultMXCSR);
+  ArchHelpers::Context::SetArmFPCRFromMXCSR(ucontext, Frame->State.mxcsr);
 #endif
 
   // Set the new PC

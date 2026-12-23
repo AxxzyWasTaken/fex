@@ -12,6 +12,13 @@
 #define REG_RIP REG_EIP
 #endif
 
+#ifdef __x86_64__
+#define ALL_XMM \
+  "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15"
+#else
+#define ALL_XMM "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7"
+#endif
+
 constexpr uint32_t DefaultMXCSR = 0x1F80;
 // Round up and flush to zero
 constexpr uint32_t ChangedMXCSR = DefaultMXCSR | 0x4000 | 0x8000;
@@ -53,7 +60,7 @@ static void SetMXCSR(uint32_t MXCSR) {
 }
 
 static FPU InHandler;
-static volatile bool Leave;
+static volatile bool Leave, RemoveFPU;
 static sigjmp_buf LongJump;
 
 static void Handler(int Signal, siginfo_t*, void* Context) {
@@ -61,9 +68,13 @@ static void Handler(int Signal, siginfo_t*, void* Context) {
   if (Leave) {
     siglongjmp(LongJump, 1);
   }
+  auto& MContext = static_cast<ucontext_t*>(Context)->uc_mcontext;
   if (Signal == SIGSEGV) {
     // Skip the hlt
-    static_cast<ucontext_t*>(Context)->uc_mcontext.gregs[REG_RIP] += 1;
+    MContext.gregs[REG_RIP] += 1;
+  }
+  if (RemoveFPU) {
+    MContext.fpregs = nullptr;
   }
 }
 
@@ -75,15 +86,20 @@ static void SetHandlers() {
   REQUIRE(sigaction(SIGUSR1, &Action, nullptr) == 0);
   InHandler = {};
   Leave = false;
+  RemoveFPU = false;
+}
+
+static void CheckInitial(const FPU& State) {
+  CHECK(State.MXCSR == DefaultMXCSR);
+  CHECK(State.FCW == DefaultFCW);
+  CHECK(State.FSW == 0);
+  CHECK(State.Rounded == 1);
+  CHECK(State.X87Rounded == 1);
+  CHECK(State.Small == FLT_MIN / 2);
 }
 
 static void CheckHandler() {
-  CHECK(InHandler.MXCSR == DefaultMXCSR);
-  CHECK(InHandler.FCW == DefaultFCW);
-  CHECK(InHandler.FSW == 0);
-  CHECK(InHandler.Rounded == 1);
-  CHECK(InHandler.X87Rounded == 1);
-  CHECK(InHandler.Small == FLT_MIN / 2);
+  CheckInitial(InHandler);
 }
 
 TEST_CASE("Signals: FPU in the handler of a fault") {
@@ -100,6 +116,26 @@ TEST_CASE("Signals: FPU in the handler of a fault") {
   CHECK(After.Rounded == 2);
   CHECK(After.X87Rounded == 2);
   CHECK(After.Small == 0);
+}
+
+TEST_CASE("Signals: FPU after a handler that removes its state from the frame") {
+  SetHandlers();
+  RemoveFPU = true;
+
+  uint32_t XMM[4] {1, 2, 3, 4};
+  __asm volatile("fninit; fldcw %0; fldz; ftst; ldmxcsr %1; movups xmm1, [%2]; hlt; movups [%2], xmm1"
+                 :
+                 : "m"(ChangedFCW), "m"(ChangedMXCSR), "r"(XMM)
+                 : "memory", ALL_XMM);
+  const auto After = GetFPU();
+  __asm volatile("fninit; ldmxcsr %0" : : "m"(DefaultMXCSR));
+
+  // Linux doesn't keep the old state then, it starts from the initial one.
+  CheckHandler();
+  CheckInitial(After);
+  for (uint32_t Value : XMM) {
+    CHECK(Value == 0);
+  }
 }
 
 TEST_CASE("Signals: MXCSR in the handler of a signal during a syscall") {
