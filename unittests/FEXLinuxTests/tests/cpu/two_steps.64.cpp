@@ -291,6 +291,42 @@ TEST_CASE("More new code than a process counts, and a child process") {
   CHECK(CountWrong(NumFunctions, NumFunctions + NumForChild) == 0);
 }
 
+TEST_CASE("Children of a server that has run their code a few times") {
+  // Too few for the second step, by default. So each child has to do that itself.
+  constexpr uint32_t NumFunctions = 2000, NumChildren = 8;
+  CodePool Pool;
+  std::vector<Select> Functions;
+  for (uint32_t i = 0; i < NumFunctions; ++i) {
+    auto Code = SelectCode;
+    const uint32_t First = i * 2 + 1000, Second = i * 2 + 1001;
+    memcpy(Code.data() + Imm1, &First, 4);
+    memcpy(Code.data() + Imm2, &Second, 4);
+    Functions.push_back(reinterpret_cast<Select>(Pool.Add(Code)));
+  }
+  const auto CountWrong = [&](int Rounds) {
+    uint32_t Wrong {};
+    for (int Round = 0; Round < Rounds; ++Round) {
+      for (uint32_t i = 0; i < NumFunctions; ++i) {
+        const uint32_t Arg = Round % 3 != 1;
+        Wrong += Functions[i](Arg) != i * 2 + (Arg ? 1000 : 1001);
+      }
+    }
+    return Wrong;
+  };
+  CHECK(CountWrong(10) == 0);
+  for (uint32_t i = 0; i < NumChildren; ++i) {
+    const auto Child = fork();
+    if (Child == 0) {
+      _exit(CountWrong(1000) == 0 ? 0 : 1);
+    }
+    REQUIRE(Child > 0);
+    int Status {};
+    REQUIRE(waitpid(Child, &Status, 0) == Child);
+    CHECK(Status == 0);
+  }
+  CHECK(CountWrong(10) == 0);
+}
+
 TEST_CASE("Threads that reach new code at the same time") {
   constexpr int NumThreads = 8, NumFunctions = 200;
   CodePool Pool;
