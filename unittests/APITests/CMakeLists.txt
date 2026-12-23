@@ -20,10 +20,12 @@ set(TESTS
   HardwareTSO
   HostFeatures
   HotSMCPageTracker
+  InlineSMCChecks
   InterruptableConditionVariable
   LazyAFP
   LookupCacheL1
   MemoryNotifyLock
+  MissingBlocks
   PageSizeExec
   PatchableDataMasks
   RegisterAllocationSpillSlots
@@ -34,6 +36,7 @@ set(TESTS
   StringUtils
   SuspendAllThreads
   TinyLeafInline
+  TwoSteps
   VectorMemPair
   WildcardMatcher
   WritePriorityMutex)
@@ -100,6 +103,11 @@ target_link_libraries(FDSelectSyscallFaults PRIVATE ${LIBS} CommonTools LinuxEmu
 catch_discover_tests(FDSelectSyscallFaults
   TEST_SUFFIX ".FDSelectSyscallFaults.APITest")
 
+add_executable(ParkedThreadFork ParkedThreadFork.cpp)
+target_link_libraries(ParkedThreadFork PRIVATE ${LIBS} CommonTools LinuxEmulation Catch2::Catch2WithMain)
+catch_discover_tests(ParkedThreadFork
+  TEST_SUFFIX ".ParkedThreadFork.APITest")
+
 # Starts the FEXServer in the same directory.
 add_dependencies(FEXServerStart FEXServer)
 
@@ -116,12 +124,15 @@ target_include_directories(ColdBranchStubs PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/
 target_include_directories(CompatTool PRIVATE "${CMAKE_SOURCE_DIR}/Source/Steam/")
 target_include_directories(DiskCache PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(HardwareTSO PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(InlineSMCChecks PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(LazyAFP PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(LookupCacheL1 PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(MissingBlocks PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(PatchableDataMasks PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(RetpolineLowering PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(RIPAnchorAndCfinv PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(TinyLeafInline PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(TwoSteps PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(VectorMemPair PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(WritePriorityMutex PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 if (ENABLE_VIXL_DISASSEMBLER OR ENABLE_VIXL_SIMULATOR)
@@ -143,4 +154,4 @@ add_custom_target(api_tests
 foreach(API_TEST ${TESTS})
   add_dependencies(api_tests ${API_TEST})
 endforeach()
-add_dependencies(api_tests DirectSyscallPassthrough DiskCache WorkQueueThread ThunkDBPrefixes VMATracking ProcMaps XkbCompat Socket32SyscallFaults FDSelectSyscallFaults)
+add_dependencies(api_tests DirectSyscallPassthrough DiskCache WorkQueueThread ThunkDBPrefixes VMATracking ProcMaps XkbCompat Socket32SyscallFaults FDSelectSyscallFaults ParkedThreadFork)

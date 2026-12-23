@@ -387,7 +387,7 @@ public:
   }
 
   void BeginFunction(uint64_t RIP, const fextl::vector<FEXCore::Frontend::Decoder::DecodedBlocks>* Blocks, uint32_t NumInstructions,
-                     bool Is64BitMode, bool MonoBackpatcherBlock);
+                     bool Is64BitMode, bool MonoBackpatcherBlock, bool AlwaysLeave = false);
   void Finalize();
 
   // Dispatch builder functions
@@ -1246,13 +1246,26 @@ public:
     _StoreContext(Size, Class, Value, Offset);
   }
 
-  // Call this before each guest instruction. Mark is false if the instruction can't fault.
-  void StartGuestInstruction(uint64_t Offset, bool Mark) {
+  // Call this before each guest instruction. Mark is false if the instruction can't fault. LeaveAtOnce: see LeaveBlockAtOnce.
+  void StartGuestInstruction(uint64_t Offset, bool Mark, bool LeaveAtOnce = false) {
     GuestInstruction.Offset = Offset;
+    GuestInstruction.LeaveAtOnce = LeaveAtOnce;
+    GuestInstruction.Op = nullptr;
     if (Mark) {
       MarkGuestInstruction();
     } else {
       GuestInstruction.Mark = InstructionMark::None;
+    }
+  }
+
+  // If an instruction changes code that can run before the block ends, the block has to be left right there, even if that loses state that
+  // isn't in the context yet. The fault handler finds that out from the first address that faults. Use this for instructions where it
+  // can't: ones that store more than 32 bytes, or not from the lowest address up.
+  void LeaveBlockAtOnce() {
+    GuestInstruction.LeaveAtOnce = true;
+    if (GuestInstruction.Op) {
+      GuestInstruction.Op->LeaveAtOnce = true;
+      GuestInstruction.Op->PendingState = false;
     }
   }
 
@@ -1279,10 +1292,7 @@ public:
     uint64_t Mask = ~0ULL;
 
     if (SRAOnly) {
-      const uint64_t GPRMask = ((1ull << (AFIndex - GPR0Index + 1)) - 1) << GPR0Index;
-      const uint64_t FPRMask = ((1ull << (FPR15Index - FPR0Index + 1)) - 1) << FPR0Index;
-
-      Mask &= (GPRMask | FPRMask);
+      Mask &= StaticRegisterMask();
       Bits &= Mask;
 
       // A signal frame gets DF from the context, and if the handler changes RIP, the code after it runs with DF from the frame. Writes of DF are
@@ -1309,6 +1319,16 @@ public:
   void StoreStateForDivideError() {
     CalculateDeferredFlags();
     WriteRegisterCache(RegCache.Written);
+    // In MMX state the x87 stack is in the context already.
+    if (CurrentHeader->HasX87 && MMXState == MMXState_X87) {
+      _SyncStackToSlow();
+    }
+  }
+
+  // Before a check of the guest code. If that fails, it leaves the block, and other code goes on with the guest's state. So everything has
+  // to be where the end of a block leaves it.
+  void StoreStateForCodeCheck() {
+    FlushRegisterCache();
     // In MMX state the x87 stack is in the context already.
     if (CurrentHeader->HasX87 && MMXState == MMXState_X87) {
       _SyncStackToSlow();
@@ -1451,15 +1471,30 @@ private:
   struct {
     uint64_t Offset {};
     InstructionMark Mark {InstructionMark::NoInstruction};
+    // See LeaveBlockAtOnce
+    bool LeaveAtOnce {};
+    // The last IROp_GuestOpcode of the instruction
+    IROp_GuestOpcode* Op {};
   } GuestInstruction;
 
   InstructionMark CarryMark() const {
     return CFInverted ? InstructionMark::CarryInverted : InstructionMark::CarryNotInverted;
   }
 
+  // The part of the register cache that is written back before every instruction.
+  static constexpr uint64_t StaticRegisterMask() {
+    const uint64_t GPRMask = ((1ull << (AFIndex - GPR0Index + 1)) - 1) << GPR0Index;
+    const uint64_t FPRMask = ((1ull << (FPR15Index - FPR0Index + 1)) - 1) << FPR0Index;
+    return GPRMask | FPRMask;
+  }
+
   [[gnu::noinline]] void MarkGuestInstruction() {
     GuestInstruction.Mark = CarryMark();
-    _GuestOpcode(GuestInstruction.Offset, CFInverted);
+    // Upper halves of YMM registers, MMX registers and FS and GS bases stay in the cache until the end of the block. X87StackOptimization
+    // does the same with the x87 stack, and adds that to the mark.
+    const bool PendingState = !GuestInstruction.LeaveAtOnce && (RegCache.Written & ~StaticRegisterMask()) != 0;
+    CurrentHeader->HasPendingState |= PendingState;
+    GuestInstruction.Op = _GuestOpcode(GuestInstruction.Offset, CFInverted, PendingState, GuestInstruction.LeaveAtOnce).first;
   }
 
   FEX_CONFIG_OPT(ReducedPrecisionMode, X87REDUCEDPRECISION);
@@ -1573,6 +1608,8 @@ private:
   const bool CFInvertedABI {true};
 
   FlatJumpTargetMap JumpTargets;
+  // Every branch leaves the unit, so JumpTargets is empty.
+  bool AlwaysLeave {};
   bool HandledLock {false};
   bool MayHaveChangedCode {false};
   bool DecodeFailure {false};
@@ -1733,6 +1770,8 @@ private:
 #undef OpcodeArgs
 
   Ref AppendSegmentOffset(Ref Value, uint32_t Flags, uint32_t DefaultPrefix = 0, bool Override = false);
+  // Writes back RCX, RSI or RDI after a repeated string instruction. Counter is the value before the instruction.
+  void StoreRepeatedStringRegister(uint32_t GPR, Ref Value, Ref Counter, IR::OpSize AddrSize);
   Ref GetSegment(uint32_t Flags, uint32_t DefaultPrefix = FEXCore::X86Tables::DecodeFlags::FLAG_NO_PREFIX, bool Override = false);
 
   void UpdatePrefixFromSegment(Ref Segment, uint32_t SegmentReg);
@@ -1845,6 +1884,13 @@ private:
     StoreResult(RegClass::FPR, Op, Src, Align, AccessType);
   }
 
+  // Size of the address calculation of an instruction, before the segment base is added.
+  [[nodiscard]]
+  IR::OpSize GetAddressSize(uint32_t Flags) const {
+    const auto GPRSize = GetGPROpSize();
+    return (Flags & X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE) != 0 ? (GPRSize >> 1) : GPRSize;
+  }
+
   // In several instances, it's desirable to get a base address with the segment offset
   // applied to it. This pulls all the common-case appending into a single set of functions.
   [[nodiscard]]
@@ -1858,7 +1904,8 @@ private:
   }
   [[nodiscard]]
   Ref MakeSegmentAddress(X86State::X86Reg Reg, uint32_t Flags, uint32_t DefaultPrefix = 0, bool Override = false) {
-    Ref Address = LoadGPRRegister(Reg);
+    // Only the lower half of the register is the address with the address size prefix.
+    Ref Address = LoadGPRRegister(Reg, GetAddressSize(Flags));
     return AppendSegmentOffset(Address, Flags, DefaultPrefix, Override);
   }
 

@@ -53,6 +53,10 @@ struct ThreadStateObject : public FEXCore::Allocator::FEXAllocOperators {
   struct DeferredSignalState {
     siginfo_t Info;
     int Signal;
+    // The guest has blocked the signal, but the mask of the syscall that it has interrupted allows it.
+    bool AllowedBySyscall;
+    // The mask of the syscall that the signal has ended, if that has one. It is only for the first handler that starts after the syscall.
+    std::optional<uint64_t> SyscallMask;
   };
   static constexpr size_t MAX_DEFERRED_SIGNALS = 64;
 
@@ -82,11 +86,21 @@ struct ThreadStateObject : public FEXCore::Allocator::FEXAllocOperators {
 
     uint64_t PendingSignals {};
 
+    // The thread's last fault in the form of an x86 CPU. Every signal frame has it, also one of a signal that isn't a fault.
+    struct {
+      uint32_t TrapNo {};
+      uint32_t ErrorCode {};
+      uint64_t CR2 {};
+    } LastFault {};
+
     // Queue of thread local signal frames that have been deferred.
     // Fixed-capacity inline storage avoids heap allocation inside a signal handler.
-    // Async signals aren't guaranteed to be delivered in any particular order, but FEX treats them as FILO.
+    // The oldest one comes first and is handled first. The host sends signals in the order in which Linux starts their handlers.
     std::array<DeferredSignalState, MAX_DEFERRED_SIGNALS> DeferredSignalFrames {};
     size_t DeferredSignalFrameCount {};
+
+    // The guest code of the block that this thread is in may have changed. The next check for signals in JIT code leaves the block.
+    bool LeaveBlock {};
   } SignalInfo {};
 
   // Seccomp thread specific data.
@@ -122,6 +136,8 @@ struct ThreadStateObject : public FEXCore::Allocator::FEXAllocOperators {
   std::optional<GdbInfoStruct> GdbInfo;
 
   int StatusCode {};
+  // The thread has called SYS_exit. Guarded by ThreadCreationMutex.
+  bool Exiting {};
 
   struct CallRetStackInfo {
     uint64_t AllocationBase;
@@ -210,7 +226,24 @@ public:
     auto lk = FEXCore::MaskSignalsAndLockMutex(ThreadCreationMutex);
     Threads.emplace_back(Thread);
     NumThreads = Threads.size();
+    for (auto& Parked : ParkedThreads) {
+      if (Parked.Thread == Thread->Thread) {
+        Parked.Thread = nullptr;
+        CTX->UnparkThread(Thread->Thread);
+        break;
+      }
+    }
   }
+
+  /**
+   * @brief Call this when a guest thread leaves with SYS_exit, before it is destroyed
+   *
+   * Linux ends a process with its last thread, but threads of FEX itself would keep it alive.
+   *
+   * @return If no other guest thread is left. Then the caller has to end the process.
+   */
+  [[nodiscard]]
+  bool ExitThread(FEX::HLE::ThreadStateObject* Thread);
 
   void DestroyThread(FEX::HLE::ThreadStateObject* Thread, bool NeedsTLSUninstall = false);
   void StopThread(FEX::HLE::ThreadStateObject* Thread);
@@ -246,6 +279,11 @@ public:
       const bool Invalidated = CTX->InvalidateCodeBuffersCodeRange(Start, Length);
       for (auto& Thread : Threads) {
         CTX->InvalidateThreadCachedCodeRange(Thread->Thread, Start, Length, Invalidated);
+      }
+      for (auto& Parked : ParkedThreads) {
+        if (Parked.Thread) {
+          CTX->InvalidateThreadCachedCodeRange(Parked.Thread, Start, Length, Invalidated);
+        }
       }
       if (Invalidated) {
         CTX->CountCodeDrop();
@@ -286,11 +324,36 @@ private:
   fextl::vector<FEX::HLE::ThreadStateObject*> Threads;
   std::atomic<size_t> NumThreads {};
 
+  // FEXCore's states and the call-ret stacks of threads that ended. New threads use them, as it takes long to set these up, and as their
+  // caches have the code that threads run when they start and end. That code must stay valid, so invalidation can't skip them.
+  // Guarded by ThreadCreationMutex.
+  struct ParkedThread {
+    FEXCore::Core::InternalThreadState* Thread {};
+    // Set by the thread that ended when it no longer uses the state. It doesn't take the mutex for this.
+    std::atomic<bool> Ready {};
+    // A new thread got it, but isn't in Threads yet.
+    bool Taken {};
+  };
+  // Enough for programs that start one short thread after the other, or a few at once. Each can use some hundred KB.
+  static constexpr size_t MAX_PARKED_THREADS = 8;
+  std::array<ParkedThread, MAX_PARKED_THREADS> ParkedThreads {};
+
+  // These two need ThreadCreationMutex.
+  ParkedThread* ParkThread(FEXCore::Core::InternalThreadState* Thread);
+  void DestroyParkedThreads();
+  // Returns nullptr if there is none.
+  FEXCore::Core::InternalThreadState* TakeParkedThread();
+
+  void AllocateCallRetStack(FEXCore::Core::InternalThreadState* Thread);
+  // Also frees the call-ret stack.
+  void DestroyThreadState(FEXCore::Core::InternalThreadState* Thread);
+
   // Thread idling support.
   bool Running {};
   FEXCore::Utils::ThreadManager::IdleWaitTracker IdleWait;
 
-  void HandleThreadDeletion(FEX::HLE::ThreadStateObject* Thread, bool NeedsTLSUninstall = false);
+  // Doesn't destroy FEXCore's state if it was parked.
+  void HandleThreadDeletion(FEX::HLE::ThreadStateObject* Thread, bool NeedsTLSUninstall = false, ParkedThread* Parked = nullptr);
   void NotifyPause();
   FEX_CONFIG_OPT(ProfileStats, PROFILESTATS);
   FEX_CONFIG_OPT(Is64BitMode, IS64BIT_MODE);
