@@ -112,8 +112,12 @@ void SignalDelegator::SetFaultFields(FEXCore::Core::InternalThreadState* Thread,
     // The host also gives this for memory that FEX has reserved, and an instruction fetch always has it. It takes a mapping of the guest.
     auto& VMATracking = FEX::HLE::_SyscallHandler->VMATracking;
     auto lk = FEXCore::MaskSignalsAndLockMutex<std::shared_lock>(VMATracking.Mutex);
-    if (VMATracking.FindVMAEntry(Address) == VMATracking.VMAs.end()) {
+    const auto Entry = VMATracking.FindVMAEntry(Address);
+    if (Entry == VMATracking.VMAs.end()) {
       SigInfo->si_code = SEGV_MAPERR;
+      ErrorCode &= ~FEXCore::X86State::X86_PF_PROT;
+    } else if ((ErrorCode & FEXCore::X86State::X86_PF_INSTR) && Entry->second.Prot.All == 0) {
+      // For the CPU, a page with PROT_NONE isn't there. For other accesses, the host has told the same.
       ErrorCode &= ~FEXCore::X86State::X86_PF_PROT;
     }
   }

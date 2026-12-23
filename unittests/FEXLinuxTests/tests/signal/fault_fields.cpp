@@ -144,6 +144,7 @@ TEST_CASE("Signals: Page fault fields") {
   // For the CPU, a page with PROT_NONE isn't there.
   Page None {PROT_NONE};
   CheckPageFault(Read(None.Address + 8), SEGV_ACCERR, None.Address + 8, PF_USER);
+  CheckPageFault(Call(None.Address), SEGV_ACCERR, None.Address, PF_USER | PF_INSTR);
 
   Page ReadOnly {PROT_READ};
   CheckPageFault(Write(ReadOnly.Address + 8), SEGV_ACCERR, ReadOnly.Address + 8, PF_USER | PF_WRITE | PF_PROT);
