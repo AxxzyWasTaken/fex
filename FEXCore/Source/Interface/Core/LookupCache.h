@@ -1186,7 +1186,7 @@ public:
   bool IsSmall() const {
     constexpr size_t MaxL2Size = 1024 * 1024;
     constexpr size_t MaxCodePages = 1024;
-    return L1PointerMask == MIN_L1_SETS - 1 && AllocateOffset <= MaxL2Size && CachedCodePages.size() <= MaxCodePages;
+    return L1PointerMask == MIN_L1_SETS - 1 && PageMemoryCommitted <= MaxL2Size && CachedCodePages.size() <= MaxCodePages;
   }
 
   uintptr_t GetL1Pointer() const {
