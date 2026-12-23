@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <optional>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #ifndef REG_RIP
@@ -195,6 +196,19 @@ TEST_CASE("Signals: Fields of the last fault") {
     CHECK(Result.Error == (PF_USER | PF_WRITE));
     CHECK(Result.CR2 == Unmapped);
   }
+
+  // Also not if it has the code of a fault. Crash handlers send such a signal again to get to the next handler.
+  siginfo_t Info {};
+  Info.si_signo = SIGSEGV;
+  Info.si_code = SEGV_ACCERR;
+  Info.si_addr = reinterpret_cast<void*>(0x1234);
+  const auto Result = CatchFault([&] { syscall(SYS_rt_tgsigqueueinfo, getpid(), syscall(SYS_gettid), SIGSEGV, &Info); });
+  CHECK(Result.Signal == SIGSEGV);
+  CHECK(Result.Code == SEGV_ACCERR);
+  CHECK(Result.Address == 0x1234);
+  CHECK(Result.TrapNo == TRAP_PF);
+  CHECK(Result.Error == (PF_USER | PF_WRITE));
+  CHECK(Result.CR2 == Unmapped);
 }
 
 #ifdef __x86_64__

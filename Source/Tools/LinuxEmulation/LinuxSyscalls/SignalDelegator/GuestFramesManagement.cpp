@@ -88,13 +88,14 @@ void SignalDelegator::SetFaultFields(FEXCore::Core::InternalThreadState* Thread,
     // An instruction fetch from memory that isn't executable, or isn't there.
     Address = Fault.FaultAddress;
     ErrorCode = Fault.err_code;
-  } else if ((Signal == SIGSEGV && (SigInfo->si_code == SEGV_MAPERR || SigInfo->si_code == SEGV_ACCERR)) ||
-             (Signal == SIGBUS && SigInfo->si_code == BUS_ADRERR)) {
+  } else if (((Signal == SIGSEGV && (SigInfo->si_code == SEGV_MAPERR || SigInfo->si_code == SEGV_ACCERR)) ||
+              (Signal == SIGBUS && SigInfo->si_code == BUS_ADRERR)) &&
+             ArchHelpers::Context::IsFaultAt(ucontext, Address)) {
     // The SIGBUS is a page fault the kernel could not resolve (a truncated file, userfaultfd write protection that raises SIGBUS). x86
     // reports it as a #PF with its error code, the same as a SIGSEGV.
     ErrorCode = ArchHelpers::Context::GetProtectFlags(ucontext);
   } else {
-    // Not a fault. The frame gets the values of the last one, as Linux keeps them in the thread.
+    // Not a fault, or one that the program has made up. The frame gets the values of the last one, as Linux keeps them in the thread.
     return;
   }
 

@@ -260,6 +260,16 @@ constexpr static uint64_t ESR1_DataAbort_PermissionFault = 0b001100;
 
 std::string_view GetESRName(uint64_t ESR);
 
+// Whether the host has raised the signal for a fault at this address. A program can also send itself a signal with the si_code of a fault.
+// The kernel keeps the ESR and the address of a thread's last fault, and puts them into the frames of all signals that come after it.
+static inline bool IsFaultAt(void* ucontext, uint64_t Address) {
+  if (!(Address & (1ULL << 55))) {
+    // The CPU ignores the top byte, and the kernel has removed it here.
+    Address &= (1ULL << 56) - 1;
+  }
+  return GetArmESR(ucontext) != 0 && GetMContext(ucontext)->fault_address == Address;
+}
+
 static inline uint32_t GetProtectFlags(void* ucontext) {
   uint64_t ESR = GetArmESR(ucontext);
   LOGMAN_THROW_A_FMT((ESR & ESR1_EC) == ESR1_EC_DataAbort, "Unknown ESR1 EC type: 0x{:x} != 0x{:x}. Received '{}'", ESR & ESR1_EC,
@@ -392,6 +402,10 @@ static inline uint64_t GetArmPState(void* ucontext) {
 
 static inline uint64_t* GetArmGPRs(void* ucontext) {
   ERROR_AND_DIE_FMT("Not implemented for x86 host");
+}
+
+static inline bool IsFaultAt(void* ucontext, uint64_t Address) {
+  return static_cast<uint64_t>(GetMContext(ucontext)->gregs[REG_CR2]) == Address;
 }
 
 static inline uint32_t GetProtectFlags(void* ucontext) {
