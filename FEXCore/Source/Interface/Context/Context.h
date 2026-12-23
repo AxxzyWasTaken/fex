@@ -444,7 +444,8 @@ public:
 
   struct CompileCodeResult {
     CPU::CPUBackend::CompiledCode CompiledCode;
-    fextl::unique_ptr<FEXCore::Core::DebugData> DebugData;
+    // Valid until the thread compiles again
+    FEXCore::Core::DebugData* DebugData;
     uint64_t StartAddr;
     uint64_t Length;
     bool NeedsAddGuestCodeRanges;

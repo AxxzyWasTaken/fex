@@ -10,6 +10,7 @@ $end_info$
 #include "Interface/Core/ArchHelpers/Arm64Emitter.h"
 #include "Interface/Core/CPUBackend.h"
 #include "Interface/Core/Dispatcher/Dispatcher.h"
+#include "Interface/Core/JIT/DebugData.h"
 #include "Interface/Core/JIT/Relocations.h"
 #include "Interface/Core/JIT/LazyAFPAnalysis.h"
 #include "Interface/Core/JIT/SuspendAnalysis.h"
@@ -56,6 +57,15 @@ public:
   [[nodiscard]]
   CPUBackend::CompiledCode EmitJITCode(uint64_t Entry, uint64_t Size, bool SingleInst, const FEXCore::IR::IRListView* IR,
                                        FEXCore::Core::DebugData* DebugData, bool CheckTF) override;
+
+  [[nodiscard]]
+  FEXCore::Core::DebugData& GetDebugData() override {
+    return UnitDebugData;
+  }
+
+  void Recycle(CompiledCode&& Code) override {
+    CodeData = std::move(Code);
+  }
 
   [[nodiscard]]
   CPUBackend::CompiledCode LoadCachedCode(std::span<const uint8_t> HostBytes) override;
@@ -124,6 +134,8 @@ private:
   }
 
   fextl::map<IR::NodeID, ARMEmitter::BiDirectionalLabel> CallReturnTargets;
+  // For a unit of one block, which no call inside of it can return to. Needs no memory.
+  ARMEmitter::BiDirectionalLabel OnlyBlockReturnTarget {};
 
   struct PendingJumpThunk {
     uint64_t CallerAddress;
@@ -605,6 +617,7 @@ private:
   }
 
   IR::RegisterAllocationPass* RAPass {};
+  FEXCore::Core::DebugData UnitDebugData {};
   FEXCore::Core::DebugData* DebugData {};
 
   void ResetStack();

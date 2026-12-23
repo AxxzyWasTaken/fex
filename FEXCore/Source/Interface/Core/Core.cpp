@@ -1069,12 +1069,12 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
     }
   }
 
-  auto DebugData = fextl::make_unique<FEXCore::Core::DebugData>();
+  auto& DebugData = Thread->CPUBackend->GetDebugData();
 
   // If the trap flag is set we generate single instruction blocks that each check to generate a single step exception.
   bool TFSet = Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC];
 
-  auto CompiledCode = Thread->CPUBackend->EmitJITCode(GuestRIP, Length, TotalInstructions == 1, &*IRView, DebugData.get(), TFSet);
+  auto CompiledCode = Thread->CPUBackend->EmitJITCode(GuestRIP, Length, TotalInstructions == 1, &*IRView, &DebugData, TFSet);
 
   // Release the IR
   Thread->OpDispatcher->DelayedDisownBuffer();
@@ -1083,7 +1083,7 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
   Thread->OpDispatcher->ValidateDisownedOrFree();
   return {
     .CompiledCode = std::move(CompiledCode),
-    .DebugData = std::move(DebugData),
+    .DebugData = &DebugData,
     .StartAddr = StartAddr,
     .Length = Length,
     .NeedsAddGuestCodeRanges = NeedsAddGuestCodeRanges,
@@ -1139,18 +1139,23 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
   Thread->CPUBackend->LeaveRetiredCodeBuffer();
   Thread->LookupCache->RetargetCarriedCode();
 
+  // Threads running the same code miss on the same entry at the same time. If they each compile it, the copies fill the code
+  // buffer and the clear that follows makes all of them miss together again. So take turns, and look again when it's our turn.
+  // Mostly nobody else is at it, and then one look is enough.
+  // No fork can see this held: forking takes CodeInvalidationMutex exclusively.
+  std::unique_lock EntryCompileLock(EntryCompileLocks[(GuestRIP ^ (GuestRIP >> 10) ^ (GuestRIP >> 20)) % EntryCompileLocks.size()], std::try_to_lock);
+
   // Is the code in the cache?
   // The backends only check L1 and L2, not L3
   if (auto HostCode = Thread->LookupCache->FindBlock(Thread, GuestRIP)) {
     return HostCode;
   }
 
-  // Threads running the same code miss on the same entry at the same time. If they each compile it, the copies fill the code
-  // buffer and the clear that follows makes all of them miss together again. So take turns, and look again when it's our turn.
-  // No fork can see this held: forking takes CodeInvalidationMutex exclusively.
-  std::lock_guard EntryCompileLock(EntryCompileLocks[(GuestRIP ^ (GuestRIP >> 10) ^ (GuestRIP >> 20)) % EntryCompileLocks.size()]);
-  if (auto HostCode = Thread->LookupCache->FindBlock(Thread, GuestRIP)) {
-    return HostCode;
+  if (!EntryCompileLock.owns_lock()) {
+    EntryCompileLock.lock();
+    if (auto HostCode = Thread->LookupCache->FindBlock(Thread, GuestRIP)) {
+      return HostCode;
+    }
   }
 
   // Blocks are carried over for every thread at once (see CarrySurvivingBlocks), so whichever thread compiles next counts them.
@@ -1233,7 +1238,7 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
   FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedJITCount, 1);
 
   auto [CompiledCode, DebugData, StartAddr, Length, NeedsAddGuestCodeRanges] = CompileCode(Thread, GuestRIP, MaxInst);
-  auto CodePtr = CompiledCode.EntryPoints[GuestRIP];
+  auto CodePtr = CompiledCode.EntryPoints.at(GuestRIP);
   if (CodePtr == nullptr) {
     return 0;
   } else if (!DebugData) {
@@ -1342,6 +1347,7 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
   if (!CodeCache.IsGeneratingCache) {
     Thread->CPUBackend->ClearRelocations();
   }
+  Thread->CPUBackend->Recycle(std::move(CompiledCode));
 
   Thread->FrontendDecoder->ValidateDisownedOrFree();
   Thread->OpDispatcher->ValidateDisownedOrFree();
@@ -1411,7 +1417,7 @@ uintptr_t ContextImpl::CompileSingleStep(FEXCore::Core::CpuStateFrame* Frame, ui
 
   Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, 1);
   auto [CompiledCode, DebugData, StartAddr, Length, _] = CompileCode(Thread, GuestRIP, 1);
-  auto CodePtr = CompiledCode.EntryPoints[GuestRIP];
+  auto CodePtr = CompiledCode.EntryPoints.at(GuestRIP);
   if (CodePtr == nullptr) {
     return 0;
   }

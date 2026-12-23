@@ -1030,6 +1030,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   uint32_t SSACount = IR->GetSSACount();
   JumpTargets.clear();
   CallReturnTargets.clear();
+  OnlyBlockReturnTarget = {};
   PendingJumpThunks.clear();
   PendingAFPColdStubs.clear();
 #ifdef ARCHITECTURE_arm64ec
@@ -1148,20 +1149,23 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
         const bool WillEmitEntryPoint = CheckTF || SpillSlots != 0;
 #endif
 
-        const auto IsReturnTarget = CallReturnTargets.try_emplace(Node).first;
+        auto* ReturnTarget = &OnlyBlockReturnTarget;
+        if (IR->GetHeader()->BlockCount > 1) {
+          ReturnTarget = &CallReturnTargets.try_emplace(Node).first->second;
+        }
         if (PendingTargetLabel) {
           // If there is a fallthrough branch to this block, skip over the entrypoint code
           // (no branch needed when EmitEntryPoint emits 0 bytes).
           if (WillEmitEntryPoint) {
             b_OrRestart(Target);
           }
-        } else if (PendingCallReturnTargetLabel && PendingCallReturnTargetLabel != &IsReturnTarget->second) {
+        } else if (PendingCallReturnTargetLabel && PendingCallReturnTargetLabel != ReturnTarget) {
           // If we just emitted a call, but the block we're now emitting is not the return block so don't fallthrough.
           b_OrRestart(PendingCallReturnTargetLabel);
         }
         PendingCallReturnTargetLabel = nullptr;
 
-        BindOrRestart(&IsReturnTarget->second);
+        BindOrRestart(ReturnTarget);
         DebugData->GuestOpcodes.push_back({BlockIROp->GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
 
 #ifdef _WIN32
@@ -1169,13 +1173,13 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
           // Defer SuspendDoorbell check to BindOrRestart(Target) directly below so both
           // initial entry and back-edges of loops calling pure leaf-RET DAGs execute a
           // single suspend check without duplicating it.
-          CodeData.EntryPoints.emplace(BlockStartRIP, GetCursorAddress<uint8_t*>());
+          CodeData.EntryPoints.emplace_back(BlockStartRIP, GetCursorAddress<uint8_t*>());
           EmitEntryPoint(false, /*EmitSuspendCheck=*/false);
         } else if (IsLeafDAG) {
           // Pure leaf-RET DAG multiblock: bounded straight-line/forward-only execution
           // ending in RET (or native EC exit / syscall / break). Skip SuspendDoorbell at
           // entry; forged push+ret loops are guarded in PendingRetMissStubs.
-          CodeData.EntryPoints.emplace(BlockStartRIP, GetCursorAddress<uint8_t*>());
+          CodeData.EntryPoints.emplace_back(BlockStartRIP, GetCursorAddress<uint8_t*>());
           EmitEntryPoint(false, /*EmitSuspendCheck=*/false);
         } else if (IsCallReturn) {
           // Internal CallRetStack fast return path: skip EmitSuspendInterruptCheck (callee
@@ -1186,14 +1190,14 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
           PendingExternalEntryStubs.push_back({
             .GuestRIP = BlockStartRIP,
             .GuestEntryOffset = BlockIROp->GuestEntryOffset,
-            .InternalTarget = (SpillSlots == 0) ? Target : &IsReturnTarget->second,
+            .InternalTarget = (SpillSlots == 0) ? Target : ReturnTarget,
           });
         } else {
-          CodeData.EntryPoints.emplace(BlockStartRIP, GetCursorAddress<uint8_t*>());
+          CodeData.EntryPoints.emplace_back(BlockStartRIP, GetCursorAddress<uint8_t*>());
           EmitEntryPoint(CheckTF);
         }
 #else
-        CodeData.EntryPoints.emplace(BlockStartRIP, GetCursorAddress<uint8_t*>());
+        CodeData.EntryPoints.emplace_back(BlockStartRIP, GetCursorAddress<uint8_t*>());
         EmitEntryPoint(CheckTF);
 #endif
       }
@@ -1398,7 +1402,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 
 #ifdef _WIN32
   for (auto& Stub : PendingExternalEntryStubs) {
-    CodeData.EntryPoints.emplace(Stub.GuestRIP, GetCursorAddress<uint8_t*>());
+    CodeData.EntryPoints.emplace_back(Stub.GuestRIP, GetCursorAddress<uint8_t*>());
     DebugData->GuestOpcodes.push_back({Stub.GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
     EmitSuspendInterruptCheck();
     b_OrRestart(Stub.InternalTarget);
