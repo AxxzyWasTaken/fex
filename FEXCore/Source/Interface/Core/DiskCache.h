@@ -222,9 +222,9 @@ namespace DiskCache {
 
     void PauseBeforeFork();
     void ResumeAfterFork(bool Child);
-    // Does the stores that wait for the Writer and ends it. Later ones are dropped, lookups still work. No other thread may use the cache
-    // meanwhile.
-    void StopStoring();
+    // Does the stores that wait for the Writer and ends it. Later ones are dropped. Doesn't open another file, so stores that don't fit
+    // the current one are dropped too. If the Writer hasn't ended at Deadline, lookups find nothing any more. Else they still work.
+    void StopStoring(std::chrono::steady_clock::time_point Deadline);
 
     // Callers hold the code invalidation mutex shared until the last use of the cached entry.
     std::optional<CodeHitData> Lookup(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region, uint64_t GuestRIP,
@@ -280,8 +280,9 @@ namespace DiskCache {
     IndexEntry* LookupLocked(const uint64_t LookupKey, const XXH128_hash_t& GuestHash, const uint64_t GuestFootprint);
 
     bool Initialized {};
-    bool ReadingDiskCache {};
+    std::atomic<bool> ReadingDiskCache {};
     bool WritingDiskCache {};
+    std::atomic<bool> StoringStopped {};
     FEXCore::Context::ContextImpl* CTX;
     XXH128_hash_t BucketHash;
     fextl::vector<fextl::unique_ptr<IndexedDB>> ROCacheDBs;

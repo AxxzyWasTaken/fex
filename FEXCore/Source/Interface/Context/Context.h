@@ -612,8 +612,7 @@ private:
   // See QueueRetireOldCodeBuffers. Started at the first code buffer turnover, and again at the next one after PrepareForRightsChange.
   // Last, so that it finishes its work before anything it uses is destroyed.
   FEXCore::ForkableUniqueMutex CodeBufferRetirerLock;
+  bool ProcessEnds {};
   fextl::unique_ptr<WorkQueueThread> CodeBufferRetirer;
-  // Returns whether there was one. The next code buffer that is replaced starts it again.
-  bool EndCodeBufferRetirer();
 };
 } // namespace FEXCore::Context

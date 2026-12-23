@@ -577,7 +577,15 @@ void ContextImpl::ResumeAfterFork(bool Child) {
 
 bool ContextImpl::PrepareForRightsChange() {
   FEXCore::ScopedSignalMasker Masker {~0ULL};
-  return EndCodeBufferRetirer();
+  fextl::unique_ptr<WorkQueueThread> Retirer;
+  {
+    std::scoped_lock lk {CodeBufferRetirerLock};
+    Retirer = std::move(CodeBufferRetirer);
+  }
+  const bool RetirerEnded = Retirer != nullptr;
+  // Not under the lock: its work needs CodeInvalidationMutex, and a thread that holds this can be waiting for the lock.
+  Retirer.reset();
+  return RetirerEnded;
 }
 
 void ContextImpl::LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) {
@@ -1421,21 +1429,23 @@ uintptr_t ContextImpl::CompileSingleStep(FEXCore::Core::CpuStateFrame* Frame, ui
   return (uintptr_t)CodePtr;
 }
 
-bool ContextImpl::EndCodeBufferRetirer() {
-  fextl::unique_ptr<WorkQueueThread> Retirer;
-  {
-    std::scoped_lock lk {CodeBufferRetirerLock};
-    Retirer = std::move(CodeBufferRetirer);
-  }
-  // Not under the lock: its work needs CodeInvalidationMutex, and a thread that holds this can be waiting for the lock.
-  const bool WasRunning = Retirer != nullptr;
-  Retirer.reset();
-  return WasRunning;
-}
-
 void ContextImpl::PrepareForProcessEnd() {
-  DiskCache.StopStoring();
-  EndCodeBufferRetirer();
+  // Usually this takes a few milliseconds. But the disk can be slow, and some versions of Wine stop a thread at any point, so it can hold a
+  // lock that the threads of FEXCore wait for. The process must end in any case.
+  const auto Deadline = std::chrono::steady_clock::now() + std::chrono::seconds {2};
+  DiskCache.StopStoring(Deadline);
+
+  {
+    const auto lk = TryLockUntil(CodeBufferRetirerLock, Deadline);
+    if (!lk) {
+      return;
+    }
+    ProcessEnds = true;
+  }
+  // Not under the lock, see PrepareForRightsChange. Nothing starts or replaces the thread any more.
+  if (CodeBufferRetirer) {
+    CodeBufferRetirer->Finish(Deadline);
+  }
 }
 
 void ContextImpl::QueueRetireOldCodeBuffers() {
@@ -1449,6 +1459,10 @@ void ContextImpl::QueueRetireOldCodeBuffers() {
   };
 
   std::scoped_lock lk {CodeBufferRetirerLock};
+  if (ProcessEnds) {
+    // The old code buffers just stay.
+    return;
+  }
   if (!CodeBufferRetirer) {
     CodeBufferRetirer = fextl::make_unique<WorkQueueThread>(FEXCore::Threads::Flags {.Internal = true}, "FEX:CodeBuffers");
   }

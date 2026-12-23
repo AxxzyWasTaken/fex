@@ -2279,6 +2279,106 @@ TEST_CASE("DiskCache - before a process ends everything is stored, and no thread
   FEXCore::Config::Shutdown();
 }
 
+TEST_CASE("DiskCache - the end of a process doesn't open another cache file") {
+  TempDir Dir;
+  SetupConfig(Dir, 32 * 1024);
+  {
+    Process P;
+    const auto Files = CacheFiles(Dir);
+    REQUIRE(Files.size() == 1);
+
+    // Hold the writer back in its first batch until the end has begun. There is more to store than the file can take.
+    FEXCore::File::File Locker((BucketDir(Dir) / *Files.begin()).c_str(), FEXCore::File::FileModes::READ | FEXCore::File::FileModes::WRITE, false);
+    REQUIRE(Locker.IsValid());
+    REQUIRE(Locker.Lock(1000));
+    constexpr uint32_t Blocks = Process::CodeSize / Process::BlockStride;
+    P.CTX->PauseBeforeFork();
+    for (uint32_t Index = 0; Index < Blocks; ++Index) {
+      P.Compile(Index);
+    }
+    P.CTX->ResumeAfterFork(false);
+
+    const unsigned Joined = PThread::Joined;
+    {
+      std::jthread Unlocker([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds {100});
+        Locker.Unlock();
+      });
+      P.CTX->PrepareForProcessEnd();
+    }
+    CHECK(PThread::Joined == Joined + 1);
+    CHECK(CacheFiles(Dir) == Files);
+    CHECK(P.Hits(0));
+
+    Process Next;
+    CHECK(Next.Hits(0));
+    CHECK_FALSE(Next.Hits(Blocks - 1));
+  }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - the end of a process doesn't wait long for the writer") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  {
+    Process P;
+    const auto Files = CacheFiles(Dir);
+    REQUIRE(Files.size() == 1);
+
+    // Each store gives up after a second, so all of them take much longer than the end of the process may.
+    FEXCore::File::File Locker((BucketDir(Dir) / *Files.begin()).c_str(), FEXCore::File::FileModes::READ | FEXCore::File::FileModes::WRITE, false);
+    REQUIRE(Locker.IsValid());
+    REQUIRE(Locker.Lock(1000));
+    constexpr uint32_t Count = 20;
+    P.CTX->PauseBeforeFork();
+    for (uint32_t Index = 0; Index < Count; ++Index) {
+      P.Compile(Index);
+    }
+    P.CTX->ResumeAfterFork(false);
+    CHECK(P.Hits(Count - 1));
+
+    const unsigned Joined = PThread::Joined;
+    const auto Start = std::chrono::steady_clock::now();
+    P.CTX->PrepareForProcessEnd();
+    CHECK(std::chrono::steady_clock::now() - Start < std::chrono::seconds {10});
+    CHECK(PThread::Joined == Joined);
+
+    // The writer could hold a lock when it gets killed, so the cache isn't used any more. The last thread can still compile.
+    CHECK_FALSE(P.Hits(Count - 1));
+    P.Compile(Count);
+    CHECK_FALSE(P.Hits(Count));
+    REQUIRE(Locker.Unlock());
+  }
+  FEXCore::Config::Shutdown();
+}
+
+// On Windows, a thread can start while the process ends.
+TEST_CASE("DiskCache - a thread can compile while the process ends") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  {
+    Process P;
+    constexpr uint32_t Blocks = Process::CodeSize / Process::BlockStride;
+    std::atomic<uint32_t> Compiled {};
+    {
+      std::jthread Compiler([&] {
+        for (uint32_t Index = 0; Index < Blocks && P.Impl->CompileBlock(P.Thread->CurrentFrame, P.RIP(Index)) != 0; ++Index) {
+          ++Compiled;
+        }
+      });
+      while (Compiled < Blocks / 4) {
+        std::this_thread::yield();
+      }
+      P.CTX->PrepareForProcessEnd();
+    }
+    CHECK(Compiled == Blocks);
+
+    Process Next;
+    CHECK(Next.Hits(0));
+  }
+  FEXCore::Config::Shutdown();
+}
+
 TEST_CASE("DiskCache - a forked child can compile new blocks and reopen the cache") {
   TempDir Dir;
   SetupConfig(Dir, 1ULL << 30);

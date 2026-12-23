@@ -618,6 +618,11 @@ namespace DiskCache {
   }
 
   bool DiskCache::OpenNextRWGeneration() {
+    // On Windows, the thread that ends the process can hold the PEB lock while it waits for the Writer. Opening a file needs that lock.
+    if (StoringStopped) {
+      return false;
+    }
+
     // Another process may have started the next generation, or a later one, already.
     const auto Previous = RWGeneration;
     const uint32_t NextMin = Previous < std::numeric_limits<uint32_t>::max() ? Previous + 1 : Previous;
@@ -803,11 +808,12 @@ namespace DiskCache {
     StoreBatches.store(0, std::memory_order_relaxed);
     ReadingDiskCache = false;
     WritingDiskCache = false;
+    StoringStopped = false;
     Initialized = false;
   }
 
   void DiskCache::Flush() {
-    if (!Writer) {
+    if (!Writer || StoringStopped) {
       return;
     }
     auto Done = fextl::make_shared<std::atomic<bool>>(false);
@@ -824,8 +830,13 @@ namespace DiskCache {
     Done->wait(false, std::memory_order_acquire);
   }
 
-  void DiskCache::StopStoring() {
-    Writer.reset();
+  void DiskCache::StopStoring(std::chrono::steady_clock::time_point Deadline) {
+    StoringStopped = true;
+    // Writer itself stays, as another thread can be in Store or Lookup.
+    if (Writer && !Writer->Finish(Deadline)) {
+      // It can get killed while it holds one of the locks that a lookup needs.
+      ReadingDiskCache = false;
+    }
   }
 
   void DiskCache::Reinit(FEXCore::Context::ContextImpl* CTX) {
@@ -1435,10 +1446,10 @@ namespace DiskCache {
     }
 
     if (StoreInMemory && MemoryLRUCurrentSize > MemoryLRUMaxSize + MemoryLRUEvictThreshold) {
-      if (Writer) {
+      if (Writer && !StoringStopped) {
         Writer->QueueWork(fextl::make_unique<PruneMemoryLRUWorkItem>(this));
       } else {
-        // A forked child, or a cache with only read-only databases, has no writer thread.
+        // A forked child, a cache with only read-only databases, or a process that ends has no writer thread.
         PruneMemoryLRUWorkItem {this}.Run();
       }
     }
@@ -1593,7 +1604,7 @@ namespace DiskCache {
                         uint64_t GuestCodeKey, std::span<const uint8_t> GuestCode, const CPU::CPUBackend::CompiledCode& CompiledCode,
                         std::span<const FEXCore::CPU::Relocation> Relocations, const Frontend::Decoder::DecodedBlockInformation* DecodedBlockInfo) {
     // A forked child has no writer.
-    if (!Writer || CompiledCode.SkipDiskCache) {
+    if (!Writer || StoringStopped || CompiledCode.SkipDiskCache) {
       return false;
     }
     if (!DecodedBlockInfo || DecodedBlockInfo->HasNonDiskCacheableInline) {
