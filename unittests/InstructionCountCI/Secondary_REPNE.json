@@ -9,8 +9,7 @@
       "SVE256",
       "FCMA",
       "AFP"
-    ],
-    "BinaryCacheVersion": 85
+    ]
   },
   "Instructions": {
     "movsd xmm0, xmm1": {

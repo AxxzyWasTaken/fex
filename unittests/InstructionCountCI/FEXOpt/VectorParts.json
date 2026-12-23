@@ -8,8 +8,7 @@
       "RPRES",
       "AFP",
       "MOPS"
-    ],
-    "BinaryCacheVersion": 85
+    ]
   },
   "Comment": [
     "What instructions compute from one whole vector register is kept in the block until something writes to the register"

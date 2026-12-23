@@ -13,8 +13,7 @@
       "RPRES",
       "AFP",
       "CSSC"
-    ],
-    "BinaryCacheVersion": 85
+    ]
   },
   "Comment": [
     "These are instruction combinations that could be more optimal if FEX optimized for them"

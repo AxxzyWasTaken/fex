@@ -8,8 +8,7 @@
       "AFP",
       "FlagM",
       "FlagM2"
-    ],
-    "BinaryCacheVersion": 85
+    ]
   },
   "Instructions": {
     "push es": {

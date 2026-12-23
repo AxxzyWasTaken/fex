@@ -6,8 +6,7 @@
       "AFP",
       "SVE256",
       "SVE128"
-    ],
-    "BinaryCacheVersion": 85
+    ]
   },
   "Instructions": {
     "vpermq ymm0, ymm1, 1": {
