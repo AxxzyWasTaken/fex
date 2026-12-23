@@ -149,6 +149,9 @@ int RunInChild(F Case) {
     // Catch2 has a handler
     signal(SIGSEGV, SIG_DFL);
     alarm(10);
+    // With lazy binding, the first call of a function looks up its symbol. That needs more than what is left of the short stacks here, so
+    // do it before a handler calls them. Signal 0 only checks if the thread is there.
+    SendToSelf(0);
     _exit(Case() ? 0 : 1);
   }
   int Status {};
