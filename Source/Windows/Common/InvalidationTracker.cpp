@@ -496,6 +496,7 @@ bool InvalidationTracker::LearnExecutableViewLocked(uint64_t Address) {
   }
   // Mapping a view of a non-image section raises no protection notification, so an executable view (for example
   // code written through a second, writable view of the same section) is learnt from its page protection here.
+  // So is an image that the program maps itself: Wine only announces those that the loader maps.
   // Query under the lock: a protection change notifies under it after changing the pages, so it can't be lost in between.
   // A view that is being unmapped is still visible here, so it is refused until EndSectionUnmap.
   // A guard page is refused so the decoder never trips the guard itself; the guest's fetch faults instead.
@@ -504,8 +505,8 @@ bool InvalidationTracker::LearnExecutableViewLocked(uint64_t Address) {
     return false;
   }
   MEMORY_BASIC_INFORMATION Info;
-  if (!VirtualQuery(reinterpret_cast<LPCVOID>(Address), &Info, sizeof(Info)) || Info.State != MEM_COMMIT || Info.Type != MEM_MAPPED ||
-      (Info.Protect & PAGE_GUARD)) {
+  if (!VirtualQuery(reinterpret_cast<LPCVOID>(Address), &Info, sizeof(Info)) || Info.State != MEM_COMMIT ||
+      (Info.Type != MEM_MAPPED && Info.Type != MEM_IMAGE) || (Info.Protect & PAGE_GUARD)) {
     return false;
   }
 

@@ -86,6 +86,43 @@ TEST_CASE("Writes to code in an executable view") {
   CloseHandle(Section);
 }
 
+// Doesn't depend on its address, so it runs in a copy of the image that wasn't relocated.
+__attribute__((naked, noinline)) static uint32_t ReturnInImage() {
+  asm(R"(
+    mov eax, 77
+    ret
+  )");
+}
+
+TEST_CASE("Code of an image that the program maps itself") {
+  auto* Handler = AddVectoredExceptionHandler(1, ReturnOnExecuteFault);
+  wchar_t Path[MAX_PATH];
+  const auto Length = GetModuleFileNameW(nullptr, Path, MAX_PATH);
+  REQUIRE(Length > 0);
+  REQUIRE(Length < MAX_PATH);
+  HANDLE File = CreateFileW(Path, GENERIC_READ | GENERIC_EXECUTE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+  REQUIRE(File != INVALID_HANDLE_VALUE);
+  HANDLE Section = CreateFileMappingW(File, nullptr, PAGE_EXECUTE_READ | SEC_IMAGE, 0, 0, nullptr);
+  REQUIRE(Section);
+
+  const auto Offset = reinterpret_cast<uintptr_t>(&ReturnInImage) - reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+  for (uint32_t i = 0; i < 4; i++) {
+    auto* Image = static_cast<uint8_t*>(MapViewOfFile(Section, FILE_MAP_READ | FILE_MAP_EXECUTE, 0, 0, 0));
+    REQUIRE(Image);
+    FaultAddress = Image + Offset;
+    CHECK(reinterpret_cast<Fn>(Image + Offset)() == 77);
+    // The header isn't executable.
+    FaultAddress = Image;
+    CHECK(reinterpret_cast<Fn>(Image)() == Faulted);
+    UnmapViewOfFile(Image);
+    FaultAddress = Image + Offset;
+    CHECK(reinterpret_cast<Fn>(Image + Offset)() == Faulted);
+  }
+  CloseHandle(Section);
+  CloseHandle(File);
+  RemoveVectoredExceptionHandler(Handler);
+}
+
 TEST_CASE("An unmapped executable view leaves nothing behind at its address") {
   auto* Handler = AddVectoredExceptionHandler(1, ReturnOnExecuteFault);
   HANDLE Section = NewSection();
