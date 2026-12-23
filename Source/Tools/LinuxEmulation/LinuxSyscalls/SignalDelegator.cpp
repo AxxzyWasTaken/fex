@@ -350,9 +350,12 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
   const auto L1Mask = State.L1Mask;
   // Whether CPUID raises a signal, see ARCH_SET_CPUID. The kernel keeps this in the thread, it isn't in the signal frame.
   const auto CoreFlags = State.CoreFlags;
+  // The LDT, because modify_ldt replaces the table and unmaps the old one.
+  auto* const LDT = State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT];
   memcpy(&State, &Context->GuestState, sizeof(State));
   State.L1Mask = L1Mask;
   State.CoreFlags = CoreFlags;
+  State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT] = LDT;
 
   // Also whether the interrupted code was in a syscall. A guest handler returns through rt_sigreturn, a syscall the JIT
   // marks with every register spilled and never unmarks, because this restore resumes the interrupted code instead.
