@@ -2,9 +2,9 @@
 ### Disabled tests ###
 ###
 
-# These trigger various quirks in FEX's signal handling
-synchronous-signal-block.32
-synchronous-signal-block.64
+# FEX doesn't raise SIGFPE for a division by zero
+divide_error.32
+divide_error.64
 
 ###
 ### Failing Tests ###
