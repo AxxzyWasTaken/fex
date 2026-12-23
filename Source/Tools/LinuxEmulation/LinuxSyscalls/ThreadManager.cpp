@@ -327,11 +327,6 @@ void ThreadManager::HandleThreadDeletion(FEX::HLE::ThreadStateObject* Thread, bo
     FEXCore::Allocator::UninstallTLSData(Thread->Thread);
   }
 
-  // Free the call-ret stack
-  const auto CallRetStackInfo = Thread->GetCallRetStackInfo();
-  FEXCore::Allocator::munmap(reinterpret_cast<void*>(CallRetStackInfo.AllocationBase),
-                             CallRetStackInfo.AllocationEnd - CallRetStackInfo.AllocationBase);
-
   // If the LDT segment exists then deallocate it.
   if (Thread->ldt_entry_count && Thread->ldt_entries) {
     const auto LDTByteSize = FEXCore::Utils::ThreadManager::ComputeInheritedLDTByteSize(
@@ -344,7 +339,14 @@ void ThreadManager::HandleThreadDeletion(FEX::HLE::ThreadStateObject* Thread, bo
   const bool ShouldDecrementIdle =
     FEXCore::Utils::ThreadManager::ShouldDecrementIdleOnThreadDeletion(Thread->ThreadSleeping.load(std::memory_order_acquire));
 
+  const auto CallRetStackInfo = Thread->GetCallRetStackInfo();
   CTX->DestroyThread(Thread->Thread);
+
+  // Free the call-ret stack. Until DestroyThread has taken the thread off its list, replacing a code buffer clears this memory, whoever
+  // has it by then.
+  FEXCore::Allocator::munmap(reinterpret_cast<void*>(CallRetStackInfo.AllocationBase),
+                             CallRetStackInfo.AllocationEnd - CallRetStackInfo.AllocationBase);
+
   FEX::HLE::_SyscallHandler->SeccompEmulator.FreeSeccompFilters(Thread);
 
   delete Thread;

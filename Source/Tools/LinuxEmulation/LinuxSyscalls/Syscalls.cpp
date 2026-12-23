@@ -136,7 +136,7 @@ uint64_t GetDentsEmulation(int fd, T* dirp, uint32_t count) {
 
       TmpOffset += InputRecLen;
 
-      if (FEX::HLE::_SyscallHandler->FM.IsProtectedFile(fd, Outgoing->d_ino)) {
+      if (FEX::HLE::_SyscallHandler->FM.IsProtectedFile(fd, Outgoing->d_name)) {
         continue;
       }
 
@@ -267,6 +267,12 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
       // This is because this path is a symlink to the executing application, which is always `FEX`.
       // ex: JRE and shapez.io do this self-execution.
       Filename = SyscallHandler->Filename();
+
+      // The program may only exist inside the RootFS.
+      auto Path = SyscallHandler->FM.GetEmulatedPath(Filename.c_str(), true);
+      if (!Path.empty() && FHU::Filesystem::Exists(Path)) {
+        Filename = std::move(Path);
+      }
     }
 
     Type = ELFLoader::ELFContainer::GetELFType(Filename);
@@ -312,10 +318,22 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
   // If the user ran FEX through FEXLoader then we must go down the emulated path
   uint64_t Result {};
 
+  // We are trying to execute an ELF of a different architecture
+  // We can't know if we can support this without architecture specific checks and binfmt_misc parsing
+  // Just execve it and let the kernel handle the process
+  const bool IsOtherELF = Type == ELFLoader::ELFContainer::ELFType::TYPE_OTHER_ELF;
+
+  // We are trying to execute a shebang handled by a different architecture interpreter (e.g. /usr/bin/python from the host FS).
+  // In this case we just defer to the kernel.
+  const bool IsForeignShebang = (IsShebang && InterpreterType == ELFLoader::ELFContainer::ELFType::TYPE_OTHER_ELF);
+
+  // The kernel runs these without FEX, so they need an FD as it is, and AT_EMPTY_PATH.
+  const bool RunsWithoutFEX = IsOtherELF || IsForeignShebang;
+
   // In some cases the FD passed in to execveat needs to be copied.
   const bool NeedsFDCopy = [&]() {
     // No need for FD copy when not using FD.
-    if (!IsFDExec) {
+    if (!IsFDExec || RunsWithoutFEX) {
       return false;
     }
 
@@ -342,24 +360,15 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
   const bool NeedsLoaderFD = !IsFDExec && !SyscallHandler->IsInterpreterInstalled() &&
                              (Type == ELFLoader::ELFContainer::ELFType::TYPE_X86_32 || Type == ELFLoader::ELFContainer::ELFType::TYPE_X86_64);
 
-  // We are trying to execute an ELF of a different architecture
-  // We can't know if we can support this without architecture specific checks and binfmt_misc parsing
-  // Just execve it and let the kernel handle the process
-  const bool IsOtherELF = Type == ELFLoader::ELFContainer::ELFType::TYPE_OTHER_ELF;
-
   // Need to copy over envp variables if we are appending data.
   // Only situation in which an envp copy needs to occur is if we are doing an FD execveat and binfmt_misc can't handle it.
   // Additional tasks that require envp copying in the future:
   // - seccomp inheritance
   // - FEXServer FD inheritance (unshare(CLONE_NEWNET))
   // - FD_CLOEXEC set on FD on anonymous file FD.
-  const bool NeedsFEXEnv = (IsFDExec && !(IsBinfmtCompatible || IsOtherELF)) || HasSeccomp || NeedsFDCopy || NeedsLoaderFD;
+  const bool NeedsFEXEnv = (IsFDExec && !(IsBinfmtCompatible || RunsWithoutFEX)) || HasSeccomp || NeedsFDCopy || NeedsLoaderFD;
   const bool ShouldStripXkbShim = SyscallHandler->HasInjectedXkbShim() && envp != nullptr;
   const bool NeedsEnvpCopy = NeedsFEXEnv || ShouldStripXkbShim;
-
-  // We are trying to execute a shebang handled by a different architecture interpreter (e.g. /usr/bin/python from the host FS).
-  // In this case we just defer to the kernel.
-  const bool IsForeignShebang = (IsShebang && InterpreterType == ELFLoader::ELFContainer::ELFType::TYPE_OTHER_ELF);
 
   fextl::list<fextl::string> SanitizedEnvStrings;
   if (NeedsEnvpCopy) {
@@ -380,7 +389,7 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
       }
     }
 
-    if (NeedsFEXEnv && (!IsBinfmtCompatible || NeedsFDCopy)) {
+    if (NeedsFEXEnv && !RunsWithoutFEX && (!IsBinfmtCompatible || NeedsFDCopy)) {
       if (NeedsFDCopy) {
         // FEX needs the FD to live past execve when binfmt_misc isn't used,
         // so duplicate the FD if FD_CLOEXEC is set, which removes the FD_CLOEXEC flag.
@@ -428,7 +437,7 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
     EnvpPtr = const_cast<char* const*>(EnvpArgs.data());
   }
 
-  if (!IsFDExec && (IsForeignShebang || IsOtherELF || !IsBinfmtCompatible)) {
+  if (!IsFDExec && (RunsWithoutFEX || !IsBinfmtCompatible)) {
     // With a merged RootFS, the entire real filesystem is visible through the rootfs
     // prefix. If we are executing a non-emulated binary, we should do so through the host
     // path.
@@ -439,7 +448,7 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
     }
   }
 
-  if (IsBinfmtCompatible || IsOtherELF || IsForeignShebang) {
+  if (IsBinfmtCompatible || RunsWithoutFEX) {
     Result = ::syscall(SYS_execveat, Args.dirfd, Filename.c_str(), argv, EnvpPtr, Args.flags);
     CloseSeccompFD();
     CloseFDExecFD();
@@ -825,9 +834,6 @@ void SyscallHandler::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThr
   SeccompEmulator.UnlockAfterFork(Child);
   FM.UnlockAfterFork(Child);
   if (Child) {
-    // Code maps are closed upon fork in the child
-    FM.SetProtectedCodeMapFD(-1);
-
     ThunkHandler->ThunksMutex.StealAndDropActiveLocks();
     InlineSMCMutex.StealAndDropActiveLocks();
     VMATracking.Mutex.StealAndDropActiveLocks();

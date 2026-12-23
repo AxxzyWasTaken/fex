@@ -273,7 +273,13 @@ namespace PThreads {
         HLE::ThreadManager::SetSignalMask(OldMask);
       }
       pthread_attr_destroy(&Attr);
-      if (ThreadName && Joinable) {
+      if (!Joinable) {
+        // There is no thread, and pthread_create may have left anything in this.
+        Thread = {};
+        STracker->DeallocateStackObjectImmediately(Stack);
+        return;
+      }
+      if (ThreadName) {
         pthread_setname_np(Thread, ThreadName);
       }
     }
