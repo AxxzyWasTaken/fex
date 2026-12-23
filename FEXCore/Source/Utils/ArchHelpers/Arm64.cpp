@@ -681,6 +681,7 @@ static uint16_t DoCAS16(uint16_t DesiredSrc, uint16_t ExpectedSrc, uint64_t Addr
         }
 
         ActualLower = ExpectedLower;
+        ActualUpper = ExpectedUpper;
       }
 
       // If the bits changed that we were wanting to change then we have failed and can return
