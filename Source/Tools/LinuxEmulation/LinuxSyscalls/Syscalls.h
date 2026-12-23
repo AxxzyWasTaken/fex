@@ -347,6 +347,8 @@ public:
   const uint64_t CodeCacheConfigId = 0; // TODO: Make unique to active configuration
 
   virtual void SetProcMapsInterception(bool Enabled) {}
+  // From now on, system calls that can write guest memory go through HandleSyscall. Can run in several threads at once.
+  virtual void StopDirectSyscallsWithOutputs() { }
 
   uint64_t read_ldt(FEXCore::Core::CpuStateFrame* Frame, void* ptr, unsigned long bytecount);
   uint64_t write_ldt(FEXCore::Core::CpuStateFrame* Frame, void* ptr, unsigned long bytecount, bool legacy);
@@ -404,12 +406,25 @@ private:
   std::array<PageSMCFaultEntry, INLINE_SMC_FAULT_TABLE_ENTRIES> PageSMCFaultTable {};
   uint32_t ActiveSMCFaultEntries {};
 
+  // Pages that the guest can write, but that FEX has write-protected as they, or another view of the same memory, have translated code. A
+  // store by the guest or by FEX faults, but a store by the kernel makes the system call fail. So a system call that can write such a page
+  // makes it writable first. A page can stay here for longer than it is protected, which only costs time. Guarded by InlineSMCMutex.
+  FEXCore::IntervalList<uint64_t> TrappedPages;
+  // All that were ever trapped are between these. The end is 0 as long as there was none, which is so for most programs.
+  std::atomic<uint64_t> TrappedPagesBegin {~0ULL};
+  std::atomic<uint64_t> TrappedPagesEnd {};
+
+  void AddTrappedPagesLocked(uint64_t Begin, uint64_t End);
+  std::optional<uint64_t> FindTrappedPage(FEXCore::Core::InternalThreadState* Thread, uint64_t Begin, uint64_t End) const;
+  void ForEachSyscallOutput(FEXCore::Core::CpuStateFrame* Frame, auto&& Fn) const;
+  void MakeSyscallOutputsWritable(FEXCore::Core::CpuStateFrame* Frame);
+
   bool RecordSMCFaultLocked(uint64_t PageBase, uint64_t NowTicks, uint64_t WindowTicks);
   void EraseSMCFaultPageLocked(uint64_t PageBase);
   void UnprotectSMCPageLocked(FEXCore::Core::InternalThreadState* Thread, uintptr_t MappingBase, const VMATracking::VMAEntry& VMAEntry,
                               uintptr_t FaultAddress);
   FEXCore::HLE::ExecutableRangeInfo ClipToInlineSMCIntervalsLocked(uint64_t Address, FEXCore::HLE::ExecutableRangeInfo Range) const;
-  void ProtectNonInlineRangeLocked(uintptr_t ExecBase, uintptr_t ProtBase, uintptr_t Size) const;
+  void ProtectNonInlineRangeLocked(uintptr_t ExecBase, uintptr_t ProtBase, uintptr_t Size);
   void ClearInlineSMCState(uintptr_t Base, uintptr_t Size);
 
   FEX::CodeLoader* LocalLoader {};

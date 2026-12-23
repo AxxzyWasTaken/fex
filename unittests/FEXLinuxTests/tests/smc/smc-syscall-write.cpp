@@ -1,0 +1,608 @@
+// The kernel writes to a page with code that ran.
+//
+// FEX write-protects such pages to notice when the code changes. The guest sees none of that when it stores something there itself, and
+// mustn't when a system call does: the call has to succeed, once, and the new code has to run.
+//
+// A page is only used for one call, as FEX protects no page that is written often. Nothing here needs FEX, the tests can run on x86 too.
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <cerrno>
+#include <csignal>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <fcntl.h>
+#include <net/if.h>
+#include <poll.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/sysinfo.h>
+#include <sys/timerfd.h>
+#include <sys/uio.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+constexpr size_t PageSize = 4096;
+constexpr size_t CodeOffset = 3072;
+constexpr int RWX = PROT_READ | PROT_WRITE | PROT_EXEC;
+
+// A function that returns Value
+static void WriteCode(uint8_t* Code, uint32_t Value) {
+  Code[0] = 0xB8; // mov eax, Value
+  memcpy(Code + 1, &Value, sizeof(Value));
+  Code[5] = 0xC3; // ret
+}
+
+__attribute__((noinline)) static uint32_t Call(const uint8_t* Page) {
+  return reinterpret_cast<uint32_t (*)()>(const_cast<uint8_t*>(Page + CodeOffset))();
+}
+
+static uint8_t* Map(size_t Size, int Prot = RWX, int Flags = MAP_PRIVATE | MAP_ANONYMOUS, int FD = -1) {
+  auto Memory = mmap(nullptr, Size, Prot, Flags, FD, 0);
+  REQUIRE(Memory != MAP_FAILED);
+  return static_cast<uint8_t*>(Memory);
+}
+
+template<typename T>
+static T Load(const uint8_t* Memory) {
+  T Value;
+  memcpy(&Value, Memory, sizeof(Value));
+  return Value;
+}
+
+// A file descriptor to read the message from
+static int OpenMessage(int Type, const std::vector<uint8_t>& Message) {
+  int FDs[2] {-1, -1};
+  if (Type == 0) {
+    FDs[0] = memfd_create("smc-syscall-write", 0);
+    REQUIRE(pwrite(FDs[0], Message.data(), Message.size(), 0) == static_cast<ssize_t>(Message.size()));
+    return FDs[0];
+  }
+  if (Type == 1) {
+    REQUIRE(pipe(FDs) == 0);
+  } else {
+    REQUIRE(socketpair(AF_UNIX, Type == 2 ? SOCK_STREAM : SOCK_DGRAM, 0, FDs) == 0);
+  }
+  REQUIRE(write(FDs[1], Message.data(), Message.size()) == static_cast<ssize_t>(Message.size()));
+  // The end of the file follows. A second read doesn't wait.
+  close(FDs[1]);
+  return FDs[0];
+}
+
+using Reader = ssize_t (*)(int FD, uint8_t* Buffer, size_t Size);
+
+static ssize_t ReadTwoVectors(int FD, uint8_t* Buffer, size_t Size) {
+  const size_t First = Size / 3;
+  struct iovec Vectors[] = {{Buffer, First}, {Buffer + First, Size - First}};
+  return readv(FD, Vectors, 2);
+}
+
+static ssize_t ReceiveMessage(int FD, uint8_t* Buffer, size_t Size) {
+  struct iovec Vector {Buffer, Size};
+  struct msghdr Header {};
+  Header.msg_iov = &Vector;
+  Header.msg_iovlen = 1;
+  return recvmsg(FD, &Header, 0);
+}
+
+static ssize_t ReceiveMessages(int FD, uint8_t* Buffer, size_t Size) {
+  struct iovec Vector {Buffer, Size};
+  struct mmsghdr Header {};
+  Header.msg_hdr.msg_iov = &Vector;
+  Header.msg_hdr.msg_iovlen = 1;
+  const int Result = recvmmsg(FD, &Header, 1, 0, nullptr);
+  return Result == 1 ? static_cast<ssize_t>(Header.msg_len) : Result;
+}
+
+#ifdef __i386__
+static ssize_t ReceiveWithSocketCall(int FD, uint8_t* Buffer, size_t Size) {
+  constexpr int SYS_RECV = 10;
+  unsigned long Args[] = {static_cast<unsigned long>(FD), reinterpret_cast<unsigned long>(Buffer), Size, 0};
+  return syscall(SYS_socketcall, SYS_RECV, Args);
+}
+#endif
+
+struct Source {
+  const char* Name;
+  int Type;
+  Reader Read;
+};
+
+static const Source Sources[] = {
+  {"read a file", 0, [](int FD, uint8_t* Buffer, size_t Size) { return read(FD, Buffer, Size); }},
+  {"pread a file", 0, [](int FD, uint8_t* Buffer, size_t Size) { return pread(FD, Buffer, Size, 0); }},
+  {"readv a file", 0, ReadTwoVectors},
+  {"read a pipe", 1, [](int FD, uint8_t* Buffer, size_t Size) { return read(FD, Buffer, Size); }},
+  {"readv a pipe", 1, ReadTwoVectors},
+  {"recv from a stream", 2, [](int FD, uint8_t* Buffer, size_t Size) { return recv(FD, Buffer, Size, 0); }},
+  // These are lost if they can't be stored
+  {"read a datagram", 3, [](int FD, uint8_t* Buffer, size_t Size) { return read(FD, Buffer, Size); }},
+  {"recv a datagram", 3, [](int FD, uint8_t* Buffer, size_t Size) { return recv(FD, Buffer, Size, 0); }},
+  {"recvmsg a datagram", 3, ReceiveMessage},
+  {"recvmmsg a datagram", 3, ReceiveMessages},
+#ifdef __i386__
+  {"socketcall for a datagram", 3, ReceiveWithSocketCall},
+#endif
+};
+
+// The code of Page, which ran as part of Run, is replaced by a call that writes the memory from Offset on. Page and Run can be two views.
+static void ReplaceCode(const Source& From, uint8_t* Page, const uint8_t* Run, ptrdiff_t Offset, size_t Size) {
+  WriteCode(Page + CodeOffset, 1);
+  std::vector<uint8_t> Message(Page + Offset, Page + Offset + Size);
+  for (size_t i = 0; i < Size; ++i) {
+    Message[i] = i * 7 + 1;
+  }
+  WriteCode(&Message[CodeOffset - Offset], 2);
+  const int FD = OpenMessage(From.Type, Message);
+
+  REQUIRE(Call(Run) == 1);
+  errno = 0;
+  CHECK(From.Read(FD, Page + Offset, Size) == static_cast<ssize_t>(Size));
+  CHECK(errno == 0);
+  CHECK(memcmp(Page + Offset, Message.data(), Size) == 0);
+  CHECK(Call(Run) == 2);
+  close(FD);
+}
+
+struct Part {
+  const char* Name;
+  ptrdiff_t Offset;
+  size_t Size;
+};
+
+static const Part Parts[] = {
+  {"part of the page", CodeOffset - 100, 200},
+  {"whole page", 0, PageSize},
+  {"from the page before", -500, PageSize},
+  {"to the page after", CodeOffset - 1000, 2 * PageSize},
+};
+
+TEST_CASE("SMC system call: new code") {
+  for (const auto& From : Sources) {
+    for (const auto& Where : Parts) {
+      INFO(From.Name << ", " << Where.Name);
+      auto Page = Map(4 * PageSize) + PageSize;
+      ReplaceCode(From, Page, Page, Where.Offset, Where.Size);
+    }
+  }
+}
+
+TEST_CASE("SMC system call: new code in shared memory") {
+  for (const bool TwoViews : {false, true}) {
+    for (const auto& From : Sources) {
+      INFO(From.Name << ", two views: " << TwoViews);
+      const int FD = memfd_create("smc-syscall-write", 0);
+      REQUIRE(FD != -1);
+      REQUIRE(ftruncate(FD, 3 * PageSize) == 0);
+      auto Page = Map(3 * PageSize, TwoViews ? PROT_READ | PROT_WRITE : RWX, MAP_SHARED, FD) + PageSize;
+      auto Run = TwoViews ? Map(3 * PageSize, PROT_READ | PROT_EXEC, MAP_SHARED, FD) + PageSize : Page;
+      close(FD);
+      ReplaceCode(From, Page, Run, -500, PageSize + 1000);
+    }
+  }
+}
+
+TEST_CASE("SMC system call: new code in many pages") {
+  constexpr size_t NumPages = 64;
+  auto Memory = Map(NumPages * PageSize);
+  std::vector<uint8_t> Message(NumPages * PageSize);
+  // Every third page has no code
+  auto HasCode = [](size_t Page) {
+    return Page % 3 != 0;
+  };
+  for (size_t i = 0; i < NumPages; ++i) {
+    WriteCode(Memory + i * PageSize + CodeOffset, i);
+    WriteCode(&Message[i * PageSize + CodeOffset], 1000 + i);
+  }
+  for (size_t i = 0; i < NumPages; ++i) {
+    if (HasCode(i)) {
+      REQUIRE(Call(Memory + i * PageSize) == i);
+    }
+  }
+
+  const int FD = OpenMessage(0, Message);
+  CHECK(read(FD, Memory, Message.size()) == static_cast<ssize_t>(Message.size()));
+  close(FD);
+  for (size_t i = 0; i < NumPages; ++i) {
+    INFO("Page: " << i);
+    CHECK(Call(Memory + i * PageSize) == 1000 + i);
+  }
+}
+
+TEST_CASE("SMC system call: new code after the page moved") {
+  for (const auto& From : Sources) {
+    INFO(From.Name);
+    auto Old = Map(PageSize);
+    WriteCode(Old + CodeOffset, 1);
+    REQUIRE(Call(Old) == 1);
+    auto Target = Map(PageSize, PROT_NONE);
+    REQUIRE(mremap(Old, PageSize, PageSize, MREMAP_MAYMOVE | MREMAP_FIXED, Target) == Target);
+
+    // No store here before the call, it would make the page writable
+    std::vector<uint8_t> Message(200);
+    WriteCode(&Message[100], 2);
+    const int FD = OpenMessage(From.Type, Message);
+    CHECK(From.Read(FD, Target + CodeOffset - 100, Message.size()) == static_cast<ssize_t>(Message.size()));
+    close(FD);
+    CHECK(Call(Target) == 2);
+  }
+}
+
+TEST_CASE("SMC system call: new code in a child process") {
+  auto Page = Map(PageSize);
+  WriteCode(Page + CodeOffset, 1);
+  REQUIRE(Call(Page) == 1);
+  std::vector<uint8_t> Message(200);
+  WriteCode(&Message[100], 2);
+  const int FD = OpenMessage(1, Message);
+
+  const auto Child = fork();
+  if (Child == 0) {
+    const auto Result = read(FD, Page + CodeOffset - 100, Message.size());
+    _exit(Result == static_cast<ssize_t>(Message.size()) && Call(Page) == 2 ? 0 : 1);
+  }
+  REQUIRE(Child != -1);
+  int Status {};
+  REQUIRE(waitpid(Child, &Status, 0) == Child);
+  CHECK(Status == 0);
+  CHECK(Call(Page) == 1);
+  close(FD);
+}
+
+TEST_CASE("SMC system call: code and data on one page") {
+  auto Page = Map(PageSize);
+  WriteCode(Page + CodeOffset, 1);
+  int FDs[2];
+  REQUIRE(pipe(FDs) == 0);
+  for (uint8_t i = 1; i < 50; ++i) {
+    INFO("Round: " << static_cast<int>(i));
+    REQUIRE(Call(Page) == 1);
+    REQUIRE(write(FDs[1], &i, 1) == 1);
+    REQUIRE(read(FDs[0], Page + 100, 1) == 1);
+    CHECK(Page[100] == i);
+  }
+  close(FDs[0]);
+  close(FDs[1]);
+}
+
+// Each gets memory on the page, stores there what the call needs, lets the code run, and makes the call. True if the call did all it should.
+using RunCode = std::function<void()>;
+struct StoringCall {
+  const char* Name;
+  std::function<bool(uint8_t* Memory, const RunCode& Run)> Function;
+};
+
+static bool AcceptWithAddress(uint8_t* Memory, const RunCode& Run) {
+  struct sockaddr_un Address {};
+  Address.sun_family = AF_UNIX;
+  // The kernel chooses a name
+  const int Listener = socket(AF_UNIX, SOCK_STREAM, 0);
+  REQUIRE(bind(Listener, reinterpret_cast<struct sockaddr*>(&Address), sizeof(sa_family_t)) == 0);
+  REQUIRE(listen(Listener, 1) == 0);
+  socklen_t Size = sizeof(Address);
+  REQUIRE(getsockname(Listener, reinterpret_cast<struct sockaddr*>(&Address), &Size) == 0);
+  const int Client = socket(AF_UNIX, SOCK_STREAM, 0);
+  REQUIRE(connect(Client, reinterpret_cast<struct sockaddr*>(&Address), Size) == 0);
+
+  Size = sizeof(Address);
+  memcpy(Memory + 200, &Size, sizeof(Size));
+  // A second connection would be waited for
+  REQUIRE(fcntl(Listener, F_SETFL, O_NONBLOCK) == 0);
+  Run();
+  const int Server = accept(Listener, reinterpret_cast<struct sockaddr*>(Memory), reinterpret_cast<socklen_t*>(Memory + 200));
+  const bool Result = Server != -1 && Load<sa_family_t>(Memory) == AF_UNIX && Load<socklen_t>(Memory + 200) == sizeof(sa_family_t);
+  close(Server);
+  close(Client);
+  close(Listener);
+  return Result;
+}
+
+static bool SendMessages(uint8_t* Memory, const RunCode& Run) {
+  int FDs[2];
+  REQUIRE(socketpair(AF_UNIX, SOCK_DGRAM, 0, FDs) == 0);
+  char Text[] = "text";
+  struct iovec Vector {Text, 3};
+  struct mmsghdr Header {};
+  Header.msg_hdr.msg_iov = &Vector;
+  Header.msg_hdr.msg_iovlen = 1;
+  memcpy(Memory, &Header, sizeof(Header));
+  Run();
+  // The kernel stores how much of the message it sent
+  const bool Result = sendmmsg(FDs[0], reinterpret_cast<struct mmsghdr*>(Memory), 1, 0) == 1 && Load<struct mmsghdr>(Memory).msg_len == 3;
+  close(FDs[0]);
+  close(FDs[1]);
+  return Result;
+}
+
+static bool ReceiveHeader(uint8_t* Memory, const RunCode& Run) {
+  int FDs[2];
+  REQUIRE(socketpair(AF_UNIX, SOCK_DGRAM, 0, FDs) == 0);
+  REQUIRE(write(FDs[1], "text", 4) == 4);
+  char Buffer[2];
+  struct iovec Vector {Buffer, sizeof(Buffer)};
+  struct msghdr Header {};
+  Header.msg_iov = &Vector;
+  Header.msg_iovlen = 1;
+  memcpy(Memory, &Header, sizeof(Header));
+  Run();
+  const bool Result =
+    recvmsg(FDs[0], reinterpret_cast<struct msghdr*>(Memory), 0) == 2 && (Load<struct msghdr>(Memory).msg_flags & MSG_TRUNC) != 0;
+  close(FDs[0]);
+  close(FDs[1]);
+  return Result;
+}
+
+static bool WaitForChild(uint8_t* Memory, const RunCode& Run) {
+  const auto Child = fork();
+  if (Child == 0) {
+    _exit(7);
+  }
+  Run();
+  // There is no child to wait for a second time
+  return wait4(Child, reinterpret_cast<int*>(Memory), 0, reinterpret_cast<struct rusage*>(Memory + 64)) == Child &&
+         WEXITSTATUS(Load<int>(Memory)) == 7;
+}
+
+static bool WithPipe(const std::function<bool(int FD)>& Function) {
+  int FDs[2];
+  REQUIRE(pipe(FDs) == 0);
+  REQUIRE(write(FDs[1], "abc", 3) == 3);
+  const bool Result = Function(FDs[0]);
+  close(FDs[0]);
+  close(FDs[1]);
+  return Result;
+}
+
+static bool GetInterfaces(uint8_t* Memory, const RunCode& Run) {
+  // The address of the memory is in a structure that is elsewhere
+  struct ifconf Config {};
+  Config.ifc_len = 4 * sizeof(struct ifreq);
+  Config.ifc_buf = reinterpret_cast<char*>(Memory);
+  const int FD = socket(AF_INET, SOCK_DGRAM, 0);
+  Run();
+  const bool Result = ioctl(FD, SIOCGIFCONF, &Config) == 0;
+  close(FD);
+  return Result;
+}
+
+static bool Populate(uint8_t* Memory, const RunCode& Run) {
+  constexpr int POPULATE_WRITE = 23;
+  auto Page = reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(Memory) & ~(PageSize - 1));
+  // Not every kernel has it
+  const bool Known = madvise(Page, PageSize, POPULATE_WRITE) == 0;
+  Run();
+  return !Known || madvise(Page, PageSize, POPULATE_WRITE) == 0;
+}
+
+static const StoringCall StoringCalls[] = {
+  // The first ones do something that can't be done twice
+  {"eventfd",
+   [](uint8_t* Memory, const RunCode& Run) {
+     const int FD = eventfd(5, EFD_NONBLOCK);
+     Run();
+     const bool Result = read(FD, Memory, 8) == 8 && Load<uint64_t>(Memory) == 5;
+     close(FD);
+     return Result;
+   }},
+  {"timerfd",
+   [](uint8_t* Memory, const RunCode& Run) {
+     const int FD = timerfd_create(CLOCK_MONOTONIC, 0);
+     struct itimerspec Time {};
+     Time.it_value.tv_nsec = 1;
+     REQUIRE(timerfd_settime(FD, 0, &Time, nullptr) == 0);
+     Run();
+     const bool Result = read(FD, Memory, 8) == 8 && Load<uint64_t>(Memory) == 1;
+     close(FD);
+     return Result;
+   }},
+  {"accept", AcceptWithAddress},
+  {"wait4", WaitForChild},
+  {"recvmsg", ReceiveHeader},
+  {"sendmmsg", SendMessages},
+  {"pipe",
+   [](uint8_t* Memory, const RunCode& Run) {
+     Run();
+     const bool Result = pipe(reinterpret_cast<int*>(Memory)) == 0;
+     return Result && close(Load<int>(Memory)) == 0 && close(Load<int>(Memory + 4)) == 0;
+   }},
+  {"socketpair",
+   [](uint8_t* Memory, const RunCode& Run) {
+     Run();
+     const bool Result = socketpair(AF_UNIX, SOCK_STREAM, 0, reinterpret_cast<int*>(Memory)) == 0;
+     return Result && close(Load<int>(Memory)) == 0 && close(Load<int>(Memory + 4)) == 0;
+   }},
+
+  {"FIONREAD",
+   [](uint8_t* Memory, const RunCode& Run) {
+     return WithPipe([&](int FD) {
+       Run();
+       return ioctl(FD, FIONREAD, Memory) == 0 && Load<int>(Memory) == 3;
+     });
+   }},
+  {"SIOCGIFCONF", GetInterfaces},
+  {"poll",
+   [](uint8_t* Memory, const RunCode& Run) {
+     return WithPipe([&](int FD) {
+       struct pollfd Poll {FD, POLLIN, 0};
+       memcpy(Memory, &Poll, sizeof(Poll));
+       Run();
+       return poll(reinterpret_cast<struct pollfd*>(Memory), 1, -1) == 1 && Load<struct pollfd>(Memory).revents == POLLIN;
+     });
+   }},
+  {"select",
+   [](uint8_t* Memory, const RunCode& Run) {
+     return WithPipe([&](int FD) {
+       fd_set Set;
+       FD_ZERO(&Set);
+       FD_SET(FD, &Set);
+       memcpy(Memory, &Set, sizeof(Set));
+       Run();
+       Set = {};
+       const bool Result = select(FD + 1, reinterpret_cast<fd_set*>(Memory), nullptr, nullptr, nullptr) == 1;
+       Set = Load<fd_set>(Memory);
+       return Result && FD_ISSET(FD, &Set);
+     });
+   }},
+  {"epoll_wait",
+   [](uint8_t* Memory, const RunCode& Run) {
+     return WithPipe([&](int FD) {
+       const int EPoll = epoll_create1(0);
+       struct epoll_event Event {};
+       Event.events = EPOLLIN;
+       Event.data.u32 = 1234;
+       REQUIRE(epoll_ctl(EPoll, EPOLL_CTL_ADD, FD, &Event) == 0);
+       Run();
+       const bool Result =
+         epoll_wait(EPoll, reinterpret_cast<struct epoll_event*>(Memory), 4, -1) == 1 && Load<struct epoll_event>(Memory).data.u32 == 1234;
+       close(EPoll);
+       return Result;
+     });
+   }},
+  {"getsockname",
+   [](uint8_t* Memory, const RunCode& Run) {
+     const int FD = socket(AF_UNIX, SOCK_STREAM, 0);
+     const socklen_t Size = 100;
+     memcpy(Memory + 200, &Size, sizeof(Size));
+     Run();
+     const bool Result = getsockname(FD, reinterpret_cast<struct sockaddr*>(Memory), reinterpret_cast<socklen_t*>(Memory + 200)) == 0;
+     close(FD);
+     return Result && Load<sa_family_t>(Memory) == AF_UNIX && Load<socklen_t>(Memory + 200) == sizeof(sa_family_t);
+   }},
+  {"getsockopt",
+   [](uint8_t* Memory, const RunCode& Run) {
+     const int FD = socket(AF_UNIX, SOCK_DGRAM, 0);
+     const socklen_t Size = 4;
+     memcpy(Memory + 200, &Size, sizeof(Size));
+     Run();
+     const bool Result = getsockopt(FD, SOL_SOCKET, SO_TYPE, Memory, reinterpret_cast<socklen_t*>(Memory + 200)) == 0;
+     close(FD);
+     return Result && Load<int>(Memory) == SOCK_DGRAM;
+   }},
+  {"fstat",
+   [](uint8_t* Memory, const RunCode& Run) {
+     return WithPipe([&](int FD) {
+       Run();
+       return fstat(FD, reinterpret_cast<struct stat*>(Memory)) == 0 && S_ISFIFO(Load<struct stat>(Memory).st_mode);
+     });
+   }},
+  {"getdents64",
+   [](uint8_t* Memory, const RunCode& Run) {
+     const int FD = open("/", O_RDONLY | O_DIRECTORY);
+     Run();
+     const bool Result = syscall(SYS_getdents64, FD, Memory, 1000) > 0;
+     close(FD);
+     return Result;
+   }},
+  {"getcwd",
+   [](uint8_t* Memory, const RunCode& Run) {
+     Run();
+     return syscall(SYS_getcwd, Memory, 1000) > 0 && Memory[0] == '/';
+   }},
+  {"getrandom",
+   [](uint8_t* Memory, const RunCode& Run) {
+     Run();
+     return syscall(SYS_getrandom, Memory, 16, 0) == 16;
+   }},
+  {"clock_gettime",
+   [](uint8_t* Memory, const RunCode& Run) {
+     Run();
+     // Not by the vDSO
+     return syscall(SYS_clock_gettime, CLOCK_REALTIME, Memory) == 0 && Load<uint32_t>(Memory) != 0;
+   }},
+  {"prlimit64",
+   [](uint8_t* Memory, const RunCode& Run) {
+     Run();
+     return syscall(SYS_prlimit64, 0, RLIMIT_NOFILE, nullptr, Memory) == 0 && Load<uint64_t>(Memory) != 0;
+   }},
+  {"sched_getaffinity",
+   [](uint8_t* Memory, const RunCode& Run) {
+     Run();
+     return syscall(SYS_sched_getaffinity, 0, 1024, Memory) > 0;
+   }},
+  {"sysinfo",
+   [](uint8_t* Memory, const RunCode& Run) {
+     Run();
+     return sysinfo(reinterpret_cast<struct sysinfo*>(Memory)) == 0 && Load<struct sysinfo>(Memory).totalram != 0;
+   }},
+  {"mincore",
+   [](uint8_t* Memory, const RunCode& Run) {
+     auto Page = reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(Memory) & ~(PageSize - 1));
+     Run();
+     return mincore(Page, PageSize, Memory) == 0 && (Memory[0] & 1) != 0;
+   }},
+  {"MADV_POPULATE_WRITE", Populate},
+};
+
+TEST_CASE("SMC system call: other calls") {
+  for (const auto& Kind : StoringCalls) {
+    // First without code, to see that the call works here at all
+    for (const bool WithCode : {false, true}) {
+      INFO(Kind.Name << ", with code: " << WithCode);
+      auto Page = Map(PageSize);
+      WriteCode(Page + CodeOffset, 1);
+      const bool Works = Kind.Function(Page + 64, [&] {
+        if (WithCode) {
+          REQUIRE(Call(Page) == 1);
+        }
+      });
+      CHECK(Works);
+      CHECK(Call(Page) == 1);
+    }
+  }
+}
+
+TEST_CASE("SMC system call: calls that have to fail") {
+  for (const auto& From : Sources) {
+    INFO(From.Name);
+    std::vector<uint8_t> Message(2 * PageSize);
+    WriteCode(&Message[CodeOffset], 2);
+
+    {
+      // The guest can't write the page
+      auto Page = Map(PageSize);
+      WriteCode(Page + CodeOffset, 1);
+      REQUIRE(mprotect(Page, PageSize, PROT_READ | PROT_EXEC) == 0);
+      REQUIRE(Call(Page) == 1);
+      const int FD = OpenMessage(From.Type, Message);
+      errno = 0;
+      CHECK(From.Read(FD, Page, PageSize) == -1);
+      CHECK(errno == EFAULT);
+      CHECK(Call(Page) == 1);
+      close(FD);
+    }
+
+    // It can write the page with the code, but not the next one. How much is stored depends on the kind of file, not on the code.
+    std::pair<ssize_t, int> Results[2];
+    uint32_t Values[2];
+    for (const bool WithCode : {false, true}) {
+      auto Page = Map(2 * PageSize);
+      WriteCode(Page + CodeOffset, 1);
+      REQUIRE(mprotect(Page + PageSize, PageSize, PROT_READ) == 0);
+      if (WithCode) {
+        REQUIRE(Call(Page) == 1);
+      }
+      const int FD = OpenMessage(From.Type, Message);
+      errno = 0;
+      Results[WithCode].first = From.Read(FD, Page, Message.size());
+      Results[WithCode].second = errno;
+      Values[WithCode] = Call(Page);
+      close(FD);
+    }
+    CHECK(Results[1].first == Results[0].first);
+    CHECK(Results[1].second == Results[0].second);
+    CHECK(Values[1] == Values[0]);
+  }
+}

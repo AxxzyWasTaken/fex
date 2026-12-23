@@ -594,6 +594,7 @@ SyscallHandler::SyscallHandler(FEXCore::Context::Context* _CTX, FEX::HLE::Signal
 
   if (SMCChecks == FEXCore::Config::CONFIG_SMC_MTRACK) {
     InlineSMCIntervals.Reserve(INLINE_SMC_INITIAL_INTERVAL_CAPACITY);
+    TrappedPages.Reserve(INLINE_SMC_INITIAL_INTERVAL_CAPACITY);
   }
 
   SignalDelegation->RegisterHostSignalHandler(SIGSEGV, HandleSegfault, true);
@@ -708,6 +709,10 @@ bool SyscallHandler::HandleSyscallImpl(FEXCore::Core::CpuStateFrame* Frame, uint
   if (SyscallNum >= Definitions.size()) {
     SetResult(Frame, -ENOSYS);
     return false;
+  }
+
+  if (TrappedPagesEnd.load(std::memory_order_relaxed) != 0) [[unlikely]] {
+    MakeSyscallOutputsWritable(Frame);
   }
 
   auto& Def = Definitions[SyscallNum];

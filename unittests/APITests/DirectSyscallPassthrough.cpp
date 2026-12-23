@@ -342,6 +342,37 @@ TEST_CASE("DirectSyscallPassthroughTable") {
   REQUIRE(Env.CTX->InitCore());
 }
 
+TEST_CASE("DirectSyscallPassthroughTable_StoppedOutputs") {
+  using namespace FEX::HLE::x64;
+  using namespace FEX::HLE::Arm64;
+  TestEnv Env(true, false);
+  auto BaseHandler = FEX::HLE::x64::CreateHandler(Env.CTX.get(), Env.SignalDelegation.get(), nullptr);
+  REQUIRE(BaseHandler != nullptr);
+  const auto Table = static_cast<FEX::HLE::x64::x64SyscallHandler*>(BaseHandler.get())->GetX64DirectPassthroughTable();
+  const std::vector<int16_t> Before(Table.begin(), Table.end());
+
+  BaseHandler->SetProcMapsInterception(true);
+  BaseHandler->StopDirectSyscallsWithOutputs();
+  // The file is closed, which doesn't bring back those that are stopped
+  BaseHandler->SetProcMapsInterception(false);
+
+  for (const auto Number : {SYSCALL_x64_read, SYSCALL_x64_readv, SYSCALL_x64_pread_64, SYSCALL_x64_recvfrom, SYSCALL_x64_recvmsg,
+                            SYSCALL_x64_ppoll, SYSCALL_x64_clock_gettime, SYSCALL_x64_ioctl}) {
+    INFO("System call: " << static_cast<int>(Number));
+    CHECK(Before[Number] != -1);
+    CHECK(Table[Number] == -1);
+  }
+  CHECK(Table[SYSCALL_x64_dup] == SYSCALL_Arm64_dup);
+
+  // All others are as before, as are the numbers without a call
+  for (size_t i = 0; i < Table.size(); ++i) {
+    if (!FEX::HLE::HasSyscallOutputs<true>(i) || i == SYSCALL_x64_futex) {
+      INFO("System call: " << i);
+      CHECK(Table[i] == Before[i]);
+    }
+  }
+}
+
 TEST_CASE("DirectSyscallPassthroughTable_DisableIOUring") {
   TestEnv Env(true, true);
 

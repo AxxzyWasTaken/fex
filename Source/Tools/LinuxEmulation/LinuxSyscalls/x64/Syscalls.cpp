@@ -5,6 +5,7 @@ tags: LinuxSyscalls|syscalls-x86-64
 $end_info$
 */
 
+#include "LinuxSyscalls/SyscallOutputs.h"
 #include "LinuxSyscalls/Syscalls.h"
 #include "LinuxSyscalls/x64/Syscalls.h"
 #include "LinuxSyscalls/x64/SyscallsEnum.h"
@@ -16,6 +17,20 @@ namespace FEX::HLE::x64 {
 x64SyscallHandler::x64SyscallHandler(FEXCore::Context::Context* ctx, FEX::HLE::SignalDelegator* _SignalDelegation, FEX::HLE::ThunkHandler* ThunkHandler)
   : SyscallHandler {ctx, _SignalDelegation, ThunkHandler} {
   RegisterSyscallHandlers();
+}
+
+bool x64SyscallHandler::HasStoppableOutputs(int Number) {
+  // futex stays direct. It is called often, and all it writes is the word of a lock, for priority inheritance and FUTEX_WAKE_OP only.
+  return Number != SYSCALL_x64_futex && HasSyscallOutputs<true>(Number);
+}
+
+void x64SyscallHandler::StopDirectSyscallsWithOutputs() {
+  OutputsStopped.store(true);
+  for (int Number = 0; Number < SYSCALL_x64_MAX; ++Number) {
+    if (HasStoppableOutputs(Number)) {
+      std::atomic_ref(DirectPassthroughTable[Number]).store(-1);
+    }
+  }
 }
 
 void x64SyscallHandler::RegisterSyscallHandlers() {
