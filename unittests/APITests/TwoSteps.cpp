@@ -154,6 +154,11 @@ TEST_CASE("TwoSteps - a block that is entered often is translated again with the
   CHECK(T.Find(Start).HostCode != OldStart);
   CHECK_FALSE(T.Find(Start).Counted);
   CHECK(T.Find(NotZero).HostCode == 0);
+  // It is carried into the next code buffer.
+  {
+    auto& Shared = *T.Thread->LookupCache->Shared;
+    CHECK(Shared.FindBlock(Zero, Shared.AcquireReadLock())->Used);
+  }
 
   // A thread that still had the old code gets here later. Nothing is translated once more.
   CHECK(T.CompileHot(Zero) == HotZero);

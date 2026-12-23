@@ -1411,7 +1411,11 @@ ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t Gu
     } else {
       const auto BlockBegin = reinterpret_cast<uint64_t>(CompiledCode.BlockBegin);
       for (auto [GuestAddr, HostAddr] : CompiledCode.EntryPoints) {
-        Shared->AddBlockMapping(GuestAddr, CodePages, HostAddr, WriteLock, BlockBegin);
+        const auto& Entry = Shared->AddBlockMapping(GuestAddr, CodePages, HostAddr, WriteLock, BlockBegin);
+        if (Reason == CompileReason::Hot) {
+          // It has run often, so it's worth carrying into the next code buffer.
+          Entry.MarkUsed();
+        }
       }
       Thread->LookupCache->AddBlockRecord(BlockBegin, CompiledCode.Size, std::move(EntryRIPs), WriteLock);
     }
