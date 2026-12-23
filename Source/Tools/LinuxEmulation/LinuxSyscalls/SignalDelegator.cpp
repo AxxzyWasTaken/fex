@@ -906,14 +906,14 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
 
     if (!MustDeferSignal) {
       // We just reached the end of the outermost signal-deferring section and faulted to check for pending signals.
-      // Pull the newest deliverable (unblocked) signal frame off the stack.
+      // Take the oldest deliverable (unblocked) signal from the queue, as Linux would have started its handler first.
 
       mprotect(reinterpret_cast<void*>(&Thread->InterruptFaultPage), sizeof(Thread->InterruptFaultPage), PROT_READ | PROT_WRITE);
 
       size_t SelectedIdx = ThreadObject->SignalInfo.DeferredSignalFrameCount;
-      for (size_t i = ThreadObject->SignalInfo.DeferredSignalFrameCount; i > 0; --i) {
-        if (IsDeliverable(ThreadObject, ThreadObject->SignalInfo.DeferredSignalFrames[i - 1])) {
-          SelectedIdx = i - 1;
+      for (size_t i = 0; i < ThreadObject->SignalInfo.DeferredSignalFrameCount; ++i) {
+        if (IsDeliverable(ThreadObject, ThreadObject->SignalInfo.DeferredSignalFrames[i])) {
+          SelectedIdx = i;
           break;
         }
       }
