@@ -295,7 +295,7 @@ private:
   [[gnu::always_inline]] FlagInfo Classify(IROp_Header* Node);
   unsigned FlagsForCondClassType(CondClass Cond);
   template<bool kDryRun>
-  [[gnu::always_inline]] bool EliminateDeadCode(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp);
+  [[gnu::always_inline]] bool EliminateDeadCode(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp, uint8_t Traits);
   template<bool kAPFLG>
   Ref PromoteNarrowSubNZCV(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp, uint32_t LiveFlags);
   void FoldBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode);
@@ -643,7 +643,7 @@ static constexpr FlagInfo ClassifyConst(IROps Op) {
 }
 
 constexpr auto FlagInfos = [] {
-  std::array<FlagInfo, OP_LAST> ret = {};
+  std::array<FlagInfo, OP_LAST + 1> ret = {};
 
   for (unsigned i = 0; i < OP_LAST; ++i) {
     ret[i] = ClassifyConst(IROps(i));
@@ -660,6 +660,10 @@ enum OpTrait : uint8_t {
   TRAIT_ZERO_ABOVE = 1U << 1,
   // RemoveKnownZeroHighStores: may change the upper half of a YMM register.
   TRAIT_YMM_HIGH = 1U << 2,
+  // ProcessBlock: reads or writes flags, so that FlagInfos has something about it.
+  TRAIT_FLAGS = 1U << 3,
+  // EliminateDeadCode: has to stay even if nothing uses the result.
+  TRAIT_SIDE_EFFECTS = 1U << 4,
 };
 
 // Safe ops that do not implicitly clobber guest FPRs outside explicit StoreRegister.
@@ -741,6 +745,12 @@ constexpr auto OpTraits = [] {
   for (size_t Op = 0; Op < Ret.size(); ++Op) {
     if (!PreservesFPRRegs(IROps(Op))) {
       Ret[Op] |= TRAIT_ZERO_ABOVE | TRAIT_YMM_HIGH;
+    }
+    if (FlagInfos[Op].Raw != 0) {
+      Ret[Op] |= TRAIT_FLAGS;
+    }
+    if (IR::HasSideEffects_[Op]) {
+      Ret[Op] |= TRAIT_SIDE_EFFECTS;
     }
   }
   for (auto Op : {OP_LOADREGISTER, OP_STOREREGISTER, OP_LOADNAMEDVECTORCONSTANT, OP_VECTORIMM, OP_LOADMEM, OP_LOADMEMTSO, OP_VCASTFROMGPR,
@@ -919,9 +929,9 @@ FlagInfo DeadFlagCalculationEliminination::ClassifySpecial(IROp_Header* IROp) {
 // General purpose dead code elimination. Returns whether flag handling should
 // be skipped (because it was removed or could not possibly affect flags).
 template<bool kDryRun>
-bool DeadFlagCalculationEliminination::EliminateDeadCode(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp) {
+bool DeadFlagCalculationEliminination::EliminateDeadCode(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp, uint8_t Traits) {
   // Can't remove anything used or with side effects.
-  if (Uses<kDryRun>(CurrentIR, CodeNode) > 0 || IR::HasSideEffects(IROp->Op)) {
+  if (Uses<kDryRun>(CurrentIR, CodeNode) > 0 || (Traits & TRAIT_SIDE_EFFECTS)) {
     return false;
   }
 
@@ -3447,6 +3457,8 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
  */
 template<bool kAPFLG, bool kSolve, bool kDryRun>
 bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListView& CurrentIR, Ref Block, ControlFlowGraph& CFG) {
+  static_assert(kAPFLG || !kSolve, "Only APFLG has something to solve");
+
   uint32_t FlagsRead = FLAG_ALL;
 
   // Reverse iteration is not yet working with the iterators
@@ -3486,7 +3498,12 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
     // Optimizing flags can cause earlier flag reads to become dead but dead
     // flag reads should not impede optimiation of earlier dead flag writes.
     // We must DCE as we go to ensure we converge in a single iteration.
-    if (!EliminateDeadCode<kDryRun>(IREmit, CurrentIR, CodeNode, IROp)) {
+    //
+    // Most of the ops that stay don't read or write flags, so there is nothing to classify. Only SolveFromNothingLive looks at two of them,
+    // which can extract PF or AF from a LoadNZCV.
+    if (const uint8_t Traits = OpTraits[IROp->Op];
+        !EliminateDeadCode<kDryRun>(IREmit, CurrentIR, CodeNode, IROp, Traits) &&
+        ((Traits & (TRAIT_FLAGS | TRAIT_ADD_SUB)) || (kSolve && (IROp->Op == OP_BFE || IROp->Op == OP_SBFE)))) {
       // Optimiation algorithm: For each flag written...
       //
       //  If the flag has a later read (per FlagsRead), remove the flag from
