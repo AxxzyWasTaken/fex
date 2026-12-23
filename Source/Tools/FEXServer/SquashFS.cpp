@@ -221,6 +221,9 @@ static bool MountRootFSImagePath(const fextl::string& SquashFS, bool EroFS) {
     while (waitpid(pid, nullptr, 0) == -1 && errno == EINTR)
       ;
 
+    // The mount is served by a process that the child has left in the background. Another process can get the child's PID from now on.
+    FuseMountPID = 0;
+
     // Check the child pipe for messages
     pollfd PollFD;
     PollFD.fd = fds[0];
@@ -234,7 +237,6 @@ static bool MountRootFSImagePath(const fextl::string& SquashFS, bool EroFS) {
     if (Result == 1 && (PollFD.revents & POLLIN)) {
       // Child couldn't execvpe for whatever reason
       // Remove the mount path and leave Just in case it was created
-      FuseMountPID = 0;
       rmdir(MountFolder.c_str());
       if (!MountParent.empty()) {
         rmdir(MountParent.c_str());
