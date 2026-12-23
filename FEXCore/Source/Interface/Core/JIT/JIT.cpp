@@ -946,6 +946,81 @@ CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(s
   return AllocatedInfo;
 }
 
+// If a store hits the page of its own block and that has PendingState, the fault handler lets the block go on to its next interrupt check,
+// with the page not protected anymore. If a second store changed the code on the way there, nothing would notice that, and the old
+// instructions behind it would run. So keep PendingState only where no path to the next check has another store, or anything else after
+// which the thread can see changed code.
+void Arm64JITCore::ClearPendingStateBeforeStores() {
+  OrderedBlocks.clear();
+  for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
+    OrderedBlocks.push_back(BlockHeader->C<IR::IROp_CodeBlock>());
+  }
+
+  // For each block if there is a store between its start and the next check. Go backwards, so that this is known for jump targets. Without
+  // a check only loops inside of an instruction jump backwards. Expect a store in those.
+  StoresBeforeCheck.assign(IR->GetHeader()->BlockCount, 1);
+  for (auto BlockIt = OrderedBlocks.rbegin(); BlockIt != OrderedBlocks.rend(); ++BlockIt) {
+    const auto Block = *BlockIt;
+    if (Block->Last == Block->Begin) {
+      continue;
+    }
+
+    auto StoresAfterJump = [&](IR::OrderedNodeWrapper Target) -> bool {
+      const auto TargetBlock = IR->GetOp<IR::IROp_CodeBlock>(Target);
+      return !StartsWithInterruptCheck(TargetBlock) && StoresBeforeCheck[TargetBlock->ID];
+    };
+
+    // Stores of guest instructions behind the current one, and of the rest of the current one
+    bool LaterStores = false;
+    bool OwnStores = false;
+    bool InCall = false;
+
+    const auto Begin = IR->at(Block->Begin);
+    for (auto CodeIt = IR->at(Block->Last); CodeIt != Begin; --CodeIt) {
+      const auto IROp = CodeIt().Header;
+      switch (IROp->Op) {
+      case IR::OP_JUMP: LaterStores = StoresAfterJump(IROp->C<IR::IROp_Jump>()->TargetBlock); break;
+      case IR::OP_CONDJUMP: {
+        const auto Op = IROp->C<IR::IROp_CondJump>();
+        LaterStores = StoresAfterJump(Op->TrueBlock) || StoresAfterJump(Op->FalseBlock);
+        break;
+      }
+      case IR::OP_EXITFUNCTION:
+        // All code that can run next starts with a check.
+        LaterStores = OwnStores = false;
+        InCall = IROp->C<IR::IROp_ExitFunction>()->Hint == IR::BranchHint::Call;
+        break;
+      case IR::OP_SYSCALL:
+      case IR::OP_THUNK:
+        // The rest of the block only leaves it, and the next code starts with a check.
+        LaterStores = OwnStores = false;
+        break;
+      case IR::OP_GUESTOPCODE:
+        if (LaterStores) {
+          IROp->CW<IR::IROp_GuestOpcode>()->PendingState = false;
+        }
+        LaterStores |= OwnStores;
+        OwnStores = InCall = false;
+        break;
+      case IR::OP_PUSH:
+        if (InCall) {
+          // The return address of a call that leaves the block. Nothing runs between this store and the check.
+          InCall = false;
+          break;
+        }
+        OwnStores = true;
+        break;
+      case IR::OP_STOREMEM:
+        // The end of a block stores x87 registers to the context with this as well.
+        OwnStores |= !IROp->C<IR::IROp_StoreMem>()->ToContext;
+        break;
+      default: OwnStores |= IR::CodeMayChange(IROp->Op); break;
+      }
+    }
+    StoresBeforeCheck[Block->ID] = LaterStores || OwnStores;
+  }
+}
+
 CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size, bool SingleInst, const FEXCore::IR::IRListView* IR,
                                                    FEXCore::Core::DebugData* DebugData, bool CheckTF) {
   FEXCORE_PROFILE_SCOPED("Arm64::EmitJITCode");
@@ -996,6 +1071,10 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
         MarkIfBackEdge(CondJumpOp->TrueBlock, SrcOrder);
         MarkIfBackEdge(CondJumpOp->FalseBlock, SrcOrder);
       }
+    }
+
+    if (IR->GetHeader()->HasPendingState) {
+      ClearPendingStateBeforeStores();
     }
   }
 
@@ -1217,13 +1296,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
       }
 #endif
 
-      // Blocks the decoder made for a guest address start a guest instruction: they carry its offset, or are the entry block.
-      // Emit the pending interrupt check at every entry point (covering inter-multiblock edges and call returns) and at every
-      // intra-multiblock back-edge target (covering all loops, including self-loops and irreducible loops), while skipping
-      // forward-only internal blocks where execution reaches an exit or back-edge in bounded instructions. Blocks inside an
-      // instruction, like a REP loop, have neither, so that loop finishes first.
-      if (CTX->Config.NeedsPendingInterruptFaultCheck &&
-          (BlockIROp->EntryPoint || (BlockIROp->GuestEntryOffset != 0 && IsBackEdgeTarget[BlockIROp->ID]))) {
+      if (CTX->Config.NeedsPendingInterruptFaultCheck && StartsWithInterruptCheck(BlockIROp)) {
         if (!BlockIROp->EntryPoint) {
           DebugData->GuestOpcodes.push_back({BlockIROp->GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
         }

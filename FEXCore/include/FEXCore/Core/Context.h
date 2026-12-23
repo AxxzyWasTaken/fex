@@ -88,7 +88,8 @@ public:
   ///< If the block has guest state at this instruction that it only stores at its end: x87 and MMX registers, upper halves of YMM
   ///< registers. Leaving it there would lose that. General purpose and XMM registers are always up to date between instructions.
   ///< This is false for instructions that have to leave the block anyway if they change code. Those are ones that store more than 32 bytes,
-  ///< and ones in front of a branch that is translated together with code from elsewhere.
+  ///< ones in front of a branch that is translated together with code from elsewhere, and ones where a later instruction can store to
+  ///< memory before the block gets to its next check for signals.
   FEX_DEFAULT_VISIBILITY virtual bool HasPendingState(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) = 0;
 
   ///< State reconstruction helpers

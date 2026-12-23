@@ -1470,6 +1470,7 @@ private:
     // Upper halves of YMM registers, MMX registers and FS and GS bases stay in the cache until the end of the block. X87StackOptimization
     // does the same with the x87 stack, and adds that to the mark.
     const bool PendingState = !GuestInstruction.LeaveAtOnce && (RegCache.Written & ~StaticRegisterMask()) != 0;
+    CurrentHeader->HasPendingState |= PendingState;
     GuestInstruction.Op = _GuestOpcode(GuestInstruction.Offset, CFInverted, PendingState, GuestInstruction.LeaveAtOnce).first;
   }
 

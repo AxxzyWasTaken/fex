@@ -630,7 +630,8 @@ void X87StackOptimization::FlushCachedRegs() {
   for (size_t i = 0; i < FlushValuesPending.size(); i++) {
     if (FlushValuesPending[i]) {
       OrderedNode* TopOffsetAddress = GetOffsetTopAddressWithCache_Slow(i);
-      IREmit->_StoreMemFPR(Size, TopValueCache[i], TopOffsetAddress, IREmit->_InlineConstant(MMBaseOffset()), Size, MemOffsetType::SXTX, 1);
+      IREmit->_StoreMem(RegClass::FPR, Size, TopValueCache[i], TopOffsetAddress, IREmit->_InlineConstant(MMBaseOffset()), Size,
+                        MemOffsetType::SXTX, 1, true);
       // store
       FlushValuesPending[i] = false;
     }
@@ -770,6 +771,7 @@ void X87StackOptimization::Run(IREmitter* Emit) {
         } else if (IROp->Op == OP_GUESTOPCODE && HasPendingState()) {
           auto* Op = IROp->CW<IROp_GuestOpcode>();
           Op->PendingState = !Op->LeaveAtOnce;
+          HeaderOp->HasPendingState |= Op->PendingState;
         }
         continue;
       }

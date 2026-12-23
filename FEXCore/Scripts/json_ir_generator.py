@@ -518,6 +518,7 @@ def print_ir_hassideeffects():
         ("ImplicitFlagClobber", "bool"),
         ("LoweredX87", "bool"),
         ("AccessesGuestMemory", "bool"),
+        ("CodeMayChange", "bool"),
         ("TiedSource", "int8_t"),
     ]:
         output_file.write(
