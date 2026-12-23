@@ -70,6 +70,22 @@ TEST_CASE("Code written through a writable view runs from an executable view") {
   CloseHandle(Section);
 }
 
+TEST_CASE("Writes to code in an executable view") {
+  HANDLE Section = NewSection();
+  REQUIRE(Section);
+  // Each view is new to FEX, so the first call is what has to protect it.
+  for (uint32_t i = 0; i < 8; i++) {
+    auto* RWX = MapViewOfFile(Section, FILE_MAP_WRITE | FILE_MAP_EXECUTE, 0, 0, 0);
+    REQUIRE(RWX);
+    for (uint32_t Value = 1; Value <= 4; Value++) {
+      WriteReturn(RWX, Value);
+      CHECK(reinterpret_cast<Fn>(RWX)() == Value);
+    }
+    UnmapViewOfFile(RWX);
+  }
+  CloseHandle(Section);
+}
+
 TEST_CASE("An unmapped executable view leaves nothing behind at its address") {
   auto* Handler = AddVectoredExceptionHandler(1, ReturnOnExecuteFault);
   HANDLE Section = NewSection();

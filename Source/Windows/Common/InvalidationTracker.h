@@ -63,6 +63,10 @@ private:
   // QueryExecutableRange with IntervalsLock held.
   FEXCore::HLE::ExecutableRangeInfo QueryExecutableRangeLocked(uint64_t Address);
 
+  // Whether Address is executable to the decoder. Learns the view around it if nothing has announced that one.
+  // NOTE: Must be called with IntervalsLock held.
+  bool LearnExecutableViewLocked(uint64_t Address);
+
   // Inserts Interval with the protection Prot if that makes it executable, returns false otherwise.
   // NOTE: Must be called with IntervalsLock held.
   bool InsertIfExecutableLocked(FEXCore::IntervalList<uint64_t>::Interval ProtInterval, ULONG Prot);
