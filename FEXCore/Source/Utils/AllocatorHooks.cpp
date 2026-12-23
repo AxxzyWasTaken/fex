@@ -168,8 +168,13 @@ static void FEX_rp_memory_decommit(void* address, size_t size) {
     return;
   }
 
-  if (madvise(address, size, MADV_DONTNEED)) {
-    fprintf(stderr, "Failed to decommit VMA region.");
+  // rpmalloc expects zeros when it commits the range again. The first call fails for locked memory, see VirtualDontNeed. Writing zeros is
+  // fine here, as nobody reads the range.
+#ifndef MADV_DONTNEED_LOCKED
+  constexpr int MADV_DONTNEED_LOCKED = 24;
+#endif
+  if (madvise(address, size, MADV_DONTNEED) && madvise(address, size, MADV_DONTNEED_LOCKED)) {
+    memset(address, 0, size);
   }
 
   // Drop the protections back to PROT_NONE so the pages are no longer charged towards VmData.

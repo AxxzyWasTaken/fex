@@ -9,6 +9,7 @@
 #include <FEXCore/Utils/TypeDefines.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
@@ -267,4 +268,71 @@ TEST_CASE("Allocator - small requests reserve and release complete host pages") 
   CHECK(Allocator->Mmap(Next, 2 * HostPageSize, Prot, Flags | MAP_FIXED_NOREPLACE, -1, 0) == Next);
 
   Alloc::OSAllocator::ReleaseAllocatorWorkaround(std::move(Allocator));
+}
+
+TEST_CASE("Allocator - VirtualDontNeed clears locked memory") {
+  const size_t PageSize = sysconf(_SC_PAGESIZE);
+  auto* const Memory = static_cast<uint8_t*>(::mmap(nullptr, PageSize * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  REQUIRE(Memory != MAP_FAILED);
+
+  auto* const Page = Memory + PageSize;
+  if (::mlock(Page, PageSize) != 0) {
+    ::munmap(Memory, PageSize * 3);
+    SKIP("Not allowed to lock memory");
+  }
+  REQUIRE(::madvise(Page, PageSize, MADV_DONTNEED) == -1);
+  const bool KeepsLock = ::madvise(Page, PageSize, MADV_DONTNEED_LOCKED) == 0;
+
+  memset(Memory, 0xCC, PageSize * 3);
+  FEXCore::Allocator::VirtualDontNeed(Page, PageSize);
+  CHECK(std::all_of(Page, Page + PageSize, [](uint8_t Byte) { return Byte == 0; }));
+  CHECK(Page[-1] == 0xCC);
+  CHECK(Page[PageSize] == 0xCC);
+  if (KeepsLock) {
+    // It stays locked, like the guest asked for.
+    CHECK(::madvise(Page, PageSize, MADV_DONTNEED) == -1);
+  }
+
+  ::munmap(Memory, PageSize * 3);
+}
+
+TEST_CASE("Allocator - calloc clears memory that was locked when it was freed") {
+  // Enough for several of the allocator's pages of 4 MB, so that it gives some of them back.
+  constexpr size_t NumBlocks = 240, BlockSize = 256 * 1024;
+  const size_t PageSize = sysconf(_SC_PAGESIZE);
+  std::array<uint8_t*, NumBlocks> Blocks {};
+  // The host page in the middle of a block
+  const auto LockedPage = [&](uint8_t* Block) {
+    return reinterpret_cast<uint8_t*>(FEXCore::AlignDown(reinterpret_cast<uintptr_t>(Block + BlockSize / 2), PageSize));
+  };
+
+  size_t NumLocked = 0;
+  for (auto& Block : Blocks) {
+    Block = static_cast<uint8_t*>(FEXCore::Allocator::malloc(BlockSize));
+    REQUIRE(Block != nullptr);
+    memset(Block, 0xCC, BlockSize);
+    NumLocked += ::mlock(LockedPage(Block), PageSize) == 0;
+  }
+  const auto Locked = Blocks;
+  for (auto* Block : Blocks) {
+    FEXCore::Allocator::free(Block);
+  }
+
+  size_t NumDirty = 0;
+  for (auto& Block : Blocks) {
+    Block = static_cast<uint8_t*>(FEXCore::Allocator::calloc(1, BlockSize));
+    REQUIRE(Block != nullptr);
+    NumDirty += !std::all_of(Block, Block + BlockSize, [](uint8_t Byte) { return Byte == 0; });
+  }
+  CHECK(NumDirty == 0);
+
+  for (auto* Block : Locked) {
+    ::munlock(LockedPage(Block), PageSize);
+  }
+  for (auto* Block : Blocks) {
+    FEXCore::Allocator::free(Block);
+  }
+  if (NumLocked != NumBlocks) {
+    SKIP("Not allowed to lock that much memory");
+  }
 }
