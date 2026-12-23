@@ -170,6 +170,16 @@ public:
    */
   void LeaveBlock(FEXCore::Core::InternalThreadState* Thread, void* ucontext, bool SingleInst);
 
+  /**
+   * @brief Lets a thread that was interrupted in JIT code go on, but only to the next place where the code checks for signals
+   *
+   * All guest state is in the context and static registers there, so leaving the block loses nothing. Every loop has such a check.
+   */
+  void LeaveBlockAtNextCheck(FEX::HLE::ThreadStateObject* Thread);
+
+  ///< Makes the next check for signals fault if there is something to do, and only then.
+  void UpdateInterruptFaultPage(const FEX::HLE::ThreadStateObject* ThreadObject) const;
+
 private:
   enum DefaultBehaviourType {
     DEFAULT_TERM,
