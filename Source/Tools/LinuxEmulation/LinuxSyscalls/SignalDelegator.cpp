@@ -348,8 +348,11 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
   // The size of the L1 cache, because LookupCache only knows the new one. With the old size, translated code would look for its targets in
   // the wrong place. The dispatcher would also put them there, where invalidating them doesn't find them.
   const auto L1Mask = State.L1Mask;
+  // Whether CPUID raises a signal, see ARCH_SET_CPUID. The kernel keeps this in the thread, it isn't in the signal frame.
+  const auto CoreFlags = State.CoreFlags;
   memcpy(&State, &Context->GuestState, sizeof(State));
   State.L1Mask = L1Mask;
+  State.CoreFlags = CoreFlags;
 
   // Also whether the interrupted code was in a syscall. A guest handler returns through rt_sigreturn, a syscall the JIT
   // marks with every register spilled and never unmarks, because this restore resumes the interrupted code instead.
