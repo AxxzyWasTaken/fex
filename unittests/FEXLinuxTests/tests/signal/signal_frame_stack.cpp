@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
@@ -14,6 +15,9 @@
 #include <ucontext.h>
 #include <unistd.h>
 
+#ifndef AT_MINSIGSTKSZ
+#define AT_MINSIGSTKSZ 51
+#endif
 #ifndef SS_AUTODISARM
 #define SS_AUTODISARM (1U << 31)
 #endif
@@ -211,6 +215,30 @@ TEST_CASE("signal frame: alignment and what is above it") {
       });
       CHECK(Status == 0);
     }
+  }
+}
+
+// Programs use this value for the size of their alternate stacks.
+TEST_CASE("signal frame: AT_MINSIGSTKSZ") {
+  const size_t MinSize = getauxval(AT_MINSIGSTKSZ);
+  for (int InfoFlag : {0, SA_SIGINFO}) {
+    CAPTURE(InfoFlag, MinSize);
+    const int Status = RunInChild([&] {
+      uint8_t* Stack = MapStack();
+      SetHandler(SIGUSR1, OnSignal, SA_ONSTACK | InfoFlag);
+      for (int Shift = 0; Shift < 64; ++Shift) {
+        uint8_t* End = Stack + StackSize - Shift;
+        SetAltStack(Stack, End - Stack);
+        raise(SIGUSR1);
+        const size_t Used = reinterpret_cast<uintptr_t>(End) - EntryStack;
+        if (!CHECK_IN_CHILD(Entered == Shift + 1) || !CHECK_IN_CHILD(Used <= MinSize)) {
+          dprintf(STDERR_FILENO, "In the child: %zu bytes used, the stack ends %d bytes lower\n", Used, Shift);
+          return false;
+        }
+      }
+      return true;
+    });
+    CHECK(Status == 0);
   }
 }
 

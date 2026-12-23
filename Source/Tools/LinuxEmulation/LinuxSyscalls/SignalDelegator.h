@@ -61,6 +61,9 @@ public:
   SignalDelegator(FEXCore::Context::Context* _CTX, const std::string_view ApplicationName, bool SupportsAVX, bool SupportsSVE256);
   ~SignalDelegator() override;
 
+  ///< The most that a signal needs on the guest's stack before its handler starts, without the red zone. For AT_MINSIGSTKSZ.
+  static uint64_t GetMaxFrameSize(bool Is64Bit, bool HasAVX);
+
   // Called from the signal trampoline function.
   void HandleSignal(FEX::HLE::ThreadStateObject* Thread, int Signal, void* Info, void* UContext);
 
@@ -319,7 +322,7 @@ private:
     uint64_t HostStack; ///< FEX's pointer to the ContextBackup.
     uint64_t Size;
   };
-  FrameLayout GetFrameLayout(bool SigInfoFrame) const;
+  static FrameLayout GetFrameLayout(bool Is64Bit, bool HasAVX, bool SigInfoFrame);
 
   ///< Returns the stack pointer for the guest's handler, or 0 if the frame has no place. The memory of the frame is writable then.
   uint64_t PlaceFrame(const GuestSigAction& Action, const stack_t& AltStack, uint64_t GuestSP, const FrameLayout& Layout) const;

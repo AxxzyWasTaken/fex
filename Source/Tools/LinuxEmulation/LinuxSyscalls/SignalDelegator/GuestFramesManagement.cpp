@@ -415,7 +415,7 @@ static bool MakeFrameWritable(uint64_t Begin, uint64_t End) {
   return true;
 }
 
-SignalDelegator::FrameLayout SignalDelegator::GetFrameLayout(bool SigInfoFrame) const {
+SignalDelegator::FrameLayout SignalDelegator::GetFrameLayout(bool Is64Bit, bool HasAVX, bool SigInfoFrame) {
   // From the stack pointer on, a signal frame has these parts:
   // - 64 bit: the return address, ucontext_t and siginfo_t. 32 bit: SigFrame_i32 or RTSigFrame_i32, which begin with the return address.
   // - The FP state, whose FXSAVE area is aligned to 64 bytes. In 32 bit, a part in the older FSAVE format comes first.
@@ -427,14 +427,14 @@ SignalDelegator::FrameLayout SignalDelegator::GetFrameLayout(bool SigInfoFrame) 
   uint64_t FPStateSize {};
   // The ABIs want the stack to be aligned to 16 bytes before a call. A handler starts like after the call, with the return address below that.
   uint64_t Misalignment {};
-  if (Is64BitMode) {
+  if (Is64Bit) {
     Begin = sizeof(uint64_t) + sizeof(FEXCore::x86_64::ucontext_t) + sizeof(siginfo_t);
-    FPStateSize = SupportsAVX ? sizeof(FEXCore::x86_64::xstate) : sizeof(FEXCore::x86_64::_libc_fpstate);
+    FPStateSize = HasAVX ? sizeof(FEXCore::x86_64::xstate) : sizeof(FEXCore::x86_64::_libc_fpstate);
     Misalignment = 16 - sizeof(uint64_t);
   } else {
     Begin = SigInfoFrame ? sizeof(RTSigFrame_i32) : sizeof(SigFrame_i32);
     FSaveSize = sizeof(FEXCore::x86::_libc_fpstate) - sizeof(FEXCore::x86_64::_libc_fpstate);
-    FPStateSize = SupportsAVX ? sizeof(FEXCore::x86::xstate) : sizeof(FEXCore::x86::_libc_fpstate);
+    FPStateSize = HasAVX ? sizeof(FEXCore::x86::xstate) : sizeof(FEXCore::x86::_libc_fpstate);
     Misalignment = 16 - sizeof(uint32_t);
   }
 
@@ -445,6 +445,13 @@ SignalDelegator::FrameLayout SignalDelegator::GetFrameLayout(bool SigInfoFrame) 
   Layout.HostStack = FEXCore::AlignUp(Layout.FPState + FPStateSize + Misalignment, sizeof(uint64_t)) - Misalignment;
   Layout.Size = Layout.HostStack + sizeof(uint64_t);
   return Layout;
+}
+
+uint64_t SignalDelegator::GetMaxFrameSize(bool Is64Bit, bool HasAVX) {
+  // In 32 bit, the frame without siginfo is the larger one. In 64 bit there is only one kind.
+  const uint64_t Size = GetFrameLayout(Is64Bit, HasAVX, false).Size;
+  // Aligning the FXSAVE area can take up to 63 bytes. Linux also rounds this up to 16.
+  return FEXCore::AlignUp(Size + 63, 16);
 }
 
 uint64_t SignalDelegator::PlaceFrame(const GuestSigAction& Action, const stack_t& AltStack, uint64_t GuestSP, const FrameLayout& Layout) const {

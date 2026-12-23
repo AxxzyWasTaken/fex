@@ -397,7 +397,7 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
     // number too.
     const uint64_t Popped = Is64BitMode || Type == RestoreType::TYPE_NONREALTIME ? 8 : 4;
     const uint64_t FrameSP = Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RSP] - Popped;
-    OldSP = *reinterpret_cast<uint64_t*>(FrameSP + GetFrameLayout(Type == RestoreType::TYPE_REALTIME).HostStack);
+    OldSP = *reinterpret_cast<uint64_t*>(FrameSP + GetFrameLayout(Is64BitMode, SupportsAVX, Type == RestoreType::TYPE_REALTIME).HostStack);
   }
 
   uintptr_t NewSP = OldSP;
@@ -637,7 +637,7 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
   BeginFaultingAccess(ThreadObject, FaultSignals);
 
   const bool SigInfoFrame = (GuestAction->sa_flags & SA_SIGINFO) == SA_SIGINFO;
-  const FrameLayout Layout = GetFrameLayout(SigInfoFrame);
+  const FrameLayout Layout = GetFrameLayout(Is64BitMode, SupportsAVX, SigInfoFrame);
   const uint64_t NewGuestSP = PlaceFrame(*GuestAction, *GuestStack, OldGuestSP, Layout);
   if (NewGuestSP == 0) {
     // No frame, see below
