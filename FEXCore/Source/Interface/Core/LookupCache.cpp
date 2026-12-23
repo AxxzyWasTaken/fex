@@ -18,9 +18,13 @@ $end_info$
 #include <cstring>
 
 namespace FEXCore {
-GuestToHostMap::GuestToHostMap()
-  : BlockLinks_mbr {"FEXMem_BlockLinks"} {
-  BlockLinks_pma = fextl::make_unique<std::pmr::polymorphic_allocator<std::byte>>(&BlockLinks_mbr);
+GuestToHostMap::GuestToHostMap() {
+  CreateBlockLinks();
+}
+
+void GuestToHostMap::CreateBlockLinks() {
+  BlockLinks_mbr = fextl::make_unique<fextl::pmr::named_monotonic_page_buffer_resource>("FEXMem_BlockLinks");
+  BlockLinks_pma = fextl::make_unique<std::pmr::polymorphic_allocator<std::byte>>(BlockLinks_mbr.get());
   // Setup our PMR map.
   BlockLinks = BlockLinks_pma->new_object<BlockLinksMapType>();
 }
@@ -299,43 +303,140 @@ void GuestToHostMap::ClearCache(const LookupCacheWriteLockToken& lk) {
   DropReusableBlocks(lk);
 }
 
-fextl::vector<GuestToHostMap::RecordedLink> GuestToHostMap::Retire(const LookupCacheWriteLockToken& lk, bool KeepForReuse) {
-  fextl::vector<RecordedLink> Links;
+GuestToHostMap::RetiredTables GuestToHostMap::Retire(const LookupCacheWriteLockToken& lk) {
   {
     std::lock_guard LinksLk(BlockLinksLock);
-    Links.reserve(BlockLinks->size());
-    for (auto& [Tag, Delinker] : *BlockLinks) {
-      Links.emplace_back(Tag.HostLink, Delinker);
-    }
-
-    // The map and all of its nodes live in the monotonic arena. Nothing references them anymore,
-    // so the arena can be handed back to the OS right away instead of waiting for the final owner.
-    BlockLinks_mbr.release();
-    BlockLinks = BlockLinks_pma->new_object<BlockLinksMapType>();
-  }
-
-  Carried.store(nullptr, std::memory_order_relaxed);
-  CarriedStorage.reset();
-
-  RetiredCodePages.reserve(CodePages.size());
-  for (const auto& [Page, Entries] : CodePages) {
-    RetiredCodePages.push_back(Page);
+    ReuseBlocksLinked = !BlockLinks->empty();
   }
 
   // No block of this generation may be found through L3 anymore. Once delinked, its blocks can still be copied elsewhere.
-  if (KeepForReuse) {
-    ReuseBlockList = std::move(BlockList);
-    ReuseCodePages = std::move(CodePages);
-    ReuseBlocks = std::move(Blocks);
-    ReuseBlocksLinked = !Links.empty();
-  } else {
-    DropReusableBlocks(lk);
-  }
+  ReuseBlockList = std::move(BlockList);
+  ReuseBlocks = std::move(Blocks);
+  RetiredCodePages = std::move(CodePages);
   BlockList.clear();
-  FunctionStarts.clear();
-  CodePages.clear();
   Blocks.clear();
-  return Links;
+  CodePages.clear();
+
+  Carried.store(nullptr, std::memory_order_relaxed);
+  RetiredTables Tables {std::move(FunctionStarts), std::move(CarriedStorage)};
+  FunctionStarts.clear();
+  return Tables;
+}
+
+GuestToHostMap::LinkStorage GuestToHostMap::LinksSevered(const LookupCacheWriteLockToken&) {
+  std::lock_guard LinksLk(BlockLinksLock);
+  // The map and all of its nodes live in this memory. Nothing references them anymore, so it can be handed back to the OS right away
+  // instead of waiting for the final owner.
+  LinkStorage Storage {std::move(BlockLinks_mbr), std::move(BlockLinks_pma)};
+  CreateBlockLinks();
+  ReuseBlocksLinked = false;
+  return Storage;
+}
+
+bool GuestToHostMap::SurvivorSearch::ListExits() {
+  if (!LastExit) {
+    std::lock_guard lk(Map.BlockLinksLock);
+    Exits.reserve(Map.BlockLinks->size());
+  }
+  return Map.ForNextLinks(LastExit, ExitsPerStep, [this](const BlockLinkTag& Tag, const FEXCore::Context::BlockDelinkerFunc& Delinker) {
+    Exits.push_back({reinterpret_cast<uint64_t>(Tag.HostLink), Tag.GuestDestination, Delinker});
+  });
+}
+
+void GuestToHostMap::SurvivorSearch::Select(uint64_t Begin) {
+  auto Record = Map.Blocks.find(Begin);
+  if (Record == Map.Blocks.end()) {
+    return;
+  }
+  const auto Size = FEXCore::AlignUp(Record->second.Size, 16);
+  if (Bytes + Size <= MaxBytes && Selected.try_emplace(Begin, Record->second.Size).second) {
+    Bytes += Size;
+    Pending.push_back(Begin);
+  }
+}
+
+bool GuestToHostMap::SurvivorSearch::FindUsedBlocks() {
+  auto lk = Map.AcquireReadLock();
+
+  // The entries of these tables are in one array. New ones are added at its end, and the last one takes the place of one that is removed.
+  const auto LookAtNext = [](const auto& Table, size_t& NumSeen, auto&& Look) {
+    const size_t End = std::min(NumSeen + EntriesPerStep, Table.size());
+    for (; NumSeen < End; ++NumSeen) {
+      Look(*(Table.begin() + NumSeen));
+    }
+    return NumSeen < Table.size();
+  };
+
+  if (LookAtNext(Map.Blocks, NumBlocksSeen, [this](const auto& Block) {
+        if (Block.second.Origin == BlockOrigin::Reused) {
+          Select(Block.first);
+        }
+      })) {
+    return true;
+  }
+
+  if (LookAtNext(Map.BlockList, NumEntriesSeen, [this](const auto& Entry) {
+        if (std::atomic_ref(Entry.second.Used).load(std::memory_order_relaxed) && Entry.second.BlockBegin) {
+          Select(Entry.second.BlockBegin);
+        }
+      })) {
+    return true;
+  }
+
+  const auto* Snap = Map.GetCarriedSnapshot();
+  return Snap && LookAtNext(Snap->Entries, NumCarriedSeen, [this](const auto& Entry) {
+           if (std::atomic_ref(Entry.second.Used).load(std::memory_order_relaxed)) {
+             if (auto It = Map.BlockList.find(Entry.first); It != Map.BlockList.end() && It->second.BlockBegin) {
+               Select(It->second.BlockBegin);
+             }
+           }
+         });
+}
+
+bool GuestToHostMap::SurvivorSearch::FollowExits() {
+  auto lk = Map.AcquireReadLock();
+  for (size_t i = 0; i < BlocksPerStep && !Pending.empty(); ++i) {
+    const auto From = Pending.back();
+    Pending.pop_back();
+    for (const auto& Exit : ExitsWithin(From, Selected.at(From))) {
+      if (auto Target = Map.BlockList.find(Exit.Target); Target != Map.BlockList.end() && Target->second.BlockBegin) {
+        Select(Target->second.BlockBegin);
+      }
+    }
+  }
+  return !Pending.empty();
+}
+
+GuestToHostMap::SurvivingBlocks GuestToHostMap::SurvivorSearch::Take(size_t Count) {
+  auto lk = Map.AcquireReadLock();
+  SurvivingBlocks Survivors;
+  for (; Count && HasMore(); --Count) {
+    const auto [Begin, Size] = Found[NumTaken++];
+    const auto Record = Map.Blocks.find(Begin);
+    if (Record == Map.Blocks.end()) {
+      continue;
+    }
+
+    ReusableBlock Block {Begin, Size, {}, {}};
+    for (auto Entry : Record->second.Entries) {
+      auto It = Map.BlockList.find(Entry);
+      if (It != Map.BlockList.end() && It->second.BlockBegin == Begin) {
+        if (Block.Entries.empty()) {
+          const auto Pages = It->second.CodePages();
+          Block.CodePages.assign(Pages.begin(), Pages.end());
+        }
+        Block.Entries.emplace_back(Entry, It->second.HostCode);
+      }
+    }
+    if (Block.Entries.empty()) {
+      continue;
+    }
+    for (const auto& Exit : ExitsWithin(Begin, Size)) {
+      Survivors.Links.push_back({reinterpret_cast<FEXCore::Context::ExitFunctionLinkData*>(Exit.Address), Survivors.Blocks.size(), Exit.Delinker});
+    }
+    Survivors.Blocks.emplace_back(std::move(Block));
+  }
+  return Survivors;
 }
 
 } // namespace FEXCore

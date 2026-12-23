@@ -164,6 +164,15 @@ struct CodeBuffer {
     };
   }
 
+  // Has the kernel provide the memory for the next Size bytes of code. Other threads may be writing code there already.
+  void TouchNext(size_t Size) {
+    uint8_t* const Begin = CodeBufferOffset.load(std::memory_order_relaxed);
+    uint8_t* const End = Begin + std::min<size_t>(Size, CodeBufferEnd - Begin);
+    for (auto Byte = Begin; Byte < End; Byte += FEXCore::Utils::FEX_PAGE_SIZE) {
+      std::atomic_ref<uint8_t>(*Byte).fetch_or(0, std::memory_order_relaxed);
+    }
+  }
+
   // Returns the total number of bytes available for storing code
   size_t UsableSize() const {
     return UsableBytes;

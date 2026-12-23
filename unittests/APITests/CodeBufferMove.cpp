@@ -141,7 +141,7 @@ TEST_CASE("CodeBufferMove - mappings own their pages across growth, replacement 
     CHECK(std::ranges::equal(Entry.CodePages(), std::span {Pages}.first(Count)));
   }
 
-  REQUIRE(Map.Retire(Lock, true).empty());
+  (void)Map.Retire(Lock);
   const auto Block = Map.TakeReusableBlock(Guest, Lock);
   REQUIRE(Block);
   CHECK(std::ranges::equal(Block->CodePages, std::span {Pages}.first(2)));
@@ -351,13 +351,13 @@ TEST_CASE("CodeBufferMove - CarriedSnapshot repopulates lock-free while write lo
 
   // Publish carried blocks into New with a CarriedSnapshot, as CarrySurvivingBlocks does.
   {
-    auto Snap = fextl::make_unique<GuestToHostMap::CarriedSnapshot>();
     GuestToHostMap::ReusableBlock BlockA {0x1000, 64, {{MoveEnv::A, 0x1000}}, {MoveEnv::Page}};
     GuestToHostMap::ReusableBlock BlockB {0x2000, 64, {{B2, 0x2000}}, {Page2}};
     auto lk = New.AcquireWriteLock();
-    New.AddCarriedBlock(BlockA, 0x5000, lk, Snap.get());
-    New.AddCarriedBlock(BlockB, 0x6000, lk, Snap.get());
-    New.PublishCarriedSnapshot(std::move(Snap), lk);
+    New.CarriedStorage = fextl::make_unique<GuestToHostMap::CarriedSnapshot>();
+    New.AddCarriedBlock(BlockA, 0x5000, lk, New.CarriedStorage.get());
+    New.AddCarriedBlock(BlockB, 0x6000, lk, New.CarriedStorage.get());
+    New.PublishCarriedSnapshot(lk);
   }
 
   // Holding New's exclusive write lock proves MoveToGuestToHostMap never touches New.Lock.
@@ -368,12 +368,11 @@ TEST_CASE("CodeBufferMove - CarriedSnapshot repopulates lock-free while write lo
   CHECK(Env.Cached(MoveEnv::A) == 0x5000);
   CHECK(Env.Cached(B2) == 0x6000);
 
-  // CarriedEntry::Used was marked lock-free, so FindSurvivingBlocks carries both forward.
+  // CarriedEntry::Used was marked lock-free, so SurvivorSearch carries both forward.
   {
-    auto RLk = New.AcquireReadLock();
-    std::lock_guard LinksLk(New.BlockLinksLock);
-    const auto Survivors = New.FindSurvivingBlocks(1024, RLk, LinksLk);
-    REQUIRE(Survivors.Blocks.size() == 2);
+    GuestToHostMap::SurvivorSearch Search {New, 1024};
+    Search.Run([](auto&& Step) { return Step(); });
+    CHECK(Search.NumFound() == 2);
   }
 
   // InvalidateRange drops invalidated pages/entries from CarriedSnapshot too.

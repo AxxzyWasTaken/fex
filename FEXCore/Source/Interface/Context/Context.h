@@ -490,9 +490,15 @@ public:
   // Copies the blocks likely to run again into the latest CodeBuffer generation (see CarrySurvivingBlocks), then drops lookup data
   // of every generation older than the latest one and clears the thread-local caches of all threads still executing from those
   // generations, so that they return to the dispatcher at their next block exit and migrate to the latest generation. Then severs
-  // the block links of those generations. Runs on CodeBufferRetirer, without the CodeInvalidationMutex held; takes it exclusively,
-  // and shared around the parts that don't need it exclusively.
+  // the block links of those generations. Runs on CodeBufferRetirer, without the CodeInvalidationMutex held; takes it exclusively
+  // for a short part, and shared for each of many small steps. As soon as a thread that changes code waits for it, all others have to
+  // wait as well, so holding it for long would stop the program.
   void RetireOldCodeBuffers();
+  // One RetireOldCodeBuffers at a time. Everything it does is done under CodeInvalidationMutex as well, one consistent step after the
+  // other. So a fork, which holds that exclusively, only cuts it short.
+  FEXCore::ForkableUniqueMutex RetireLock;
+  // Runs a step with CodeInvalidationMutex held shared, and returns what it returns. Threads can invalidate code between two steps.
+  bool RunRetireStep(auto&& Step);
   // Has CodeBufferRetirer run RetireOldCodeBuffers, so that the thread whose compile started a new generation doesn't wait for it.
   void QueueRetireOldCodeBuffers();
 
@@ -501,21 +507,14 @@ public:
   fextl::shared_ptr<CPU::CodeBuffer> ReuseSource;
   uintptr_t ReuseRetiredBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP);
 
-  // The links of retired generations that RetireOldCodeBuffers didn't sever yet, grouped by retired CodeBuffer
-  // range so SeverRetiredLinks can coalesce icache flushes. Invalidation severs them too, as it can run before
-  // RetireOldCodeBuffers gets to it. Taken with CodeInvalidationMutex held.
-  struct UnseveredLinkBatch {
-    uintptr_t BufferBase;
-    uintptr_t BufferEnd;
-    fextl::vector<std::pair<ExitFunctionLinkData*, BlockDelinkerFunc>> Links;
-  };
-  std::mutex UnseveredLinksLock;
-  fextl::vector<UnseveredLinkBatch> UnseveredLinks;
-  // Severs the above, after which ReuseSource's blocks may be copied. Requires CodeInvalidationMutex to be held.
+  // Retired generations that still have links. Only RetireOldCodeBuffers uses this. Invalidation severs the links to the blocks that it
+  // drops (see GuestToHostMap::InvalidateRange).
+  fextl::vector<fextl::shared_ptr<CPU::CodeBuffer>> UnseveredBuffers;
+  // Severs the links of the above, after which ReuseSource's blocks may be copied.
   void SeverRetiredLinks();
   // Copies the blocks of Source, the generation about to be retired, that are likely to run again into Latest, linked to each other
-  // as they were (see GuestToHostMap::FindSurvivingBlocks), so that a code buffer turnover doesn't send every thread back for its
-  // working set. Freezes the links of Source. Requires CodeInvalidationMutex to be held, which keeps every block and link in place.
+  // as they were (see GuestToHostMap::SurvivorSearch), so that a code buffer turnover doesn't send every thread back for its
+  // working set. Freezes the links of Source.
   void CarrySurvivingBlocks(CPU::CodeBuffer& Source, CPU::CodeBuffer& Latest);
   // Carried blocks not in any thread's AccumulatedJITReuseCount yet
   std::atomic<uint64_t> CarriedBlocksToCount {};

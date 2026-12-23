@@ -646,6 +646,11 @@ void ContextImpl::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThread
     }
     // Only the forking thread survives in the child: not the thread of CodeBufferRetirer either, so it can't be joined.
     CodeBufferRetirerLock.StealAndDropActiveLocks();
+    RetireLock.StealAndDropActiveLocks();
+    if (!UnseveredBuffers.empty()) {
+      // The child has to go on where that thread was.
+      RetirePending.store(true, std::memory_order_relaxed);
+    }
     (void)CodeBufferRetirer.release();
     CustomIRMutex.StealAndDropActiveLocks();
     ThreadListLock.StealAndDropActiveLocks();
@@ -1606,6 +1611,12 @@ void ContextImpl::QueueRetireOldCodeBuffers() {
 void ContextImpl::RetireOldCodeBuffers() {
   FEXCORE_PROFILE_SCOPED("RetireOldCodeBuffers");
 
+  // A thread that PrepareForRightsChange is ending can still be in here when the next one starts.
+  std::scoped_lock RetireLk {RetireLock};
+
+  // A fork can have left these to the child.
+  SeverRetiredLinks();
+
   // Collect every live generation other than the latest one. Strong references keep them alive for the
   // duration of this function only; the memory itself is released once the last thread leaves a generation.
   fextl::vector<fextl::shared_ptr<CPU::CodeBuffer>> Retired;
@@ -1615,15 +1626,16 @@ void ContextImpl::RetireOldCodeBuffers() {
   // freeing lookup tables takes a while, and no thread needs to wait for it.
   fextl::shared_ptr<CPU::CodeBuffer> PrevReuseSource;
   GuestToHostMap::ReuseTables PrevReuseTables;
+  fextl::vector<GuestToHostMap::RetiredTables> RetiredTables;
 
-  // 1. Copy the blocks that keep running across generations from the one about to be retired into the newest one now, in one go,
-  //    instead of having every thread come back for them one cache miss at a time. Shared: threads keep running and compiling
+  // 1. Copy the blocks that keep running across generations from the one about to be retired into the newest one now,
+  //    instead of having every thread come back for them one cache miss at a time. Threads keep running and compiling
   //    meanwhile. Not while JIT symbols are registered: copies would have none.
   auto Latest = GetLatest();
   if (!Config.BlockJITNaming() && !Config.LibraryJITNaming() && !Config.GDBSymbols()) {
-    auto lk = GuardSignalDeferringSectionWithFallback<std::shared_lock>(CodeInvalidationMutex, nullptr);
     fextl::shared_ptr<CPU::CodeBuffer> Source;
     {
+      auto lk = GuardSignalDeferringSectionWithFallback<std::shared_lock>(CodeInvalidationMutex, nullptr);
       std::scoped_lock lk2 {CodeBufferListLock};
       for (auto& Weak : CodeBufferList) {
         if (auto Strong = Weak.lock(); Strong && Strong != Latest && !Strong->Retired) {
@@ -1671,13 +1683,8 @@ void ContextImpl::RetireOldCodeBuffers() {
     // 2. Drop the L3 lookup data of the retired generations: no lookup can find their blocks anymore. Their links are severed in
     //    step 4. The newest one keeps its blocks for ReuseRetiredBlock, in place of the one kept before.
     for (auto& Buffer : Retired) {
-      auto Links = Buffer->LookupCache->Retire(Buffer->LookupCache->AcquireWriteLock(), Buffer == Retired.back());
-      if (!Links.empty()) {
-        const auto Base = reinterpret_cast<uintptr_t>(Buffer->GetBufferBase());
-        const auto End = Base + Buffer->AllocatedSpaceUsed();
-        std::scoped_lock UnseveredLk {UnseveredLinksLock};
-        UnseveredLinks.push_back({Base, End, std::move(Links)});
-      }
+      RetiredTables.emplace_back(Buffer->LookupCache->Retire(Buffer->LookupCache->AcquireWriteLock()));
+      UnseveredBuffers.push_back(Buffer);
     }
     if (ReuseSource) {
       auto WriteLock = ReuseSource->LookupCache->AcquireWriteLock();
@@ -1711,12 +1718,8 @@ void ContextImpl::RetireOldCodeBuffers() {
 
   // 4. Sever every link of the retired generations, so that no block of theirs can reach another one without a cache lookup.
   //    Threads still running their linked code then leave at their next block exit. This needs no exclusive section: no link of a
-  //    retired generation is recorded anymore, and nothing copies their blocks before this is done. Shared, it keeps invalidation
-  //    from running meanwhile, but not the threads that leave, as they wait for nothing else.
-  {
-    auto lk = GuardSignalDeferringSectionWithFallback<std::shared_lock>(CodeInvalidationMutex, nullptr);
-    SeverRetiredLinks();
-  }
+  //    retired generation is recorded anymore, and nothing copies their blocks before this is done.
+  SeverRetiredLinks();
 
   // 5. Nothing can look these generations up anymore. Any thread still inside one leaves at its next block exit
   //    (or when it returns from a blocking syscall / signal handler). Tell the kernel to reclaim these pages first
@@ -1729,154 +1732,175 @@ void ContextImpl::RetireOldCodeBuffers() {
   }
 }
 
+bool ContextImpl::RunRetireStep(auto&& Step) {
+  auto lk = GuardSignalDeferringSectionWithFallback<std::shared_lock>(CodeInvalidationMutex, nullptr);
+  return Step();
+}
+
 void ContextImpl::SeverRetiredLinks() {
-  std::scoped_lock lk {UnseveredLinksLock};
-  if (UnseveredLinks.empty()) {
-    return;
-  }
-  for (auto& Batch : UnseveredLinks) {
+  while (!UnseveredBuffers.empty()) {
+    const auto Buffer = UnseveredBuffers.back();
+    auto& Map = *Buffer->LookupCache;
+    const auto Base = reinterpret_cast<uintptr_t>(Buffer->GetBufferBase());
+    const auto End = Base + Buffer->AllocatedSpaceUsed();
+
     uintptr_t MinAddr = UINTPTR_MAX;
     uintptr_t MaxAddr = 0;
-    for (auto [Record, Delinker] : Batch.Links) {
-      if (void* Patched = Delinker(Record, false)) {
-        const auto Addr = reinterpret_cast<uintptr_t>(Patched);
-        if (Addr >= Batch.BufferBase && Addr + 4 <= Batch.BufferEnd) {
-          MinAddr = std::min(MinAddr, Addr);
-          MaxAddr = std::max(MaxAddr, Addr);
-        } else {
-          // Callsite lives outside this CodeBuffer's VMA (e.g. a mapped AOT CodeCache).
-          ARMEmitter::Emitter::ClearICache(Patched, 4);
-        }
+    const auto Patched = [&](void* Address) {
+      const auto Addr = reinterpret_cast<uintptr_t>(Address);
+      if (Addr >= Base && Addr + 4 <= End) {
+        MinAddr = std::min(MinAddr, Addr);
+        MaxAddr = std::max(MaxAddr, Addr);
+      } else {
+        // Callsite lives outside this CodeBuffer's VMA (e.g. a mapped AOT CodeCache).
+        ARMEmitter::Emitter::ClearICache(Address, 4);
       }
-    }
+    };
+    std::optional<GuestToHostMap::BlockLinkTag> Last;
+    while (RunRetireStep([&] { return Map.SeverLinks(Last, Patched); })) { }
+
+    // Threads only have to leave this code at some point, and what gets invalidated meanwhile clears the cache for its own links. So
+    // nothing has to wait for this.
     if (MinAddr <= MaxAddr) {
       ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(MinAddr), (MaxAddr - MinAddr) + 4);
     }
-  }
-  UnseveredLinks = {};
-  // Every retired generation is delinked now, including the one with the blocks to reuse.
-  if (ReuseSource) {
-    auto WriteLock = ReuseSource->LookupCache->AcquireWriteLock();
-    ReuseSource->LookupCache->LinksSevered(WriteLock);
+
+    // Freed without holding any lock
+    GuestToHostMap::LinkStorage Links;
+    GuestToHostMap::ReuseTables Tables;
+    RunRetireStep([&] {
+      auto WriteLock = Map.AcquireWriteLock();
+      Links = Map.LinksSevered(WriteLock);
+      if (Buffer != ReuseSource) {
+        Tables = Map.TakeReuseTables(WriteLock);
+      }
+      UnseveredBuffers.pop_back();
+      return false;
+    });
   }
 }
 
 void ContextImpl::CarrySurvivingBlocks(CPU::CodeBuffer& Source, CPU::CodeBuffer& Latest) {
   auto& SourceMap = *Source.LookupCache;
-  {
+  auto& Map = *Latest.LookupCache;
+
+  const bool Started = RunRetireStep([&] {
     std::lock_guard LinksLk(SourceMap.BlockLinksLock);
-    if (SourceMap.LinksFrozen) {
-      // Carried already
-      return;
-    }
-    SourceMap.LinksFrozen = true;
+    // If it is set, a parent process has started this before it forked.
+    return !std::exchange(SourceMap.LinksFrozen, true);
+  });
+  if (!Started) {
+    return;
   }
 
   // At most half of the generation, so that it can't fill up with carried code alone
   const size_t Half = Latest.UsableSize() / 2;
   const size_t Budget = Half > Latest.AllocatedSpaceUsed() ? Half - Latest.AllocatedSpaceUsed() : 0;
-  GuestToHostMap::SurvivingBlocks Survivors;
-  {
-    auto lk = SourceMap.AcquireReadLock();
-    std::lock_guard LinksLk(SourceMap.BlockLinksLock);
-    Survivors = SourceMap.FindSurvivingBlocks(Budget, lk, LinksLk);
-  }
-  size_t Size = 0;
-  for (const auto& Block : Survivors.Blocks) {
-    Size += AlignUp(Block.Size, 16);
-  }
-  if (!Size) {
-    return;
-  }
-  auto Allocation = Latest.AtomicAllocateBuffer(Size);
-  if (!Allocation.BufferAllocationOffset) {
+  GuestToHostMap::SurvivorSearch Search {SourceMap, Budget};
+  Search.Run([this](auto&& Step) { return RunRetireStep(Step); });
+  if (!Search.FoundBytes()) {
     return;
   }
 
-  // The copies, and the host code of their entry points
-  auto Dest = Allocation.BufferAllocationOffset;
-  fextl::vector<uint64_t> NewBegins;
-  NewBegins.reserve(Survivors.Blocks.size());
-  fextl::robin_map<uint64_t, uint64_t> NewHostCode;
-  NewHostCode.reserve(Survivors.Blocks.size());
-  for (const auto& Block : Survivors.Blocks) {
-    memcpy(Dest, reinterpret_cast<const void*>(Block.Begin), AlignUp(Block.Size, 16));
-    NewBegins.push_back(reinterpret_cast<uint64_t>(Dest));
-    for (auto [Entry, OldHost] : Block.Entries) {
-      NewHostCode.emplace(Entry, reinterpret_cast<uint64_t>(Dest) + (OldHost - Block.Begin));
-    }
-    Dest += AlignUp(Block.Size, 16);
-  }
+  // The kernel clears new memory at the first access, and large tables take a while to grow. Do that now rather than while threads wait
+  // for a step.
+  Latest.TouchNext(Search.FoundBytes());
+  auto Snapshot = fextl::make_unique<GuestToHostMap::CarriedSnapshot>();
+  Snapshot->Entries.reserve(Search.NumFound());
+  RunRetireStep([&] {
+    auto WriteLock = Map.AcquireWriteLock();
+    Map.BlockList.reserve(Map.BlockList.size() + Search.NumFound());
+    Map.Blocks.reserve(Map.Blocks.size() + Search.NumFound());
+    Map.CarriedStorage = std::move(Snapshot);
+    return false;
+  });
 
-  // The copies of linked exits branch relative to where their source was, and may have been copied while they were being linked.
-  // With the links frozen, every one of them is known: link them again where the target is in the newest generation, so that threads
-  // don't come back to link them one exit at a time, and undo the link where it isn't.
-  auto& Map = *Latest.LookupCache;
-  fextl::vector<std::pair<FEXCore::Context::ExitFunctionLinkData*, FEXCore::Context::BlockDelinkerFunc>> NewLinks;
-  NewLinks.reserve(Survivors.Links.size());
-  {
-    auto lk = Map.AcquireReadLock();
-    for (const auto& [OldRecord, Block, Delinker] : Survivors.Links) {
-      auto Record = reinterpret_cast<FEXCore::Context::ExitFunctionLinkData*>(
-        NewBegins[Block] + (reinterpret_cast<uint64_t>(OldRecord) - Survivors.Blocks[Block].Begin));
-      uint64_t Target {};
-      if (auto It = NewHostCode.find(Record->GuestRIP); It != NewHostCode.end()) {
-        Target = It->second;
-      } else if (auto Entry = Map.FindBlock(Record->GuestRIP, lk); Entry && !Entry->Counted) {
-        Target = Entry->HostCode;
-      }
-      if (Target) {
-        NewLinks.emplace_back(Record, CPU::Arm64JITCore::LinkBlockExit(Record, Target));
-      } else {
-        // Flushed once for the whole carried allocation below.
-        Delinker(Record, false);
-      }
-    }
-  }
-  ARMEmitter::Emitter::ClearICache(Allocation.BufferAllocationOffset, Size);
-  // Before anything can run them: signal handling finds the block of a host PC through these
-  for (auto Begin : NewBegins) {
-    Latest.MarkBlockStart(reinterpret_cast<const void*>(Begin));
-  }
-
-  // Record the links before anything can find the copies: once found, they could be carried on themselves.
-  bool Frozen;
-  {
-    std::lock_guard LinksLk(Map.BlockLinksLock);
-    Frozen = Map.LinksFrozen;
-    if (!Frozen) {
-      for (auto [Record, Delinker] : NewLinks) {
-        Map.AddBlockLinkLocked(Record->GuestRIP, Record, Delinker);
-      }
-    }
-  }
-  if (Frozen) {
-    // The newest generation is being carried into a newer one already. Leave the copies unused.
-    for (auto [Record, Delinker] : NewLinks) {
-      Delinker(Record, false);
-    }
-    return;
-  }
-
+  // Copy the blocks. The copies of linked exits branch relative to where their source was. With the links frozen, every one of them is
+  // known, so undo these links in the copies. After each step, the new blocks are like any others: threads can find and run them, and
+  // invalidation drops them.
+  //
   // The guest pages of these blocks need no protecting: they were protected when the blocks were compiled, and anything that
   // could have changed that since (a guest write, mprotect, munmap) invalidated the range, which drops its blocks.
-  // A few at a time, which doesn't keep threads from looking blocks up or adding their own for long.
-  // Also build an immutable CarriedSnapshot so threads moving into Latest repopulate L1/L2 without touching Map.Lock.
-  auto Snapshot = fextl::make_unique<GuestToHostMap::CarriedSnapshot>();
-  Snapshot->Entries.reserve(NewHostCode.size());
-  Snapshot->CodePagesPool.reserve(Survivors.Blocks.size());
-  constexpr size_t PublishBatch = 256;
-  for (size_t Batch = 0; Batch < Survivors.Blocks.size(); Batch += PublishBatch) {
-    const size_t BatchEnd = std::min(Batch + PublishBatch, Survivors.Blocks.size());
-    auto lk = Map.AcquireWriteLock();
-    for (size_t i = Batch; i < BatchEnd; ++i) {
-      Map.AddCarriedBlock(Survivors.Blocks[i], NewBegins[i], lk, Snapshot.get());
+  //
+  // CarriedStorage lets threads that move into Latest repopulate L1/L2 without touching Map.Lock.
+  constexpr size_t BlocksPerStep = 64;
+  struct CopiedBlocks {
+    uint8_t* Begin;
+    size_t Size;
+    fextl::vector<ExitFunctionLinkData*> Exits;
+  };
+  fextl::vector<CopiedBlocks> Copies;
+  size_t NumCopied = 0;
+  const auto CopyNext = [&] {
+    const auto Survivors = Search.Take(BlocksPerStep);
+    size_t Size = 0;
+    for (const auto& Block : Survivors.Blocks) {
+      Size += AlignUp(Block.Size, 16);
     }
-    if (BatchEnd == Survivors.Blocks.size()) {
-      Map.PublishCarriedSnapshot(std::move(Snapshot), lk);
+    if (!Size) {
+      return Search.HasMore();
     }
+    const auto Allocation = Latest.AtomicAllocateBuffer(Size);
+    if (!Allocation.BufferAllocationOffset) {
+      return false;
+    }
+
+    auto& Copy = Copies.emplace_back(CopiedBlocks {Allocation.BufferAllocationOffset, Size, {}});
+    auto Dest = Copy.Begin;
+    fextl::vector<uint64_t> NewBegins;
+    NewBegins.reserve(Survivors.Blocks.size());
+    for (const auto& Block : Survivors.Blocks) {
+      memcpy(Dest, reinterpret_cast<const void*>(Block.Begin), AlignUp(Block.Size, 16));
+      NewBegins.push_back(reinterpret_cast<uint64_t>(Dest));
+      Dest += AlignUp(Block.Size, 16);
+    }
+    Copy.Exits.reserve(Survivors.Links.size());
+    for (const auto& [OldRecord, Block, Delinker] : Survivors.Links) {
+      auto Record =
+        reinterpret_cast<ExitFunctionLinkData*>(NewBegins[Block] + (reinterpret_cast<uint64_t>(OldRecord) - Survivors.Blocks[Block].Begin));
+      // Flushed once for the whole step below.
+      Delinker(Record, false);
+      Copy.Exits.push_back(Record);
+    }
+    ARMEmitter::Emitter::ClearICache(Copy.Begin, Copy.Size);
+    // Before anything can run them: signal handling finds the block of a host PC through these
+    for (auto Begin : NewBegins) {
+      Latest.MarkBlockStart(reinterpret_cast<const void*>(Begin));
+    }
+
+    auto WriteLock = Map.AcquireWriteLock();
+    for (size_t i = 0; i < Survivors.Blocks.size(); ++i) {
+      Map.AddCarriedBlock(Survivors.Blocks[i], NewBegins[i], WriteLock, Map.CarriedStorage.get());
+    }
+    NumCopied += Survivors.Blocks.size();
+    return Search.HasMore();
+  };
+  while (RunRetireStep(CopyNext)) { }
+
+  // Link the copies again where the target is in the newest generation, so that threads don't come back to link them one exit at a time.
+  for (const auto& Copy : Copies) {
+    RunRetireStep([&] {
+      {
+        auto ReadLock = Map.AcquireReadLock();
+        std::lock_guard LinksLk(Map.BlockLinksLock);
+        for (auto Record : Copy.Exits) {
+          const auto Entry = Map.FindBlock(Record->GuestRIP, ReadLock);
+          // A thread that has run the copy already can have linked it.
+          if (Entry && !Entry->Counted && !Map.BlockLinks->contains({Record->GuestRIP, Record})) {
+            Map.AddBlockLinkLocked(Record->GuestRIP, Record, CPU::Arm64JITCore::LinkBlockExit(Record, Entry->HostCode));
+          }
+        }
+      }
+      ARMEmitter::Emitter::ClearICache(Copy.Begin, Copy.Size);
+      return false;
+    });
   }
-  CarriedBlocksToCount.fetch_add(Survivors.Blocks.size(), std::memory_order_relaxed);
+
+  RunRetireStep([&] {
+    Map.PublishCarriedSnapshot(Map.AcquireWriteLock());
+    return false;
+  });
+  CarriedBlocksToCount.fetch_add(NumCopied, std::memory_order_relaxed);
 }
 
 bool ContextImpl::InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) {
@@ -1885,9 +1909,6 @@ bool ContextImpl::InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
   LOGMAN_THROW_A_FMT(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
 #endif
-  // A retired generation's links to the blocks being invalidated must go as well, and retired lookup data no longer knows them.
-  SeverRetiredLinks();
-
   bool Invalidated = false;
   std::scoped_lock lk {CodeBufferListLock};
   auto it = CodeBufferList.begin();

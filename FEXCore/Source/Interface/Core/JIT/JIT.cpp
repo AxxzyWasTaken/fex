@@ -597,7 +597,7 @@ static PatchedLink PatchBlockLink(FEXCore::Context::ExitFunctionLinkData* Record
   }
 
   // A copied direct B/BL still has its old displacement. Redirect it to the local thunk
-  // before linking the far target. CarrySurvivingBlocks flushes the whole copy before publication.
+  // before linking the far target. CarrySurvivingBlocks flushes the whole copy.
   if (Copied) {
     DirectBlockDelinker(Record, KnownCallMarkerInst == ExpectedKnownCallMarkerInst, false);
   }

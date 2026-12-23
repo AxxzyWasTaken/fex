@@ -8,6 +8,8 @@
 #include <array>
 #include <cstdint>
 #include <mutex>
+#include <optional>
+#include <vector>
 
 using FEXCore::GuestToHostMap;
 using FEXCore::Context::ExitFunctionLinkData;
@@ -17,7 +19,7 @@ void* Delinker(ExitFunctionLinkData*, bool) {
   return nullptr;
 }
 
-// Blocks of 64 bytes of fake host code, one guest entry point each, on one guest page. FindSurvivingBlocks only reads tables.
+// Blocks of 64 bytes of fake host code, one guest entry point each, on one guest page. SurvivorSearch only reads tables.
 struct CarryEnv {
   GuestToHostMap Map;
   alignas(16) std::array<uint8_t, 64 * 8> Code {};
@@ -51,9 +53,24 @@ struct CarryEnv {
   }
 
   GuestToHostMap::SurvivingBlocks Find(size_t MaxBytes) {
-    auto lk = Map.AcquireReadLock();
-    std::lock_guard LinksLk(Map.BlockLinksLock);
-    return Map.FindSurvivingBlocks(MaxBytes, lk, LinksLk);
+    GuestToHostMap::SurvivorSearch Search {Map, MaxBytes};
+    Search.Run([](auto&& Step) { return Step(); });
+    auto Survivors = Search.Take(SIZE_MAX);
+    CHECK_FALSE(Search.HasMore());
+    return Survivors;
+  }
+
+  // Severs all links of a retired generation and returns how many there were
+  size_t SeverLinks() {
+    size_t Count = 0;
+    std::optional<GuestToHostMap::BlockLinkTag> Last;
+    while (Map.SeverLinks(Last, [](void*) { })) { }
+    {
+      std::lock_guard lk(Map.BlockLinksLock);
+      Count = Map.BlockLinks->size();
+    }
+    (void)Map.LinksSevered(Map.AcquireWriteLock());
+    return Count;
   }
 };
 } // namespace
@@ -127,25 +144,138 @@ TEST_CASE("CodeBufferCarry - entries a block no longer owns are left out") {
   CHECK(Survivors.Blocks[0].Begin == Env.Host(0));
 }
 
-TEST_CASE("CodeBufferCarry - retiring hands back the links, and reuse waits until they are severed") {
+TEST_CASE("CodeBufferCarry - code that is dropped during the search isn't carried") {
+  // Whatever step of the search a thread changes the code after, the block it drops must not be copied.
+  size_t NumSteps = 0;
+  for (size_t DropAfter = 0; DropAfter <= NumSteps; ++DropAfter) {
+    CAPTURE(DropAfter);
+    CarryEnv Env;
+    constexpr uint64_t OtherPage = CarryEnv::Page + 0x4000;
+    constexpr uint64_t OtherGuest = OtherPage + 0x10;
+    Env.AddBlock(0);
+    Env.AddBlock(1);
+    {
+      auto lk = Env.Map.AcquireWriteLock();
+      const std::array Pages {OtherPage};
+      const std::array Entries {OtherGuest};
+      Env.Map.AddBlockMapping(OtherGuest, Pages, reinterpret_cast<void*>(Env.Host(2)), lk, Env.Host(2));
+      Env.Map.AddBlockExecutableRange(Entries, OtherPage, 0x1000, lk);
+      Env.Map.AddBlockRecord(Env.Host(2), 64, Entries, lk, GuestToHostMap::BlockOrigin::Reused);
+    }
+    Env.Use(1);
+    Env.Link(1, 0);
+    {
+      std::lock_guard lk(Env.Map.BlockLinksLock);
+      Env.Map.AddBlockLinkLocked(OtherGuest, reinterpret_cast<ExitFunctionLinkData*>(Env.Host(1) + 48), Delinker);
+    }
+
+    GuestToHostMap::SurvivorSearch Search {Env.Map, 64 * 8};
+    size_t Steps = 0;
+    const auto DropIfDue = [&] {
+      if (Steps == DropAfter) {
+        CHECK(Env.Map.InvalidateRange(OtherPage, 1));
+      }
+    };
+    DropIfDue();
+    Search.Run([&](auto&& Step) {
+      const bool More = Step();
+      ++Steps;
+      DropIfDue();
+      return More;
+    });
+    NumSteps = Steps;
+
+    // One at a time, as large generations are copied in several steps too
+    size_t NumTaken = 0;
+    while (Search.HasMore()) {
+      for (const auto& Block : Search.Take(1).Blocks) {
+        CHECK(Block.Begin == Env.Host(NumTaken));
+        ++NumTaken;
+      }
+    }
+    CHECK(NumTaken == 2);
+  }
+  CHECK(NumSteps >= 3);
+}
+
+TEST_CASE("CodeBufferCarry - the search goes through a large generation in small steps") {
+  constexpr size_t NumBlocks = 10000;
+  GuestToHostMap Map;
+  const auto HostOf = [](size_t Block) -> uint64_t {
+    return 0x1000'0000 + Block * 64;
+  };
+  const auto GuestOf = [](size_t Block) -> uint64_t {
+    return 0x40'0000 + Block * 64;
+  };
+  {
+    auto lk = Map.AcquireWriteLock();
+    for (size_t i = 0; i < NumBlocks; ++i) {
+      const std::array<uint64_t, 1> Pages {GuestOf(i) & ~0xFFFULL};
+      const std::array Entries {GuestOf(i)};
+      Map.AddBlockMapping(Entries[0], Pages, reinterpret_cast<void*>(HostOf(i)), lk, HostOf(i));
+      Map.AddBlockExecutableRange(Entries, Pages[0], 0x1000, lk);
+      Map.AddBlockRecord(HostOf(i), 64, Entries, lk);
+      // Each block links to the one before it, so that the last one brings all of them.
+      if (i) {
+        Map.AddBlockLink(GuestOf(i - 1), reinterpret_cast<ExitFunctionLinkData*>(HostOf(i) + 32), Delinker, lk);
+      }
+    }
+  }
+  Map.FindBlock(GuestOf(NumBlocks - 1), Map.AcquireReadLock())->MarkUsed();
+
+  GuestToHostMap::SurvivorSearch Search {Map, SIZE_MAX};
+  size_t Steps = 0;
+  Search.Run([&](auto&& Step) {
+    ++Steps;
+    return Step();
+  });
+  CHECK(Steps > NumBlocks / 1024);
+  CHECK(Search.NumFound() == NumBlocks);
+  CHECK(Search.FoundBytes() == NumBlocks * 64);
+
+  size_t Next = 0;
+  while (Search.HasMore()) {
+    const auto Survivors = Search.Take(64);
+    CHECK(Survivors.Blocks.size() <= 64);
+    CHECK(Survivors.Links.size() == Survivors.Blocks.size() - (Next == 0));
+    for (const auto& Block : Survivors.Blocks) {
+      CHECK(Block.Begin == HostOf(Next));
+      ++Next;
+    }
+  }
+  CHECK(Next == NumBlocks);
+}
+
+TEST_CASE("CodeBufferCarry - a retired generation can be reused once its links are severed") {
+  static std::vector<uint64_t> Severed;
+  Severed.clear();
   CarryEnv Env;
   Env.AddBlock(0);
   Env.AddBlock(1);
-  Env.Link(1, 0);
+  {
+    std::lock_guard lk(Env.Map.BlockLinksLock);
+    Env.Map.AddBlockLinkLocked(CarryEnv::Guest(0), reinterpret_cast<ExitFunctionLinkData*>(Env.Host(1) + 32),
+                               [](ExitFunctionLinkData* Record, bool) -> void* {
+                                 Severed.push_back(reinterpret_cast<uint64_t>(Record));
+                                 return Record;
+                               });
+  }
 
-  const auto Links = [&] {
-    auto lk = Env.Map.AcquireWriteLock();
-    return Env.Map.Retire(lk, true);
-  }();
-  REQUIRE(Links.size() == 1);
-  CHECK(reinterpret_cast<uint64_t>(Links[0].first) == Env.Host(1) + 32);
-  CHECK(Links[0].second == &Delinker);
+  (void)Env.Map.Retire(Env.Map.AcquireWriteLock());
+  CHECK(Severed.empty());
   CHECK(Env.Map.FindBlock(CarryEnv::Guest(0), Env.Map.AcquireReadLock()) == nullptr);
+  // A copy of block 1 would still branch to block 0 in the retired generation
+  CHECK(!Env.Map.TakeReusableBlock(CarryEnv::Guest(1), Env.Map.AcquireWriteLock()));
+
+  std::optional<GuestToHostMap::BlockLinkTag> Last;
+  CHECK_FALSE(Env.Map.SeverLinks(Last, [&](void* Address) { CHECK(reinterpret_cast<uint64_t>(Address) == Env.Host(1) + 32); }));
+  REQUIRE(Severed.size() == 1);
+  CHECK(Severed[0] == Env.Host(1) + 32);
+  CHECK(!Env.Map.TakeReusableBlock(CarryEnv::Guest(1), Env.Map.AcquireWriteLock()));
 
   auto lk = Env.Map.AcquireWriteLock();
-  // A copy of block 1 would still branch to block 0 in the retired generation
-  CHECK(!Env.Map.TakeReusableBlock(CarryEnv::Guest(1), lk));
-  Env.Map.LinksSevered(lk);
+  (void)Env.Map.LinksSevered(lk);
+  CHECK(Env.Map.BlockLinks->empty());
   const auto Block = Env.Map.TakeReusableBlock(CarryEnv::Guest(1), lk);
   REQUIRE(Block);
   CHECK(Block->Begin == Env.Host(1));
@@ -156,15 +286,48 @@ TEST_CASE("CodeBufferCarry - a retired generation without links can be reused ri
   Env.AddBlock(0);
 
   auto lk = Env.Map.AcquireWriteLock();
-  CHECK(Env.Map.Retire(lk, true).empty());
+  (void)Env.Map.Retire(lk);
+  CHECK(Env.Map.TakeReusableBlock(CarryEnv::Guest(0), lk));
+}
+
+TEST_CASE("CodeBufferCarry - a write to code of a retired generation severs the links to it") {
+  // The write can come before all of the links are severed. Then no thread may get to the old code through one anymore.
+  static uint32_t Severed;
+  Severed = 0;
+  const auto Count = [](ExitFunctionLinkData*, bool Flush) -> void* {
+    Severed += Flush;
+    return nullptr;
+  };
+  constexpr uint64_t OtherPage = CarryEnv::Page + 0x4000;
+  constexpr uint64_t OtherGuest = OtherPage + 0x10;
+  CarryEnv Env;
+  Env.AddBlock(0);
+  {
+    auto lk = Env.Map.AcquireWriteLock();
+    const std::array Pages {OtherPage};
+    const std::array Entries {OtherGuest};
+    Env.Map.AddBlockMapping(OtherGuest, Pages, reinterpret_cast<void*>(Env.Host(1)), lk, Env.Host(1));
+    Env.Map.AddBlockExecutableRange(Entries, OtherPage, 0x1000, lk);
+    Env.Map.AddBlockRecord(Env.Host(1), 64, Entries, lk);
+    Env.Map.AddBlockLink(CarryEnv::Guest(0), reinterpret_cast<ExitFunctionLinkData*>(Env.Host(1) + 32), Count, lk);
+    Env.Map.AddBlockLink(OtherGuest, reinterpret_cast<ExitFunctionLinkData*>(Env.Host(0) + 32), Count, lk);
+    Env.Map.AddBlockLink(OtherGuest, reinterpret_cast<ExitFunctionLinkData*>(Env.Host(1) + 48), Count, lk);
+    (void)Env.Map.Retire(lk);
+  }
+
+  CHECK(Env.Map.InvalidateRange(OtherPage, 1));
+  CHECK(Severed == 2);
+  CHECK(Env.SeverLinks() == 1);
+  CHECK(Severed == 2);
+  auto lk = Env.Map.AcquireWriteLock();
+  CHECK(!Env.Map.TakeReusableBlock(OtherGuest, lk));
   CHECK(Env.Map.TakeReusableBlock(CarryEnv::Guest(0), lk));
 }
 
 TEST_CASE("CodeBufferCarry - a write to code of a retired generation is reported") {
   // A thread can still be in a loop there, and only leaves it if it knows of the write.
-  const bool KeepForReuse = GENERATE(false, true);
   const bool StillReusable = GENERATE(false, true);
-  CAPTURE(KeepForReuse, StillReusable);
+  CAPTURE(StillReusable);
 
   constexpr uint64_t NumPages = 4;
   const auto PageAt = [](uint64_t Index) {
@@ -184,7 +347,7 @@ TEST_CASE("CodeBufferCarry - a write to code of a retired generation is reported
   CHECK(Map.InvalidateRange(PageAt(0), 1));
   {
     auto lk = Map.AcquireWriteLock();
-    (void)Map.Retire(lk, KeepForReuse);
+    (void)Map.Retire(lk);
     if (!StillReusable) {
       // What happens when the next generation is retired
       (void)Map.TakeReuseTables(lk);
@@ -201,21 +364,28 @@ TEST_CASE("CodeBufferCarry - a write to code of a retired generation is reported
   CHECK_FALSE(Map.InvalidateRange(0, ~0ULL));
 }
 
-TEST_CASE("CodeBufferCarry - Retire drops CarriedSnapshot") {
+TEST_CASE("CodeBufferCarry - code that is dropped before the CarriedSnapshot is published isn't in it") {
+  constexpr uint64_t OtherPage = CarryEnv::Page + 0x4000;
   GuestToHostMap Map;
   {
-    auto Snap = fextl::make_unique<GuestToHostMap::CarriedSnapshot>();
+    auto lk = Map.AcquireWriteLock();
+    Map.CarriedStorage = fextl::make_unique<GuestToHostMap::CarriedSnapshot>();
     GuestToHostMap::ReusableBlock Block {0x1000, 64, {{CarryEnv::Guest(0), 0x1000}}, {CarryEnv::Page}};
-    auto lk = Map.AcquireWriteLock();
-    Map.AddCarriedBlock(Block, 0x5000, lk, Snap.get());
-    Map.PublishCarriedSnapshot(std::move(Snap), lk);
+    Map.AddCarriedBlock(Block, 0x5000, lk, Map.CarriedStorage.get());
+    GuestToHostMap::ReusableBlock Other {0x2000, 64, {{OtherPage, 0x2000}}, {OtherPage}};
+    Map.AddCarriedBlock(Other, 0x6000, lk, Map.CarriedStorage.get());
   }
-  REQUIRE(Map.GetCarriedSnapshot() != nullptr);
+  CHECK(Map.GetCarriedSnapshot() == nullptr);
+  CHECK(Map.InvalidateRange(OtherPage, 1));
+  Map.PublishCarriedSnapshot(Map.AcquireWriteLock());
 
-  {
-    auto lk = Map.AcquireWriteLock();
-    (void)Map.Retire(lk, false);
-  }
+  const auto* Snap = Map.GetCarriedSnapshot();
+  REQUIRE(Snap != nullptr);
+  CHECK(Snap->Entries.contains(CarryEnv::Guest(0)));
+  CHECK_FALSE(Snap->Entries.contains(OtherPage));
+  CHECK_FALSE(Snap->Pages.contains(OtherPage >> 12));
+
+  (void)Map.Retire(Map.AcquireWriteLock());
   CHECK(Map.GetCarriedSnapshot() == nullptr);
 }
 
