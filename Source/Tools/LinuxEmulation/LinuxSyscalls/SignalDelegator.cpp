@@ -246,6 +246,7 @@ SignalDelegator::StoreThreadState(FEXCore::Core::InternalThreadState* Thread, in
   Context->SigInfoLocation = 0;
   Context->BlockStackSize = 0;
   Context->InSyscallInfo = Thread->CurrentFrame->InSyscallInfo;
+  Context->SeenCodeDrops = Thread->CurrentFrame->SeenCodeDrops;
 
   auto ThreadObject = FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread);
   if (IsGuestSignal && ThreadObject->SignalInfo.InSigSuspend) {
@@ -342,8 +343,20 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
   // Restore host state
   ArchHelpers::Context::RestoreContext(ucontext, Context);
 
-  // Reset the guest state
-  memcpy(&Thread->CurrentFrame->State, &Context->GuestState, sizeof(FEXCore::Core::CPUState));
+  // Reset the guest state. A few things in there belong to the thread and not to the interrupted code. The handler can have changed them,
+  // so they stay as they are now.
+  auto& State = Thread->CurrentFrame->State;
+  // The size of the L1 cache, because LookupCache only knows the new one. With the old size, translated code would look for its targets in
+  // the wrong place. The dispatcher would also put them there, where invalidating them doesn't find them.
+  const auto L1Mask = State.L1Mask;
+  // Whether CPUID raises a signal, see ARCH_SET_CPUID. The kernel keeps this in the thread, it isn't in the signal frame.
+  const auto CoreFlags = State.CoreFlags;
+  // The LDT, because modify_ldt replaces the table and unmaps the old one.
+  auto* const LDT = State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT];
+  memcpy(&State, &Context->GuestState, sizeof(State));
+  State.L1Mask = L1Mask;
+  State.CoreFlags = CoreFlags;
+  State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT] = LDT;
 
   // Also whether the interrupted code was in a syscall. A guest handler returns through rt_sigreturn, a syscall the JIT
   // marks with every register spilled and never unmarks, because this restore resumes the interrupted code instead.
@@ -394,14 +407,28 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
     }
 #endif
 
+    // The return from a signal handler serializes. If code was dropped since the interrupted code last did that, the thread can have been
+    // in it. The handler can have serialized meanwhile, so this takes the count from before it.
+    const bool CodeDropped = CTX->SerializeThread(Thread, Context->SeenCodeDrops);
+
     const bool IsSyscallTrap = (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_SYSCALL_TRAP) != 0;
     // JIT code relies on what earlier instructions left in a register, like an upper half that has been zero since before a loop, or a
     // byte that is zero-extended. After a change by the handler it must not go on with that, so enter it again, like after a change of
-    // RIP. After a fault in the middle of a block that isn't possible: x87 values and upper halves of YMM registers aren't in the
-    // context before its end.
-    const bool ChangedRegisters = (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_EXACT_STATE) &&
-                                  Context->InSyscallInfo == 0 && HandlerChangedRegisters(Thread, Context, ucontext);
-    if (!IsSyscallTrap && (Context->OriginalRIP != Frame->State.rip || Context->FaultToTopAndGeneratedException || ChangedRegisters)) {
+    // RIP. The same goes if it can be old. After a fault of a memory access in the middle of a block that isn't possible, because x87
+    // values and upper halves of YMM registers can still be missing in the context. A division stores them before it raises its error, so
+    // that error can enter the code again.
+    const bool ExactState = (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_EXACT_STATE) && Context->InSyscallInfo == 0;
+    // The dispatcher takes signals between two blocks, when it has already looked up or translated the next one. That can be old, too.
+    const bool BetweenBlocks = (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_INDISPATCHER) && Context->InSyscallInfo == 0;
+    const bool EnterAgain = (ExactState && (CodeDropped || HandlerChangedRegisters(Thread, Context, ucontext))) || (BetweenBlocks && CodeDropped);
+    const bool LookUpBlock =
+      !IsSyscallTrap && (Context->OriginalRIP != Frame->State.rip || Context->FaultToTopAndGeneratedException || EnterAgain);
+    if (!LookUpBlock) {
+      // The thread goes on where it was. That can be dropped code, so it has to notice the drop again the next time it serializes.
+      Frame->SeenCodeDrops = Context->SeenCodeDrops;
+    }
+
+    if (LookUpBlock) {
       // Go back to the top of the dispatcher to run from the frame's RIP.
       // The dispatcher will run a different guest instruction, so the interrupted syscall won't clear its spill mask.
       Frame->InSyscallInfo = 0;
@@ -640,6 +667,17 @@ bool SignalDelegator::HandleSIGILL(FEXCore::Core::InternalThreadState* Thread, i
     return true;
   }
 
+  const auto& Fault = Thread->CurrentFrame->SynchronousFaultData;
+  if (Fault.FaultToTopAndGeneratedException && Fault.Signal == FEXCore::Core::FAULT_SIGFPE &&
+      !IsAsyncSignal(static_cast<const siginfo_t*>(info), Signal)) {
+    // The host has no instruction like HLT that always raises SIGFPE, so the JIT uses the one for SIGILL.
+    siginfo_t GuestInfo {};
+    GuestInfo.si_signo = SIGFPE;
+    GuestInfo.si_code = Fault.si_code;
+    HandleSignal(FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread), SIGFPE, &GuestInfo, ucontext);
+    return true;
+  }
+
   return false;
 }
 
@@ -864,25 +902,21 @@ bool SignalDelegator::HandleFrontendSIGSEGV(FEXCore::Core::InternalThreadState* 
 
   if (Signal == SIGSEGV && (SigInfo.si_code == SEGV_MAPERR || SigInfo.si_code == SEGV_ACCERR)) {
     const auto Kind = FaultSafeUserMemAccess::ClassifyFaultLocation(ArchHelpers::Context::GetPc(UContext));
-    if (Kind != FaultSafeUserMemAccess::FaultKind::None) {
+    if (Kind != FaultSafeUserMemAccess::FaultKind::None && SigInfo.si_code == SEGV_ACCERR) {
       const auto FaultAddr = reinterpret_cast<uintptr_t>(SigInfo.si_addr);
-      if (SigInfo.si_code == SEGV_ACCERR) {
-        if (FEXCore::Allocator::TryGrowMainThreadStack(FaultAddr)) {
-          return true;
-        }
-        // Let SMC write-tracking unprotect writable guest pages holding translated code and
-        // retry the store before treating the fault as EFAULT or a verification failure.
-        if ((Kind == FaultSafeUserMemAccess::FaultKind::CopyToUser || Kind == FaultSafeUserMemAccess::FaultKind::VerifyWrite) &&
-            FEX::HLE::_SyscallHandler && FEX::HLE::_SyscallHandler->TryHandleSMCWriteFault(Thread, FaultAddr)) {
-          return true;
-        }
+      if (FEXCore::Allocator::TryGrowMainThreadStack(FaultAddr)) {
+        return true;
       }
-
-      if (Kind == FaultSafeUserMemAccess::FaultKind::CopyFromUser || Kind == FaultSafeUserMemAccess::FaultKind::CopyToUser) {
-        return FaultSafeUserMemAccess::RedirectFaultToEFAULT(UContext, Kind);
+      // Let SMC write-tracking unprotect writable guest pages holding translated code and
+      // retry the store before treating the fault as EFAULT or a verification failure.
+      if ((Kind == FaultSafeUserMemAccess::FaultKind::CopyToUser || Kind == FaultSafeUserMemAccess::FaultKind::VerifyWrite) &&
+          FEX::HLE::_SyscallHandler && FEX::HLE::_SyscallHandler->TryHandleSMCWriteFault(Thread, FaultAddr)) {
+        return true;
       }
+    }
 
-      ERROR_AND_DIE_FMT("Received invalid data to syscall. Crashing now!");
+    if (FaultSafeUserMemAccess::TryHandleFault(UContext)) {
+      return true;
     }
   }
 
@@ -904,6 +938,57 @@ bool SignalDelegator::HandleFrontendSIGSEGV(FEXCore::Core::InternalThreadState* 
   }
 
   return false;
+}
+
+// ppoll, pselect6, epoll_pwait and others have a signal mask of their own while they wait. If a signal ends the wait, Linux starts its
+// handler before the thread gets back its own mask: the handler's sa_mask is added to the mask of the syscall, and only the frame has the
+// mask of the thread. Returns the mask of the syscall if the signal has just ended one of them.
+static std::optional<uint64_t> GetMaskOfInterruptedSyscall(int Signal, void* UContext) {
+#ifdef ARCHITECTURE_arm64
+  // The kernel has only changed the register of the result.
+  const auto* GPRs = ArchHelpers::Context::GetArmGPRs(UContext);
+  if (GPRs[0] != static_cast<uint64_t>(-EINTR)) {
+    return std::nullopt;
+  }
+
+  auto Read = [](uint64_t Address, auto* Value) {
+    return FaultSafeUserMemAccess::CopyFromUser(Value, reinterpret_cast<const void*>(Address), sizeof(*Value)) != EFAULT;
+  };
+
+  constexpr uint32_t SVC = 0xD400'0001;
+  uint32_t Instruction {};
+  if (!Read(ArchHelpers::Context::GetPc(UContext) - 4, &Instruction) || Instruction != SVC) {
+    return std::nullopt;
+  }
+
+  uint64_t MaskAddress {};
+  switch (GPRs[8]) {
+  case SYSCALL_DEF(ppoll): MaskAddress = GPRs[3]; break;
+  case SYSCALL_DEF(epoll_pwait):
+  case SYSCALL_DEF(epoll_pwait2): MaskAddress = GPRs[4]; break;
+  case SYSCALL_DEF(pselect6):
+  case SYSCALL_DEF(io_pgetevents):
+    // A struct with the address and the size.
+    if (GPRs[5] == 0 || !Read(GPRs[5], &MaskAddress)) {
+      return std::nullopt;
+    }
+    break;
+  default: return std::nullopt;
+  }
+
+  uint64_t Mask {};
+  if (MaskAddress == 0 || !Read(MaskAddress, &Mask)) {
+    return std::nullopt;
+  }
+
+  // A signal that this mask blocks has arrived later, when the thread had its own mask again.
+  if (Mask & (1ULL << (Signal - 1))) {
+    return std::nullopt;
+  }
+  return Mask;
+#else
+  return std::nullopt;
+#endif
 }
 
 void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObject, int Signal, void* Info, void* UContext) {
@@ -931,6 +1016,11 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
   // ended with EINTR at that point, so it doesn't need a signal anymore. A thunk may go on and wait again.
   const bool BehindAllowedSignal =
     (Thread->CurrentFrame->InSyscallInfo & FEXCore::Core::CpuStateFrame::IN_THUNK_CALL) == 0 && HasSignalAllowedBySyscall(ThreadObject);
+
+  std::optional<uint64_t> SyscallMask;
+  if (!BetweenChecks && IsAsyncSignal(&SigInfo, Signal)) {
+    SyscallMask = GetMaskOfInterruptedSyscall(Signal, UContext);
+  }
 
   bool FromDeferredFault = false;
   if (Signal == SIGSEGV && SigInfo.si_code == SEGV_ACCERR && SigInfo.si_addr == reinterpret_cast<void*>(&Thread->InterruptFaultPage)) {
@@ -971,6 +1061,7 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
 
       Signal = Selected.Signal;
       SigInfo = Selected.Info;
+      SyscallMask = Selected.SyscallMask;
       // Remove only the popped signal's temporary defer mask while preserving CurrentSignalMask
       // (including any enclosing synchronous signal handler's sa_mask) and remaining deferred masks.
       const uint64_t RestoredHostMask = MaskToHostSigMask(ThreadObject->SignalInfo.CurrentSignalMask.Val | GetDeferredSignalsMask(ThreadObject));
@@ -1020,8 +1111,12 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
     constexpr int LINUX_SIGRTMIN = 32;
     if (Signal < LINUX_SIGRTMIN) {
       for (size_t i = 0; i < ThreadObject->SignalInfo.DeferredSignalFrameCount; ++i) {
-        if (ThreadObject->SignalInfo.DeferredSignalFrames[i].Signal == Signal) {
-          ThreadObject->SignalInfo.DeferredSignalFrames[i].AllowedBySyscall |= AllowedBySyscall;
+        auto& Deferred = ThreadObject->SignalInfo.DeferredSignalFrames[i];
+        if (Deferred.Signal == Signal) {
+          Deferred.AllowedBySyscall |= AllowedBySyscall;
+          if (SyscallMask) {
+            Deferred.SyscallMask = SyscallMask;
+          }
           if (SignalIsDeliverable) {
             mprotect(reinterpret_cast<void*>(&Thread->InterruptFaultPage), sizeof(Thread->InterruptFaultPage), PROT_NONE);
           }
@@ -1034,6 +1129,7 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
         auto& Deferred = ThreadObject->SignalInfo.DeferredSignalFrames[i];
         if (Deferred.Signal == Signal && !Deferred.AllowedBySyscall) {
           Deferred.AllowedBySyscall = true;
+          Deferred.SyscallMask = SyscallMask;
           AllowedBySyscall = false;
           break;
         }
@@ -1055,6 +1151,7 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
       .Info = SigInfo,
       .Signal = Signal,
       .AllowedBySyscall = AllowedBySyscall,
+      .SyscallMask = SyscallMask,
     };
 
     // Mask only this queued signal on the host (if not Required) so it cannot re-deliver while
@@ -1104,8 +1201,13 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
     if (Handler.GuestHandler &&
         Handler.GuestHandler(Thread, Signal, &SigInfo, UContext, &Handler.GuestAction, &ThreadObject->SignalInfo.GuestAltStack)) {
       // POSIX/Linux signal delivery ORs sa_mask (and Signal unless SA_NODEFER) into the existing blocked mask.
-      const uint64_t NewGuestMask = GetGuestSignalHandlerMask(Signal, ThreadObject->SignalInfo.CurrentSignalMask.Val);
+      const uint64_t NewGuestMask = GetGuestSignalHandlerMask(Signal, SyscallMask.value_or(ThreadObject->SignalInfo.CurrentSignalMask.Val));
       ThreadObject->SignalInfo.CurrentSignalMask.Val = NewGuestMask;
+
+      // Signals that arrived together with this one interrupt its handler, or run after it.
+      for (size_t i = 0; i < ThreadObject->SignalInfo.DeferredSignalFrameCount; ++i) {
+        ThreadObject->SignalInfo.DeferredSignalFrames[i].SyscallMask.reset();
+      }
 
       const uint64_t NewHostMask = MaskToHostSigMask(NewGuestMask | GetDeferredSignalsMask(ThreadObject));
       memcpy(&_context->uc_sigmask, &NewHostMask, sizeof(uint64_t));
@@ -1155,6 +1257,9 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
       // If the signal wasn't sent by the kernel then we need to reraise it.
       // This is necessary since returning from this signal handler now might just continue executing.
       // eg: If sent from tgkill then the signal gets dropped and returns.
+      // The guest can have blocked it: a division error arrives as SIGILL, so SIGFPE stays blocked on the host. Open it for the code that
+      // this handler returns to, so that a core dump shows the state there.
+      ::sigdelset(&_context->uc_sigmask, Signal);
       FHU::Syscalls::tgkill(::getpid(), FHU::Syscalls::gettid(), Signal);
     }
   } else {
@@ -1399,8 +1504,12 @@ SignalDelegator::SignalDelegator(FEXCore::Context::Context* _CTX, const std::str
     siginfo_t* info = reinterpret_cast<siginfo_t*>(_info);
     auto* GPRs = ArchHelpers::Context::GetArmGPRs(ucontext);
     auto* PC = ArchHelpers::Context::GetArmPc(ucontext);
-    if (info->si_code == BUS_ADRERR || info->si_code == BUS_OBJERR || info->si_code == BUS_ADRALN) {
+    if (info->si_code == BUS_ADRERR || info->si_code == BUS_OBJERR || info->si_code == BUS_ADRALN || info->si_code == BUS_MCEERR_AR) {
       if (FEXCore::FaultSafeGuestRead::TryHandleFault(*PC, GPRs[0], GPRs[30])) {
+        return true;
+      }
+      // For example memory behind the end of a mapped file, or a userfaultfd range with UFFD_FEATURE_SIGBUS. The kernel returns EFAULT.
+      if (FaultSafeUserMemAccess::TryHandleFault(ucontext)) {
         return true;
       }
     }
