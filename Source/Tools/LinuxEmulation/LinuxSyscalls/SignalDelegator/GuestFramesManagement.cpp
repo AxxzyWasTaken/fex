@@ -12,6 +12,7 @@ $end_info$
 #include <FEXCore/Core/Context.h>
 #include <FEXCore/Core/SignalDelegator.h>
 #include <FEXCore/Debug/InternalThreadState.h>
+#include <FEXCore/Utils/Allocator.h>
 #include <FEXCore/Utils/ArchHelpers/Arm64.h>
 #include <FEXCore/Utils/FPState.h>
 #include <FEXCore/Utils/MathUtils.h>
@@ -124,8 +125,7 @@ void SignalDelegator::SetFaultFields(FEXCore::Core::InternalThreadState* Thread,
   }
 
   // Linux always sets the bit for the addresses of the kernel, so that a process can't find out what is mapped there.
-  constexpr uint64_t KernelAddresses = (1ULL << 47) - 0x1000;
-  if (Is64BitMode && Address >= KernelAddresses) {
+  if (Is64BitMode && Address >= FEXCore::Allocator::X86_64_TASK_SIZE) {
     ErrorCode |= FEXCore::X86State::X86_PF_PROT;
   }
 
