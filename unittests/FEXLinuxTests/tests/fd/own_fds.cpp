@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <climits>
+#include <csignal>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -18,6 +19,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include <vector>
 
@@ -209,6 +211,30 @@ __attribute__((noinline)) int VForkAndClose(volatile int* Shared, bool WithDup2)
   return PID != -1 && waitpid(PID, &Status, 0) == PID && Status == 0 ? Result : -1;
 }
 
+// Returns how many seconds vfork takes if the child makes a process of its own that goes on for 10 seconds, or -1.
+__attribute__((noinline)) int VForkAndFork(volatile int* Shared) {
+  timespec Begin;
+  timespec End;
+  clock_gettime(CLOCK_MONOTONIC, &Begin);
+  const pid_t PID = vfork();
+  if (PID == 0) {
+    const pid_t Grandchild = fork();
+    if (Grandchild == 0) {
+      sleep(10);
+      _exit(0);
+    }
+    *Shared = Grandchild;
+    _exit(0);
+  }
+  clock_gettime(CLOCK_MONOTONIC, &End);
+  int Status = -1;
+  if (PID == -1 || waitpid(PID, &Status, 0) != PID || Status != 0 || *Shared <= 0) {
+    return -1;
+  }
+  kill(*Shared, SIGKILL);
+  return End.tv_sec - Begin.tv_sec;
+}
+
 TEST_CASE("own FDs - close_range") {
   const Fixture F;
   CHECK(InChild([&] {
@@ -398,4 +424,11 @@ TEST_CASE("own FDs - the parent waits for a vfork child that closes everything")
   CHECK(VForkAndClose(Shared.Value, false) == 1);
   *Shared.Value = 0;
   CHECK(VForkAndClose(Shared.Value, true) == 1);
+}
+
+TEST_CASE("own FDs - the parent of a vfork child doesn't wait for the child's children") {
+  const SharedInt Shared;
+  const int Seconds = VForkAndFork(Shared.Value);
+  CHECK(Seconds >= 0);
+  CHECK(Seconds < 8);
 }

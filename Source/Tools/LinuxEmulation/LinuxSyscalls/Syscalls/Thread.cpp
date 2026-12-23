@@ -230,6 +230,9 @@ static uint64_t HostCloneFlags(uint64_t Flags) {
   return Flags & ~FEXFlags;
 }
 
+// In a vfork child, the write end of the pipe that its parent waits for.
+static std::atomic<int> VForkPipe {-1};
+
 // Returns the child's PID, 0 in the child, or a negative errno.
 static pid_t CloneFork(TypeOfClone Type, const clone_args& args) {
   auto HostArgs = args;
@@ -241,11 +244,15 @@ static pid_t CloneFork(TypeOfClone Type, const clone_args& args) {
   const pid_t Result = Type == TYPE_CLONE3 ?
                          ::syscall(SYSCALL_DEF(clone3), &HostArgs, sizeof(HostArgs)) :
                          ::syscall(SYSCALL_DEF(clone), HostArgs.flags | HostArgs.exit_signal, nullptr, HostArgs.parent_tid, nullptr, nullptr);
+  if (Result == 0 && !(HostArgs.flags & CLONE_FILES)) {
+    // If a vfork child has made this process, its parent doesn't wait for this one.
+    if (const int FD = VForkPipe.exchange(-1); FD != -1) {
+      FEXCore::Utils::OwnFDs::Release(FD);
+      ::close(FD);
+    }
+  }
   return Result == -1 ? -errno : Result;
 }
-
-// In a vfork child, the write end of the pipe that its parent waits for.
-static std::atomic<int> VForkPipe {-1};
 
 // Like CloneFork. The parent also gets an FD for WaitForVForkChild. It is the read end of a pipe that the child closes when it exits or calls
 // execve.
@@ -337,7 +344,7 @@ static uint64_t ForkGuest(FEXCore::Core::CpuStateFrame* Frame, TypeOfClone Type,
     FEX::HLE::_SyscallHandler->LockBeforeFork(Frame->Thread);
 
     // XXX: We don't currently support a real `vfork`. It behaves like a fork whose parent waits until the child exits or calls execve.
-    // It also waits for processes that the child forks before that.
+    // If the child has made a process with CLONE_FILES before that, the parent waits for that one too.
     const bool IsVFork = flags & CLONE_VFORK;
     int VForkFD {-1};
     Result = IsVFork ? CloneVFork(Type, args, &VForkFD) : CloneFork(Type, args);
