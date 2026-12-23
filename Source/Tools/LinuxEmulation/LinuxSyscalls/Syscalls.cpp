@@ -168,9 +168,6 @@ static fextl::string GetShebangInterpFile(const FHU::FileHeader& Header) {
     }
   }
 
-  if (!FHU::Filesystem::Exists(Interpreter)) {
-    return {};
-  }
   return Interpreter;
 }
 
@@ -200,28 +197,36 @@ static fextl::string GetShebangInterpFilename(const fextl::string& Filename) {
   return Interp;
 }
 
+// Checks what the kernel does before it looks at the format of a program. If FEX starts itself, the kernel doesn't see the guest's file.
+// Returns zero or an error.
+static uint64_t CheckExecutable(int FD, const char* Path, int Flags) {
+  struct stat Info {};
+  if (fstatat(FD, Path, &Info, Flags) == -1) {
+    return -errno;
+  }
+  // faccessat2 ignores the mode on a FUSE file system without default_permissions, like the image of a RootFS.
+  constexpr mode_t AnyExecute = S_IXUSR | S_IXGRP | S_IXOTH;
+  if (!S_ISREG(Info.st_mode) || (Info.st_mode & AnyExecute) == 0) {
+    return -EACCES;
+  }
+  return ::syscall(SYSCALL_DEF(faccessat2), FD, Path, X_OK, AT_EACCESS | Flags) == -1 ? -errno : 0;
+}
+
+#ifndef AT_EXECVE_CHECK
+#define AT_EXECVE_CHECK 0x10000
+#endif
+
 uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname, char* const* argv, char* const* envp, ExecveAtArgs Args) {
   auto SyscallHandler = FEX::HLE::_SyscallHandler;
-  Frame->Thread->CTX->FlushAndCloseCodeMap();
 
   fextl::string Filename {};
-
-  fextl::string RootFS = SyscallHandler->RootFSPath();
-  ELFLoader::ELFContainer::ELFType Type {};
-  ELFLoader::ELFContainer::ELFType InterpreterType {};
 
   // AT_EMPTY_PATH is only used if the pathname is empty.
   const bool IsFDExec = (Args.flags & AT_EMPTY_PATH) && strlen(pathname) == 0;
   fextl::string FDExecEnv;
   fextl::string FDSeccompEnv;
 
-  fextl::string ShebangInterpreter {};
-
-  if (IsFDExec) {
-    Type = ELFLoader::ELFContainer::GetELFType(Args.dirfd);
-
-    ShebangInterpreter = GetShebangInterpFD(Args.dirfd);
-  } else {
+  if (!IsFDExec) {
     // For absolute paths, check the rootfs first (if available)
     if (pathname[0] == '/') {
       auto Path = SyscallHandler->FM.GetEmulatedPath(pathname, true);
@@ -232,11 +237,6 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
       }
     } else {
       Filename = pathname;
-    }
-
-    bool exists = FHU::Filesystem::Exists(Filename);
-    if (!exists) {
-      return -ENOENT;
     }
 
     int pid = getpid();
@@ -257,15 +257,31 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
         Filename = std::move(Path);
       }
     }
-
-    Type = ELFLoader::ELFContainer::GetELFType(Filename);
-
-    ShebangInterpreter = GetShebangInterpFilename(Filename);
   }
 
+  if (Args.flags & AT_EXECVE_CHECK) {
+    // The kernel only checks whether the file may be executed. The format doesn't matter and nothing runs.
+    const uint64_t Result = ::syscall(SYS_execveat, Args.dirfd, Filename.c_str(), argv, envp, Args.flags);
+    SYSCALL_ERRNO();
+  }
+
+  if (const uint64_t Error = IsFDExec ? CheckExecutable(Args.dirfd, "", AT_EMPTY_PATH) : CheckExecutable(AT_FDCWD, Filename.c_str(), 0)) {
+    return Error;
+  }
+
+  const auto Type = IsFDExec ? ELFLoader::ELFContainer::GetELFType(Args.dirfd) : ELFLoader::ELFContainer::GetELFType(Filename);
+  const fextl::string ShebangInterpreter = IsFDExec ? GetShebangInterpFD(Args.dirfd) : GetShebangInterpFilename(Filename);
   const bool IsShebang = !ShebangInterpreter.empty();
+  const bool IsCloseOnExecFD = IsFDExec && (fcntl(Args.dirfd, F_GETFD) & FD_CLOEXEC);
+
   if (IsShebang) {
-    InterpreterType = ELFLoader::ELFContainer::GetELFType(ShebangInterpreter);
+    // The interpreter opens a script from a descriptor through that descriptor, so it has to stay open.
+    if (IsCloseOnExecFD) {
+      return -ENOENT;
+    }
+    if (const uint64_t Error = CheckExecutable(AT_FDCWD, ShebangInterpreter.c_str(), 0)) {
+      return Error;
+    }
   }
 
   if (!IsShebang && Type == ELFLoader::ELFContainer::ELFType::TYPE_NONE) {
@@ -275,9 +291,22 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
     return -ENOEXEC;
   }
 
+  // We are trying to execute an ELF of a different architecture
+  // We can't know if we can support this without architecture specific checks and binfmt_misc parsing
+  // Just execve it and let the kernel handle the process
+  const bool IsOtherELF = Type == ELFLoader::ELFContainer::ELFType::TYPE_OTHER_ELF;
+
+  // We are trying to execute a shebang handled by a different architecture interpreter (e.g. /usr/bin/python from the host FS).
+  // In this case we just defer to the kernel.
+  const bool IsForeignShebang =
+    IsShebang && ELFLoader::ELFContainer::GetELFType(ShebangInterpreter) == ELFLoader::ELFContainer::ELFType::TYPE_OTHER_ELF;
+
+  // The kernel runs these without FEX.
+  const bool RunsWithoutFEX = IsOtherELF || IsForeignShebang;
+
   fextl::vector<const char*> EnvpArgs {};
   char* const* EnvpPtr = envp;
-  bool FDExecCopy {};
+  int ProgramFD {-1};
 
   auto SeccompFD = SyscallHandler->SeccompEmulator.SerializeFilters(Frame);
   const auto HasSeccomp = SeccompFD.has_value() && *SeccompFD != -1;
@@ -288,68 +317,16 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
     }
   };
 
-  auto CloseFDExecFD = [&FDExecCopy, &Args]() {
-    if (FDExecCopy) {
-      close(Args.dirfd);
-    }
-  };
+  const bool IsX86ELF = Type == ELFLoader::ELFContainer::ELFType::TYPE_X86_32 || Type == ELFLoader::ELFContainer::ELFType::TYPE_X86_64;
 
-  // If we don't have the interpreter installed we need to be extra careful for ENOEXEC
-  // Reasoning is that if we try executing a file from FEXLoader then this process loses the ENOEXEC flag
-  // Kernel does its own checks for file format support for this
-  // We can only call execve directly if we both have an interpreter installed AND were ran with the interpreter
-  // If the user ran FEX through FEXLoader then we must go down the emulated path
-  uint64_t Result {};
-
-  // We are trying to execute an ELF of a different architecture
-  // We can't know if we can support this without architecture specific checks and binfmt_misc parsing
-  // Just execve it and let the kernel handle the process
-  const bool IsOtherELF = Type == ELFLoader::ELFContainer::ELFType::TYPE_OTHER_ELF;
-
-  // We are trying to execute a shebang handled by a different architecture interpreter (e.g. /usr/bin/python from the host FS).
-  // In this case we just defer to the kernel.
-  const bool IsForeignShebang = (IsShebang && InterpreterType == ELFLoader::ELFContainer::ELFType::TYPE_OTHER_ELF);
-
-  // The kernel runs these without FEX, so they need an FD as it is, and AT_EMPTY_PATH.
-  const bool RunsWithoutFEX = IsOtherELF || IsForeignShebang;
-
-  // In some cases the FD passed in to execveat needs to be copied.
-  const bool NeedsFDCopy = [&]() {
-    // No need for FD copy when not using FD.
-    if (!IsFDExec || RunsWithoutFEX) {
-      return false;
-    }
-
-    if (SyscallHandler->IsHostKernelVersionAtLeast(999, 0, 0)) {
-      // Older kernel versions have a bug with the combination of binfmt_misc and anonymous file FDs that set CLOEXEC.
-      return false;
-    }
-
-    int Flags = fcntl(Args.dirfd, F_GETFD);
-    if (!(Flags & FD_CLOEXEC)) {
-      // No need for FD copy if FD_CLOEXEC isn't set.
-      return false;
-    }
-
-    return true;
-  }();
-
-  // If the FEX interpreter is installed then just execve the ELF file
-  // This will stay inside of our emulated environment since binfmt_misc will capture it
-  const bool IsBinfmtCompatible = SyscallHandler->IsInterpreterInstalled() && !NeedsFDCopy &&
-                                  (Type == ELFLoader::ELFContainer::ELFType::TYPE_X86_32 || Type == ELFLoader::ELFContainer::ELFType::TYPE_X86_64);
-  // Without a visible binfmt interpreter, the next FEX process resolves guest paths through RootFS.
-  // Keep the already resolved host ELF open so a binary outside that RootFS can still be executed.
-  const bool NeedsLoaderFD = !IsFDExec && !SyscallHandler->IsInterpreterInstalled() &&
-                             (Type == ELFLoader::ELFContainer::ELFType::TYPE_X86_32 || Type == ELFLoader::ELFContainer::ELFType::TYPE_X86_64);
+  // If the FEX interpreter is installed then just execve the ELF file. This will stay inside of our emulated environment, since binfmt_misc
+  // will capture it. It can't run a program from a close-on-exec FD.
+  const bool IsBinfmtCompatible = IsX86ELF && SyscallHandler->IsInterpreterInstalled() && !IsCloseOnExecFD;
+  // Otherwise start FEX and give it the program as an FD, through the environment.
+  const bool NeedsProgramFD = IsX86ELF && !IsBinfmtCompatible;
 
   // Need to copy over envp variables if we are appending data.
-  // Only situation in which an envp copy needs to occur is if we are doing an FD execveat and binfmt_misc can't handle it.
-  // Additional tasks that require envp copying in the future:
-  // - seccomp inheritance
-  // - FEXServer FD inheritance (unshare(CLONE_NEWNET))
-  // - FD_CLOEXEC set on FD on anonymous file FD.
-  const bool NeedsFEXEnv = (IsFDExec && !(IsBinfmtCompatible || RunsWithoutFEX)) || HasSeccomp || NeedsFDCopy || NeedsLoaderFD;
+  const bool NeedsFEXEnv = NeedsProgramFD || HasSeccomp;
   const bool ShouldStripXkbShim = SyscallHandler->HasInjectedXkbShim() && envp != nullptr;
   const bool NeedsEnvpCopy = NeedsFEXEnv || ShouldStripXkbShim;
 
@@ -372,36 +349,29 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
       }
     }
 
-    if (NeedsFEXEnv && !RunsWithoutFEX && (!IsBinfmtCompatible || NeedsFDCopy)) {
-      if (NeedsFDCopy) {
-        // FEX needs the FD to live past execve when binfmt_misc isn't used,
-        // so duplicate the FD if FD_CLOEXEC is set, which removes the FD_CLOEXEC flag.
-        Args.dirfd = dup(Args.dirfd);
-        FDExecCopy = true;
-      } else if (NeedsLoaderFD) {
-        Args.dirfd = open(Filename.c_str(), O_RDONLY);
-        if (Args.dirfd == -1) {
-          CloseSeccompFD();
-          return -errno;
-        }
-        FDExecCopy = true;
+    if (NeedsProgramFD) {
+      if (!IsFDExec) {
+        // Without a visible binfmt interpreter, the next FEX process resolves guest paths through RootFS.
+        // Keep the already resolved host ELF open so a binary outside that RootFS can still be executed.
+        // FEX_EXECVEFD_PATH distinguishes this path-backed FD from an anonymous memfd exec.
+        EnvpArgs.emplace_back("FEX_EXECVEFD_PATH=1");
+        ProgramFD = open(Filename.c_str(), O_RDONLY);
+      } else {
+        // FEX closes the FD that it gets, but the program keeps the guest's one, unless that is close-on-exec. The copy never is.
+        ProgramFD = dup(Args.dirfd);
       }
-
-      // Remove AT_EMPTY_PATH flag now.
-      // We need to emulate this flag with `FEX_EXECVEFD` environment variable.
-      // If we passed this flag through to the real `execveat` then the target FD wouldn't get emulated by FEX.
-      Args.flags &= ~AT_EMPTY_PATH;
+      if (ProgramFD == -1) {
+        const int Error = errno;
+        CloseSeccompFD();
+        return -Error;
+      }
 
       // Create the environment variable to pass the FD to our FEX.
       // Needs to stick around until execveat completes.
-      FDExecEnv = fextl::fmt::format("FEX_EXECVEFD={}", Args.dirfd);
+      FDExecEnv = fextl::fmt::format("FEX_EXECVEFD={}", ProgramFD);
 
       // Insert the FD for FEX to track.
       EnvpArgs.emplace_back(FDExecEnv.data());
-      if (NeedsLoaderFD) {
-        // Distinguish this path-backed FD from an anonymous memfd exec.
-        EnvpArgs.emplace_back("FEX_EXECVEFD_PATH=1");
-      }
     }
 
     if (HasSeccomp) {
@@ -420,7 +390,10 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
     EnvpPtr = const_cast<char* const*>(EnvpArgs.data());
   }
 
-  if (!IsFDExec && (RunsWithoutFEX || !IsBinfmtCompatible)) {
+  // Has to be written before the program is replaced. The errors above leave it open, as this process goes on then.
+  Frame->Thread->CTX->FlushAndCloseCodeMap();
+
+  if (!IsFDExec && !IsBinfmtCompatible) {
     // With a merged RootFS, the entire real filesystem is visible through the rootfs
     // prefix. If we are executing a non-emulated binary, we should do so through the host
     // path.
@@ -432,59 +405,48 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
   }
 
   if (IsBinfmtCompatible || RunsWithoutFEX) {
-    Result = ::syscall(SYS_execveat, Args.dirfd, Filename.c_str(), argv, EnvpPtr, Args.flags);
+    const uint64_t Result = ::syscall(SYS_execveat, Args.dirfd, Filename.c_str(), argv, EnvpPtr, Args.flags);
     CloseSeccompFD();
-    CloseFDExecFD();
     SYSCALL_ERRNO();
   }
 
-  // If we are executing an emulated interpreter shebang file through the loader,
-  // we need to strip the RootFS prefix. The loader will pass this filename to the
-  // interpreter as-is, which will access it using RootFS redirection.
-  // Note that unlike above, the prefix is stripped unconditionally (AliasedOnly=false),
-  // and the script path need not exist in the host.
+  // The loader passes this filename to the interpreter of a script as-is.
   if (IsShebang) {
-    auto Path = SyscallHandler->FM.GetHostPath(Filename, false);
-    if (!Path.empty()) {
+    if (IsFDExec) {
+      // Like the kernel, give the interpreter a path to the script.
+      Filename = fextl::fmt::format("/dev/fd/{}", Args.dirfd);
+    } else if (auto Path = SyscallHandler->FM.GetHostPath(Filename, false); !Path.empty()) {
+      // The interpreter accesses the script using RootFS redirection, so the prefix has to go.
+      // Note that unlike above, it is stripped unconditionally (AliasedOnly=false),
+      // and the script path need not exist in the host.
       Filename = std::move(Path);
     }
   }
 
-  // We don't have an interpreter installed or we are executing a non-ELF executable
-  // We now need to munge the arguments
-  const char NullString[] = "";
+  // Start FEX ourselves: FEX <program or script> <arguments>
   fextl::vector<const char*> ExecveArgs = SyscallHandler->GetCodeLoader()->GetExecveArguments();
 
-  if (argv) {
-    // Overwrite the filename with the new one we are redirecting to
-    ExecveArgs.emplace_back(Filename.c_str());
+  ExecveArgs.emplace_back(Filename.c_str());
 
-    auto OldArgv = argv;
-
-    // It is valid to provide nullptr first argument.
-    if (*OldArgv) {
-      // The direct fallback uses the executable path as argv[0]. An FD-backed load uses the
-      // binfmt preserve-argv0 layout, so the caller-supplied argv[0] has to stay in the vector.
-      if (!NeedsLoaderFD) {
-        ++OldArgv;
-      }
-      while (*OldArgv) {
-        // Append the arguments together
-        ExecveArgs.emplace_back(*OldArgv);
-        ++OldArgv;
-      }
-    } else {
-      // Linux kernel will stick an empty argument in to the argv list if none are provided.
-      ExecveArgs.emplace_back(NullString);
-    }
-
-    // Emplace nullptr at the end to stop
-    ExecveArgs.emplace_back(nullptr);
+  // Linux gives a program an empty argv[0] if there is none.
+  const char* const NoArguments[] = {"", nullptr};
+  const char* const* Arg = argv && *argv ? argv : NoArguments;
+  // An FD-backed load uses the binfmt preserve-argv0 layout, so argv[0] has to stay. A script gets its path instead.
+  if (!NeedsProgramFD) {
+    ++Arg;
+  }
+  for (; *Arg; ++Arg) {
+    ExecveArgs.emplace_back(*Arg);
   }
 
-  Result = ::syscall(SYS_execveat, Args.dirfd, "/proc/self/exe", const_cast<char* const*>(ExecveArgs.data()), EnvpPtr, Args.flags);
+  // Emplace nullptr at the end to stop
+  ExecveArgs.emplace_back(nullptr);
+
+  const uint64_t Result = ::syscall(SYS_execveat, AT_FDCWD, "/proc/self/exe", const_cast<char* const*>(ExecveArgs.data()), EnvpPtr, Args.flags);
   CloseSeccompFD();
-  CloseFDExecFD();
+  if (NeedsProgramFD) {
+    close(ProgramFD);
+  }
 
   SYSCALL_ERRNO();
 }
