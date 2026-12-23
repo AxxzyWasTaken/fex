@@ -329,6 +329,7 @@ void OpDispatchBuilder::PUSHREGOp(OpcodeArgs) {
 void OpDispatchBuilder::PUSHAOp(OpcodeArgs) {
   // 32bit only
   const auto Size = OpSizeFromSrc(Op);
+  LeaveBlockAtOnce();
 
   Ref OldSP = _Copy(LoadGPRRegister(X86State::REG_RSP));
 
@@ -3243,6 +3244,7 @@ void OpDispatchBuilder::EnterOp(OpcodeArgs) {
   auto temp_RBP = NewSP;
 
   if (Level > 0) {
+    LeaveBlockAtOnce();
     for (uint8_t i = 1; i < Level; ++i) {
       auto MemLoc = Sub(GPRSize, OldBP, i * IR::OpSizeToSize(OperandSize));
       auto Mem = _LoadMemGPR(OperandSize, MemLoc, OperandSize);
@@ -3530,6 +3532,7 @@ void OpDispatchBuilder::STOSOp(OpcodeArgs) {
     // FEX doesn't support partial faulting REP instructions.
     // Converting this to a `MemSet` IR op optimizes this quite significantly in our codegen.
     // If FEX is to gain support for faulting REP instructions, then this implementation needs to change significantly.
+    LeaveBlockAtOnce();
     Ref Src = LoadGPRRegister(X86State::REG_RAX, Size);
     Ref Dest = LoadGPRRegister(X86State::REG_RDI, AddrSize);
 
@@ -3556,6 +3559,7 @@ void OpDispatchBuilder::MOVSOp(OpcodeArgs) {
   const auto AddrSize = GetStringOpSize(Op);
 
   if (Op->Flags & (FEXCore::X86Tables::DecodeFlags::FLAG_REP_PREFIX | FEXCore::X86Tables::DecodeFlags::FLAG_REPNE_PREFIX)) {
+    LeaveBlockAtOnce();
     auto SrcAddr = LoadGPRRegister(X86State::REG_RSI, AddrSize);
     auto DstAddr = LoadGPRRegister(X86State::REG_RDI, AddrSize);
     auto Counter = LoadGPRRegister(X86State::REG_RCX, AddrSize);
@@ -5493,6 +5497,7 @@ void OpDispatchBuilder::CLZeroOp(OpcodeArgs) {
     UnimplementedOp(Op);
     return;
   }
+  LeaveBlockAtOnce();
   _CacheLineZero(MakeSegmentAddress(X86State::REG_RAX, Op->Flags, X86Tables::DecodeFlags::FLAG_DS_PREFIX));
 }
 
