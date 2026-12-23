@@ -462,7 +462,7 @@ uint64_t SignalDelegator::PlaceFrame(const GuestSigAction& Action, const stack_t
     return 0;
   }
 
-  // For Linux, a thread is never on a stack with SS_AUTODISARM, because that is disabled while a handler uses it.
+  // For Linux, a thread is never on a stack with SS_AUTODISARM, because that is disabled while a handler runs.
   const auto IsOnStack = [&AltStack](uint64_t SP) {
     return !(AltStack.ss_flags & SS_AUTODISARM) && IsOnGuestAltStack(SP, AltStack);
   };

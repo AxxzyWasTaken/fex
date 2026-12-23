@@ -684,7 +684,8 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
     return false;
   }
 
-  if ((GuestAction->sa_flags & SA_ONSTACK) && (GuestStack->ss_flags & SS_AUTODISARM)) {
+  // Linux does this for each signal with a handler, also if that runs on another stack.
+  if (GuestStack->ss_flags & SS_AUTODISARM) {
     FEXCore::Utils::SignalDelegatorHelpers::DisarmGuestAltStack(*GuestStack);
   }
 

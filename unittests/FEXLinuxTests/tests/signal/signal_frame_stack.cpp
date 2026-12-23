@@ -66,6 +66,16 @@ void OnSignalNested(int) {
   Returned = Returned + 1 + Space[0];
 }
 
+// The flags of the alternate stack while OnSignalAskStack runs
+volatile int StackFlags;
+
+void OnSignalAskStack(int) {
+  stack_t Current {};
+  sigaltstack(nullptr, &Current);
+  StackFlags = Current.ss_flags;
+  SendToSelf(SIGUSR2);
+}
+
 void SetHandler(int Signal, void (*Handler)(int), int Flags) {
   struct sigaction Action {};
   Action.sa_handler = Handler;
@@ -321,6 +331,40 @@ TEST_CASE("signal frame: nested signals with SS_AUTODISARM") {
         NestedCount = 1;
         raise(SIGUSR1);
         if (!CHECK_IN_CHILD(Entered == 2 * Round) || !CHECK_IN_CHILD(Returned == 2 * Round)) {
+          return false;
+        }
+      }
+      return true;
+    });
+    CHECK(Status == 0);
+  }
+}
+
+// It also has none if it runs on the normal stack, and then a nested handler with SA_ONSTACK stays there.
+TEST_CASE("signal frame: SS_AUTODISARM and a handler without SA_ONSTACK") {
+  for (int InfoFlag : {0, SA_SIGINFO}) {
+    CAPTURE(InfoFlag);
+    const int Status = RunInChild([&] {
+      uint8_t* Stack = MapStack();
+      SetHandler(SIGUSR1, OnSignalAskStack, InfoFlag);
+      SetHandler(SIGUSR2, OnSignal, SA_ONSTACK | InfoFlag);
+      const uintptr_t Begin = reinterpret_cast<uintptr_t>(Stack);
+      for (int Round = 1; Round <= 3; ++Round) {
+        if (!CHECK_IN_CHILD(SetAltStack(Stack, StackSize, static_cast<int>(SS_AUTODISARM)) == 0)) {
+          return false;
+        }
+        raise(SIGUSR1);
+        if (!CHECK_IN_CHILD(Entered == Round) || !CHECK_IN_CHILD(StackFlags == SS_DISABLE) ||
+            !CHECK_IN_CHILD(EntryStack < Begin || EntryStack > Begin + StackSize)) {
+          return false;
+        }
+
+        stack_t Current {};
+        sigaltstack(nullptr, &Current);
+        // The return from a 32-bit handler without SA_SIGINFO doesn't set it again.
+        const bool SetAgain = sizeof(void*) == 8 || InfoFlag != 0;
+        if (!CHECK_IN_CHILD(Current.ss_flags == (SetAgain ? static_cast<int>(SS_AUTODISARM) : SS_DISABLE)) ||
+            !CHECK_IN_CHILD(Current.ss_size == (SetAgain ? StackSize : 0))) {
           return false;
         }
       }
