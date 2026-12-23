@@ -31,12 +31,13 @@ namespace {
   // they have as much room as without a limit.
   constexpr rlim_t EXEC_STACK_LIMIT = 32 * 1024 * 1024 + 1;
 
-  void SetStackLimit(rlim_t Limit) {
-    const struct rlimit Stack {
+  // Returns whether the limit is in place. A sandbox or an emulator can refuse this, or ignore it without an error.
+  bool SetStackLimit(rlim_t Limit) {
+    struct rlimit Stack {
       .rlim_cur = Limit,
       .rlim_max = RLIM_INFINITY,
     };
-    setrlimit(RLIMIT_STACK, &Stack);
+    return setrlimit(RLIMIT_STACK, &Stack) == 0 && getrlimit(RLIMIT_STACK, &Stack) == 0 && Stack.rlim_cur == Limit;
   }
 
   // False only for programs that are surely 64-bit. Without an fd, only main can find the program, as it may be in the RootFS.
@@ -128,12 +129,13 @@ namespace {
     char FDEntry[40];
     BuildEnvironment(envp, getauxval(AT_EXECFD), argc > 1 ? argv[1] : nullptr, FDEntry, static_cast<char**>(Environment));
 
-    const bool HasPageSize = !WrongPageSize || (prctl(PR_AURORA_SET_DEFAULT_PAGE_SIZE, GUEST_PAGE_SIZE, 0UL, 0UL, 0UL) == 0 &&
-                                                prctl(PR_AURORA_SET_EXEC_PAGE_SIZE, GUEST_PAGE_SIZE, 0UL, 0UL, 0UL) == 0);
-    if (HasPageSize) {
-      if (WrongLayout || HadExecLimit) {
-        SetStackLimit(EXEC_STACK_LIMIT);
-      }
+    bool CanExec = !WrongPageSize || (prctl(PR_AURORA_SET_DEFAULT_PAGE_SIZE, GUEST_PAGE_SIZE, 0UL, 0UL, 0UL) == 0 &&
+                                      prctl(PR_AURORA_SET_EXEC_PAGE_SIZE, GUEST_PAGE_SIZE, 0UL, 0UL, 0UL) == 0);
+    if (CanExec && (WrongLayout || HadExecLimit) && !SetStackLimit(EXEC_STACK_LIMIT)) {
+      // The next start would see no limit again. Only for the layout, it would then start again as well, and so on forever.
+      CanExec = WrongPageSize;
+    }
+    if (CanExec) {
       execve(SelfExe, argv, static_cast<char**>(Environment));
     }
 
