@@ -157,15 +157,27 @@ TEST_CASE("Signals: Fields of faults without an address") {
   CheckPageFault(Read(Unmapped), SEGV_MAPERR, Unmapped, PF_USER);
   CheckNoAddress(CatchFault([] { __asm volatile("hlt"); }), SIGSEGV, TRAP_GP, Unmapped);
   CheckNoAddress(CatchFault([] { __asm volatile("int3"); }), SIGTRAP, TRAP_BP, Unmapped);
+}
 
-  // The address of an instruction that doesn't exist is the one of the instruction.
-  const auto Undefined = CatchFault([] { __asm volatile("ud2"); });
-  CHECK(Undefined.Signal == SIGILL);
-  CHECK(Undefined.Code == ILL_ILLOPN);
-  CHECK(Undefined.Address == Undefined.IP);
-  CHECK(Undefined.TrapNo == TRAP_UD);
-  CHECK(Undefined.Error == 0);
-  CHECK(Undefined.CR2 == Unmapped);
+TEST_CASE("Signals: Fields of an undefined instruction") {
+  SetHandlers();
+
+  const auto Unmapped = UnmappedAddress();
+  CheckPageFault(Read(Unmapped), SEGV_MAPERR, Unmapped, PF_USER);
+
+  const auto Check = [=](const Fault& Result) {
+    CHECK(Result.Signal == SIGILL);
+    CHECK(Result.Code == ILL_ILLOPN);
+    CHECK(Result.Address == Result.IP);
+    CHECK(Result.TrapNo == TRAP_UD);
+    CHECK(Result.Error == 0);
+    CHECK(Result.CR2 == Unmapped);
+  };
+  Check(CatchFault([] { __asm volatile("ud2"); }));
+  // An opcode that doesn't exist
+  Check(CatchFault([] { __asm volatile(".byte 0x0f, 0x04"); }));
+  // mov cs, eax
+  Check(CatchFault([] { __asm volatile(".byte 0x8e, 0xc8"); }));
 }
 
 TEST_CASE("Signals: Fields of the last fault") {
