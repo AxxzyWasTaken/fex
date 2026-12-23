@@ -2367,8 +2367,9 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
       DecodedMinAddress = std::min(DecodedMinAddress, OpAddress);
       DecodedMaxAddress = std::max(DecodedMaxAddress, OpEndAddress);
 
-      if (OpEndAddress > NextBlockStartAddress) {
-        // This instruction would overlap with another so skip adding it to the multiblock
+      if (OpEndAddress > NextBlockStartAddress && !(EntryBlock && EraseBlock)) {
+        // This instruction would overlap with another so skip adding it to the multiblock. The first one of the unit has to stay, though:
+        // the second entry can be inside of it, and nothing can be translated without the entry block.
         break;
       }
 

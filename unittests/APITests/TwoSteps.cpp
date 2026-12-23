@@ -218,6 +218,35 @@ TEST_CASE("TwoSteps - a counted unit that is late leaves the code of the other t
   CHECK(Cache.FindBlock(T.Thread, Entries[0]) == 0);
 }
 
+TEST_CASE("TwoSteps - a block that starts inside of the function's first instruction") {
+  // jmp to the second byte, or cmp eax, IMM; jnz to the second byte. From there: inc eax; dec edi; jnz to the inc; ret
+  constexpr uint8_t Functions[][8] = {
+    {0xEB, 0xFF, 0xC0, 0xFF, 0xCF, 0x75, 0xFA, 0xC3},
+    {0x3D, 0xFF, 0xC0, 0xFF, 0xCF, 0x75, 0xFA, 0xC3},
+  };
+  for (const bool Mono : {false, true}) {
+    for (const auto& Function : Functions) {
+      Process P;
+      Process::GuestThread T {P.CTX.get()};
+      const auto Start = P.RIP(0), Loop = Start + 1;
+      memcpy(reinterpret_cast<void*>(Start), Function, sizeof(Function));
+      CHECK(T.CompilesCounted(Start));
+      if (Mono) {
+        // Now code that is missing gets a unit from the start of its function at once.
+        P.CTX->MarkMonoDetected();
+        CHECK_FALSE(T.CompilesCounted(Loop));
+      } else {
+        CHECK(T.CompilesCounted(Loop));
+        CHECK(T.CompileHot(Loop) != 0);
+      }
+      for (const auto RIP : {Start, Loop}) {
+        CHECK(T.Find(RIP).HostCode != 0);
+        CHECK_FALSE(T.Find(RIP).Counted);
+      }
+    }
+  }
+}
+
 TEST_CASE("TwoSteps - HotCount=0 translates everything at once") {
   Process P {0};
   Process::GuestThread T {P.CTX.get()};

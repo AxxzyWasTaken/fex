@@ -78,6 +78,12 @@ FUNCTION(uint64_t, Recurse, (uint64_t Depth), R"(
   ret
 )")
 
+// Calls Code(Arg) with EAX = 0
+FUNCTION(uint32_t, CallWithZero, (uint32_t Arg, const uint8_t* Code), R"(
+  xor eax, eax
+  jmp rsi
+)")
+
 namespace {
 constexpr uint64_t CF = 1, PF = 4, AF = 0x10, ZF = 0x40, SF = 0x80, OF = 0x800;
 
@@ -201,6 +207,24 @@ TEST_CASE("A loop at the end of a very long function") {
     auto Function = reinterpret_cast<Select>(Pool.Add(Code));
     for (int i = 0; i < 150; ++i) {
       REQUIRE(Function(Iterations) == Blocks + 3 * Iterations);
+    }
+  }
+}
+
+TEST_CASE("A loop that starts inside of the function's first instruction") {
+  const std::vector<uint8_t> Functions[] = {
+    // jmp to the second byte. From there: inc eax; dec edi; jnz to the inc; ret
+    {0xeb, 0xff, 0xc0, 0xff, 0xcf, 0x75, 0xfa, 0xc3},
+    // cmp eax, 0xcfffc0ff; jnz to the second byte. From there it's the same loop, with the same jnz.
+    {0x3d, 0xff, 0xc0, 0xff, 0xcf, 0x75, 0xfa, 0xc3},
+  };
+  CodePool Pool;
+  for (const auto& Function : Functions) {
+    for (uint32_t Iterations : {1, 2, 3, 299, 300, 301, 302, 1000}) {
+      const auto Code = Pool.Add(Function);
+      for (int i = 0; i < 400; ++i) {
+        REQUIRE(CallWithZero(Iterations, Code) == Iterations);
+      }
     }
   }
 }
