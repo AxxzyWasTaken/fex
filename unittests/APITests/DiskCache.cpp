@@ -594,6 +594,25 @@ TEST_CASE("DiskCache - code for other JIT features has a cache of its own") {
   FEXCore::Config::Shutdown();
 }
 
+TEST_CASE("DiskCache - code for another TSC scale has a cache of its own") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  {
+    Process P;
+    P.Compile(0);
+    P.Reopen();
+    CHECK(P.Hits(0));
+
+    // As if the counter had half the frequency
+    ++P.Impl->Config.TSCScale;
+    P.Reopen();
+    CHECK_FALSE(P.Hits(0));
+    P.Compile(1);
+  }
+  CHECK(CacheFiles(Dir).size() == 2);
+  FEXCore::Config::Shutdown();
+}
+
 TEST_CASE("DiskCache - a full generation starts the next one, keeping the newest two") {
   TempDir Dir;
   SetupConfig(Dir, 32 * 1024);
