@@ -3572,6 +3572,8 @@
         "HasSideEffects": true
       },
       "FPR = F80FPREM FPR:$X80Src1, FPR:$X80Src2": {
+        "Desc": ["Sets C0, C1 and C3 to the lowest bits of the quotient"],
+        "HasSideEffects": true,
         "DestSize": "OpSize::i128Bit",
         "KeepUnused": true,
         "JITDispatch": false
@@ -3581,6 +3583,8 @@
         "HasSideEffects": true
       },
       "FPR = F80FPREM1 FPR:$X80Src1, FPR:$X80Src2": {
+        "Desc": ["Sets C0, C1 and C3 to the lowest bits of the quotient"],
+        "HasSideEffects": true,
         "DestSize": "OpSize::i128Bit",
         "KeepUnused": true,
         "JITDispatch": false
