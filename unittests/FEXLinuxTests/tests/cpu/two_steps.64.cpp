@@ -292,8 +292,9 @@ TEST_CASE("More new code than a process counts, and a child process") {
 }
 
 TEST_CASE("Children of a server that has run their code a few times") {
-  // Too few for the second step, by default. So each child has to do that itself.
-  constexpr uint32_t NumFunctions = 2000, NumChildren = 8;
+  // Too few for the second step, by default. So each child has to do that itself. A function has three blocks, so all of them together stay
+  // below the limit of new code that a process counts.
+  constexpr uint32_t NumFunctions = 1900, NumChildren = 8;
   CodePool Pool;
   std::vector<Select> Functions;
   for (uint32_t i = 0; i < NumFunctions; ++i) {
@@ -313,18 +314,25 @@ TEST_CASE("Children of a server that has run their code a few times") {
     }
     return Wrong;
   };
-  CHECK(CountWrong(10) == 0);
-  for (uint32_t i = 0; i < NumChildren; ++i) {
-    const auto Child = fork();
-    if (Child == 0) {
-      _exit(CountWrong(1000) == 0 ? 0 : 1);
+  // The other tests may have reached that limit in this process. So the server is a new one, which counts from the start.
+  const auto Server = fork();
+  if (Server == 0) {
+    bool Failed = CountWrong(10) != 0;
+    for (uint32_t i = 0; i < NumChildren; ++i) {
+      const auto Child = fork();
+      if (Child == 0) {
+        _exit(CountWrong(1000) == 0 ? 0 : 1);
+      }
+      int Status {};
+      Failed |= Child < 0 || waitpid(Child, &Status, 0) != Child || Status != 0;
     }
-    REQUIRE(Child > 0);
-    int Status {};
-    REQUIRE(waitpid(Child, &Status, 0) == Child);
-    CHECK(Status == 0);
+    Failed |= CountWrong(10) != 0;
+    _exit(Failed ? 1 : 0);
   }
-  CHECK(CountWrong(10) == 0);
+  REQUIRE(Server > 0);
+  int Status {};
+  REQUIRE(waitpid(Server, &Status, 0) == Server);
+  CHECK(Status == 0);
 }
 
 TEST_CASE("Threads that reach new code at the same time") {
