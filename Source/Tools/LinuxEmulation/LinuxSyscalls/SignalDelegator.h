@@ -177,6 +177,9 @@ public:
    */
   void LeaveBlockAtNextCheck(FEX::HLE::ThreadStateObject* Thread);
 
+  ///< Ends what LeaveBlockAtNextCheck began, when the thread isn't in the block anymore or goes on with something else.
+  void ResetLeaveBlock(FEX::HLE::ThreadStateObject* Thread);
+
   ///< Makes the next check for signals fault if there is something to do, and only then.
   void UpdateInterruptFaultPage(const FEX::HLE::ThreadStateObject* ThreadObject) const;
 

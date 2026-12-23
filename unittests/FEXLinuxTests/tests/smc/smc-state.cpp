@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iterator>
+#include <optional>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <thread>
@@ -18,11 +19,13 @@
 
 #ifdef __x86_64__
 #define REG "r"
+#define PTR "qword ptr "
 #define FORK "  mov eax, 57\n  syscall\n"
 #define FORK_CLOBBERS , "r11"
 #define MOV_DX_1 "  .byte 0x48, 0xBA, 1, 0, 0, 0, 0, 0, 0, 0\n"
 #else
 #define REG "e"
+#define PTR "dword ptr "
 #define FORK "  mov eax, 2\n  int 0x80\n"
 #define FORK_CLOBBERS
 #define MOV_DX_1 "  .byte 0xBA, 1, 0, 0, 0\n"
@@ -306,6 +309,17 @@ static void TestCode() {
       "  jnz 2b\n"
       "StoreBeforeLoopEnd:\n"
 
+      // Calls a function on another page between the stores. bx + 32 = its address
+      "StoreCallStore:\n"
+      "  mov dword ptr [" REG "di], 7\n"
+      "  call " PTR "[" REG "bx + 32]\n"
+      "  mov byte ptr [" REG "si], 2\n"
+      "  .byte 0xBA, 1, 0, 0, 0\n"
+      "StoreCallStoreEnd:\n"
+
+      "ReleaseNone:\n"
+      "  ret\n"
+      "ReleaseNoneEnd:\n"
       "ReleaseX87:\n"
       "  fninit\n"
       "  ret\n"
@@ -358,6 +372,8 @@ extern const uint8_t StoreAndPush[] __attribute__((visibility("hidden"))), Store
 extern const uint8_t StoreInNextBlock[] __attribute__((visibility("hidden"))), StoreInNextBlockEnd[] __attribute__((visibility("hidden")));
 extern const uint8_t StoreSometimes[] __attribute__((visibility("hidden"))), StoreSometimesEnd[] __attribute__((visibility("hidden")));
 extern const uint8_t StoreBeforeLoop[] __attribute__((visibility("hidden"))), StoreBeforeLoopEnd[] __attribute__((visibility("hidden")));
+extern const uint8_t StoreCallStore[] __attribute__((visibility("hidden"))), StoreCallStoreEnd[] __attribute__((visibility("hidden")));
+extern const uint8_t ReleaseNone[] __attribute__((visibility("hidden"))), ReleaseNoneEnd[] __attribute__((visibility("hidden")));
 extern const uint8_t ReleaseX87[] __attribute__((visibility("hidden"))), ReleaseX87End[] __attribute__((visibility("hidden")));
 extern const uint8_t ReleaseMMX[] __attribute__((visibility("hidden"))), ReleaseMMXEnd[] __attribute__((visibility("hidden")));
 extern const uint8_t ReleaseYMM[] __attribute__((visibility("hidden"))), ReleaseYMMEnd[] __attribute__((visibility("hidden")));
@@ -433,12 +449,13 @@ struct CodePart {
   const uint8_t* End;
 };
 
-// Runs the two stores with a value in each kind of register that a translation keeps for itself.
+// Runs the two stores without and with a value in each kind of register that a translation keeps for itself.
 void TestTwoStores(CodePart Stores, uint32_t Count, uint32_t Expected, bool Push = false) {
   const struct {
     const char* Name;
     CodePart Load, Release;
   } Registers[] = {
+    {"none", {ReleaseNone, ReleaseNone}, {ReleaseNone, ReleaseNoneEnd}},
     {"x87", {LoadX87, LoadX87End}, {ReleaseX87, ReleaseX87End}},
     {"MMX", {LoadMMX, LoadMMXEnd}, {ReleaseMMX, ReleaseMMXEnd}},
     {"YMM", {LoadYMM, LoadYMMEnd}, {ReleaseYMM, ReleaseYMMEnd}},
@@ -459,14 +476,23 @@ void TestTwoStores(CodePart Stores, uint32_t Count, uint32_t Expected, bool Push
 
     // The push stores as many bytes as fit into a register.
     const size_t PushEnd = Changed + sizeof(Old);
-    uint8_t Pushed[32] {};
-    memcpy(Pushed, &Function[PushEnd - sizeof(void*)], sizeof(void*));
-    Pushed[sizeof(void*) - 4] = 2;
+    struct {
+      uint8_t Pushed[32];
+      const void* Called;
+    } Other {};
+    memcpy(Other.Pushed, &Function[PushEnd - sizeof(void*)], sizeof(void*));
+    Other.Pushed[sizeof(void*) - 4] = 2;
 
     INFO(Register.Name);
+    std::optional<CodePage> Called;
     for (int i = 0; i < Pages; ++i) {
+      // FEX goes other ways to a function that it has to translate first than to one that it knows, so use each one twice.
+      if (i % 2 == 0) {
+        Called.emplace(ReleaseNone, ReleaseNoneEnd);
+        Other.Called = Called->Page;
+      }
       CodePage Code(Function.data(), Function.data() + Function.size());
-      CHECK(Code.Run(Code.Page + (Push ? PushEnd : Changed + 1), Pushed, Count) == Expected);
+      CHECK(Code.Run(Code.Page + (Push ? PushEnd : Changed + 1), &Other, Count) == Expected);
     }
   }
 }
@@ -665,6 +691,11 @@ TEST_CASE("SMC: store next to the code, then a change of the next instruction th
 
 TEST_CASE("SMC: store next to the code, then a change of the last instruction before a loop") {
   TestTwoStores({StoreBeforeLoop, StoreBeforeLoopEnd}, 3, 2);
+}
+
+// The function mustn't return to the old translation, which doesn't notice the second store.
+TEST_CASE("SMC: store next to the code, then a call of a function on another page and a change of the next instruction") {
+  TestTwoStores({StoreCallStore, StoreCallStoreEnd}, 0, 2);
 }
 
 // The child of a fork frees what the emulator has for the other threads, with all signals blocked. That mustn't fault, whatever the

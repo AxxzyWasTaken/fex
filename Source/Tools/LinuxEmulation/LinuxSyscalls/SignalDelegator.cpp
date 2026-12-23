@@ -225,6 +225,14 @@ void SignalDelegator::LeaveBlockAtNextCheck(FEX::HLE::ThreadStateObject* Thread)
   UpdateInterruptFaultPage(Thread);
 }
 
+void SignalDelegator::ResetLeaveBlock(FEX::HLE::ThreadStateObject* Thread) {
+  Thread->SignalInfo.LeaveBlock = false;
+  // The invalidation has emptied the call-return stack, but the block went on after it. If it ended with a call, its address is on the
+  // stack again. The function mustn't return to it, as the block's page isn't protected anymore. Empty all of it, because the stack pointer
+  // doesn't show where the address is: leaving a block sets that to an older value.
+  FEXCore::Allocator::VirtualDontNeed(Thread->Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
+}
+
 ArchHelpers::Context::ContextBackup*
 SignalDelegator::StoreThreadState(FEXCore::Core::InternalThreadState* Thread, int Signal, void* ucontext, bool IsGuestSignal) {
   // We can end up getting a signal at any point in our host state
@@ -957,7 +965,7 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
           const uint64_t CheckPC = ArchHelpers::Context::GetPc(UContext);
           const bool InJIT = CTX->IsAddressInCodeBuffer(Thread, CheckPC);
           if (InJIT || IsAddressInDispatcher(CheckPC)) {
-            ThreadObject->SignalInfo.LeaveBlock = false;
+            ResetLeaveBlock(ThreadObject);
             // In the dispatcher the thread has left the block already, and a syscall or thunk doesn't go back to it either, so there is
             // nothing left to do. If the page stayed protected, every check in the syscall's C++ code would fault for nothing.
             if (InJIT && Thread->CurrentFrame->InSyscallInfo == 0) {
