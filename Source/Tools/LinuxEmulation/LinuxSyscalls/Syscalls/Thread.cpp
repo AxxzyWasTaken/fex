@@ -525,6 +525,12 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
     FEXCore::Allocator::YesIKnowImNotSupposedToUseTheGlibcAllocator::HardDisable();
     auto ThreadObject = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame);
 
+    // Linux delivers no more signals to an exiting thread. Block them before the TID is cleared: from then on a joining thread can
+    // free or reuse the guest stack, where a signal's frame would go. This is the guest's mask, so the store below can still fault
+    // on a page with translated code.
+    constexpr uint64_t AllSignals = ~0ULL;
+    FEX::HLE::_SyscallHandler->GetSignalDelegator()->GuestSigProcMask(ThreadObject, SIG_SETMASK, &AllSignals, nullptr);
+
     // Like the kernel, ignore a slot that can't be written.
     if (int32_t* Slot = ThreadObject->ThreadInfo.clear_child_tid; Slot && FaultSafeUserMemAccess::TryMakeWritable(Slot)) {
       // A joining thread can free the slot once it is 0, so this must be a single store. It isn't a store-release, as the slot can be misaligned.
@@ -535,9 +541,8 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
 
     ThreadObject->StatusCode = status;
 
-    // Mask all signals before uninstalling TLS and unmapping the signal altstack so an
+    // Mask all signals on the host as well before uninstalling TLS and unmapping the signal altstack so an
     // asynchronous signal cannot enter SignalHandlerThunk and fault in GetThreadFromAltStack.
-    constexpr uint64_t AllSignals = ~0ULL;
     ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &AllSignals, nullptr, sizeof(AllSignals));
 
     FEX::HLE::_SyscallHandler->UninstallTLSState(ThreadObject);
