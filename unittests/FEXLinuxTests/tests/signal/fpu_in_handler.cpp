@@ -40,7 +40,8 @@ struct FPU {
 
   const double Value = 1.25;
   __asm volatile("cvtsd2si %0, %1" : "=r"(Result.Rounded) : "m"(Value));
-  __asm volatile("fld %1; fistp %0" : "=m"(Result.X87Rounded) : "m"(Value) : "st");
+  // Without a size for the operands, clang can't choose the instruction.
+  __asm volatile("fld qword ptr [%0]; fistp dword ptr [%1]" : : "r"(&Value), "r"(&Result.X87Rounded) : "st", "memory");
 
   const float Smallest = FLT_MIN, Half = 0.5f;
   __asm volatile("movss xmm0, %1; mulss xmm0, %2; movss %0, xmm0" : "=m"(Result.Small) : "m"(Smallest), "m"(Half) : "xmm0");
