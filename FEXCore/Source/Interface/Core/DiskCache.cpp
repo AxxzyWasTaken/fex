@@ -784,6 +784,8 @@ namespace DiskCache {
     }
 
     fextl::string SerializedConfig = FEXCore::Config::SerializeForCache();
+    // RDTSC shifts the counter by this number. It depends on the counter's frequency, which isn't one of the HostFeatures.
+    SerializedConfig += fextl::fmt::format("TSCScale={}", CTX->Config.TSCScale);
 
     const auto HostFeatureHash = CTX->HostFeatures.HashForCaching();
 

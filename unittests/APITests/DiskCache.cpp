@@ -46,6 +46,9 @@
 #include <vector>
 
 namespace {
+#define CONFIG_AFFECTSCODEGEN
+#include <FEXCore/Config/ConfigOptions.inl>
+
 class EmptyLayer final : public FEXCore::Config::Layer {
 public:
   EmptyLayer()
@@ -521,6 +524,92 @@ TEST_CASE("DiskCache - a read-only cache evicts old memory hits without a writer
     CHECK(P.Hits(Blocks - 1));
     CHECK_FALSE(P.Hits(0));
   }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - every option that changes code changes the key") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+
+  struct CodeOption {
+    FEXCore::Config::ConfigOption Option;
+    std::string Name;
+    std::string Value;
+    std::string OtherValue;
+  };
+  std::vector<CodeOption> Options;
+  const auto Add = [&](FEXCore::Config::ConfigOption Option, const char* Name, std::string Value, std::string OtherValue) {
+    if (Config_AffectsCodeGen[FEXCore::ToUnderlying(Option)]) {
+      Options.push_back({Option, Name, std::move(Value), std::move(OtherValue)});
+    }
+  };
+#define OPT_BASE(type, group, enum, json, default)                                            \
+  Add(FEXCore::Config::CONFIG_##enum, #json, std::to_string(FEXCore::Config::Get_##enum()()), \
+      std::to_string(FEXCore::Config::Get_##enum()() ^ 1));
+#define OPT_STR(group, enum, json, default)                                                                    \
+  Add(FEXCore::Config::CONFIG_##enum, #json, std::string {std::string_view {FEXCore::Config::Get_##enum()()}}, \
+      std::string {std::string_view {FEXCore::Config::Get_##enum()()}} + "x");
+// SerializeForCache() doesn't compile if one of these changes code.
+#define OPT_STRARRAY(group, enum, json, default)
+#include <FEXCore/Config/ConfigValues.inl>
+
+  // One of each type
+  for (const auto* Name : {"Multiblock", "SMCChecks", "MaxInst", "JITFeatures", "ExtendedVolatileMetadata"}) {
+    CHECK(std::ranges::count(Options, Name, &CodeOption::Name) == 1);
+  }
+
+  const auto Key = FEXCore::Config::SerializeForCache();
+  for (const auto& [Option, Name, Value, OtherValue] : Options) {
+    INFO(Name << "=" << OtherValue);
+    FEXCore::Config::Set(Option, OtherValue);
+    CHECK(FEXCore::Config::SerializeForCache() != Key);
+
+    FEXCore::Config::Set(Option, Value);
+    REQUIRE(FEXCore::Config::SerializeForCache() == Key);
+  }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - code for other JIT features has a cache of its own") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  {
+    Process P;
+    P.Compile(0);
+  }
+  {
+    Process P;
+    CHECK(P.Hits(0));
+    P.Compile(1);
+  }
+  CHECK(CacheFiles(Dir).size() == 1);
+
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_JITFEATURES, std::to_string(FEXCore::ToUnderlying(FEXCore::Config::JITFeatures::ENABLEX87FIP)));
+  {
+    Process P;
+    CHECK_FALSE(P.Hits(0));
+    P.Compile(0);
+  }
+  CHECK(CacheFiles(Dir).size() == 2);
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - code for another TSC scale has a cache of its own") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  {
+    Process P;
+    P.Compile(0);
+    P.Reopen();
+    CHECK(P.Hits(0));
+
+    // As if the counter had half the frequency
+    ++P.Impl->Config.TSCScale;
+    P.Reopen();
+    CHECK_FALSE(P.Hits(0));
+    P.Compile(1);
+  }
+  CHECK(CacheFiles(Dir).size() == 2);
   FEXCore::Config::Shutdown();
 }
 
