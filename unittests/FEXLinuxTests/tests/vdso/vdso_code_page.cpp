@@ -10,7 +10,6 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
 #include <elf.h>
 #include <link.h>
@@ -42,28 +41,28 @@ struct RandomBytes {
   uint8_t Bytes[16];
 };
 
-// Only what the vDSO really has, since libc's functions make system calls of their own.
+// Not libc's functions, as they make system calls of their own if something is missing in the vDSO.
 template<typename Function>
 Function Find(const char* Name) {
   const auto Base = reinterpret_cast<const uint8_t*>(getauxval(AT_SYSINFO_EHDR));
-  if (Base) {
-    const auto Header = reinterpret_cast<const ElfW(Ehdr)*>(Base);
-    const auto Sections = reinterpret_cast<const ElfW(Shdr)*>(Base + Header->e_shoff);
-    for (size_t i = 0; i < Header->e_shnum; ++i) {
-      if (Sections[i].sh_type != SHT_DYNSYM) {
-        continue;
-      }
-      const auto Symbols = reinterpret_cast<const ElfW(Sym)*>(Base + Sections[i].sh_offset);
-      const auto Names = reinterpret_cast<const char*>(Base + Sections[Sections[i].sh_link].sh_offset);
-      for (size_t j = 0; j < Sections[i].sh_size / sizeof(ElfW(Sym)); ++j) {
-        if (Symbols[j].st_shndx != SHN_UNDEF && strcmp(Names + Symbols[j].st_name, Name) == 0) {
-          return reinterpret_cast<Function>(reinterpret_cast<uintptr_t>(Base) + Symbols[j].st_value);
-        }
+  INFO(Name);
+  REQUIRE(Base != nullptr);
+  const auto Header = reinterpret_cast<const ElfW(Ehdr)*>(Base);
+  const auto Sections = reinterpret_cast<const ElfW(Shdr)*>(Base + Header->e_shoff);
+  for (size_t i = 0; i < Header->e_shnum; ++i) {
+    if (Sections[i].sh_type != SHT_DYNSYM) {
+      continue;
+    }
+    const auto Symbols = reinterpret_cast<const ElfW(Sym)*>(Base + Sections[i].sh_offset);
+    const auto Names = reinterpret_cast<const char*>(Base + Sections[Sections[i].sh_link].sh_offset);
+    for (size_t j = 0; j < Sections[i].sh_size / sizeof(ElfW(Sym)); ++j) {
+      if (Symbols[j].st_shndx != SHN_UNDEF && strcmp(Names + Symbols[j].st_name, Name) == 0) {
+        return reinterpret_cast<Function>(reinterpret_cast<uintptr_t>(Base) + Symbols[j].st_value);
       }
     }
   }
 
-  printf("%s isn't in the vDSO, not tested\n", Name);
+  FAIL("Not in the vDSO");
   return nullptr;
 }
 
@@ -139,72 +138,64 @@ constexpr clockid_t Clocks[] = {
 } // namespace
 
 TEST_CASE("vDSO: time next to code") {
-  if (const auto Function = Find<long (*)(long*)>("__vdso_time")) {
-    CheckResultNextToCode<long>([&](long* Result) {
-      const long Seconds = Function(Result);
-      return Seconds > 0 && Seconds == *Result ? 0 : -1;
-    });
-  }
+  const auto Function = Find<long (*)(long*)>("__vdso_time");
+  CheckResultNextToCode<long>([&](long* Result) {
+    const long Seconds = Function(Result);
+    return Seconds > 0 && Seconds == *Result ? 0 : -1;
+  });
 }
 
 TEST_CASE("vDSO: gettimeofday next to code") {
-  if (const auto Function = Find<int (*)(Time*, void*)>("__vdso_gettimeofday")) {
-    CheckResultNextToCode<Time>([&](Time* Result) { return Function(Result, nullptr); });
-  }
+  const auto Function = Find<int (*)(Time*, void*)>("__vdso_gettimeofday");
+  CheckResultNextToCode<Time>([&](Time* Result) { return Function(Result, nullptr); });
 }
 
 TEST_CASE("vDSO: clock_gettime next to code") {
-  if (const auto Function = Find<int (*)(clockid_t, Time*)>("__vdso_clock_gettime")) {
-    for (const auto Clock : Clocks) {
-      CAPTURE(Clock);
-      CheckResultNextToCode<Time>([&](Time* Result) { return Function(Clock, Result); });
-    }
+  const auto Function = Find<int (*)(clockid_t, Time*)>("__vdso_clock_gettime");
+  for (const auto Clock : Clocks) {
+    CAPTURE(Clock);
+    CheckResultNextToCode<Time>([&](Time* Result) { return Function(Clock, Result); });
   }
 }
 
 TEST_CASE("vDSO: clock_getres next to code") {
-  if (const auto Function = Find<int (*)(clockid_t, Time*)>("__vdso_clock_getres")) {
-    for (const auto Clock : Clocks) {
-      CAPTURE(Clock);
-      CheckResultNextToCode<Time>([&](Time* Result) { return Function(Clock, Result); });
-    }
+  const auto Function = Find<int (*)(clockid_t, Time*)>("__vdso_clock_getres");
+  for (const auto Clock : Clocks) {
+    CAPTURE(Clock);
+    CheckResultNextToCode<Time>([&](Time* Result) { return Function(Clock, Result); });
   }
 }
 
 TEST_CASE("vDSO: getcpu next to code") {
-  if (const auto Function = Find<int (*)(uint32_t*, uint32_t*, void*)>("__vdso_getcpu")) {
-    CheckResultNextToCode<CPUAndNode>([&](CPUAndNode* Result) { return Function(&Result->CPU, &Result->Node, nullptr); });
-    CheckResultNextToCode<uint32_t>([&](uint32_t* Result) { return Function(Result, nullptr, nullptr); });
-    CheckResultNextToCode<uint32_t>([&](uint32_t* Result) { return Function(nullptr, Result, nullptr); });
-  }
+  const auto Function = Find<int (*)(uint32_t*, uint32_t*, void*)>("__vdso_getcpu");
+  CheckResultNextToCode<CPUAndNode>([&](CPUAndNode* Result) { return Function(&Result->CPU, &Result->Node, nullptr); });
+  CheckResultNextToCode<uint32_t>([&](uint32_t* Result) { return Function(Result, nullptr, nullptr); });
+  CheckResultNextToCode<uint32_t>([&](uint32_t* Result) { return Function(nullptr, Result, nullptr); });
 }
 
 #ifdef __x86_64__
 TEST_CASE("vDSO: getrandom next to code") {
-  if (const auto Function = Find<ssize_t (*)(void*, size_t, unsigned int, void*, size_t)>("__vdso_getrandom")) {
-    // Without a state it makes a system call
-    CheckResultNextToCode<RandomBytes>([&](RandomBytes* Result) {
-      const auto Size = Function(Result, sizeof(*Result), 0, nullptr, 0);
-      return Size == sizeof(*Result) ? 0 : static_cast<int>(Size);
-    });
-  }
+  const auto Function = Find<ssize_t (*)(void*, size_t, unsigned int, void*, size_t)>("__vdso_getrandom");
+  // Without a state it makes a system call
+  CheckResultNextToCode<RandomBytes>([&](RandomBytes* Result) {
+    const auto Size = Function(Result, sizeof(*Result), 0, nullptr, 0);
+    return Size == sizeof(*Result) ? 0 : static_cast<int>(Size);
+  });
 }
 #else
 TEST_CASE("vDSO: clock_gettime64 next to code") {
-  if (const auto Function = Find<int (*)(clockid_t, Time64*)>("__vdso_clock_gettime64")) {
-    for (const auto Clock : Clocks) {
-      CAPTURE(Clock);
-      CheckResultNextToCode<Time64>([&](Time64* Result) { return Function(Clock, Result); });
-    }
+  const auto Function = Find<int (*)(clockid_t, Time64*)>("__vdso_clock_gettime64");
+  for (const auto Clock : Clocks) {
+    CAPTURE(Clock);
+    CheckResultNextToCode<Time64>([&](Time64* Result) { return Function(Clock, Result); });
   }
 }
 
 TEST_CASE("vDSO: clock_getres_time64 next to code") {
-  if (const auto Function = Find<int (*)(clockid_t, Time64*)>("__vdso_clock_getres_time64")) {
-    for (const auto Clock : Clocks) {
-      CAPTURE(Clock);
-      CheckResultNextToCode<Time64>([&](Time64* Result) { return Function(Clock, Result); });
-    }
+  const auto Function = Find<int (*)(clockid_t, Time64*)>("__vdso_clock_getres_time64");
+  for (const auto Clock : Clocks) {
+    CAPTURE(Clock);
+    CheckResultNextToCode<Time64>([&](Time64* Result) { return Function(Clock, Result); });
   }
 }
 #endif
@@ -215,10 +206,8 @@ TEST_CASE("vDSO: Memory that can't be written") {
 #else
   const auto Function = Find<int (*)(clockid_t, Time64*)>("__vdso_clock_gettime64");
 #endif
-  if (Function) {
-    for (const int Protection : {PROT_NONE, PROT_READ, PROT_READ | PROT_EXEC}) {
-      CAPTURE(Protection);
-      CHECK(Function(CLOCK_PROCESS_CPUTIME_ID, static_cast<Time64*>(Map(Protection))) == -EFAULT);
-    }
+  for (const int Protection : {PROT_NONE, PROT_READ, PROT_READ | PROT_EXEC}) {
+    CAPTURE(Protection);
+    CHECK(Function(CLOCK_PROCESS_CPUTIME_ID, static_cast<Time64*>(Map(Protection))) == -EFAULT);
   }
 }

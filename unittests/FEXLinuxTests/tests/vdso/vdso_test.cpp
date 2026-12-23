@@ -637,6 +637,7 @@ TEST_CASE("vDSO: __kernel_vsyscall") {
   asm volatile("push ebx; mov ebx, -1; call ecx; pop ebx" : "+a"(Result) : "c"(Entry) : "memory", "cc");
   CHECK(Result == -EBADF);
 
+  REQUIRE(VDSOBase() != 0);
   CHECK(IsInVDSO(Entry));
   CHECK(Entry == FindSymbol("__kernel_vsyscall"));
   CHECK(Entry == VDSOBase() + reinterpret_cast<const ElfW(Ehdr)*>(VDSOBase())->e_entry);
