@@ -12,8 +12,7 @@
       "SVE128",
       "SVE256",
       "AFP"
-    ],
-    "BinaryCacheVersion": 91
+    ]
   },
   "Instructions": {
     "fadd dword [rax]": {
