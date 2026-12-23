@@ -1,13 +1,17 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include <atomic>
 #include <cerrno>
 #include <csignal>
 #include <cstdint>
 #include <cstring>
 #include <poll.h>
+#include <pthread.h>
+#include <sched.h>
 #include <sys/epoll.h>
 #include <sys/select.h>
 #include <sys/time.h>
+#include <thread>
 #include <ucontext.h>
 #include <unistd.h>
 
@@ -86,4 +90,74 @@ TEST_CASE("Signals: Mask of epoll_pwait") {
     return epoll_pwait(FD, &Event, 1, static_cast<int>(Timeout->tv_sec * 1000), Mask);
   });
   close(FD);
+}
+
+// SIGUSR1 is only allowed by ppoll, SIGUSR2 is never blocked. The handlers of both block all signals, so neither may interrupt the other.
+static volatile int AllowedCalls, UnblockedCalls;
+static volatile uint64_t InterruptedMasks;
+
+static void ExclusiveHandler(int Signal, siginfo_t*, void* Context) {
+  uint64_t Mask;
+  memcpy(&Mask, &static_cast<ucontext_t*>(Context)->uc_sigmask, sizeof(Mask));
+  InterruptedMasks = InterruptedMasks | Mask;
+  if (Signal == SIGUSR1) {
+    AllowedCalls = AllowedCalls + 1;
+  } else {
+    UnblockedCalls = UnblockedCalls + 1;
+  }
+}
+
+TEST_CASE("Signals: Mask of ppoll and sa_mask") {
+  struct sigaction Action {};
+  Action.sa_sigaction = ExclusiveHandler;
+  Action.sa_flags = SA_SIGINFO;
+  sigfillset(&Action.sa_mask);
+  REQUIRE(sigaction(SIGUSR1, &Action, nullptr) == 0);
+  REQUIRE(sigaction(SIGUSR2, &Action, nullptr) == 0);
+
+  sigset_t Blocked, Empty, Old;
+  sigemptyset(&Empty);
+  sigemptyset(&Blocked);
+  sigaddset(&Blocked, SIGUSR1);
+  REQUIRE(sigprocmask(SIG_SETMASK, &Blocked, &Old) == 0);
+
+  // The other thread sends both right after each other, so that they often arrive together.
+  constexpr int Rounds = 2000;
+  std::atomic<int> Round {};
+  const pthread_t Waiter = pthread_self();
+  std::thread Sender([&] {
+    for (int i = 1; i <= Rounds; ++i) {
+      int Now;
+      while ((Now = Round.load()) != i) {
+        if (Now < 0) {
+          return;
+        }
+        sched_yield();
+      }
+      pthread_kill(Waiter, SIGUSR1);
+      pthread_kill(Waiter, SIGUSR2);
+    }
+  });
+
+  InterruptedMasks = 0;
+  bool TimedOut = false;
+  for (int i = 1; i <= Rounds && !TimedOut; ++i) {
+    AllowedCalls = 0;
+    UnblockedCalls = 0;
+    Round = i;
+    const timespec Timeout {.tv_sec = 10, .tv_nsec = 0};
+    while (AllowedCalls == 0 && !TimedOut) {
+      TimedOut = ppoll(nullptr, 0, &Timeout, &Empty) == 0;
+    }
+    while (UnblockedCalls == 0 && !TimedOut) {
+      sched_yield();
+    }
+  }
+  Round = -1;
+  Sender.join();
+
+  CHECK_FALSE(TimedOut);
+  CHECK((InterruptedMasks & (1ULL << (SIGUSR1 - 1))) != 0);
+  CHECK((InterruptedMasks & (1ULL << (SIGUSR2 - 1))) == 0);
+  REQUIRE(sigprocmask(SIG_SETMASK, &Old, nullptr) == 0);
 }

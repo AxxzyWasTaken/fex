@@ -815,6 +815,15 @@ static bool IsDeliverable(const FEX::HLE::ThreadStateObject* ThreadObject, const
   return Deferred.AllowedBySyscall || (ThreadObject->SignalInfo.CurrentSignalMask.Val & (1ULL << (Deferred.Signal - 1))) == 0;
 }
 
+static bool HasSignalAllowedBySyscall(const FEX::HLE::ThreadStateObject* ThreadObject) {
+  for (size_t i = 0; i < ThreadObject->SignalInfo.DeferredSignalFrameCount; ++i) {
+    if (ThreadObject->SignalInfo.DeferredSignalFrames[i].AllowedBySyscall) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool SignalDelegator::HasDeliverableDeferredSignal(const FEX::HLE::ThreadStateObject* ThreadObject) const {
   for (size_t i = 0; i < ThreadObject->SignalInfo.DeferredSignalFrameCount; ++i) {
     if (IsDeliverable(ThreadObject, ThreadObject->SignalInfo.DeferredSignalFrames[i])) {
@@ -895,6 +904,13 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
   // Not while the thread is marked as in a syscall or thunk: that state is exact as well, and a blocking syscall must be
   // interrupted. Nothing else that JIT code calls waits for something that needs a signal.
   const bool BetweenChecks = Thread->CurrentFrame->InSyscallInfo == 0;
+
+  // A signal that only the mask of a syscall allows waits for the end of that syscall. Signals that arrive after it have to wait behind it.
+  // If one of their handlers ran first, the waiting signal would interrupt it, even if the handler's sa_mask blocks it. The syscall has
+  // ended with EINTR at that point, so it doesn't need a signal anymore. A thunk may go on and wait again.
+  const bool BehindAllowedSignal =
+    (Thread->CurrentFrame->InSyscallInfo & FEXCore::Core::CpuStateFrame::IN_THUNK_CALL) == 0 && HasSignalAllowedBySyscall(ThreadObject);
+
   bool FromDeferredFault = false;
   if (Signal == SIGSEGV && SigInfo.si_code == SEGV_ACCERR && SigInfo.si_addr == reinterpret_cast<void*>(&Thread->InterruptFaultPage)) {
 #ifdef ARCHITECTURE_arm64
@@ -964,13 +980,14 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
 #endif
     }
   } else if (IsAsyncSignal(&SigInfo, Signal) &&
-             ((ThreadObject->SignalInfo.CurrentSignalMask.Val & (1ULL << (Signal - 1))) || MustDeferSignal || BetweenChecks)) {
+             ((ThreadObject->SignalInfo.CurrentSignalMask.Val & (1ULL << (Signal - 1))) || MustDeferSignal || BetweenChecks ||
+              BehindAllowedSignal)) {
     const bool SignalIsMasked = (ThreadObject->SignalInfo.CurrentSignalMask.Val & (1ULL << (Signal - 1))) != 0;
 
     // ppoll, pselect6, epoll_pwait and others have a mask of their own while they wait. If a signal arrives that only this mask allows,
     // they end with EINTR, and Linux runs the handler before the thread goes on. The host has done the same up to here. Without a mask of
     // a syscall, it doesn't send a signal that the guest has blocked, except the ones that FEX itself needs.
-    const bool AllowedBySyscall = SignalIsMasked && !BetweenChecks && !HostHandlers[Signal].Required.load(std::memory_order_relaxed);
+    bool AllowedBySyscall = SignalIsMasked && !BetweenChecks && !HostHandlers[Signal].Required.load(std::memory_order_relaxed);
     const bool SignalIsDeliverable = !SignalIsMasked || AllowedBySyscall;
 
     // If the signal is asynchronous (as determined by si_code) and either currently blocked by the
@@ -989,6 +1006,16 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
             mprotect(reinterpret_cast<void*>(&Thread->InterruptFaultPage), sizeof(Thread->InterruptFaultPage), PROT_NONE);
           }
           return;
+        }
+      }
+    } else if (AllowedBySyscall) {
+      // Realtime signals with the same number stay in order. If an older one is still blocked, the syscall has allowed that one.
+      for (size_t i = 0; i < ThreadObject->SignalInfo.DeferredSignalFrameCount; ++i) {
+        auto& Deferred = ThreadObject->SignalInfo.DeferredSignalFrames[i];
+        if (Deferred.Signal == Signal && !Deferred.AllowedBySyscall) {
+          Deferred.AllowedBySyscall = true;
+          AllowedBySyscall = false;
+          break;
         }
       }
     }
