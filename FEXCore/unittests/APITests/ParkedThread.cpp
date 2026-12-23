@@ -1,0 +1,286 @@
+// SPDX-License-Identifier: MIT
+// A thread that ended can be parked, and a new one then runs with its state. The new thread must get nothing else from the old one, and no
+// code that was invalidated in between.
+#include <catch2/catch_test_macros.hpp>
+
+#include "Interface/Context/Context.h"
+#include "Interface/Core/CPUBackend.h"
+#include "Interface/Core/LookupCache.h"
+
+#include <FEXCore/Config/Config.h>
+#include <FEXCore/Core/Context.h>
+#include <FEXCore/Core/CoreState.h>
+#include <FEXCore/Core/HostFeatures.h>
+#include <FEXCore/Core/SignalDelegator.h>
+#include <FEXCore/Debug/InternalThreadState.h>
+#include <FEXCore/HLE/SyscallHandler.h>
+
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <mutex>
+#include <optional>
+#include <shared_mutex>
+#include <sys/mman.h>
+
+namespace {
+class DummySignalDelegator final : public FEXCore::SignalDelegator { };
+
+class DummySyscallHandler final : public FEXCore::HLE::SyscallHandler {
+public:
+  void HandleSyscall(FEXCore::Core::CpuStateFrame*) override { }
+  std::optional<FEXCore::ExecutableFileSectionInfo> LookupExecutableFileSection(FEXCore::Core::InternalThreadState*, uint64_t) override {
+    return std::nullopt;
+  }
+  FEXCore::HLE::ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState*, uint64_t) override {
+    return {};
+  }
+};
+
+struct ParkedThreadEnv {
+  static constexpr size_t CallRetStackSize = FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE;
+
+  DummySignalDelegator SignalDelegation;
+  DummySyscallHandler SyscallHandler;
+  fextl::unique_ptr<FEXCore::Context::Context> CTX;
+  FEXCore::Core::InternalThreadState* Thread {};
+  uint64_t* CallRetStack {};
+
+  explicit ParkedThreadEnv(bool EnableL2 = false) {
+    FEXCore::Config::Shutdown();
+    FEXCore::Config::Initialize();
+    FEXCore::Config::ReloadMetaLayer();
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLETELEMETRY, "1");
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLEL2CACHE, EnableL2 ? "0" : "1");
+
+    CTX = FEXCore::Context::Context::CreateNewContext(FEXCore::HostFeatures {});
+    CTX->SetSignalDelegator(&SignalDelegation);
+    CTX->SetSyscallHandler(&SyscallHandler);
+    REQUIRE(CTX->InitCore());
+
+    Thread = CTX->CreateThread();
+    REQUIRE(Thread != nullptr);
+    auto Ptr = mmap(nullptr, CallRetStackSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    REQUIRE(Ptr != MAP_FAILED);
+    CallRetStack = static_cast<uint64_t*>(Ptr);
+    Thread->CallRetStackBase = Ptr;
+  }
+
+  ~ParkedThreadEnv() {
+    CTX->DestroyThread(Thread);
+    munmap(CallRetStack, CallRetStackSize);
+    CTX.reset();
+    FEXCore::Config::Shutdown();
+  }
+
+  FEXCore::Context::ContextImpl* Impl() {
+    return static_cast<FEXCore::Context::ContextImpl*>(CTX.get());
+  }
+
+  // Makes the thread know a block at Address, as if it had run it
+  void AddBlock(uint64_t Address, uint64_t HostCode) {
+    const std::array<uint64_t, 1> Entries {Address};
+    const std::array<uint64_t, 1> Pages {Address & ~0xFFFULL};
+    Thread->LookupCache->AddBlockExecutableRange(Thread, Entries, Pages[0], 0x1000);
+    Thread->LookupCache->AddBlockMapping(Thread, Address, Pages, reinterpret_cast<void*>(HostCode));
+  }
+
+  auto& L1SetOf(uint64_t Address) {
+    using L1Set = FEXCore::LookupCache::L1Set;
+    const auto Mask = Thread->LookupCache->GetScaledL1PointerMask() / sizeof(L1Set);
+    return reinterpret_cast<L1Set*>(Thread->LookupCache->GetL1Pointer())[FEXCore::LookupCache::HashL1Index(Address) & Mask];
+  }
+
+  // As a frontend does it
+  void Invalidate(uint64_t Start, uint64_t Length) {
+    std::lock_guard lk(CTX->GetCodeInvalidationMutex());
+    const bool Dropped = CTX->InvalidateCodeBuffersCodeRange(Start, Length);
+    CTX->InvalidateThreadCachedCodeRange(Thread, Start, Length, Dropped);
+    if (Dropped) {
+      CTX->CountCodeDrop();
+    }
+  }
+};
+} // namespace
+
+TEST_CASE("ParkedThread - invalidated code is gone, other code stays") {
+  ParkedThreadEnv Env;
+  Env.AddBlock(0x10010, 0x5000'0000);
+  Env.AddBlock(0x20020, 0x5000'1000);
+  Env.CallRetStack[0] = 0x10010;
+
+  REQUIRE(Env.CTX->ParkThread(Env.Thread));
+
+  SECTION("before a new thread takes it") {
+    Env.Invalidate(0x10000, 0x1000);
+    Env.CTX->ResetParkedThread(Env.Thread, FEXCore::Core::CPUState {});
+  }
+  SECTION("after a new thread took it") {
+    Env.CTX->ResetParkedThread(Env.Thread, FEXCore::Core::CPUState {});
+    Env.Invalidate(0x10000, 0x1000);
+  }
+  Env.CTX->UnparkThread(Env.Thread);
+
+  CHECK(Env.Thread->LookupCache->FindBlock(Env.Thread, 0x10010) == 0);
+  CHECK(Env.Thread->LookupCache->FindBlock(Env.Thread, 0x20020) == 0x5000'1000);
+  // Return addresses into the code that is gone must be gone, too.
+  CHECK(Env.CallRetStack[0] == 0);
+
+  // It is a normal thread again.
+  Env.CallRetStack[0] = 0x20020;
+  Env.Invalidate(0x20000, 0x1000);
+  CHECK(Env.Thread->LookupCache->FindBlock(Env.Thread, 0x20020) == 0);
+  CHECK(Env.CallRetStack[0] == 0);
+}
+
+TEST_CASE("ParkedThread - code that the old thread was still in when it was dropped is gone, too") {
+  ParkedThreadEnv Env {true};
+  auto& Cache = *Env.Thread->LookupCache;
+  Env.AddBlock(0x10010, 0x5000'0000);
+  REQUIRE(Cache.FindBlock(Env.Thread, 0x10010) == 0x5000'0000);
+
+  auto& Set = Env.L1SetOf(0x10010);
+  const auto Before = Set;
+  Env.Invalidate(0x10000, 0x1000);
+  REQUIRE(Cache.FindBlock(Env.Thread, 0x10010) == 0);
+
+  // The dispatcher had already read the entry from L2 and now writes it to L1. The dropped code then makes a call.
+  Set = Before;
+  Env.CallRetStack[0] = 0x10010;
+  REQUIRE(Cache.FindBlock(Env.Thread, 0x10010) == 0x5000'0000);
+
+  REQUIRE(Env.CTX->ParkThread(Env.Thread));
+  Env.CTX->ResetParkedThread(Env.Thread, FEXCore::Core::CPUState {});
+  Env.CTX->UnparkThread(Env.Thread);
+
+  CHECK(Cache.FindBlock(Env.Thread, 0x10010) == 0);
+  CHECK(Env.CallRetStack[0] == 0);
+}
+
+TEST_CASE("ParkedThread - nothing leads to a code buffer that the old thread kept for a signal handler") {
+  ParkedThreadEnv Env {true};
+  auto& Cache = *Env.Thread->LookupCache;
+  Env.AddBlock(0x10010, 0x5000'0000);
+  REQUIRE(Cache.FindBlock(Env.Thread, 0x10010) == 0x5000'0000);
+  auto& Set = Env.L1SetOf(0x10010);
+  const auto Before = Set;
+
+  // The handler compiles code after the buffer was replaced.
+  Env.Thread->CurrentFrame->SignalHandlerRefCounter = 1;
+  (void)Env.Impl()->StartLargerCodeBuffer(Env.Impl()->GetLatest());
+  {
+    std::shared_lock lk(Env.CTX->GetCodeInvalidationMutex());
+    Env.Thread->CPUBackend->UpdateCodeBuffer();
+  }
+  Env.Thread->CurrentFrame->SignalHandlerRefCounter = 0;
+  REQUIRE(Cache.FindBlock(Env.Thread, 0x10010) == 0);
+
+  // The signal had interrupted the dispatcher, which had read the entry from L2 and now writes it to L1. The old code then makes a call.
+  Set = Before;
+  Env.CallRetStack[0] = 0x10010;
+
+  REQUIRE(Env.CTX->ParkThread(Env.Thread));
+  Env.CTX->ResetParkedThread(Env.Thread, FEXCore::Core::CPUState {});
+  Env.CTX->UnparkThread(Env.Thread);
+
+  CHECK(Cache.FindBlock(Env.Thread, 0x10010) == 0);
+  CHECK(Env.CallRetStack[0] == 0);
+}
+
+TEST_CASE("ParkedThread - gets the same state as a new thread") {
+  ParkedThreadEnv Env;
+  FEXCore::Core::CPUState State {};
+  State.rip = 0x1234;
+  for (size_t i = 0; i < State.NUM_GPRS; ++i) {
+    State.gregs[i] = 0x100 + i;
+  }
+  State.mxcsr = 0x7F80;
+  State.FCW = 0xF7F;
+  State.fs_cached = 0x7000;
+  State.DeferredSignalRefCount.Store(3);
+
+  REQUIRE(Env.CTX->ParkThread(Env.Thread));
+
+  auto Frame = Env.Thread->CurrentFrame;
+  memset(static_cast<void*>(&Frame->State), 0xAB, sizeof(Frame->State));
+  Frame->ReturningStackLocation = 1;
+  Frame->InSyscallInfo = 1;
+  Frame->SynchronousFaultData.FaultToTopAndGeneratedException = true;
+  Frame->SignalHandlerRefCounter = 1;
+  Frame->HasSeccompFilter = 1;
+  Frame->AFPActive = 1;
+  Frame->SUDMode = 1;
+  Frame->SUDOffset = 1;
+  Frame->SUDLength = 1;
+  Frame->L1VictimOffset = 16;
+  Frame->SeenCodeDrops = 1;
+  Env.Thread->ExclusiveStore = {.Addr = 1, .Store = 1, .Size = 1};
+
+  Env.CTX->ResetParkedThread(Env.Thread, State);
+  Env.CTX->UnparkThread(Env.Thread);
+
+  auto New = Env.CTX->CreateThread(&State);
+  auto NewFrame = New->CurrentFrame;
+
+  // If this doesn't compile, CpuStateFrame has a new member. See if ResetParkedThread has to reset it, and check it here.
+  const auto& [NewState, ReturningStackLocation, InSyscallInfo, SynchronousFaultData, SignalHandlerRefCounter, HasSeccompFilter, NewThread,
+               Pointers, AFPActive, SUDMode, SUDOffset, SUDLength, L1VictimOffset, SeenCodeDrops, CodeDropsPointer, DispatcherSerialize] = *NewFrame;
+
+  CHECK(NewThread == New);
+  CHECK(Frame->Thread == Env.Thread);
+  CHECK(Frame->State.L1Pointer == Env.Thread->LookupCache->GetL1Pointer());
+  CHECK(Frame->State.L1Mask == Env.Thread->LookupCache->GetScaledL1PointerMask());
+  CHECK(Frame->Pointers.L2Pointer == Env.Thread->LookupCache->GetPagePointer());
+  CHECK(Frame->Pointers.DispatcherLoopTop == Pointers.DispatcherLoopTop);
+  CHECK(Frame->Pointers.ExitFunctionLinker == Pointers.ExitFunctionLinker);
+
+  // Every thread has its own L1 cache. All else is the same.
+  Frame->State.L1Pointer = NewState.L1Pointer;
+  CHECK(memcmp(&Frame->State, &NewState, sizeof(Frame->State)) == 0);
+
+  CHECK(Frame->ReturningStackLocation == ReturningStackLocation);
+  CHECK(Frame->InSyscallInfo == InSyscallInfo);
+  CHECK(Frame->SynchronousFaultData.FaultToTopAndGeneratedException == SynchronousFaultData.FaultToTopAndGeneratedException);
+  CHECK(Frame->SignalHandlerRefCounter == SignalHandlerRefCounter);
+  CHECK(Frame->HasSeccompFilter == HasSeccompFilter);
+  CHECK(Frame->AFPActive == AFPActive);
+  CHECK(Frame->SUDMode == SUDMode);
+  CHECK(Frame->SUDOffset == SUDOffset);
+  CHECK(Frame->SUDLength == SUDLength);
+  CHECK(Frame->L1VictimOffset == L1VictimOffset);
+  CHECK(Frame->SeenCodeDrops == SeenCodeDrops);
+  CHECK(Frame->CodeDropsPointer == CodeDropsPointer);
+  CHECK(Frame->DispatcherSerialize == DispatcherSerialize);
+  CHECK(Env.Thread->ExclusiveStore.Size == New->ExclusiveStore.Size);
+
+  Env.CTX->DestroyThread(New);
+}
+
+TEST_CASE("ParkedThread - follows to a new code buffer") {
+  ParkedThreadEnv Env;
+  auto Old = Env.Impl()->GetLatest();
+  REQUIRE(Env.Thread->LookupCache->Shared == Old->LookupCache.get());
+
+  SECTION("that comes while it is parked") {
+    REQUIRE(Env.CTX->ParkThread(Env.Thread));
+    (void)Env.Impl()->StartLargerCodeBuffer(Old);
+    Env.Impl()->RetireOldCodeBuffers();
+  }
+  SECTION("that came before") {
+    (void)Env.Impl()->StartLargerCodeBuffer(Old);
+    Env.Impl()->RetireOldCodeBuffers();
+    REQUIRE(Env.CTX->ParkThread(Env.Thread));
+  }
+
+  // Otherwise it would keep the old one's memory.
+  CHECK(Env.Impl()->GetLatest() != Old);
+  CHECK(Env.Thread->LookupCache->Shared == Env.Impl()->GetLatest()->LookupCache.get());
+}
+
+TEST_CASE("ParkedThread - a thread that ended in a signal handler isn't kept") {
+  ParkedThreadEnv Env;
+  Env.Thread->CurrentFrame->SignalHandlerRefCounter = 1;
+  CHECK(!Env.CTX->ParkThread(Env.Thread));
+  CHECK(!Env.Thread->Parked);
+}

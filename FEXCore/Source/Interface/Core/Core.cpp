@@ -471,9 +471,6 @@ void ContextImpl::InitializeCompiler(FEXCore::Core::InternalThreadState* Thread)
   Thread->FrontendDecoder = fextl::make_unique<FEXCore::Frontend::Decoder>(Thread);
   Thread->PassManager = fextl::make_unique<FEXCore::IR::PassManager>(this);
 
-  Thread->CurrentFrame->State.L1Pointer = Thread->LookupCache->GetL1Pointer();
-  Thread->CurrentFrame->State.L1Mask = Thread->LookupCache->GetScaledL1PointerMask();
-
   Thread->CurrentFrame->Pointers.L2Pointer = Thread->LookupCache->GetPagePointer();
 
   Dispatcher->InitThreadPointers(Thread);
@@ -484,6 +481,14 @@ void ContextImpl::InitializeCompiler(FEXCore::Core::InternalThreadState* Thread)
   // We finalize *after* the CPU backend is initialized, as the CPU backend will
   // provide necessary register information to the register allocation pass.
   Thread->PassManager->Finalize();
+}
+
+// What the state of a new thread doesn't have from its creator
+static void InitializeThreadState(FEXCore::Core::InternalThreadState* Thread) {
+  auto& State = Thread->CurrentFrame->State;
+  State.L1Pointer = Thread->LookupCache->GetL1Pointer();
+  State.L1Mask = Thread->LookupCache->GetScaledL1PointerMask();
+  State.DeferredSignalRefCount.Store(0);
 }
 
 FEXCore::Core::InternalThreadState* ContextImpl::CreateThread(const FEXCore::Core::CPUState* NewThreadState) {
@@ -501,8 +506,7 @@ FEXCore::Core::InternalThreadState* ContextImpl::CreateThread(const FEXCore::Cor
   Thread->CurrentFrame->Thread = Thread;
 
   InitializeCompiler(Thread);
-
-  Thread->CurrentFrame->State.DeferredSignalRefCount.Store(0);
+  InitializeThreadState(Thread);
 
   {
     std::lock_guard lk(ThreadListLock);
@@ -530,6 +534,67 @@ void ContextImpl::DestroyThread(FEXCore::Core::InternalThreadState* Thread) {
   delete Thread;
 }
 
+// SeenCodeDrops of a parked thread whose caches lead to code that is gone. CodeDrops never gets there, so UnparkThread empties them.
+static constexpr uint64_t STALE_CACHES = ~0ULL;
+
+bool ContextImpl::ParkThread(FEXCore::Core::InternalThreadState* Thread) {
+  // If the thread ended in a signal handler, it can still hold code buffers for the code that the signal interrupted.
+  if (Thread->CurrentFrame->SignalHandlerRefCounter != 0 || !Thread->LookupCache->IsSmall()) {
+    return false;
+  }
+
+  {
+    std::shared_lock lk(CodeInvalidationMutex);
+    if (Thread->CPUBackend->ReleaseOldCodeBuffers()) {
+      Thread->CurrentFrame->SeenCodeDrops = STALE_CACHES;
+    }
+
+    // From here on RetireOldCodeBuffers moves it to the newest code buffer.
+    std::lock_guard lk2(ThreadListLock);
+    Thread->Parked = true;
+  }
+
+  // A signal that was deferred just before the thread ended may have left this protected.
+  FEXCore::Allocator::VirtualProtect(&Thread->InterruptFaultPage, sizeof(Thread->InterruptFaultPage),
+                                     Allocator::ProtectOptions::Read | Allocator::ProtectOptions::Write);
+  return true;
+}
+
+void ContextImpl::ResetParkedThread(FEXCore::Core::InternalThreadState* Thread, const FEXCore::Core::CPUState& NewThreadState) {
+  LOGMAN_THROW_A_FMT(Thread->Parked, "Only a parked thread can be reset");
+  auto Frame = Thread->CurrentFrame;
+  memcpy(&Frame->State, &NewThreadState, sizeof(FEXCore::Core::CPUState));
+  InitializeThreadState(Thread);
+
+  // The rest of what changes while a thread runs. Frame->Pointers is the same for all threads, except for the L2 cache, which stays.
+  // UnparkThread needs SeenCodeDrops.
+  Frame->ReturningStackLocation = 0;
+  Frame->InSyscallInfo = 0;
+  Frame->SynchronousFaultData = {};
+  Frame->SignalHandlerRefCounter = 0;
+  Frame->HasSeccompFilter = 0;
+  Frame->AFPActive = 0;
+#ifdef _WIN32
+  Frame->SuspendDoorbell = 0;
+#else
+  Frame->SUDMode = 0;
+  Frame->SUDOffset = 0;
+  Frame->SUDLength = 0;
+#endif
+  Frame->L1VictimOffset = 0;
+  Thread->ExclusiveStore = {};
+}
+
+void ContextImpl::UnparkThread(FEXCore::Core::InternalThreadState* Thread) {
+  {
+    std::lock_guard lk(ThreadListLock);
+    Thread->Parked = false;
+  }
+
+  // The old thread can have been in dropped code when it ended, so its caches can lead there again. The caches of a new thread never do.
+  SerializeThread(Thread, Thread->CurrentFrame->SeenCodeDrops);
+}
+
 #ifndef _WIN32
 void ContextImpl::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThread, bool Child) {
   Allocator::UnlockAfterFork(LiveThread, Child);
@@ -555,8 +620,7 @@ void ContextImpl::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThread
     (void)CodeBufferRetirer.release();
     CustomIRMutex.StealAndDropActiveLocks();
     ThreadListLock.StealAndDropActiveLocks();
-    ThreadList.clear();
-    ThreadList.emplace_back(LiveThread);
+    std::erase_if(ThreadList, [LiveThread](const auto* Thread) { return Thread != LiveThread && !Thread->Parked; });
   } else {
     CustomIRMutex.unlock();
     ThreadListLock.unlock();
@@ -1517,6 +1581,11 @@ void ContextImpl::RetireOldCodeBuffers() {
       if (!InRetired) {
         continue;
       }
+      if (T->Parked) {
+        // Nothing runs with this one, so it can move right away. It has to, as it would keep the retired generation's memory.
+        T->CPUBackend->UpdateCodeBuffer();
+        continue;
+      }
       T->LookupCache->InvalidateAllCachedCode();
       if (T->CallRetStackBase) {
         // This may cause access violations in the thread on Windows as zeroing is not atomic, this is handled by the frontend
@@ -1730,6 +1799,12 @@ void ContextImpl::InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadS
   // The thread can have return addresses into a dropped block that it never looked up: direct branches between blocks are linked for
   // all threads as soon as one takes them. So what this thread has cached doesn't tell whether its call-return stack is affected.
   if (Thread->LookupCache->InvalidateCacheRange(Start, Length) || CodeDropped) {
+    if (Thread->Parked) {
+      // Empty the stack once if a new thread uses it, rather than each time.
+      Thread->CurrentFrame->SeenCodeDrops = STALE_CACHES;
+      return;
+    }
+
     FEXCORE_PROFILE_SCOPED("InvalidateCallRet");
 
     // This may cause access violations in the thread on Windows as zeroing is not atomic, this is handled by the frontend
