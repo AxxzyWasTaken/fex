@@ -693,6 +693,8 @@ public:
         memcpy(VSyscallPage, VSyscallCode, sizeof(VSyscallCode));
         mprotect(VSyscallPage, FEXCore::Utils::FEX_PAGE_SIZE, PROT_READ);
         VSyscallEntry = reinterpret_cast<uint64_t>(VSyscallPage);
+        // The guest runs this page, so FEX has to track it as executable.
+        Handler->AddVirtualPage(Thread, VSyscallEntry, FEXCore::Utils::FEX_PAGE_SIZE, PROT_READ | PROT_EXEC);
       }
 
       AuxVariables.emplace_back(auxv_t {32, VSyscallEntry}); // AT_SYSINFO - Entry point to syscall
