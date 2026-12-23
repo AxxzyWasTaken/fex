@@ -1,0 +1,341 @@
+// SPDX-License-Identifier: MIT
+#include "Common/Config.h"
+#include "Common/FEXServerClient.h"
+
+#include <FEXCore/Config/Config.h>
+#include <FEXCore/Utils/LogManager.h>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <chrono>
+#include <cstdlib>
+#include <fcntl.h>
+#include <filesystem>
+#include <fstream>
+#include <poll.h>
+#include <signal.h>
+#include <string>
+#include <string_view>
+#include <sys/prctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <system_error>
+#include <thread>
+#include <unistd.h>
+
+// The first x86 program starts FEXServer, which then outlives it. In these tests a child of the test stands for that program. It starts the
+// FEXServer in the directory of the test, with a home directory and a socket of its own.
+
+namespace {
+// Nothing here takes this long, even on a busy machine. A test only waits for it if something is wrong.
+constexpr std::chrono::seconds Timeout {20};
+
+constexpr std::string_view StillOpen = "<still open>";
+
+const std::filesystem::path& BinDirectory() {
+  static const std::filesystem::path Path = std::filesystem::read_symlink("/proc/self/exe").parent_path();
+  return Path;
+}
+
+enum class ChannelKind {
+  Pipe,
+  Socket,
+  Terminal,
+  File,
+};
+
+struct Channel {
+  int Read {-1};
+  int Write {-1};
+
+  explicit Channel(ChannelKind Kind = ChannelKind::Pipe) {
+    int FDs[2] {-1, -1};
+    switch (Kind) {
+    case ChannelKind::Pipe: REQUIRE(pipe2(FDs, O_CLOEXEC) == 0); break;
+    case ChannelKind::Socket: REQUIRE(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, FDs) == 0); break;
+    case ChannelKind::Terminal: {
+      FDs[0] = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+      REQUIRE(FDs[0] != -1);
+      REQUIRE(grantpt(FDs[0]) == 0);
+      REQUIRE(unlockpt(FDs[0]) == 0);
+      FDs[1] = open(ptsname(FDs[0]), O_RDWR | O_NOCTTY | O_CLOEXEC);
+      break;
+    }
+    case ChannelKind::File: {
+      char Path[] = "/tmp/fex-server-start-XXXXXX";
+      FDs[1] = mkostemp(Path, O_CLOEXEC);
+      REQUIRE(FDs[1] != -1);
+      FDs[0] = open(Path, O_RDONLY | O_CLOEXEC);
+      unlink(Path);
+      break;
+    }
+    }
+    Read = FDs[0];
+    Write = FDs[1];
+    REQUIRE(Read != -1);
+    REQUIRE(Write != -1);
+  }
+  Channel(const Channel&) = delete;
+  Channel& operator=(const Channel&) = delete;
+
+  ~Channel() {
+    close(Read);
+    CloseWrite();
+  }
+
+  void CloseWrite() {
+    if (Write != -1) {
+      close(Write);
+      Write = -1;
+    }
+  }
+
+  // Waits for the next data. Returns an empty string at the end, and StillOpen if nothing comes.
+  std::string ReadSome() const {
+    pollfd Poll {.fd = Read, .events = POLLIN, .revents = 0};
+    if (poll(&Poll, 1, std::chrono::milliseconds {Timeout}.count()) != 1) {
+      return std::string {StillOpen};
+    }
+    char Buffer[4096];
+    const ssize_t Size = read(Read, Buffer, sizeof(Buffer));
+    return Size > 0 ? std::string(Buffer, Size) : std::string {};
+  }
+
+  // Waits until Wanted has arrived. Returns false if it doesn't come.
+  bool Receives(std::string_view Wanted) const {
+    std::string Result;
+    while (Result.find(Wanted) == Result.npos) {
+      const auto Data = ReadSome();
+      if (Data.empty() || Data == StillOpen) {
+        return false;
+      }
+      Result += Data;
+    }
+    return true;
+  }
+
+  // Returns everything up to the end, which comes when no process has the write end open anymore. If it doesn't come, StillOpen is last.
+  std::string ReadToEnd() {
+    CloseWrite();
+    std::string Result;
+    while (true) {
+      const auto Data = ReadSome();
+      Result += Data;
+      if (Data.empty() || Data == StillOpen) {
+        return Result;
+      }
+    }
+  }
+};
+
+class ServerTest {
+public:
+  std::filesystem::path Root;
+  int Connection {-1};
+  pid_t ServerPID {-1};
+
+  ServerTest() {
+    char Template[] = "/tmp/fex-server-start-XXXXXX";
+    REQUIRE(mkdtemp(Template) != nullptr);
+    Root = Template;
+
+    for (const char* Name : {"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "FEX_APP_CONFIG_LOCATION", "FEX_APP_DATA_LOCATION",
+                             "FEX_APP_CACHE_LOCATION", "FEX_APP_CONFIG", "FEX_PORTABLE", "INVOCATION_ID"}) {
+      unsetenv(Name);
+    }
+    setenv("HOME", Root.c_str(), 1);
+    setenv("XDG_RUNTIME_DIR", Root.c_str(), 1);
+    setenv("FEX_SERVERSOCKETPATH", (Root / "Socket").c_str(), 1);
+    // A directory, so that nothing has to be mounted
+    setenv("FEX_ROOTFS", Root.c_str(), 1);
+    // The defaults
+    setenv("FEX_SILENTLOG", "1", 1);
+    setenv("FEX_OUTPUTLOG", "server", 1);
+    FEX::Config::LoadConfig({}, environ, {});
+    FEXCore::Config::ReloadMetaLayer();
+
+    // FEXServer detaches itself from the program. Now it becomes a child of the test, which can wait for it.
+    REQUIRE(prctl(PR_SET_CHILD_SUBREAPER, 1) == 0);
+    // If FEXServer has crashed, the request to end must not end the test too.
+    signal(SIGPIPE, SIG_IGN);
+  }
+
+  ~ServerTest() {
+    if (Program != -1) {
+      kill(Program, SIGKILL);
+    }
+    if (Connection != -1) {
+      FEXServerClient::RequestServerKill(Connection);
+    }
+    WaitForServerToEnd();
+
+    prctl(PR_SET_CHILD_SUBREAPER, 0);
+    FEXCore::Config::Shutdown();
+    std::error_code ec;
+    std::filesystem::remove_all(Root, ec);
+  }
+
+  // Starts a program that calls Setup and then StartServer, and waits until FEXServer is ready. The program runs until EndProgram.
+  template<typename SetupFn>
+  void StartProgram(SetupFn&& Setup, int WatchFD = -1) {
+    REQUIRE(std::filesystem::exists(BinDirectory() / "FEXServer"));
+
+    Channel Started;
+    Program = fork();
+    REQUIRE(Program != -1);
+    if (Program == 0) {
+      Quit.CloseWrite();
+      Setup();
+      if (FEXServerClient::StartServer((BinDirectory() / "FEX").c_str(), WatchFD) != -1) {
+        [[maybe_unused]] ssize_t Ignored = write(Started.Write, "ready", 5);
+      }
+      Started.CloseWrite();
+      Quit.ReadToEnd();
+      _exit(0);
+    }
+    REQUIRE(Started.ReadToEnd() == "ready");
+
+    Connection = FEXServerClient::ConnectToServer(FEXServerClient::ConnectionOption::NoPrintConnectionError);
+    REQUIRE(Connection != -1);
+    ucred Credentials {};
+    socklen_t Size = sizeof(Credentials);
+    REQUIRE(getsockopt(Connection, SOL_SOCKET, SO_PEERCRED, &Credentials, &Size) == 0);
+    ServerPID = Credentials.pid;
+    REQUIRE(ServerPID > 0);
+  }
+
+  void EndProgram() {
+    Quit.CloseWrite();
+    if (Program != -1) {
+      waitpid(Program, nullptr, 0);
+      Program = -1;
+    }
+  }
+
+  // Ends the program and the connection of the test. FEXServer should then end by itself after a second. If it doesn't, this kills it and
+  // returns false.
+  bool WaitForServerToEnd() {
+    EndProgram();
+    if (Connection != -1) {
+      close(Connection);
+      Connection = -1;
+    }
+
+    const auto End = std::chrono::steady_clock::now() + Timeout;
+    while (std::chrono::steady_clock::now() < End) {
+      const pid_t PID = waitpid(-1, nullptr, WNOHANG);
+      if (PID == -1) {
+        // No children are left.
+        return true;
+      }
+      if (PID == 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds {5});
+      }
+    }
+    if (ServerPID != -1) {
+      kill(ServerPID, SIGKILL);
+      waitpid(ServerPID, nullptr, 0);
+    }
+    return false;
+  }
+
+  bool ServerAnswers() const {
+    return FEXServerClient::RequestRootFSPath(Connection) == Root.c_str();
+  }
+
+  // Where a link in FEXServer's folder in /proc points to, or an empty string if it doesn't exist
+  std::string ServerLink(const std::string& Name) const {
+    std::error_code ec;
+    return std::filesystem::read_symlink("/proc/" + std::to_string(ServerPID) + "/" + Name, ec).string();
+  }
+
+  // If FEXServer has the file open that FD refers to
+  bool ServerHasFile(int FD) const {
+    struct stat Wanted {};
+    REQUIRE(fstat(FD, &Wanted) == 0);
+    for (const auto& Entry : std::filesystem::directory_iterator("/proc/" + std::to_string(ServerPID) + "/fd")) {
+      struct stat Stat {};
+      if (stat(Entry.path().c_str(), &Stat) == 0 && Stat.st_dev == Wanted.st_dev && Stat.st_ino == Wanted.st_ino) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // The process that holds the lock which keeps a second FEXServer from starting, or -1
+  static pid_t LockOwner() {
+    const int File = open(FEXServerClient::GetServerLockFile().c_str(), O_RDWR | O_CLOEXEC);
+    REQUIRE(File != -1);
+    struct flock Lock {
+      .l_type = F_WRLCK,
+      .l_whence = SEEK_SET,
+      .l_start = 0,
+      .l_len = 0,
+      .l_pid = 0,
+    };
+    const int Result = fcntl(File, F_GETLK, &Lock);
+    close(File);
+    REQUIRE(Result == 0);
+    return Lock.l_type == F_UNLCK ? -1 : Lock.l_pid;
+  }
+
+  // Lets FEXServer find an image as RootFS, and only the programs in Helpers to mount it. For use in a child, as it changes PATH.
+  void UseImage() const {
+    std::filesystem::create_directories(Helpers());
+    const auto Image = Root / "image.erofs";
+    // FEXServer only looks at the magic number.
+    std::ofstream(Image, std::ios::binary) << std::string(1024, '\0') << "\xe2\xe1\xf5\xe0";
+    setenv("FEX_ROOTFS", Image.c_str(), 1);
+    setenv("PATH", Helpers().c_str(), 1);
+  }
+
+  void AddHelper(const char* Name, const char* Script) const {
+    std::filesystem::create_directories(Helpers());
+    std::ofstream(Helpers() / Name) << "#!/bin/sh\n" << Script << "\n";
+    std::filesystem::permissions(Helpers() / Name, std::filesystem::perms::owner_all);
+  }
+
+private:
+  std::filesystem::path Helpers() const {
+    return Root / "helpers";
+  }
+
+  pid_t Program {-1};
+  // The program runs until the write end is closed.
+  Channel Quit;
+};
+} // namespace
+
+TEST_CASE("FEXServerStart - FEXServer says that it can't mount the RootFS") {
+  ServerTest Test;
+  Channel Errors;
+  const auto ServerPath = BinDirectory() / "FEXServer";
+  REQUIRE(std::filesystem::exists(ServerPath));
+
+  const pid_t PID = fork();
+  REQUIRE(PID != -1);
+  if (PID == 0) {
+    // There is no erofsfuse.
+    Test.UseImage();
+    // FEXServer doesn't detach itself if systemd has started it, so the test gets the exit code.
+    setenv("INVOCATION_ID", "1", 1);
+    dup2(Errors.Write, STDERR_FILENO);
+    execl(ServerPath.c_str(), "FEXServer", nullptr);
+    _exit(0);
+  }
+
+  const auto Text = Errors.ReadToEnd();
+  if (Text.ends_with(StillOpen)) {
+    kill(PID, SIGKILL);
+  }
+  int Status {};
+  REQUIRE(waitpid(PID, &Status, 0) == PID);
+
+  CAPTURE(Text, Status);
+  CHECK(WIFEXITED(Status));
+  CHECK(WEXITSTATUS(Status) == 255);
+  CHECK(Text.find("erofsfuse") != Text.npos);
+  CHECK(Text.find("image.erofs") != Text.npos);
+  CHECK(Text.find("terminate") == Text.npos);
+}

@@ -221,7 +221,11 @@ int main(int argc, char** argv, char** const envp) {
   }
 
   if (!SquashFS::InitializeSquashFS()) {
-    LogMan::Msg::DFmt("[FEXServer] Couldn't mount squashfs");
+    FEX_CONFIG_OPT(RootFS, ROOTFS);
+    fprintf(stderr, "FEXServer: Couldn't mount the RootFS image %s, exiting\n", RootFS().c_str());
+
+    // The log thread is running. If it isn't joined, the destructor of its std::thread aborts FEXServer.
+    Logger::Shutdown();
     return -1;
   }
 
