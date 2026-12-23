@@ -20,7 +20,8 @@
       },
       "HotCount": {
         "Type": "int32",
-        "Default": "300",
+        "Default": "FEXCore::Config::DEFAULT_HOT_COUNT",
+        "TextDefault": "300, or 0 on Windows for now",
         "AffectsCodeGen": "false",
         "Desc": [
           "Translates new code in two steps, which makes programs start faster: first only the block that runs next.",
