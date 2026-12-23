@@ -34,8 +34,9 @@ TEST_CASE("VDSOLayout - VDSO scan aligns size and hint to host page size") {
         CHECK((Plan.MinAddr % HostPageSize) == 0);
         CHECK(Plan.Step == HostPageSize);
 
+        // The last page isn't used, as x86-64 kernels refuse to map it.
         if (Is64Bit) {
-          CHECK(Plan.StartHint + Plan.MapSize == (1ULL << 47));
+          CHECK(Plan.StartHint + Plan.MapSize == (1ULL << 47) - HostPageSize);
         } else {
           CHECK(Plan.StartHint + Plan.MapSize <= std::numeric_limits<uint32_t>::max());
           CHECK(Plan.StartHint + Plan.MapSize == 0x1'0000'0000ULL - HostPageSize);
@@ -68,10 +69,10 @@ TEST_CASE("VDSOLayout - ScanVDSOTopDown terminates cleanly without underflow") {
     CHECK(MapSize == PageSize);
     CHECK((Addr % PageSize) == 0);
     Visited.push_back(Addr);
-    return nullptr;
+    return reinterpret_cast<void*>(-EEXIST);
   });
 
-  CHECK(Exhausted == nullptr);
+  CHECK(Exhausted == reinterpret_cast<void*>(-EEXIST));
   REQUIRE(Visited.size() == 4);
   CHECK(Visited[0] == 5 * PageSize);
   CHECK(Visited[1] == 4 * PageSize);
@@ -85,11 +86,24 @@ TEST_CASE("VDSOLayout - ScanVDSOTopDown terminates cleanly without underflow") {
     if (Addr == 3 * PageSize) {
       return reinterpret_cast<void*>(Addr);
     }
-    return nullptr;
+    return reinterpret_cast<void*>(-EEXIST);
   });
 
   CHECK(Found == reinterpret_cast<void*>(3 * PageSize));
   REQUIRE(Visited.size() == 3);
+
+  // No other address helps against another error.
+  Visited.clear();
+  void* NoMemory = FEXCore::Utils::ScanVDSOTopDown(Plan, [&](uint64_t Addr, uint64_t) -> void* {
+    Visited.push_back(Addr);
+    return reinterpret_cast<void*>(-ENOMEM);
+  });
+
+  CHECK(NoMemory == reinterpret_cast<void*>(-ENOMEM));
+  CHECK(Visited.size() == 1);
+
+  void* InvalidPlan = FEXCore::Utils::ScanVDSOTopDown({}, [&](uint64_t Addr, uint64_t) { return reinterpret_cast<void*>(Addr); });
+  CHECK(InvalidPlan == reinterpret_cast<void*>(-EINVAL));
 }
 
 TEST_CASE("VDSOLayout - Kernel MAP_FIXED_NOREPLACE rejects sub-page hints and accepts aligned scan") {
@@ -117,9 +131,9 @@ TEST_CASE("VDSOLayout - Kernel MAP_FIXED_NOREPLACE rejects sub-page hints and ac
   };
   void* Mapped = FEXCore::Utils::ScanVDSOTopDown(Plan, [&](uint64_t Addr, uint64_t MapSize) -> void* {
     void* Ptr = ::mmap(reinterpret_cast<void*>(Addr), MapSize, PROT_READ | PROT_WRITE, MAP_FIXED_NOREPLACE | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    return Ptr == MAP_FAILED ? nullptr : Ptr;
+    return Ptr == MAP_FAILED ? reinterpret_cast<void*>(-errno) : Ptr;
   });
-  REQUIRE(Mapped != nullptr);
+  REQUIRE((Mapped == reinterpret_cast<void*>(Base) || Mapped == reinterpret_cast<void*>(Base + HostPageSize)));
   CHECK((reinterpret_cast<uint64_t>(Mapped) % HostPageSize) == 0);
   REQUIRE(::munmap(Mapped, HostPageSize) == 0);
 }

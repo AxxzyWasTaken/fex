@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -70,7 +71,8 @@ constexpr VDSOTopDownScanPlan ComputeVDSOScanPlan(bool Is64Bit, uint64_t HostVAB
     if (VABits < 16 || VABits >= 64) {
       return {};
     }
-    Top = 1ULL << VABits;
+    // The last page stays free, x86-64 kernels refuse to map it.
+    Top = (1ULL << VABits) - PageSize;
     MinAddr = PageSize;
   } else {
     constexpr uint64_t Limit32 = 0x1'0000'0000ULL;
@@ -99,22 +101,21 @@ constexpr VDSOTopDownScanPlan ComputeVDSOScanPlan(bool Is64Bit, uint64_t HostVAB
 }
 
 // Walks [Plan.StartHint, Plan.MinAddr] downward in host-page steps without unsigned underflow.
+//
+// TryMap and this function return the address or a negative error number, like the system call. Another address only helps if something is
+// mapped at this one, which is EEXIST. For any other error it would fail for each of the up to 2^35 addresses.
 template<typename TryMapFn>
 inline void* ScanVDSOTopDown(const VDSOTopDownScanPlan& Plan, TryMapFn&& TryMap) {
   if (!Plan.Valid()) {
-    return nullptr;
+    return reinterpret_cast<void*>(-EINVAL);
   }
 
   for (uint64_t Addr = Plan.StartHint;; Addr -= Plan.Step) {
-    if (void* Ptr = TryMap(Addr, Plan.MapSize)) {
-      return Ptr;
-    }
-    if (Addr - Plan.MinAddr < Plan.Step) {
-      break;
+    void* const Result = TryMap(Addr, Plan.MapSize);
+    if (Result != reinterpret_cast<void*>(-EEXIST) || Addr - Plan.MinAddr < Plan.Step) {
+      return Result;
     }
   }
-
-  return nullptr;
 }
 
 [[nodiscard]]

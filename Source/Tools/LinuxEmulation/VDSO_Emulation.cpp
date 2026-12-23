@@ -534,14 +534,13 @@ VDSOMapping LoadVDSO(FEXCore::Core::InternalThreadState* Thread, bool Is64Bit, F
   // the memory space for 32-bit guests.
   const auto ScanPlan = FEXCore::Utils::ComputeVDSOScanPlan(Is64Bit, FEXCore::Allocator::GetHostVABits(), Image.Data.size(),
                                                             FEXCore::Utils::NormalizeVDSOHostPageSize(sysconf(_SC_PAGESIZE)));
-  void* Base = FEXCore::Utils::ScanVDSOTopDown(ScanPlan, [&](uint64_t Hint, uint64_t MapSize) -> void* {
-    auto Ptr = Handler->GuestMmap(Is64Bit, Thread, reinterpret_cast<void*>(Hint), MapSize, PROT_READ | PROT_WRITE,
-                                  MAP_FIXED_NOREPLACE | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    return FEX::HLE::HasSyscallError(Ptr) ? nullptr : Ptr;
+  void* Base = FEXCore::Utils::ScanVDSOTopDown(ScanPlan, [&](uint64_t Hint, uint64_t MapSize) {
+    return Handler->GuestMmap(Is64Bit, Thread, reinterpret_cast<void*>(Hint), MapSize, PROT_READ | PROT_WRITE,
+                              MAP_FIXED_NOREPLACE | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   });
-  if (!Base) {
-    // The process has nothing else in its memory yet.
-    ERROR_AND_DIE_FMT("Couldn't map the vDSO");
+  if (FEX::HLE::HasSyscallError(Base)) {
+    // The process has nothing else in its memory yet, so there is no memory for the program either.
+    ERROR_AND_DIE_FMT("Couldn't map the vDSO: {}", strerror(-static_cast<int>(reinterpret_cast<intptr_t>(Base))));
   }
 
   FEXCore::Allocator::VirtualName("FEXMem_VDSO", Base, ScanPlan.MapSize);
