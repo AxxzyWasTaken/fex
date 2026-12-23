@@ -159,6 +159,18 @@ TEST_CASE("CodeBufferCarry - a retired generation without links can be reused ri
   CHECK(Env.Map.TakeReusableBlock(CarryEnv::Guest(0), lk));
 }
 
+TEST_CASE("CodeBufferCarry - a write to code of a retired generation is reported") {
+  // A thread can still run it. It only leaves the block after a signal if it knows of the write.
+  CarryEnv Env;
+  Env.AddBlock(0);
+  {
+    auto lk = Env.Map.AcquireWriteLock();
+    (void)Env.Map.Retire(lk, true);
+  }
+  CHECK(Env.Map.InvalidateRange(CarryEnv::Page, 1));
+  CHECK_FALSE(Env.Map.InvalidateRange(CarryEnv::Page, 1));
+}
+
 TEST_CASE("CodeBufferCarry - Retire drops CarriedSnapshot") {
   GuestToHostMap Map;
   {

@@ -248,12 +248,13 @@ struct GuestToHostMap {
     return BlockList.erase(Address) != 0;
   }
 
+  // Returns whether there was code from this range. A thread can still run it, also if this generation is retired.
   bool InvalidateRange(uint64_t Start, uint64_t Length) {
     auto lk = AcquireWriteLock();
 
     auto lower = CodePages.lower_bound(Start >> 12);
     auto upper = CodePages.upper_bound((Start + Length - 1) >> 12);
-    const bool HadEntries = lower != upper;
+    bool HadEntries = lower != upper;
 
     auto* Snap = CarriedStorage.get();
     for (auto it = lower; it != upper; it++) {
@@ -269,6 +270,7 @@ struct GuestToHostMap {
     // Retired blocks of these pages must not be reused either.
     lower = ReuseCodePages.lower_bound(Start >> 12);
     upper = ReuseCodePages.upper_bound((Start + Length - 1) >> 12);
+    HadEntries |= lower != upper;
     for (auto it = lower; it != upper; it++) {
       for (const auto& Entry : it->second) {
         ReuseBlockList.erase(Entry);
