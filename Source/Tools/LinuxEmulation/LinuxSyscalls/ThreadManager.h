@@ -108,8 +108,9 @@ struct ThreadStateObject : public FEXCore::Allocator::FEXAllocOperators {
     bool SentFaultsAllowed {};
     // The same for the code that the current handler has interrupted. The handler changes it if the thread goes on with other code.
     bool InterruptedSentFaultsAllowed {};
-    // Which of SIGSEGV and SIGBUS are blocked in the current handler, as a signal mask. They are blocked once the guest has sent one that
-    // has to wait. This can have too many, but not too few. Only this thread uses it, but its signals can arrive while it's changed.
+    // Which of SIGSEGV and SIGBUS are blocked in the current handler, as a signal mask. The kernel blocks the handler's own signal, and the
+    // other one is blocked once the guest has sent one that has to wait. This can have too many, but not too few. Only this thread uses it,
+    // but its signals can arrive while it's changed.
     std::atomic<uint64_t> BlockedFaults {};
   } SignalInfo {};
 
