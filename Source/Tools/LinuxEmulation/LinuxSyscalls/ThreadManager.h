@@ -249,6 +249,9 @@ public:
       for (auto& Thread : Threads) {
         CTX->InvalidateThreadCachedCodeRange(Thread->Thread, Start, Length, Invalidated);
       }
+      if (Invalidated) {
+        CTX->CountCodeDrop();
+      }
       return Invalidated;
     });
   }
