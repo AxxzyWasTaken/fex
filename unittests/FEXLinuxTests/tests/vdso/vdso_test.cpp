@@ -233,7 +233,11 @@ uintptr_t VDSOBase() {
   return ::getauxval(AT_SYSINFO_EHDR);
 }
 
+// Returns nullptr if there is none, or no vDSO.
 const ElfW(Phdr) * FindProgramHeader(uint32_t Type) {
+  if (VDSOBase() == 0) {
+    return nullptr;
+  }
   const auto Header = reinterpret_cast<const ElfW(Ehdr)*>(VDSOBase());
   const auto Programs = reinterpret_cast<const ElfW(Phdr)*>(VDSOBase() + Header->e_phoff);
   for (size_t i = 0; i < Header->e_phnum; ++i) {
@@ -245,7 +249,8 @@ const ElfW(Phdr) * FindProgramHeader(uint32_t Type) {
 }
 
 bool IsInVDSO(uintptr_t Address) {
-  return Address - VDSOBase() < FindProgramHeader(PT_LOAD)->p_memsz;
+  const auto Load = FindProgramHeader(PT_LOAD);
+  return Load && Address - VDSOBase() < Load->p_memsz;
 }
 
 // What musl and the runtime of Go read from the vDSO, without the dynamic linker.
@@ -597,10 +602,8 @@ TEST_CASE("vDSO: getrandom") {
 TEST_CASE("vDSO: __kernel_vsyscall") {
   const uintptr_t Entry = ::getauxval(AT_SYSINFO);
   REQUIRE(Entry != 0);
-  CHECK(IsInVDSO(Entry));
-  CHECK(Entry == FindSymbol("__kernel_vsyscall"));
-  CHECK(Entry == VDSOBase() + reinterpret_cast<const ElfW(Ehdr)*>(VDSOBase())->e_entry);
 
+  // First, as musl and older static programs call this without looking for a vDSO.
   int Result = SYS_getpid;
   asm volatile("call ecx" : "+a"(Result) : "c"(Entry) : "memory", "cc");
   CHECK(Result == ::syscall(SYS_getpid));
@@ -608,6 +611,10 @@ TEST_CASE("vDSO: __kernel_vsyscall") {
   Result = SYS_close;
   asm volatile("push ebx; mov ebx, -1; call ecx; pop ebx" : "+a"(Result) : "c"(Entry) : "memory", "cc");
   CHECK(Result == -EBADF);
+
+  CHECK(IsInVDSO(Entry));
+  CHECK(Entry == FindSymbol("__kernel_vsyscall"));
+  CHECK(Entry == VDSOBase() + reinterpret_cast<const ElfW(Ehdr)*>(VDSOBase())->e_entry);
 }
 
 TEST_CASE("vDSO: Code to return from signals") {
