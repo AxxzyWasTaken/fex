@@ -1845,6 +1845,13 @@ private:
     StoreResult(RegClass::FPR, Op, Src, Align, AccessType);
   }
 
+  // Size of the address calculation of an instruction, before the segment base is added.
+  [[nodiscard]]
+  IR::OpSize GetAddressSize(uint32_t Flags) const {
+    const auto GPRSize = GetGPROpSize();
+    return (Flags & X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE) != 0 ? (GPRSize >> 1) : GPRSize;
+  }
+
   // In several instances, it's desirable to get a base address with the segment offset
   // applied to it. This pulls all the common-case appending into a single set of functions.
   [[nodiscard]]
@@ -1858,7 +1865,8 @@ private:
   }
   [[nodiscard]]
   Ref MakeSegmentAddress(X86State::X86Reg Reg, uint32_t Flags, uint32_t DefaultPrefix = 0, bool Override = false) {
-    Ref Address = LoadGPRRegister(Reg);
+    // Only the lower half of the register is the address with the address size prefix.
+    Ref Address = LoadGPRRegister(Reg, GetAddressSize(Flags));
     return AppendSegmentOffset(Address, Flags, DefaultPrefix, Override);
   }
 
