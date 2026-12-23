@@ -71,8 +71,9 @@ constexpr VDSOTopDownScanPlan ComputeVDSOScanPlan(bool Is64Bit, uint64_t HostVAB
     if (VABits < 16 || VABits >= 64) {
       return {};
     }
-    // The last page stays free, x86-64 kernels refuse to map it.
-    Top = (1ULL << VABits) - PageSize;
+    // x86-64 kernels refuse to map the last page, so it stays free with 4 KiB pages. Larger pages only exist on ARM64. With 64 KiB pages,
+    // one page lower would be in the range that wine-preloader maps with MAP_FIXED (0x7FFFFE000000 to 0x7FFFFFFF0000).
+    Top = (1ULL << VABits) - (PageSize == FEX_PAGE_SIZE ? PageSize : 0);
     MinAddr = PageSize;
   } else {
     constexpr uint64_t Limit32 = 0x1'0000'0000ULL;

@@ -34,9 +34,13 @@ TEST_CASE("VDSOLayout - VDSO scan aligns size and hint to host page size") {
         CHECK((Plan.MinAddr % HostPageSize) == 0);
         CHECK(Plan.Step == HostPageSize);
 
-        // The last page isn't used, as x86-64 kernels refuse to map it.
+        // The last page isn't used with 4 KiB pages, as x86-64 kernels refuse to map it.
         if (Is64Bit) {
-          CHECK(Plan.StartHint + Plan.MapSize == (1ULL << 47) - HostPageSize);
+          CHECK(Plan.StartHint + Plan.MapSize == (1ULL << 47) - (HostPageSize == 4096 ? HostPageSize : 0));
+          if (ImageSize <= 65536) {
+            // Not in the range that wine-preloader maps
+            CHECK(Plan.StartHint >= 0x7FFFFFFF0000ULL);
+          }
         } else {
           CHECK(Plan.StartHint + Plan.MapSize <= std::numeric_limits<uint32_t>::max());
           CHECK(Plan.StartHint + Plan.MapSize == 0x1'0000'0000ULL - HostPageSize);
