@@ -167,6 +167,14 @@ static pid_t CreateNewThread(FEXCore::Core::CpuStateFrame* Frame, const clone_ar
   // The new thread can't handle a signal before it has called RegisterTLSState. Like an internal one, it starts with all of them blocked.
   NewThread->ExecutionThread = FEXCore::Threads::Thread::Create(ThreadHandler, &Arg, {.Internal = true});
 
+  if (!NewThread->ExecutionThread->joinable()) {
+    // The host couldn't create it, for example because the user has too many threads. A created one is still joinable, as it waits for us.
+    FEXCore::DeferredSignalRefCountGuard Guard {Frame->Thread};
+    FEX::HLE::_SyscallHandler->TM.TrackThread(NewThread);
+    FEX::HLE::_SyscallHandler->TM.DestroyThread(NewThread);
+    return -EAGAIN;
+  }
+
   // Wait for the thread to have started.
   Arg.ThreadWaiting.Wait();
 
