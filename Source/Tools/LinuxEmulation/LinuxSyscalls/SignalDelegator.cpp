@@ -87,8 +87,8 @@ static bool SendAgainAfterHandler(FEX::HLE::ThreadStateObject* ThreadObject, int
     return false;
   }
 
-  // The interrupted handler goes on with the signal blocked, and returns to code that hasn't blocked it.
-  ::syscall(SYS_rt_sigprocmask, SIG_BLOCK, &SignalBit, nullptr, sizeof(SignalBit));
+  // The kernel has blocked the signal for this handler. The interrupted one goes on with it blocked, and returns to code that hasn't
+  // blocked it.
   ::syscall(SYS_rt_tgsigqueueinfo, ::getpid(), FHU::Syscalls::gettid(), Signal, Info);
   ::sigaddset(&ArchHelpers::Context::GetUContext(UContext)->uc_sigmask, Signal);
   ThreadObject->SignalInfo.BlockedFaults.fetch_or(SignalBit, std::memory_order_relaxed);
@@ -128,6 +128,8 @@ static void SignalHandlerThunk(int Signal, siginfo_t* Info, void* UContext) {
   std::atomic_signal_fence(std::memory_order_seq_cst);
   SignalInfo.SentFaultsAllowed = false;
   std::atomic_signal_fence(std::memory_order_seq_cst);
+  // The kernel has blocked the handler's own signal. Only add it, because another handler can have added the other one just now.
+  SignalInfo.BlockedFaults.fetch_or((1ULL << (Signal - 1)) & FaultSignals, std::memory_order_relaxed);
 
   SignalInfo.Delegator->HandleSignal(ThreadObject, Signal, Info, UContext);
 
@@ -1518,10 +1520,6 @@ bool SignalDelegator::InstallHostThunk(int Signal) {
     // The guest gets to know when an address isn't a canonical one because of its top byte. Before Linux 5.11 this does nothing.
     SignalHandler.HostAction.sa_flags |= SA_EXPOSE_TAGBITS;
   }
-  if ((1ULL << (Signal - 1)) & FaultSignals) {
-    // See UpdateHostThunk for the mask
-    SignalHandler.HostAction.sa_flags |= SA_NODEFER;
-  }
 
   bool Result = UpdateHostThunk(Signal);
 
@@ -1551,7 +1549,7 @@ bool SignalDelegator::UpdateHostThunk(int Signal) {
   // SA_SIGINFO : Host always needs SA_SIGINFO
   // SA_ONSTACK : Host always needs the altstack
   // SA_RESETHAND : We don't support one shot handlers
-  // SA_NODEFER : Host thunk must not be re-entered asynchronously while mutating signal state, SIGSEGV and SIGBUS are an exception;
+  // SA_NODEFER : Host thunk must not be re-entered asynchronously while mutating signal state;
   //              guest SA_NODEFER is honored when computing uc_sigmask in HandleGuestSignal.
   // SA_RESTORER : We always need our host side restorer on x86-64, Couldn't use guest restorer anyway
   SignalHandler.HostAction.sa_flags =
@@ -1572,8 +1570,11 @@ bool SignalDelegator::UpdateHostThunk(int Signal) {
 
   // Not the one that stops threads: the handler for SIGSEGV can wait for a lock that a stopped thread holds.
   SignalHandler.HostAction.sa_mask &= ~(1ULL << (SIGNAL_FOR_PAUSE - 1));
-  // And not SIGSEGV and SIGBUS, because the handlers access the guest's memory. Unblocking them only for that would cost each signal two
-  // system calls. SignalHandlerThunk doesn't let those that the guest sends interrupt a handler.
+  // And not SIGSEGV and SIGBUS, because the handlers access the guest's memory. Unblocking them only for that would cost each signal a
+  // system call. SignalHandlerThunk doesn't let those that the guest sends interrupt a handler.
+  // The kernel still blocks them in their own handlers, and BeginFaultingAccess unblocks them there. If they were open from the start, and
+  // another process sent them quickly, the kernel would put one frame on the other before a handler could run its first instruction, until
+  // the stack for signals is full.
   SignalHandler.HostAction.sa_mask &= ~FaultSignals;
 
   // Check for SIG_IGN
@@ -1769,6 +1770,8 @@ SignalDelegator::SignalDelegator(FEXCore::Context::Context* _CTX, const std::str
 
     FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSIGBUSCount, 1);
     auto ThreadObject = FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread);
+    // SIGBUS stays blocked, as unblocking it would cost each of these accesses a system call. So one behind the end of a mapped file ends
+    // the process.
     BeginFaultingAccess(ThreadObject, 1ULL << (SIGSEGV - 1));
     const auto Result =
       FEXCore::ArchHelpers::Arm64::HandleUnalignedAccess(Thread, ThreadObject->SignalInfo.Delegator->GetUnalignedHandlerType(), PCVal, GPRs);
