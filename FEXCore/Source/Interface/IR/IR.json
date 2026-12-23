@@ -2618,6 +2618,28 @@
           "ElementSize == OpSize::i8Bit || ElementSize == OpSize::i16Bit || ElementSize == OpSize::i32Bit"
         ]
       },
+      "FPR = VSMLAL OpSize:#ElementSize, FPR:$Vector1, FPR:$Vector2, FPR:$Addend": {
+        "Desc": ["Signed widening multiply-add of the low elements: Addend + Vector1 * Vector2.",
+                 "ElementSize is the source size"
+                ],
+        "DestSize": "OpSize::i128Bit",
+        "ElementSize": "ElementSize << 1",
+        "TiedSource": 2,
+        "EmitValidation": [
+          "ElementSize == OpSize::i8Bit || ElementSize == OpSize::i16Bit || ElementSize == OpSize::i32Bit"
+        ]
+      },
+      "FPR = VSMLAL2 OpSize:#ElementSize, FPR:$Vector1, FPR:$Vector2, FPR:$Addend": {
+        "Desc": ["Signed widening multiply-add of the high elements: Addend + Vector1 * Vector2.",
+                 "ElementSize is the source size"
+                ],
+        "DestSize": "OpSize::i128Bit",
+        "ElementSize": "ElementSize << 1",
+        "TiedSource": 2,
+        "EmitValidation": [
+          "ElementSize == OpSize::i8Bit || ElementSize == OpSize::i16Bit || ElementSize == OpSize::i32Bit"
+        ]
+      },
       "FPR = VMLAElement FPR:$Vector1, FPR:$Vector2, FPR:$Addend, u8:$Index": {
         "Desc": ["Integer vector multiply-add by element: Addend + Vector1 * Vector2[Index]."],
         "DestSize": "OpSize::i128Bit",

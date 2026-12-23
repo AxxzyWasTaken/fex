@@ -4983,6 +4983,46 @@ DEF_OP(VMLS) {
   mls(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());
 }
 
+DEF_OP(VSMLAL) {
+  const auto Op = IROp->C<IR::IROp_VSMLAL>();
+  const auto SubRegSize = ConvertSubRegSize248(IROp);
+  const auto Dst = GetVReg(Node);
+  const auto Vector1 = GetVReg(Op->Vector1);
+  const auto Vector2 = GetVReg(Op->Vector2);
+  const auto Addend = GetVReg(Op->Addend);
+
+  if (Dst != Addend && (Dst == Vector1 || Dst == Vector2)) {
+    smull(SubRegSize, Dst.D(), Vector1.D(), Vector2.D());
+    add(SubRegSize, Dst.Q(), Dst.Q(), Addend.Q());
+    return;
+  }
+
+  if (Dst != Addend) {
+    mov(Dst.Q(), Addend.Q());
+  }
+  smlal(SubRegSize, Dst.D(), Vector1.D(), Vector2.D());
+}
+
+DEF_OP(VSMLAL2) {
+  const auto Op = IROp->C<IR::IROp_VSMLAL2>();
+  const auto SubRegSize = ConvertSubRegSize248(IROp);
+  const auto Dst = GetVReg(Node);
+  const auto Vector1 = GetVReg(Op->Vector1);
+  const auto Vector2 = GetVReg(Op->Vector2);
+  const auto Addend = GetVReg(Op->Addend);
+
+  if (Dst != Addend && (Dst == Vector1 || Dst == Vector2)) {
+    smull2(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());
+    add(SubRegSize, Dst.Q(), Dst.Q(), Addend.Q());
+    return;
+  }
+
+  if (Dst != Addend) {
+    mov(Dst.Q(), Addend.Q());
+  }
+  smlal2(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());
+}
+
 DEF_OP(VMLAElement) {
   const auto Op = IROp->C<IR::IROp_VMLAElement>();
   const auto Dst = GetVReg(Node);

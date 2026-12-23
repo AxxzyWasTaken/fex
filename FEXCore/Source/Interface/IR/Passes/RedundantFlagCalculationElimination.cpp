@@ -860,9 +860,9 @@ constexpr auto OpKinds = [] {
   // Multiplies by one element.
   Are({OP_VFMUL, OP_VFMLA, OP_VFNMLA, OP_VFMLS, OP_VFNMLS, OP_VMUL}, KIND_VECTOR_MULTIPLY);
   Want({OP_VDUPELEMENT}, KIND_VECTOR_MULTIPLY);
-  // Integer multiply-add.
+  // Integer multiply-add. PMADDWD has a VSMULL2.
   Are({OP_VADD, OP_VSUB}, KIND_VECTOR_ADD_SUB);
-  Want({OP_VMUL, OP_VMULELEMENT}, KIND_VECTOR_ADD_SUB);
+  Want({OP_VMUL, OP_VMULELEMENT, OP_VSMULL2}, KIND_VECTOR_ADD_SUB);
   // Compares with zero.
   Are({OP_VCMPEQ, OP_VCMPGT}, KIND_VECTOR_COMPARE);
   Want({OP_LOADNAMEDVECTORCONSTANT, OP_VECTORIMM}, KIND_VECTOR_COMPARE);
@@ -2534,8 +2534,8 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
       const uint32_t ID = CurrentIR.GetID(CodeNode).Value;
 
       if (OpCode == OP_VOR || OpCode == OP_VXOR || (HasMultiply && OpCode == OP_VDUPELEMENT) ||
-          (HasIntAddSub && (OpCode == OP_VMUL || OpCode == OP_VMULELEMENT)) || (HasNotConsumer && OpCode == OP_VNOT) ||
-          (HasZeroCmpConsumer && IsZeroVectorProducer(IROp))) {
+          (HasIntAddSub && (OpCode == OP_VMUL || OpCode == OP_VMULELEMENT || OpCode == OP_VSMULL2)) ||
+          (HasNotConsumer && OpCode == OP_VNOT) || (HasZeroCmpConsumer && IsZeroVectorProducer(IROp))) {
         HasCandidate = true;
       }
       NumHalfZips += (OpCode == OP_VZIP || OpCode == OP_VZIP2) && IROp->Size == OpSize::i128Bit && IROp->ElementSize == OpSize::i16Bit;
@@ -2801,6 +2801,8 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
       case OP_VZIP2:
       case OP_VUMULL:
       case OP_VSMULL:
+      case OP_VSMULL2:
+      case OP_VADDP:
       case OP_VUNZIP:
       case OP_VTRN2:
       case OP_VINSELEMENT:
@@ -2976,8 +2978,8 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
       }
 
       if (OpCode == OP_VUQSUB || OpCode == OP_VSMULH || OpCode == OP_VUMULH || OpCode == OP_VUMULL || OpCode == OP_VSMULL ||
-          OpCode == OP_VUNZIP || OpCode == OP_VTRN2 || OpCode == OP_VINSELEMENT || OpCode == OP_VTBL1 || OpCode == OP_VUSHRI ||
-          OpCode == OP_VSSHRI || OpCode == OP_LOADNAMEDVECTORINDEXEDCONSTANT) {
+          OpCode == OP_VSMULL2 || OpCode == OP_VADDP || OpCode == OP_VUNZIP || OpCode == OP_VTRN2 || OpCode == OP_VINSELEMENT ||
+          OpCode == OP_VTBL1 || OpCode == OP_VUSHRI || OpCode == OP_VSSHRI || OpCode == OP_LOADNAMEDVECTORINDEXEDCONSTANT) {
         MarkLocal(CodeNode);
         It = Next;
         continue;
@@ -3212,6 +3214,48 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
         MarkLocal(CodeNode);
         It = Next;
         continue;
+      }
+
+      // PMADDWD is SMULL and SMULL2, and an ADDP that joins neighboring products. Filters and transforms then add several such results.
+      // Joining the products after the addition returns the same sums modulo 2^32. So SMLAL and SMLAL2 can add the products of
+      // one PMADDWD to those of the other one, and only one ADDP is left.
+      if (OpCode == OP_VADD && IROp->Size == OpSize::i128Bit && IROp->ElementSize == OpSize::i32Bit) {
+        const auto IsWordOp = [](const IROp_Header* Header, IROps Op) {
+          return Header->Op == Op && Header->Size == OpSize::i128Bit && Header->ElementSize == OpSize::i32Bit;
+        };
+        const auto TryFoldMultiplyAdd = [&](unsigned ProductArg) {
+          Ref ProductNode = CurrentIR.GetNode(IROp->Args[ProductArg]);
+          Ref SumNode = CurrentIR.GetNode(IROp->Args[1 - ProductArg]);
+          const auto* Product = CurrentIR.GetOp<IROp_Header>(LookupCanon(ProductNode));
+          const auto* Sum = CurrentIR.GetOp<IROp_Header>(LookupCanon(SumNode));
+          if (!IsWordOp(Product, OP_VADDP) || !IsWordOp(Sum, OP_VADDP) || !DiesWithReader(ProductNode)) {
+            return false;
+          }
+
+          const auto* Low = CurrentIR.GetOp<IROp_Header>(Product->Args[0]);
+          const auto* High = CurrentIR.GetOp<IROp_Header>(Product->Args[1]);
+          const auto* SumLow = CurrentIR.GetOp<IROp_Header>(Sum->Args[0]);
+          const auto* SumHigh = CurrentIR.GetOp<IROp_Header>(Sum->Args[1]);
+          if (!IsWordOp(Low, OP_VSMULL) || !IsWordOp(High, OP_VSMULL2) || Low->Args[0] != High->Args[0] || Low->Args[1] != High->Args[1] ||
+              !(IsWordOp(SumLow, OP_VSMULL) || IsWordOp(SumLow, OP_VSMLAL)) || !(IsWordOp(SumHigh, OP_VSMULL2) || IsWordOp(SumHigh, OP_VSMLAL2))) {
+            return false;
+          }
+
+          Ref Vector1 = CurrentIR.GetNode(Low->Args[0]);
+          Ref Vector2 = CurrentIR.GetNode(Low->Args[1]);
+          IREmit->SetWriteCursorBefore(CodeNode);
+          Ref NewLow = IREmit->_VSMLAL(OpSize::i16Bit, Vector1, Vector2, CurrentIR.GetNode(Sum->Args[0]));
+          Ref NewHigh = IREmit->_VSMLAL2(OpSize::i16Bit, Vector1, Vector2, CurrentIR.GetNode(Sum->Args[1]));
+          Ref NewNode = IREmit->_VAddP(OpSize::i128Bit, OpSize::i32Bit, NewLow, NewHigh);
+          ReplaceJoin(CodeNode, NewNode, ProductNode, SumNode);
+          // The next addition can continue the sum.
+          MarkLocal(NewNode);
+          return true;
+        };
+        if (TryFoldMultiplyAdd(1) || TryFoldMultiplyAdd(0)) {
+          It = Next;
+          continue;
+        }
       }
 
       // Fold single-use integer vector multiply into ARM64 MLA/MLS (and 32-bit element-indexed variants).

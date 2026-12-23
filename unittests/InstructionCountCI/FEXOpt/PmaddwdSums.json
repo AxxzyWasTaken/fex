@@ -1,0 +1,64 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "EnabledHostFeatures": [],
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "RPRES",
+      "AFP",
+      "MOPS"
+    ],
+    "BinaryCacheVersion": 76
+  },
+  "Comment": [
+    "If PADDD adds results of PMADDWD, the products are added before their neighbors, so one ADDP is enough."
+  ],
+  "Instructions": {
+    "Sum of two results": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 0,
+      "x86Insts": [
+        "pmaddwd xmm0, xmm4",
+        "pmaddwd xmm1, xmm5",
+        "paddd xmm0, xmm1",
+        "movdqa xmm1, xmm2"
+      ],
+      "ExpectedArm64ASM": []
+    },
+    "Sum of three results, 256-bit": {
+      "x86InstructionCount": 6,
+      "ExpectedInstructionCount": 0,
+      "x86Insts": [
+        "vpmaddwd ymm0, ymm0, ymm4",
+        "vpmaddwd ymm1, ymm1, ymm5",
+        "vpaddd ymm0, ymm0, ymm1",
+        "vpmaddwd ymm1, ymm2, ymm4",
+        "vpaddd ymm0, ymm0, ymm1",
+        "vmovdqa ymm1, ymm3"
+      ],
+      "ExpectedArm64ASM": []
+    },
+    "One of the results stays": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 0,
+      "x86Insts": [
+        "pmaddwd xmm0, xmm4",
+        "pmaddwd xmm1, xmm5",
+        "paddd xmm1, xmm0"
+      ],
+      "ExpectedArm64ASM": []
+    },
+    "Both results stay": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 0,
+      "x86Insts": [
+        "pmaddwd xmm0, xmm4",
+        "pmaddwd xmm1, xmm5",
+        "movdqa xmm2, xmm0",
+        "paddd xmm2, xmm1"
+      ],
+      "ExpectedArm64ASM": []
+    }
+  }
+}
