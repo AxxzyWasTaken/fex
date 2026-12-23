@@ -18,6 +18,7 @@
 #endif
 
 #include <new>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -213,6 +214,11 @@ inline void VirtualFree(void* Ptr, size_t Size) {
 // Clears private anonymous memory and gives it back to the OS. Callers rely on the zeros.
 inline void VirtualDontNeed(void* Ptr, size_t Size, bool Recommit = true) {
   if (::madvise(Ptr, Size, MADV_DONTNEED) == 0) [[likely]] {
+    return;
+  }
+
+  // Only locked memory gives EINVAL. ENOMEM means that some of the range isn't mapped, for example because the thread has no such memory.
+  if (errno != EINVAL) {
     return;
   }
 

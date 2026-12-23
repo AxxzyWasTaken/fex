@@ -296,6 +296,17 @@ TEST_CASE("Allocator - VirtualDontNeed clears locked memory") {
   ::munmap(Memory, PageSize * 3);
 }
 
+TEST_CASE("Allocator - VirtualDontNeed ignores memory that isn't mapped") {
+  const size_t PageSize = sysconf(_SC_PAGESIZE);
+  // Threads that no frontend has created have no call-return stack.
+  FEXCore::Allocator::VirtualDontNeed(nullptr, PageSize);
+
+  auto* const Memory = static_cast<uint8_t*>(::mmap(nullptr, PageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  REQUIRE(Memory != MAP_FAILED);
+  REQUIRE(::munmap(Memory, PageSize) == 0);
+  FEXCore::Allocator::VirtualDontNeed(Memory, PageSize);
+}
+
 TEST_CASE("Allocator - calloc clears memory that was locked when it was freed") {
   // Enough for several of the allocator's pages of 4 MB, so that it gives some of them back.
   constexpr size_t NumBlocks = 240, BlockSize = 256 * 1024;
