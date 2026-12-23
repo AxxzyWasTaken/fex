@@ -7,6 +7,9 @@
 #include <FEXCore/Utils/SignalScopeGuards.h>
 #include <FEXCore/Utils/WinInvalidationHelpers.h>
 #include <FEXCore/Core/Context.h>
+#include <FEXCore/Core/CoreState.h>
+#include <FEXCore/Core/SignalDelegator.h>
+#include <FEXCore/Core/X86Enums.h>
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include "InvalidationTracker.h"
@@ -108,7 +111,6 @@ bool InvalidationTracker::InsertIfExecutableLocked(FEXCore::IntervalList<uint64_
   }
 
   XIntervals.Insert(ProtInterval);
-  RefusedIntervals.Remove(ProtInterval);
   if (EffectiveRWX) {
     LogMan::Msg::DFmt("Add SMC interval: {:X} - {:X}", ProtInterval.Offset, ProtInterval.End);
     RWXIntervals.Insert(ProtInterval);
@@ -156,6 +158,7 @@ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, u
     }
 
     if (InsertIfExecutableLocked(ProtInterval, Prot)) {
+      RefusedIntervals.Remove(ProtInterval);
       return true;
     } else if (XIntervals.Intersect(ProtInterval)) {
       XIntervals.Remove(ProtInterval);
@@ -253,7 +256,6 @@ void InvalidationTracker::HandleImageMap(std::string_view Name, uint64_t Address
       }
 
       XIntervals.Insert(Track.Range);
-      RefusedIntervals.Remove(Track.Range);
       if (HasExec) {
         LastExecutableSectionEnd = std::max(LastExecutableSectionEnd, Track.Range.End);
       }
@@ -482,12 +484,40 @@ FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRange(uint
   }
   // The decoder caches a NoExec block for a refused address. Mapping a view raises no notification to drop it,
   // so it must be dropped when the memory is freed or unmapped, even on the fast paths for non-executable memory.
+  // If nothing was mapped here, HandleStaleExecuteFault drops it once something is.
   // EndSectionUnmap drops those of a view that is being unmapped.
   if (Address < UnmappingSection.Offset || Address >= UnmappingSection.End) {
     const auto Page = Address & FEXCore::Utils::FEX_PAGE_MASK;
     RefusedIntervals.Insert({Page, Page + FEXCore::Utils::FEX_PAGE_SIZE});
   }
   return {};
+}
+
+bool InvalidationTracker::HandleStaleExecuteFault(FEXCore::Core::CpuStateFrame* Frame) {
+  auto& Fault = Frame->SynchronousFaultData;
+  if (!Fault.FaultToTopAndGeneratedException || Fault.Signal != FEXCore::Core::FAULT_SIGSEGV || Fault.TrapNo != FEXCore::X86State::X86_TRAPNO_PF) {
+    return false;
+  }
+
+  // The first byte that the decoder was refused, and so in the page that QueryExecutableRange remembered.
+  const auto Page = (Fault.FaultAddress ? Fault.FaultAddress : Frame->State.rip) & FEXCore::Utils::FEX_PAGE_MASK;
+  {
+    // Most of these faults are right, so find that out without stopping the threads that compile.
+    std::unique_lock Lock(IntervalsLock);
+    if (!RefusedIntervals.Query(Page).Enclosed || !LearnExecutableViewLocked(Page)) {
+      return false;
+    }
+  }
+
+  std::scoped_lock CodeLock(CTX.GetCodeInvalidationMutex());
+  {
+    // This also makes sure that a block which faults for another reason isn't tried forever.
+    std::unique_lock Lock(IntervalsLock);
+    RefusedIntervals.Remove({Page, Page + FEXCore::Utils::FEX_PAGE_SIZE});
+  }
+  InvalidateIntervalInternalLocked(Page, FEXCore::Utils::FEX_PAGE_SIZE);
+  Fault.FaultToTopAndGeneratedException = false;
+  return true;
 }
 
 bool InvalidationTracker::LearnExecutableViewLocked(uint64_t Address) {

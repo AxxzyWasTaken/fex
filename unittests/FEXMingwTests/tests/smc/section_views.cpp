@@ -179,6 +179,35 @@ TEST_CASE("An executable view runs where freed memory faulted") {
   RemoveVectoredExceptionHandler(Handler);
 }
 
+TEST_CASE("An executable view runs where an earlier call found no memory") {
+  auto* Handler = AddVectoredExceptionHandler(1, ReturnOnExecuteFault);
+  HANDLE Section = NewSection();
+  REQUIRE(Section);
+  auto* RW = static_cast<uint8_t*>(MapViewOfFile(Section, FILE_MAP_WRITE, 0, 0, 0));
+  REQUIRE(RW);
+  WriteReturn(RW, 1);
+  WriteReturn(RW + 0x1000, 2);
+
+  auto* X = static_cast<uint8_t*>(PlaceholderViews::Reserve(ViewSize));
+  REQUIRE(X);
+  FaultAddress = X;
+  CHECK(reinterpret_cast<Fn>(X)() == Faulted);
+  FaultAddress = X + 0x1000;
+  CHECK(reinterpret_cast<Fn>(X + 0x1000)() == Faulted);
+
+  // The first call learns the whole view. FEX still has to remember that the second page faulted as well.
+  REQUIRE(PlaceholderViews::Map(Section, X, ViewSize, PAGE_EXECUTE_READ));
+  FaultAddress = X;
+  CHECK(reinterpret_cast<Fn>(X)() == 1);
+  FaultAddress = X + 0x1000;
+  CHECK(reinterpret_cast<Fn>(X + 0x1000)() == 2);
+  PlaceholderViews::Release(X);
+
+  UnmapViewOfFile(RW);
+  CloseHandle(Section);
+  RemoveVectoredExceptionHandler(Handler);
+}
+
 TEST_CASE("Unmapping an executable view while another thread runs it") {
   auto* Handler = AddVectoredExceptionHandler(1, ReturnOnExecuteFault);
   HANDLE Section = NewSection();

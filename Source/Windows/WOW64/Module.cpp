@@ -897,6 +897,15 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
         }
         return true;
       }
+
+      if (IsDispatcherAddress(Context->Pc) && InvalidationTracker->HandleStaleExecuteFault(Thread->CurrentFrame)) {
+        LogMan::Msg::DFmt("Dropped an outdated NoExec block: rip: {:X}", Thread->CurrentFrame->State.rip);
+
+        // The dispatcher has spilled the state before it raised this, so return there and look up the same address again
+        Context->Pc = SignalDelegator->GetConfig().AbsoluteLoopTopAddressFillSRA;
+        Context->X1 = 0; // Set ENTRY_FILL_SRA_SINGLE_INST_REG
+        return true;
+      }
     }
   }
 
