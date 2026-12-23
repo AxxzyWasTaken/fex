@@ -249,17 +249,18 @@ namespace x32 {
     static void clock_gettime(void* Data) {
       auto Args = reinterpret_cast<uint32_t*>(Data);
       auto tp = Pointer<timespec32>(Args[1]);
-      if (!tp) {
-        Args[0] = -EFAULT;
-        return;
-      }
 
       struct timespec tp64 {};
       const int Result = ::clock_gettime(static_cast<clockid_t>(Args[0]), &tp64);
       SetResult(Args, Result);
-      if (Result != -1) {
-        *tp = tp64;
+      if (Result == -1) {
+        return;
       }
+      if (!tp) {
+        Args[0] = -EFAULT;
+        return;
+      }
+      *tp = tp64;
     }
 
     static void clock_gettime64(void* Data) {
@@ -312,18 +313,19 @@ namespace x32 {
     FEX_VDSO_NOFP_ATTR static void clock_gettime(void* Data) {
       auto Args = reinterpret_cast<uint32_t*>(Data);
       auto tp = Pointer<timespec32>(Args[1]);
-      if (!tp) {
-        Args[0] = -EFAULT;
-        return;
-      }
 
       struct timespec tp64 {};
       const int Result = VDSOHandlers::ClockGetTimePtr(static_cast<clockid_t>(Args[0]), &tp64);
       Args[0] = Result;
-      if (Result == 0) {
-        tp->tv_sec = tp64.tv_sec;
-        tp->tv_nsec = tp64.tv_nsec;
+      if (Result != 0) {
+        return;
       }
+      if (!tp) {
+        Args[0] = -EFAULT;
+        return;
+      }
+      tp->tv_sec = tp64.tv_sec;
+      tp->tv_nsec = tp64.tv_nsec;
     }
 
     FEX_VDSO_NOFP_ATTR static void clock_gettime64(void* Data) {

@@ -509,6 +509,9 @@ TEST_CASE("vDSO: Same results as system calls") {
   errno = 0;
   CHECK(GetTime(1234, &Time) == -EINVAL);
   CHECK(GetRes(1234, &Time) == -EINVAL);
+  // The clock is checked before the address.
+  CHECK(GetTime(1234, nullptr) == -EINVAL);
+  CHECK(GetTime(CLOCK_PROCESS_CPUTIME_ID, nullptr) == -EFAULT);
   CHECK(errno == 0);
 
   const auto GetTimeOfDay = Function<gettimeofday_type>("__vdso_gettimeofday");
