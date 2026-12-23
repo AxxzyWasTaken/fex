@@ -312,6 +312,7 @@ private:
   uint64_t MaskToHostSigMask(uint64_t GuestMask) const;
   uint64_t GetDeferredSignalsMask(const FEX::HLE::ThreadStateObject* ThreadObject) const;
   bool HasDeliverableDeferredSignal(const FEX::HLE::ThreadStateObject* ThreadObject) const;
+  bool IsSyscallFinished(const FEXCore::Core::InternalThreadState* Thread, uint64_t PC) const;
 };
 
 fextl::unique_ptr<FEX::HLE::SignalDelegator>

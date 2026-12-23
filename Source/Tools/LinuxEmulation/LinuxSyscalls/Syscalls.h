@@ -18,6 +18,7 @@ $end_info$
 #include "ArchHelpers/MContext.h"
 
 #include <FEXCore/Config/Config.h>
+#include <FEXCore/Core/CoreState.h>
 #include <FEXCore/Core/Thunks.h>
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/HLE/SourcecodeResolver.h>
@@ -40,6 +41,7 @@ $end_info$
 #include <fcntl.h>
 #include <stdint.h>
 #include <type_traits>
+#include <unistd.h>
 #include <list>
 #ifdef ARCHITECTURE_x86_64
 #define SYSCALL_ARCH_NAME x64
@@ -448,6 +450,41 @@ private:
   template<bool Is64Bit>
   bool HandleSyscallImpl(FEXCore::Core::CpuStateFrame* Frame, uint64_t JITPC);
 };
+
+/**
+ * @brief Does the host syscall that finishes the guest's one
+ *
+ * After it, the guest's syscall is done, but the result only gets to the guest's registers when the handler returns. With the flag, signals
+ * that arrive in between wait for that, see SignalDelegator::IsSyscallFinished. So nothing that comes after this may block.
+ *
+ * @return The result, or -errno
+ */
+inline uint64_t LastSyscallRaw(FEXCore::Core::CpuStateFrame* Frame, int Number, uint64_t Arg1 = 0, uint64_t Arg2 = 0, uint64_t Arg3 = 0,
+                               uint64_t Arg4 = 0, uint64_t Arg5 = 0, uint64_t Arg6 = 0, uint64_t Arg7 = 0) {
+#ifdef ARCHITECTURE_arm64
+  const uint64_t Info = Frame->InSyscallInfo | FEXCore::Core::CpuStateFrame::SYSCALL_LAST_STEP;
+  register uint64_t x0 asm("x0") = Arg1;
+  register uint64_t x1 asm("x1") = Arg2;
+  register uint64_t x2 asm("x2") = Arg3;
+  register uint64_t x3 asm("x3") = Arg4;
+  register uint64_t x4 asm("x4") = Arg5;
+  register uint64_t x5 asm("x5") = Arg6;
+  register uint64_t x6 asm("x6") = Arg7;
+  register int x8 asm("x8") = Number;
+  // Nothing may come between the two. With the flag set and the syscall not done, a signal has to interrupt it.
+  __asm volatile(R"(
+    str %[Info], %[InSyscallInfo];
+    svc #0;
+  )"
+                 : "+r"(x0), [InSyscallInfo] "=m"(Frame->InSyscallInfo)
+                 : [Info] "r"(Info), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x6), "r"(x8)
+                 : "memory");
+  return x0;
+#else
+  const uint64_t Result = ::syscall(Number, Arg1, Arg2, Arg3, Arg4, Arg5, Arg6, Arg7);
+  return Result == -1ULL ? -errno : Result;
+#endif
+}
 
 #define SYSCALL_ERRNO()              \
   do {                               \

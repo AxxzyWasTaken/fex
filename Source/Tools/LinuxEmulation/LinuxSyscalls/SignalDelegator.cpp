@@ -824,6 +824,22 @@ bool SignalDelegator::HasDeliverableDeferredSignal(const FEX::HLE::ThreadStateOb
   return false;
 }
 
+// If the guest's syscall is done, but its result is still on the way to the guest's registers.
+bool SignalDelegator::IsSyscallFinished(const FEXCore::Core::InternalThreadState* Thread, uint64_t PC) const {
+#ifdef ARCHITECTURE_arm64
+  if (PC > Config.DirectSyscallAddress && PC <= Config.DirectSyscallDeferAddress) {
+    return true;
+  }
+
+  // LastSyscall sets the flag right before the svc. At the svc, the host hasn't started, or it starts again after the signal (SA_RESTART).
+  constexpr uint32_t SVC = 0xD400'0001;
+  return (Thread->CurrentFrame->InSyscallInfo & FEXCore::Core::CpuStateFrame::SYSCALL_LAST_STEP) != 0 &&
+         *reinterpret_cast<const uint32_t*>(PC) != SVC;
+#else
+  return false;
+#endif
+}
+
 bool SignalDelegator::HandleFrontendSIGSEGV(FEXCore::Core::InternalThreadState* Thread, int Signal, void* Info, void* UContext) {
   auto SigInfo = *static_cast<siginfo_t*>(Info);
 
@@ -887,6 +903,11 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
   auto SigInfo = *static_cast<siginfo_t*>(Info);
 
   auto MustDeferSignal = (Thread->CurrentFrame->State.DeferredSignalRefCount.Load() != 0);
+
+  // Linux runs the handler of a signal that arrives during a syscall at its end: RIP is after the instruction and RAX has the result, like
+  // -EINTR. Only if the syscall starts again after the handler, RIP is at the instruction and RAX has the number. pthread_cancel in
+  // glibc 2.41 and musl tells from RIP if it can still cancel the thread. So once the syscall is done, wait until the frame shows it.
+  MustDeferSignal |= IsSyscallFinished(Thread, ArchHelpers::Context::GetPc(UContext));
 
   // JIT and dispatcher code is only at a guest instruction boundary at its pending interrupt checks, and between them it
   // can hold guest state the frame can't show, like a register mid-update or an address computed from one. The same goes for
