@@ -1182,6 +1182,13 @@ public:
     }
   }
 
+  // Whether this uses so little memory that keeping it for another thread is worth it (see Context::ParkThread)
+  bool IsSmall() const {
+    constexpr size_t MaxL2Size = 1024 * 1024;
+    constexpr size_t MaxCodePages = 1024;
+    return L1Committed <= MIN_L1_SIZE && PageMemoryCommitted <= MaxL2Size && CachedCodePages.size() <= MaxCodePages;
+  }
+
   uintptr_t GetL1Pointer() const {
     return L1Pointer;
   }
@@ -1322,6 +1329,7 @@ private:
 
   constexpr static size_t CODE_SIZE = 128 * 1024 * 1024;
   constexpr static size_t SIZE_PER_PAGE = FEXCore::Utils::FEX_PAGE_SIZE * sizeof(LookupCacheEntry);
+  constexpr static size_t MIN_L1_SIZE = MIN_L1_ENTRIES * sizeof(LookupCacheEntry);
   constexpr static size_t MAX_L1_SIZE = MAX_L1_ENTRIES * sizeof(LookupCacheEntry);
 
   size_t AllocateOffset {};
@@ -1332,6 +1340,8 @@ private:
   constexpr static size_t MIN_PAGE_MEMORY_COMMIT = 8 * SIZE_PER_PAGE;
   fextl::vector<bool> PagePointerCommitted;
   size_t PageMemoryCommitted {};
+  // What is writable of the L1. This doesn't get smaller when the L1 shrinks.
+  size_t L1Committed {};
 
   FEXCore::Context::ContextImpl* ctx;
   uint64_t VirtualMemSize {};
