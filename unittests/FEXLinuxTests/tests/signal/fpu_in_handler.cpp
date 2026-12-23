@@ -1,0 +1,134 @@
+#include <catch2/catch_test_macros.hpp>
+
+#include <cfloat>
+#include <csetjmp>
+#include <csignal>
+#include <cstdint>
+#include <ucontext.h>
+
+// Linux starts a signal handler with the initial state of the FPU, whatever the interrupted code has set. That code gets its state back.
+
+#ifndef REG_RIP
+#define REG_RIP REG_EIP
+#endif
+
+constexpr uint32_t DefaultMXCSR = 0x1F80;
+// Round up and flush to zero
+constexpr uint32_t ChangedMXCSR = DefaultMXCSR | 0x4000 | 0x8000;
+
+constexpr uint16_t DefaultFCW = 0x37F;
+// Round up
+constexpr uint16_t ChangedFCW = DefaultFCW | 0x800;
+// One value on the stack, and C3 because it is zero
+constexpr uint16_t ChangedFSW = (7 << 11) | (1 << 14);
+
+struct FPU {
+  uint32_t MXCSR;
+  uint16_t FCW;
+  uint16_t FSW;
+  // 1.25 as an integer, from SSE2 and x87. This is 2 when rounding up.
+  int Rounded;
+  int X87Rounded;
+  // Half of the smallest normal number. This is 0 with flush-to-zero.
+  float Small;
+};
+
+[[gnu::always_inline]] static inline FPU GetFPU() {
+  FPU Result;
+  // First the registers, as the calculations set flags in them.
+  __asm volatile("stmxcsr %0; fnstcw %1; fnstsw %2" : "=m"(Result.MXCSR), "=m"(Result.FCW), "=m"(Result.FSW));
+
+  const double Value = 1.25;
+  __asm volatile("cvtsd2si %0, %1" : "=r"(Result.Rounded) : "m"(Value));
+  __asm volatile("fld %1; fistp %0" : "=m"(Result.X87Rounded) : "m"(Value) : "st");
+
+  const float Smallest = FLT_MIN, Half = 0.5f;
+  __asm volatile("movss xmm0, %1; mulss xmm0, %2; movss %0, xmm0" : "=m"(Result.Small) : "m"(Smallest), "m"(Half) : "xmm0");
+  return Result;
+}
+
+static void SetMXCSR(uint32_t MXCSR) {
+  __asm volatile("ldmxcsr %0" : : "m"(MXCSR));
+}
+
+static FPU InHandler;
+static volatile bool Leave;
+static sigjmp_buf LongJump;
+
+static void Handler(int Signal, siginfo_t*, void* Context) {
+  InHandler = GetFPU();
+  if (Leave) {
+    siglongjmp(LongJump, 1);
+  }
+  if (Signal == SIGSEGV) {
+    // Skip the hlt
+    static_cast<ucontext_t*>(Context)->uc_mcontext.gregs[REG_RIP] += 1;
+  }
+}
+
+static void SetHandlers() {
+  struct sigaction Action {};
+  Action.sa_sigaction = Handler;
+  Action.sa_flags = SA_SIGINFO;
+  REQUIRE(sigaction(SIGSEGV, &Action, nullptr) == 0);
+  REQUIRE(sigaction(SIGUSR1, &Action, nullptr) == 0);
+  InHandler = {};
+  Leave = false;
+}
+
+static void CheckHandler() {
+  CHECK(InHandler.MXCSR == DefaultMXCSR);
+  CHECK(InHandler.FCW == DefaultFCW);
+  CHECK(InHandler.FSW == 0);
+  CHECK(InHandler.Rounded == 1);
+  CHECK(InHandler.X87Rounded == 1);
+  CHECK(InHandler.Small == FLT_MIN / 2);
+}
+
+TEST_CASE("Signals: FPU in the handler of a fault") {
+  SetHandlers();
+
+  __asm volatile("fninit; fldcw %0; fldz; ftst; ldmxcsr %1; hlt" : : "m"(ChangedFCW), "m"(ChangedMXCSR) : "memory");
+  const auto After = GetFPU();
+  __asm volatile("fninit; ldmxcsr %0" : : "m"(DefaultMXCSR));
+
+  CheckHandler();
+  CHECK(After.MXCSR == ChangedMXCSR);
+  CHECK(After.FCW == ChangedFCW);
+  CHECK(After.FSW == ChangedFSW);
+  CHECK(After.Rounded == 2);
+  CHECK(After.X87Rounded == 2);
+  CHECK(After.Small == 0);
+}
+
+TEST_CASE("Signals: MXCSR in the handler of a signal during a syscall") {
+  SetHandlers();
+
+  SetMXCSR(ChangedMXCSR);
+  raise(SIGUSR1);
+  const auto After = GetFPU();
+  SetMXCSR(DefaultMXCSR);
+
+  CheckHandler();
+  CHECK(After.MXCSR == ChangedMXCSR);
+  CHECK(After.Rounded == 2);
+  CHECK(After.Small == 0);
+}
+
+TEST_CASE("Signals: MXCSR after a jump out of a handler") {
+  SetHandlers();
+  Leave = true;
+
+  if (sigsetjmp(LongJump, 1) == 0) {
+    SetMXCSR(ChangedMXCSR);
+    __asm volatile("hlt" : : : "memory");
+  }
+  // longjmp doesn't change it
+  const auto After = GetFPU();
+  SetMXCSR(DefaultMXCSR);
+
+  CheckHandler();
+  CHECK((After.MXCSR & ~0x3F) == DefaultMXCSR);
+  CHECK(After.Rounded == 1);
+  CHECK(After.Small == FLT_MIN / 2);
+}

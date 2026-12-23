@@ -586,6 +586,17 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
   memset(Frame->State.mm, 0, sizeof(Frame->State.mm));
   Frame->State.FCW = 0x37F;
   Frame->State.AbridgedFTW = 0;
+  for (auto Flag : {FEXCore::X86State::X87FLAG_IE_LOC, FEXCore::X86State::X87FLAG_C0_LOC, FEXCore::X86State::X87FLAG_C1_LOC,
+                    FEXCore::X86State::X87FLAG_C2_LOC, FEXCore::X86State::X87FLAG_C3_LOC, FEXCore::X86State::X87FLAG_TOP_LOC}) {
+    Frame->State.flags[Flag] = 0;
+  }
+
+  constexpr uint32_t DefaultMXCSR = 0x1F80;
+  Frame->State.mxcsr = DefaultMXCSR;
+#ifdef ARCHITECTURE_arm64
+  // The handler starts with the FPCR of the interrupted code. The dispatcher doesn't set rounding and flush-to-zero in it.
+  ArchHelpers::Context::SetArmFPCRFromMXCSR(ucontext, DefaultMXCSR);
+#endif
 
   // Set the new PC
   ArchHelpers::Context::SetPc(ucontext, Config.AbsoluteLoopTopAddressFillSRA);
