@@ -1059,9 +1059,26 @@ namespace DiskCache {
     return Buffer;
   }
 
+  static bool HasInstructionBreakpoint(const Core::CPUState& State) {
+    if (!State.Dr7) [[likely]] {
+      return false;
+    }
+    for (size_t i = 0; i < Core::CPUState::NUM_DEBUG_ADDRESSES; ++i) {
+      if (Core::CPUState::IsInstructionBPEnabled(i, State.Dr7)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   std::optional<CodeHitData> DiskCache::Lookup(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region,
                                                uint64_t GuestRIP, std::optional<uint64_t>& GuestCodeKey) {
     if (!IsReadingDiskCache()) {
+      return std::nullopt;
+    }
+
+    // A stored block knows nothing of this thread's breakpoints and would run past them. Without a key, the block isn't stored either.
+    if (HasInstructionBreakpoint(Thread->CurrentFrame->State)) [[unlikely]] {
       return std::nullopt;
     }
 
