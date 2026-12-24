@@ -12,6 +12,7 @@ $end_info$
 #include "Interface/IR/RegisterAllocationData.h"
 #include "Interface/IR/Passes.h"
 #include "Interface/Core/CPUID.h"
+#include "Interface/Core/JIT/LazyAFPAnalysis.h"
 #include <FEXCore/Core/X86Enums.h>
 #include <FEXCore/IR/IR.h>
 #include <FEXCore/Utils/EnumUtils.h>
@@ -146,6 +147,9 @@ namespace {
     TRAIT_GUEST_OPCODE = 1U << 12,
     // OP_ALLOCATEGPR, OP_ALLOCATEGPRAFTER, or OP_ALLOCATEFPR.
     TRAIT_IS_ALLOCATE = 1U << 13,
+    // LazyAFPAnalysis::Effect (0=None, 1=Needs, 2=Disables), 2 bits [14:15].
+    TRAIT_LAZY_AFP_SHIFT = 14,
+    TRAIT_LAZY_AFP_MASK = 3U,
     // Tied source index + 1 (0 if none), 3 bits [16:18].
     TRAIT_TIED_SHIFT = 16,
     TRAIT_TIED_MASK = 7U,
@@ -187,6 +191,8 @@ namespace {
       if (IR::CanFault_[Op]) {
         Traits[Op] |= TRAIT_CAN_FAULT;
       }
+      const uint32_t LazyAFP = FEXCore::ToUnderlying(CPU::ClassifyLazyAFP(IR::IROps(Op)));
+      Traits[Op] |= (LazyAFP & TRAIT_LAZY_AFP_MASK) << TRAIT_LAZY_AFP_SHIFT;
     }
     for (auto Op : {IR::OP_LOADMEMPAIR, IR::OP_POP, IR::OP_POPTWO, IR::OP_MEMCPY, IR::OP_CASPAIR, IR::OP_DIV, IR::OP_UDIV}) {
       Traits[Op] |= TRAIT_WRITES_ARGUMENTS;
@@ -229,6 +235,9 @@ namespace {
       }
       if ((Trait & (TRAIT_INLINE_CONSTANT | TRAIT_GUEST_OPCODE)) &&
           (NumArgs != 0 || (Trait & (TRAIT_HAS_DEST | TRAIT_CAN_FAULT)) || !(Trait & TRAIT_ENDS_CHAINS))) {
+        std::abort();
+      }
+      if ((Trait & (TRAIT_SRA | TRAIT_INLINE_CONSTANT | TRAIT_GUEST_OPCODE)) && ((Trait >> TRAIT_LAZY_AFP_SHIFT) & TRAIT_LAZY_AFP_MASK) != 0) {
         std::abort();
       }
     }
@@ -1266,6 +1275,7 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
 
   SSACount = View.GetSSACount();
   HasSpillSlots = false;
+  bool AnyLazyAFPNeeds = false;
 
   // Arguments that are not there refer to this node. It must never get a kill bit, or they would no longer count as invalid.
   LOGMAN_THROW_A_FMT(View.WrapNode(IREmit->Invalid()).IsInvalid(), "The invalid node has to be the first");
@@ -1477,6 +1487,8 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
     uint64_t FreeRegs = Available;
     const uint64_t BlockPrePinnedOut = HasHoisted ? Hoister.GetBlockPrePinnedOutMask(BlockIROp->ID) : 0ULL;
     bool InHoistedSuffix = false;
+    uint8_t BlockFirstAFP = 0;
+    uint8_t BlockLastAFP = 0;
 
     // Forward pass: Assign registers, spilling & optimizing as we go.
     for (auto [CodeNode, IROp] : View.GetCode(BlockNode)) {
@@ -1580,6 +1592,14 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
       // the register file simultaneously.
       //
       // Also update next-use info, again only relevant if we've spilled.
+      if (const uint32_t AFPEff = (Traits >> TRAIT_LAZY_AFP_SHIFT) & TRAIT_LAZY_AFP_MASK) [[unlikely]] {
+        if (BlockFirstAFP == 0) {
+          BlockFirstAFP = static_cast<uint8_t>(AFPEff);
+        }
+        BlockLastAFP = static_cast<uint8_t>(AFPEff);
+        AnyLazyAFPNeeds |= (AFPEff == FEXCore::ToUnderlying(CPU::LazyAFPAnalysis::Effect::Needs));
+      }
+
       const int NumArgs = Traits >> TRAIT_ARGS_SHIFT;
 
       if (AnySpilledBeforeThisInstruction | HasSpillSlots) [[unlikely]] {
@@ -1690,6 +1710,8 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
       }
     }
 
+    BlockIROp->LazyAFPEffect = CPU::LazyAFPAnalysis::PackBlockEffect(BlockFirstAFP, BlockLastAFP);
+
     if (AnySpilled) {
       LOGMAN_THROW_A_FMT(SourceIndex == 0, "Consistent source count in block");
       for (uint32_t Slot : ActiveSpillSlots) {
@@ -1711,6 +1733,7 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
     }
   }
 
+  IR->GetHeader()->HasLazyAFPOps = AnyLazyAFPNeeds;
   IR->GetHeader()->PostRA = true;
 }
 
