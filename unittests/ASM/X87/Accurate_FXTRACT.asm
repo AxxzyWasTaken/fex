@@ -8,7 +8,8 @@
 %endif
 
 ; FXTRACT with numbers, denormals and special operands. The expected results are from a real CPU.
-; RAX is the number of wrong results. RBX is the index of the last wrong one, or else the number of cases.
+; Each operand is used twice: once with both results stored, and once with both dropped, which has to keep the flag.
+; RAX is the number of wrong results of both loops. RBX is the index of the last wrong one, or else the number of cases.
 
 lea rsi, [rel .cases]
 xor eax, eax
@@ -48,6 +49,32 @@ add rsi, 38
 lea rcx, [rel .end]
 cmp rsi, rcx
 jb .loop
+
+; The invalid flag stays if the program drops both results.
+lea rsi, [rel .cases]
+xor edi, edi
+
+.loop2:
+fninit
+fld tword [rsi]
+fxtract
+fstp st0
+fstp st0
+fnstsw [rel .status]
+
+movzx edx, word [rel .status]
+and edx, 1 ; Invalid operation
+cmp rdx, [rsi + 30]
+je .next2
+inc eax
+mov ebx, edi
+
+.next2:
+inc edi
+add rsi, 38
+lea rcx, [rel .end]
+cmp rsi, rcx
+jb .loop2
 
 hlt
 
