@@ -25,7 +25,7 @@
 #include <optional>
 #include <shared_mutex>
 #include <sys/mman.h>
-#include <sys/random.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #include <vector>
 
@@ -322,8 +322,9 @@ TEST_CASE("ParkedThread - gives back the memory that its L1 cache has grown by")
   REQUIRE(Env.CTX->ParkThread(Env.Thread));
   CHECK(Cache.GetScaledL1PointerMask() == SmallMask);
   CHECK(ResidentPages() == 0);
-  // Writable memory counts against RLIMIT_DATA. The kernel can't write there anymore.
-  CHECK(getrandom(Grown, 1, 0) == -1);
+  // Writable memory counts against RLIMIT_DATA. The kernel can't write there anymore. This has to be the system call: the function from glibc
+  // can write there itself, and would crash.
+  CHECK(::syscall(SYS_getrandom, Grown, 1, 0) == -1);
 
   SECTION("a new thread finds both blocks") {
     Env.CTX->ResetParkedThread(Env.Thread, FEXCore::Core::CPUState {});
