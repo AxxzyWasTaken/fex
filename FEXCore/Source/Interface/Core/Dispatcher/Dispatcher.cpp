@@ -209,6 +209,32 @@ void Dispatcher::EmitDispatcher() {
   ARMEmitter::ForwardLabel NoBlock;
 
   if (DisableL2Cache()) {
+    if constexpr (!FEXCore::Context::BLOCK_DEBUGGING) {
+      // Probe the per-thread 2-way L1 cache locklessly before spilling static GPRs into
+      // LookupBlockNoFP / CompileBlock. Covers DispatcherLoopTop entries that did not already
+      // probe L1 (e.g. ExitToX64, DispatchJump, RetToEntryThunk miss, Syscall, ResumeSimulation).
+      // Uses sub+cbnz rather than cmp+b.ne to preserve live guest NZCV flags.
+      ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+      eor(ARMEmitter::Size::i64Bit, TMP4, RipReg.R(), RipReg.R(), ARMEmitter::ShiftType::LSR, LookupCache::L1_HASH_SHIFT);
+      and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP4.R(), ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::L1Set)));
+      add(TMP1, TMP1, TMP2);
+
+      // Way 0
+      ARMEmitter::ForwardLabel l_TryWay1;
+      ldp<ARMEmitter::IndexType::OFFSET>(TMP4, TMP2, TMP1, 0);
+      sub(TMP2, TMP2, RipReg);
+      (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &l_TryWay1);
+      (void)cbz(ARMEmitter::Size::i64Bit, TMP4, &l_TryWay1);
+      br(TMP4);
+
+      // Way 1
+      (void)Bind(&l_TryWay1);
+      ldp<ARMEmitter::IndexType::OFFSET>(TMP4, TMP2, TMP1, sizeof(LookupCache::LookupCacheEntry));
+      sub(TMP2, TMP2, RipReg);
+      (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &NoBlock);
+      (void)cbz(ARMEmitter::Size::i64Bit, TMP4, &NoBlock);
+      br(TMP4);
+    }
     (void)b(&NoBlock);
   } else {
     // This is the block cache lookup routine

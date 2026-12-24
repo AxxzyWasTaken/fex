@@ -662,6 +662,17 @@ public:
     Shared = &NewMap;
   }
 
+  uintptr_t LookupL1(uint64_t Address) const {
+    const auto& L1Bucket = reinterpret_cast<const L1Set*>(L1Pointer)[HashL1Index(Address) & L1PointerMask];
+    if (L1Bucket.Ways[0].GuestCode == Address) {
+      return L1Bucket.Ways[0].HostCode;
+    }
+    if (L1Bucket.Ways[1].GuestCode == Address) {
+      return L1Bucket.Ways[1].HostCode;
+    }
+    return 0;
+  }
+
   uintptr_t FindBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) {
     // Try 2-way L1, no lock needed
     auto& L1Bucket = reinterpret_cast<L1Set*>(L1Pointer)[HashL1Index(Address) & L1PointerMask];
@@ -821,6 +832,15 @@ public:
 
     uintptr_t HostPtr {};
     LookupCacheEntry* L2Fill = nullptr;
+    bool FromL3 = false;
+    bool LockHeld = true;
+    uint64_t InlinePage0 {};
+    uint64_t InlinePage1 {};
+    uint64_t InlinePage2 {};
+    uint64_t InlinePage3 {};
+    size_t InlinePageCount = 0;
+    std::span<const uint64_t> OverflowPages {};
+
     if (!DisableL2Cache()) [[unlikely]] {
       const auto PageIndex = (Address & (VirtualMemSize - 1)) >> 12;
       const auto Pointers = reinterpret_cast<uintptr_t*>(PagePointer);
@@ -854,19 +874,72 @@ public:
         return 0;
       }
 
-      // Require every guest code page of this block to already be tracked in this thread's
-      // CachedCodePages so this path performs zero heap allocations. First-time blocks fall
-      // back once to CompileBlock -> FindBlock -> CacheBlockMapping.
-      for (const auto CodePage : PagesToList(Address, Entry.CodePages())) {
+      Entry.MarkUsed();
+      HostPtr = Entry.HostCode;
+      FromL3 = true;
+
+      // Copy up to 4 guest page addresses into scalar locals (avoiding stack arrays /
+      // stack-protector calls and libc memcpy in NoFP code) and release GuestToHostMap::Lock
+      // immediately so thread-local CachedCodePages walks and L1/DynamicL1 updates never
+      // extend shared read-lock holds.
+      const auto Pages = Entry.CodePages();
+      const size_t NumPages = Pages.size();
+      if (NumPages == 0) {
+        InlinePage0 = Address;
+        InlinePageCount = 1;
+        Unlock();
+        LockHeld = false;
+      } else if (NumPages <= 4) [[likely]] {
+        InlinePage0 = Pages[0];
+        if (NumPages >= 2) {
+          InlinePage1 = Pages[1];
+        }
+        if (NumPages >= 3) {
+          InlinePage2 = Pages[2];
+        }
+        if (NumPages >= 4) {
+          InlinePage3 = Pages[3];
+        }
+        InlinePageCount = NumPages;
+        Unlock();
+        LockHeld = false;
+      } else {
+        OverflowPages = Pages;
+      }
+    } else {
+      Unlock();
+      LockHeld = false;
+    }
+
+    // Require every guest code page of this block to already be tracked in this thread's
+    // CachedCodePages so this path performs zero heap allocations. First-time blocks fall
+    // back once to CompileBlock -> FindBlock -> CacheBlockMapping.
+    if (FromL3) {
+      const size_t TotalPages = LockHeld ? OverflowPages.size() : InlinePageCount;
+      for (size_t i = 0; i < TotalPages; ++i) {
+        uint64_t CodePage;
+        if (LockHeld) [[unlikely]] {
+          CodePage = OverflowPages[i];
+        } else {
+          switch (i) {
+          case 0: CodePage = InlinePage0; break;
+          case 1: CodePage = InlinePage1; break;
+          case 2: CodePage = InlinePage2; break;
+          default: CodePage = InlinePage3; break;
+          }
+        }
         auto PageIt = CachedCodePages.find(CodePage >> 12);
         if (PageIt == CachedCodePages.end() || !PageIt->second.contains(Address)) {
-          Unlock();
+          if (LockHeld) [[unlikely]] {
+            Unlock();
+          }
           return 0;
         }
       }
+    }
 
-      Entry.MarkUsed();
-      HostPtr = Entry.HostCode;
+    if (LockHeld) [[unlikely]] {
+      Unlock();
     }
 
     // Check whether DynamicL1Cache has to resize BEFORE mutating L1/L2/L2L3CacheHits, so that
@@ -880,18 +953,15 @@ public:
       const size_t NumSets = L1PointerMask + 1;
       NextReplaced = NumReplaced + (NumSets < MAX_L1_SETS && IsFull(L1Bucket));
       if (NextReplaced >= L1ReplacedLimit(NumSets)) {
-        Unlock();
         return 0;
       }
       if ((NextHits & (SAMPLE_CHECK_STRIDE - 1)) == 0) {
 #ifdef ARCHITECTURE_arm64
         const uint64_t Freq = FEXCore::Utils::SpinWaitLock::CycleCounterFrequency;
         if (Freq != 0 && (ReadSampleCounter() - LastPeriodTicks) >= (Freq * SamplePeriodSeconds)) {
-          Unlock();
           return 0;
         }
 #else
-        Unlock();
         return 0;
 #endif
       }
@@ -907,7 +977,6 @@ public:
       L2L3CacheHits = NextHits;
       NumReplaced = NextReplaced;
     }
-    Unlock();
 
     FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedCacheMissCount, 1);
     return HostPtr;
