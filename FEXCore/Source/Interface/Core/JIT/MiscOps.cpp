@@ -132,12 +132,17 @@ DEF_OP(SetRoundingMode) {
     bfi(ARMEmitter::Size::i64Bit, TMP1, TMP2, 22, 2);
   }
 
-  // Now save the new FPCR. Writing it is expensive even when unchanged, so skip that. The host flags hold guest flags here.
-  ARMEmitter::ForwardLabel Unchanged;
+  // Now save the new FPCR. Writing it is expensive even when unchanged, and most writes don't change it. So the write is in a stub, which
+  // leaves the usual case without a taken branch. Compare with EOR and CBNZ, because the host flags hold guest flags here.
+  auto& Stub = AddOpStub(&Arm64JITCore::EmitSetRoundingModeStub, IROp, Node);
   eor(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP1);
-  (void)cbz(ARMEmitter::Size::i64Bit, TMP3, &Unchanged);
+  cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP3, &Stub.ColdLabel);
+  BindOrRestart(&Stub.ResumeLabel);
+}
+
+void Arm64JITCore::EmitSetRoundingModeStub(const IR::IROp_Header* IROp, IR::Ref Node) {
+  // TMP1 = the new FPCR
   msr(ARMEmitter::SystemRegister::FPCR, TMP1);
-  (void)Bind(&Unchanged);
 }
 
 DEF_OP(PushRoundingMode) {

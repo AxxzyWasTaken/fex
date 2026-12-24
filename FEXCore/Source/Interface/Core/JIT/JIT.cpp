@@ -1026,6 +1026,10 @@ void Arm64JITCore::ClearPendingStateBeforeStores() {
   }
 }
 
+Arm64JITCore::PendingOpStub& Arm64JITCore::AddOpStub(OpType Emit, const IR::IROp_Header* IROp, IR::Ref Node) {
+  return PendingOpStubs.emplace_back(PendingOpStub {.Emit = Emit, .IROp = IROp, .Node = Node, .GuestOpcode = DebugData->GuestOpcodes.back()});
+}
+
 CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size, bool SingleInst, const FEXCore::IR::IRListView* IR,
                                                    FEXCore::Core::DebugData* DebugData, bool CheckTF, uint32_t HotCount) {
   FEXCORE_PROFILE_SCOPED("Arm64::EmitJITCode");
@@ -1124,7 +1128,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 #endif
   PendingRetMissStubs.clear();
   PendingL1ColdStubs.clear();
-  PendingVectorStubs.clear();
+  PendingOpStubs.clear();
   PendingDivideErrorStubs.clear();
   PendingCodeChangedStubs.clear();
   PendingFloatFlagsStubs.clear();
@@ -1494,16 +1498,16 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     }
   }
 
-  if (!PendingVectorStubs.empty()) {
+  if (!PendingOpStubs.empty()) {
     const auto LastGuestOpcode = DebugData->GuestOpcodes.back();
     const auto AddGuestOpcode = [this, DebugData](FEXCore::Core::DebugDataGuestOpcode GuestOpcode) {
       GuestOpcode.HostEntryOffset = GetCursorAddress<uint8_t*>() - CodeData.BlockBegin;
       DebugData->GuestOpcodes.push_back(GuestOpcode);
     };
-    for (auto& Stub : PendingVectorStubs) {
+    for (auto& Stub : PendingOpStubs) {
       BindOrRestart(&Stub.ColdLabel);
       AddGuestOpcode(Stub.GuestOpcode);
-      EmitVectorStub(Stub);
+      (this->*Stub.Emit)(Stub.IROp, Stub.Node);
       b_OrRestart(&Stub.ResumeLabel);
     }
     // The code after the stubs keeps the guest instruction that it had without them.
