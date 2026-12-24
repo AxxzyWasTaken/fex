@@ -407,13 +407,16 @@ void GuestToHostMap::SurvivorSearch::Select(uint64_t Begin) {
 }
 
 bool GuestToHostMap::SurvivorSearch::FindUsedBlocks() {
-  auto lk = Map.AcquireReadLock();
+  auto lk = Map.AcquireReadLockAfterWriters();
 
   // The entries of these tables are in one array. New ones are added at its end, and the last one takes the place of one that is removed.
-  const auto LookAtNext = [](const auto& Table, size_t& NumSeen, auto&& Look) {
+  const auto LookAtNext = [this](const auto& Table, size_t& NumSeen, auto&& Look) {
     const size_t End = std::min(NumSeen + EntriesPerStep, Table.size());
-    for (; NumSeen < End; ++NumSeen) {
+    while (NumSeen < End) {
       Look(*(Table.begin() + NumSeen));
+      if (++NumSeen % EntriesPerCheck == 0 && Map.HasWaitingWriters()) {
+        break;
+      }
     }
     return NumSeen < Table.size();
   };
@@ -445,8 +448,11 @@ bool GuestToHostMap::SurvivorSearch::FindUsedBlocks() {
 }
 
 bool GuestToHostMap::SurvivorSearch::FollowExits() {
-  auto lk = Map.AcquireReadLock();
+  auto lk = Map.AcquireReadLockAfterWriters();
   for (size_t i = 0; i < BlocksPerStep && !Pending.empty(); ++i) {
+    if (i && Map.HasWaitingWriters()) {
+      break;
+    }
     const auto From = Pending.back();
     Pending.pop_back();
     for (const auto& Exit : Map.LinkedExitsWithin(From, Selected.at(From))) {
@@ -459,12 +465,12 @@ bool GuestToHostMap::SurvivorSearch::FollowExits() {
 }
 
 GuestToHostMap::SurvivingBlocks GuestToHostMap::SurvivorSearch::Take(size_t Count, size_t MaxSize) {
-  auto lk = Map.AcquireReadLock();
+  auto lk = Map.AcquireReadLockAfterWriters();
   SurvivingBlocks Survivors;
   size_t TotalSize = 0;
   for (; Count && HasMore(); --Count) {
     const auto [Begin, Size] = Found[NumTaken];
-    if (TotalSize && TotalSize + Size > MaxSize) {
+    if (TotalSize && (TotalSize + Size > MaxSize || Map.HasWaitingWriters())) {
       break;
     }
     ++NumTaken;

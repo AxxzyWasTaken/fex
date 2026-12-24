@@ -35,10 +35,10 @@ protected:
 
 struct LookupCacheWriteLockToken : public LookupCacheBaseLockToken {
 private:
-  // Only constructible by GuestToHostMap
+  // Only constructible by GuestToHostMap, which has locked Mutex already
   friend struct GuestToHostMap;
   LookupCacheWriteLockToken(FEXCore::Utils::WritePriorityMutex::Mutex& Mutex)
-    : Lock {Mutex} {}
+    : Lock {Mutex, std::adopt_lock} {}
   std::lock_guard<FEXCore::Utils::WritePriorityMutex::Mutex> Lock;
 };
 
@@ -56,6 +56,10 @@ struct GuestToHostMap {
   // false sharing with BlockLinks_mbr and lookup tables.
   alignas(128) FEXCore::Utils::WritePriorityMutex::Mutex Lock {};
 
+  // How many threads are waiting to change the tables. Lock itself doesn't tell as long as they only spin. On a cache line of its own, as
+  // SurvivorSearch reads this after each block.
+  alignas(128) uint32_t WaitingWriters {};
+
   // Dedicated mutex for BlockLinks so ExitFunctionLink only needs a shared read lock
   // on Lock (never blocking concurrent L3 lookup readers).
   // Lock ordering: always acquire Lock before BlockLinksLock when both are held.
@@ -63,12 +67,32 @@ struct GuestToHostMap {
 
   [[nodiscard]]
   LookupCacheWriteLockToken AcquireWriteLock() {
+    if (!Lock.try_lock()) {
+      std::atomic_ref Waiting(WaitingWriters);
+      Waiting.fetch_add(1, std::memory_order_relaxed);
+      Lock.lock();
+      Waiting.fetch_sub(1, std::memory_order_relaxed);
+    }
     return LookupCacheWriteLockToken {Lock};
   }
 
   [[nodiscard]]
   LookupCacheReadLockToken AcquireReadLock() {
     return LookupCacheReadLockToken {Lock};
+  }
+
+  // For reading the tables for longer than it takes to look something up. While a thread waits to change them, others can't look up blocks
+  // either. After some microseconds it goes to sleep, and then the others also have to wait until it runs again. If that happens in each
+  // step of a long search, threads that look up blocks hardly get on until the search is over. So such a step should end as soon as
+  // HasWaitingWriters says so, and the next one lets these threads go first. That is only for a short time, as there may always be one.
+  bool HasWaitingWriters() {
+    return std::atomic_ref(WaitingWriters).load(std::memory_order_relaxed) != 0;
+  }
+
+  [[nodiscard]]
+  LookupCacheReadLockToken AcquireReadLockAfterWriters() {
+    FEXCore::Utils::SpinWaitLock::Wait(&WaitingWriters, 0U, std::chrono::microseconds {20});
+    return AcquireReadLock();
   }
 
   struct BlockLinkTag {
@@ -396,7 +420,8 @@ struct GuestToHostMap {
   // the links frozen, the links found are all the links these blocks will have.
   //
   // This goes through all blocks and links of the generation. No thread should have to wait for that long, so it is done in steps, and
-  // nothing has to be locked between them. Blocks that are added meanwhile can be missed. Take leaves out what was dropped.
+  // nothing has to be locked between them. A step ends early if a thread waits to change the tables. Blocks that are added meanwhile can be
+  // missed. Take leaves out what was dropped.
   class SurvivorSearch final {
   public:
     SurvivorSearch(GuestToHostMap& Map, size_t MaxBytes)
@@ -408,11 +433,16 @@ struct GuestToHostMap {
     void Run(auto&& RunStep) {
       while (RunStep([this] { return ListExits(); })) { }
       std::ranges::sort(Exits, {}, &LinkedExit::Address);
-      RunStep([this] {
+      size_t NumBlocks = 0;
+      RunStep([&] {
         auto lk = Map.AcquireWriteLock();
         Map.LinkedExits = std::move(Exits);
+        NumBlocks = Map.Blocks.size();
         return false;
       });
+      // Growing these takes a while, so don't do it during a step.
+      Selected.reserve(NumBlocks);
+      Pending.reserve(NumBlocks);
       while (RunStep([this] { return FindUsedBlocks(); })) { }
       while (RunStep([this] { return FollowExits(); })) { }
       // In address order, which keeps the copies in the order the code was compiled in
@@ -429,8 +459,8 @@ struct GuestToHostMap {
     }
 
     // Returns the next of the found blocks that are still there, out of Count at most. If they have more than MaxSize bytes of host code
-    // together, it returns fewer of them, but at least one. Requires CodeInvalidationMutex to be held until they are copied. HasMore
-    // tells whether there are any left.
+    // together, or if a thread waits to change the tables, it returns fewer of them, but at least one. Requires CodeInvalidationMutex to be
+    // held until they are copied. HasMore tells whether there are any left.
     SurvivingBlocks Take(size_t Count, size_t MaxSize);
     bool HasMore() const {
       return NumTaken < Found.size();
@@ -441,6 +471,8 @@ struct GuestToHostMap {
     static constexpr size_t ExitsPerStep = 1024;
     static constexpr size_t EntriesPerStep = 2048;
     static constexpr size_t BlocksPerStep = 64;
+    // How many entries to look at before checking for waiting threads again
+    static constexpr size_t EntriesPerCheck = 16;
 
     // These return whether there is more to do.
     bool ListExits();

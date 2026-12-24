@@ -6,9 +6,11 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <optional>
+#include <thread>
 #include <vector>
 
 using FEXCore::GuestToHostMap;
@@ -198,30 +200,67 @@ TEST_CASE("CodeBufferCarry - code that is dropped during the search isn't carrie
   CHECK(NumSteps >= 3);
 }
 
-TEST_CASE("CodeBufferCarry - the search goes through a large generation in small steps") {
-  constexpr size_t NumBlocks = 10000;
+namespace {
+// Each block links to the one before it, and the last one ran again and brings all of them.
+struct LargeGeneration {
   GuestToHostMap Map;
-  const auto HostOf = [](size_t Block) -> uint64_t {
+
+  static uint64_t HostOf(size_t Block) {
     return 0x1000'0000 + Block * 64;
-  };
-  const auto GuestOf = [](size_t Block) -> uint64_t {
+  }
+  static uint64_t GuestOf(size_t Block) {
     return 0x40'0000 + Block * 64;
-  };
-  {
-    auto lk = Map.AcquireWriteLock();
-    for (size_t i = 0; i < NumBlocks; ++i) {
-      const std::array<uint64_t, 1> Pages {GuestOf(i) & ~0xFFFULL};
-      const std::array Entries {GuestOf(i)};
-      Map.AddBlockMapping(Entries[0], Pages, reinterpret_cast<void*>(HostOf(i)), lk, HostOf(i));
-      Map.AddBlockExecutableRange(Entries, Pages[0], 0x1000, lk);
-      Map.AddBlockRecord(HostOf(i), 64, Entries, lk);
-      // Each block links to the one before it, so that the last one brings all of them.
-      if (i) {
-        Map.AddBlockLink(GuestOf(i - 1), reinterpret_cast<ExitFunctionLinkData*>(HostOf(i) + 32), Delinker, lk);
+  }
+
+  explicit LargeGeneration(size_t NumBlocks) {
+    {
+      auto lk = Map.AcquireWriteLock();
+      for (size_t i = 0; i < NumBlocks; ++i) {
+        const std::array<uint64_t, 1> Pages {GuestOf(i) & ~0xFFFULL};
+        const std::array Entries {GuestOf(i)};
+        Map.AddBlockMapping(Entries[0], Pages, reinterpret_cast<void*>(HostOf(i)), lk, HostOf(i));
+        Map.AddBlockExecutableRange(Entries, Pages[0], 0x1000, lk);
+        Map.AddBlockRecord(HostOf(i), 64, Entries, lk);
+        if (i) {
+          Map.AddBlockLink(GuestOf(i - 1), reinterpret_cast<ExitFunctionLinkData*>(HostOf(i) + 32), Delinker, lk);
+        }
       }
     }
+    Map.FindBlock(GuestOf(NumBlocks - 1), Map.AcquireReadLock())->MarkUsed();
   }
-  Map.FindBlock(GuestOf(NumBlocks - 1), Map.AcquireReadLock())->MarkUsed();
+};
+
+// Finds and takes all blocks of a LargeGeneration, and returns how many steps that took
+size_t CountSteps(GuestToHostMap& Map, size_t NumBlocks) {
+  GuestToHostMap::SurvivorSearch Search {Map, SIZE_MAX};
+  size_t Steps = 0;
+  Search.Run([&](auto&& Step) {
+    ++Steps;
+    return Step();
+  });
+
+  size_t Next = 0;
+  bool Complete = true;
+  while (Search.HasMore()) {
+    ++Steps;
+    const auto Survivors = Search.Take(64, SIZE_MAX);
+    Complete &= Survivors.Links.size() + (Next == 0) == Survivors.Blocks.size();
+    for (const auto& Block : Survivors.Blocks) {
+      Complete &= Block.Begin == LargeGeneration::HostOf(Next);
+      ++Next;
+    }
+  }
+  CHECK(Complete);
+  CHECK(Next == NumBlocks);
+  return Steps;
+}
+} // namespace
+
+TEST_CASE("CodeBufferCarry - the search goes through a large generation in small steps") {
+  constexpr size_t NumBlocks = 10000;
+  LargeGeneration Env {NumBlocks};
+  auto& Map = Env.Map;
+  constexpr auto HostOf = LargeGeneration::HostOf;
 
   GuestToHostMap::SurvivorSearch Search {Map, SIZE_MAX};
   size_t Steps = 0;
@@ -244,6 +283,62 @@ TEST_CASE("CodeBufferCarry - the search goes through a large generation in small
     }
   }
   CHECK(Next == NumBlocks);
+}
+
+TEST_CASE("CodeBufferCarry - a step ends early if a thread waits to add a block") {
+  constexpr size_t NumBlocks = 10000;
+  LargeGeneration Env {NumBlocks};
+  // Without other threads, this is always the same.
+  const size_t Undisturbed = CountSteps(Env.Map, NumBlocks);
+  REQUIRE(CountSteps(Env.Map, NumBlocks) == Undisturbed);
+
+  // The search has the lock nearly all the time, so the other thread soon waits for it. On a busy machine, that may need some more tries.
+  std::atomic<bool> Stop {};
+  std::thread Writer([&] {
+    while (!Stop.load(std::memory_order_relaxed)) {
+      (void)Env.Map.AcquireWriteLock();
+    }
+  });
+  size_t Steps = 0;
+  for (size_t Try = 0; Try < 200 && Steps <= Undisturbed; ++Try) {
+    Steps = CountSteps(Env.Map, NumBlocks);
+  }
+  Stop.store(true, std::memory_order_relaxed);
+  Writer.join();
+  CHECK(Steps > Undisturbed);
+  CHECK_FALSE(Env.Map.HasWaitingWriters());
+  CHECK(CountSteps(Env.Map, NumBlocks) == Undisturbed);
+}
+
+TEST_CASE("CodeBufferCarry - the search gets on while threads always wait to add blocks") {
+  constexpr size_t NumBlocks = 500;
+  LargeGeneration Env {NumBlocks};
+  Env.Map.WaitingWriters = 1;
+
+  // Each step looks at one block at least.
+  const size_t Steps = CountSteps(Env.Map, NumBlocks);
+  CHECK(Steps > NumBlocks * 2);
+  CHECK(Steps < NumBlocks * 3);
+}
+
+TEST_CASE("CodeBufferCarry - a thread that waits to add a block is counted until it has the lock") {
+  GuestToHostMap Map;
+  bool CountedWithLock = true;
+  std::thread Writer;
+  {
+    auto lk = Map.AcquireReadLock();
+    CHECK_FALSE(Map.HasWaitingWriters());
+    Writer = std::thread([&] {
+      auto lk = Map.AcquireWriteLock();
+      CountedWithLock = Map.HasWaitingWriters();
+    });
+    while (!Map.HasWaitingWriters()) {
+      std::this_thread::yield();
+    }
+  }
+  Writer.join();
+  CHECK_FALSE(CountedWithLock);
+  CHECK_FALSE(Map.HasWaitingWriters());
 }
 
 TEST_CASE("CodeBufferCarry - a step takes fewer blocks if they are large") {
