@@ -158,8 +158,9 @@ struct CopyEnv {
     auto Handler = std::async(std::launch::async, [&] {
 #ifdef ARCHITECTURE_arm64
       std::array<uint64_t, 32> GPRs {};
+      FEXCore::ArchHelpers::Arm64::EmulatedAtomicState AtomicState;
       (void)FEXCore::ArchHelpers::Arm64::HandleUnalignedAccess(Thread, FEXCore::ArchHelpers::Arm64::UnalignedHandlerType::HalfBarrier,
-                                                               Begin + CodeOffset + 4, GPRs.data());
+                                                               Begin + CodeOffset + 4, GPRs.data(), AtomicState);
 #else
       // The handler is only there on ARM64. This does the same with the lock and the code.
       SpinWaitLock::UniqueSpinMutex lk(LockOf(Begin));

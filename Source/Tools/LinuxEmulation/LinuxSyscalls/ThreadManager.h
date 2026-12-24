@@ -49,6 +49,8 @@ enum class SignalEvent : uint32_t {
   ReturnRT,
 };
 
+struct UnalignedAccess;
+
 struct ThreadStateObject : public FEXCore::Allocator::FEXAllocOperators {
   struct DeferredSignalState {
     siginfo_t Info;
@@ -112,6 +114,9 @@ struct ThreadStateObject : public FEXCore::Allocator::FEXAllocOperators {
     // other one is blocked once the guest has sent one that has to wait. This can have too many, but not too few. Only this thread uses it,
     // but its signals can arrive while it's changed.
     std::atomic<uint64_t> BlockedFaults {};
+
+    // Set while SignalDelegator::HandleUnalignedAccess accesses the guest's memory.
+    std::atomic<UnalignedAccess*> CurrentUnalignedAccess {};
   } SignalInfo {};
 
   // Seccomp thread specific data.
