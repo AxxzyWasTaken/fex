@@ -2296,6 +2296,28 @@ DEF_OP(VCMPEQZ) {
   }
 }
 
+DEF_OP(VCMPTST) {
+  const auto Op = IROp->C<IR::IROp_VCMPTST>();
+  const auto OpSize = IROp->Size;
+
+  const auto ElementSize = Op->Header.ElementSize;
+  const auto SubRegSize = ConvertSubRegSizePair16(IROp);
+  const auto IsScalar = ElementSize == OpSize;
+  LOGMAN_THROW_A_FMT(OpSize != IR::OpSize::i256Bit, "VCMPTST is AdvSIMD-only (<= 128-bit)");
+
+  const auto Dst = GetVReg(Node);
+  const auto Vector1 = GetVReg(Op->Vector1);
+  const auto Vector2 = GetVReg(Op->Vector2);
+
+  if (IsScalar) {
+    cmtst(SubRegSize.Scalar, Dst, Vector1, Vector2);
+  } else if (OpSize == IR::OpSize::i64Bit) {
+    cmtst(SubRegSize.Vector, Dst.D(), Vector1.D(), Vector2.D());
+  } else {
+    cmtst(SubRegSize.Vector, Dst.Q(), Vector1.Q(), Vector2.Q());
+  }
+}
+
 DEF_OP(VCMPGT) {
   const auto Op = IROp->C<IR::IROp_VCMPGT>();
   const auto OpSize = IROp->Size;
@@ -2801,18 +2823,30 @@ DEF_OP(VUShl) {
         movi(SubRegSize, VTMP1.Q(), MaxShift);
         umin(SubRegSize, VTMP1.Q(), VTMP1.Q(), ShiftVector.Q());
       } else {
-        LoadConstant(ARMEmitter::Size::i64Bit, TMP1, MaxShift);
-        dup(SubRegSize, VTMP1.Q(), TMP1.R());
-
-        // UMIN is silly on Adv.SIMD and doesn't have a variant that handles 64-bit elements
-        cmhi(SubRegSize, VTMP2.Q(), ShiftVector.Q(), VTMP1.Q());
-        bif(VTMP1.Q(), ShiftVector.Q(), VTMP2.Q());
+        // Unsigned saturating shift left by 57 then logical right by 57 clamps any 64-bit
+        // unsigned shift count into [0, 127], avoiding GPR->SIMD transfers and cmhi+bif.
+        uqshl(SubRegSize, VTMP1.Q(), ShiftVector.Q(), 57);
+        ushr(SubRegSize, VTMP1.Q(), VTMP1.Q(), 57);
       }
       ShiftVector = VTMP1;
     }
 
     ushl(SubRegSize, Dst.Q(), Vector.Q(), ShiftVector.Q());
   }
+}
+
+DEF_OP(VSShl) {
+  const auto Op = IROp->C<IR::IROp_VSShl>();
+  const auto OpSize = IROp->Size;
+
+  const auto SubRegSize = ConvertSubRegSize8(IROp);
+  LOGMAN_THROW_A_FMT(OpSize == IR::OpSize::i128Bit, "VSShl only supports 128-bit AdvSIMD");
+
+  const auto Dst = GetVReg(Node);
+  const auto ShiftVector = GetVReg(Op->ShiftVector);
+  const auto Vector = GetVReg(Op->Vector);
+
+  sshl(SubRegSize, Dst.Q(), Vector.Q(), ShiftVector.Q());
 }
 
 DEF_OP(VUShr) {
@@ -2857,12 +2891,10 @@ DEF_OP(VUShr) {
         movi(SubRegSize, VTMP1.Q(), MaxShift);
         umin(SubRegSize, VTMP1.Q(), VTMP1.Q(), ShiftVector.Q());
       } else {
-        LoadConstant(ARMEmitter::Size::i64Bit, TMP1, MaxShift);
-        dup(SubRegSize, VTMP1.Q(), TMP1.R());
-
-        // UMIN is silly on Adv.SIMD and doesn't have a variant that handles 64-bit elements
-        cmhi(SubRegSize, VTMP2.Q(), ShiftVector.Q(), VTMP1.Q());
-        bif(VTMP1.Q(), ShiftVector.Q(), VTMP2.Q());
+        // Unsigned saturating shift left by 57 then logical right by 57 clamps any 64-bit
+        // unsigned shift count into [0, 127], avoiding GPR->SIMD transfers and cmhi+bif.
+        uqshl(SubRegSize, VTMP1.Q(), ShiftVector.Q(), 57);
+        ushr(SubRegSize, VTMP1.Q(), VTMP1.Q(), 57);
       }
       ShiftVector = VTMP1;
     }
@@ -2916,12 +2948,10 @@ DEF_OP(VSShr) {
         movi(SubRegSize, VTMP1.Q(), MaxShift);
         umin(SubRegSize, VTMP1.Q(), VTMP1.Q(), ShiftVector.Q());
       } else {
-        LoadConstant(ARMEmitter::Size::i64Bit, TMP1, MaxShift);
-        dup(SubRegSize, VTMP1.Q(), TMP1.R());
-
-        // UMIN is silly on Adv.SIMD and doesn't have a variant that handles 64-bit elements
-        cmhi(SubRegSize, VTMP2.Q(), ShiftVector.Q(), VTMP1.Q());
-        bif(VTMP1.Q(), ShiftVector.Q(), VTMP2.Q());
+        // Unsigned saturating shift left by 57 then logical right by 57 clamps any 64-bit
+        // unsigned shift count into [0, 127], avoiding GPR->SIMD transfers and cmhi+bif.
+        uqshl(SubRegSize, VTMP1.Q(), ShiftVector.Q(), 57);
+        ushr(SubRegSize, VTMP1.Q(), VTMP1.Q(), 57);
       }
       ShiftVector = VTMP1;
     }
@@ -4029,6 +4059,34 @@ DEF_OP(VSQSHL) {
   }
 }
 
+DEF_OP(VUQSHL) {
+  const auto Op = IROp->C<IR::IROp_VUQSHL>();
+  const auto OpSize = IROp->Size;
+
+  const auto Is256Bit = OpSize == IR::OpSize::i256Bit;
+  LOGMAN_THROW_A_FMT(!Is256Bit || HostSupportsSVE256, "Need SVE256 support in order to use {} with 256-bit operation", __func__);
+
+  const auto SubRegSize = ConvertSubRegSize8(IROp);
+
+  const auto Dst = GetVReg(Node);
+  const auto Vector = GetVReg(Op->Vector);
+  const auto BitShift = Op->BitShift;
+
+  if (HostSupportsSVE256 && Is256Bit) {
+    const auto Mask = PRED_TMP_32B.Merging();
+    if (Dst != Vector) {
+      movprfx(Dst.Z(), Vector.Z());
+    }
+    uqshl(SubRegSize, Dst.Z(), Mask, Dst.Z(), BitShift);
+  } else {
+    if (OpSize == IR::OpSize::i64Bit) {
+      uqshl(SubRegSize, Dst.D(), Vector.D(), BitShift);
+    } else {
+      uqshl(SubRegSize, Dst.Q(), Vector.Q(), BitShift);
+    }
+  }
+}
+
 DEF_OP(VMul) {
   const auto Op = IROp->C<IR::IROp_VMul>();
   const auto OpSize = IROp->Size;
@@ -4586,6 +4644,9 @@ DEF_OP(VTBL1) {
 }
 
 DEF_OP(VTBL2) {
+  const bool PrevTableCached = VTBL2TableCached;
+  VTBL2TableCached = false;
+
   const auto Op = IROp->C<IR::IROp_VTBL2>();
   const auto OpSize = IROp->Size;
 
@@ -4595,17 +4656,26 @@ DEF_OP(VTBL2) {
   auto VectorTable2 = GetVReg(Op->VectorTable2);
 
   if (!ARMEmitter::AreVectorsSequential(VectorTable1, VectorTable2)) {
-    // Vector registers aren't sequential, need to move to temporaries.
-    if (OpSize == IR::OpSize::i256Bit) {
-      mov(VTMP1.Z(), VectorTable1.Z());
-      mov(VTMP2.Z(), VectorTable2.Z());
-    } else {
-      mov(VTMP1.Q(), VectorTable1.Q());
-      mov(VTMP2.Q(), VectorTable2.Q());
+    const bool ReuseCachedTable = PrevTableCached && VTBL2CachedOpSize == OpSize && VTBL2CachedTable1 == VectorTable1 &&
+                                  VTBL2CachedTable2 == VectorTable2 && VTBL2CachedDst != VectorTable1 && VTBL2CachedDst != VectorTable2;
+    if (!ReuseCachedTable) {
+      // Vector registers aren't sequential, need to move to temporaries.
+      if (OpSize == IR::OpSize::i256Bit) {
+        mov(VTMP1.Z(), VectorTable1.Z());
+        mov(VTMP2.Z(), VectorTable2.Z());
+      } else {
+        mov(VTMP1.Q(), VectorTable1.Q());
+        mov(VTMP2.Q(), VectorTable2.Q());
+      }
     }
 
     static_assert(ARMEmitter::AreVectorsSequential(VTMP1, VTMP2), "VTMP1 and VTMP2 must be sequential in order to use double-table "
                                                                   "TBL");
+    VTBL2TableCached = true;
+    VTBL2CachedOpSize = OpSize;
+    VTBL2CachedTable1 = VectorTable1;
+    VTBL2CachedTable2 = VectorTable2;
+    VTBL2CachedDst = Dst;
     VectorTable1 = VTMP1;
     VectorTable2 = VTMP2;
   }

@@ -5096,14 +5096,13 @@ void OpDispatchBuilder::PTestOpImpl(OpSize Size, Ref Dest, Ref Src) {
   if (Dest == Src) {
     // Self-test fast path: Dest & Src == Dest, and Src & ~Dest == 0 unconditionally.
     // Therefore ZF = (Dest == 0), CF = 1, SF = OF = AF = PF = 0.
-    // Using 16-bit VUMaxV + 16-bit extract into a 32-bit GPR guarantees bit 31 is 0,
-    // so SetNZ_ZeroCV(i32Bit) clears SF automatically with no rmif or mrs/msr.
+    // Test1 is zero-extended from 16 bits (bit 31 == 0), so tst sets N=0 (SF=0),
+    // Z=(Test1==0), C=0 (with CFInverted=true -> x86 CF=1), and V=0 (OF=0) directly.
     Ref Test1 = _VUMaxV(Size, OpSize::i16Bit, Dest);
     Test1 = _VExtractToGPR(Size, OpSize::i16Bit, Test1, 0);
-    SetNZ_ZeroCV(OpSize::i32Bit, Test1);
-    // SetNZ_ZeroCV sets hardware C = 1 with CFInverted = true (x86 CF = 0);
-    // flipping CFInverted makes x86 CF = 1 directly.
-    CarryInvert();
+    HandleNZCVWrite();
+    _TestNZ(OpSize::i32Bit, Test1, Test1);
+    CFInverted = true;
     ZeroPF_AF();
     return;
   }
@@ -5111,18 +5110,30 @@ void OpDispatchBuilder::PTestOpImpl(OpSize Size, Ref Dest, Ref Src) {
   Ref Test1 = _VAnd(Size, Dest, Src);
   Ref Test2 = _VAndn(Size, Src, Dest);
 
-  // Element size must be less than 32-bit for the sign bit tricks on Test1.
-  Test1 = _VUMaxV(Size, OpSize::i16Bit, Test1);
   if (Size == OpSize::i128Bit) {
-    // Test2 only feeds To01(i64Bit), so pairwise 32-bit umaxp + 64-bit extract
-    // avoids cross-lane umaxv without affecting SF.
-    Test2 = _VUMaxP(OpSize::i128Bit, OpSize::i32Bit, Test2, Test2);
-  } else {
-    Test2 = _VUMaxV(Size, OpSize::i16Bit, Test2);
+    // Reduce both 128-bit vectors into lanes 0 and 1 of one 64-bit value via pairwise u32 max,
+    // convert each lane to all-1s (non-zero) / 0 (zero) via cmtst, and transfer once to GPR.
+    Ref Pair = _VUMaxP(OpSize::i128Bit, OpSize::i32Bit, Test1, Test2);
+    Ref Reduced = _VUMaxP(OpSize::i128Bit, OpSize::i32Bit, Pair, Pair);
+    Ref NonZero = _VCMPTST(OpSize::i128Bit, OpSize::i32Bit, Reduced, Reduced);
+    Ref Both = _VExtractToGPR(OpSize::i128Bit, OpSize::i64Bit, NonZero, 0);
+
+    // Low 32 bits are 0xFFFFFFFF iff Test1 != 0, else 0: tst w, #1 sets N=0 (SF=0),
+    // Z=(Test1==0), C=0, and V=0 (OF=0). Bit 63 is 1 iff Test2 != 0 (x86 CF=0),
+    // matching FEX's inverted CF convention directly without cfinv.
+    HandleNZCVWrite();
+    _TestNZ(OpSize::i32Bit, Both, _InlineConstant(1));
+    SetCFInverted(Both, 63, true);
+    ZeroPF_AF();
+    return;
   }
 
+  // Element size must be less than 32-bit for the sign bit tricks on Test1.
+  Test1 = _VUMaxV(Size, OpSize::i16Bit, Test1);
+  Test2 = _VUMaxV(Size, OpSize::i16Bit, Test2);
+
   Test1 = _VExtractToGPR(Size, OpSize::i16Bit, Test1, 0);
-  Test2 = _VExtractToGPR(Size, Size == OpSize::i128Bit ? OpSize::i64Bit : OpSize::i16Bit, Test2, 0);
+  Test2 = _VExtractToGPR(Size, OpSize::i16Bit, Test2, 0);
 
   Test2 = To01(OpSize::i64Bit, Test2);
 
@@ -5549,9 +5560,9 @@ Ref OpDispatchBuilder::MPSADBWOpImpl(IR::OpSize SrcSize, Ref Src1, Ref Src2, uin
 
     // Src1/Dest needs a bunch of magic
 
-    // Shift right by selected bytes
+    // Shift right by selected bytes (skip no-op ext #0 when Selector_Src1 == 0).
     // This will give us Dest[15:0], and Dest[79:64]
-    Ref Dest1 = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src1, Src1, Selector_Src1 + 0);
+    Ref Dest1 = Selector_Src1 ? _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src1, Src1, Selector_Src1 + 0) : Src1;
     // This will give us Dest[31:16], and Dest[95:80]
     Ref Dest2 = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src1, Src1, Selector_Src1 + 1);
     // This will give us Dest[47:32], and Dest[111:96]

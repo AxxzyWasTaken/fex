@@ -1447,7 +1447,11 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
       }
     }
 
+    VTBL2TableCached = false;
     for (auto [CodeNode, IROp] : IR->GetCode(BlockNode)) {
+      if (IROp->Op != FEXCore::IR::IROps::OP_VTBL2) {
+        VTBL2TableCached = false;
+      }
       switch (IROp->Op) {
 #define REGISTER_OP(op, x) \
   case FEXCore::IR::IROps::OP_##op: Op_##x(IROp, CodeNode); break

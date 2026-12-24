@@ -2146,6 +2146,13 @@
         "DestSize": "RegisterSize",
         "ElementSize": "ElementSize"
       },
+      "FPR = VCMPTST OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$Vector1, FPR:$Vector2": {
+        "Desc": ["Vector bitwise test non-zero per element (all-1s if (Vector1 & Vector2) != 0, else 0)",
+                 "Exactly matching Arm64 cmtst semantics"
+                ],
+        "DestSize": "RegisterSize",
+        "ElementSize": "ElementSize"
+      },
       "FPR = VCMPGTZ OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$Vector": {
         "Desc": ["Vector compare signed greater than",
                  "Each element is compared, if the result is true then the resulting element is ~0, else zero",
@@ -2319,6 +2326,14 @@
       "FPR = VSQSHL OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$Vector, u8:$BitShift": {
         "Desc": ["Signed satuating shift left by immediate",
                  "Exactly matching Arm64 sqshl semantics"
+                ],
+        "TiedSource": 0,
+        "DestSize": "RegisterSize",
+        "ElementSize": "ElementSize"
+      },
+      "FPR = VUQSHL OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$Vector, u8:$BitShift": {
+        "Desc": ["Unsigned saturating shift left by immediate",
+                 "Exactly matching Arm64 uqshl semantics"
                 ],
         "TiedSource": 0,
         "DestSize": "RegisterSize",
@@ -2788,6 +2803,14 @@
         ]
       },
       "FPR = VUShl OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$Vector, FPR:$ShiftVector, i1:$RangeCheck": {
+        "TiedSource": 0,
+        "DestSize": "RegisterSize",
+        "ElementSize": "ElementSize"
+      },
+      "FPR = VSShl OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$Vector, FPR:$ShiftVector": {
+        "Desc": ["Signed variable vector shift (positive shifts left, negative shifts right arithmetically)",
+                 "Exactly matching Arm64 sshl semantics"
+                ],
         "TiedSource": 0,
         "DestSize": "RegisterSize",
         "ElementSize": "ElementSize"
