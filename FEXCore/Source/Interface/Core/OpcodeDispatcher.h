@@ -916,7 +916,10 @@ public:
     uint8_t Scale;
   };
 
-  RefVSIB LoadVSIB(const X86Tables::DecodedOp& Op, const X86Tables::DecodedOperand& Operand, uint32_t Flags);
+  RefVSIB LoadVSIB(const X86Tables::DecodedOp& Op, const X86Tables::DecodedOperand& Operand, uint32_t Flags, OpSize AddrElementSize);
+  void AddSegmentToVSIB(const X86Tables::DecodedOp& Op, RefVSIB* A, OpSize AddrElementSize);
+  // The size of the addresses that the gather operations calculate from what LoadVSIB returns.
+  OpSize GetGatherAddressSize(const X86Tables::DecodedOp& Op) const;
   void VPGATHER(OpcodeArgs, OpSize AddrElementSize);
 
   void AVXExtendVectorElements(OpcodeArgs, IR::OpSize ElementSize, IR::OpSize DstElementSize, bool Signed);
@@ -980,7 +983,8 @@ public:
   RefPair AVX128_LoadSource_WithOpSize(const X86Tables::DecodedOp& Op, const X86Tables::DecodedOperand& Operand, uint32_t Flags,
                                        bool NeedsHigh, MemoryAccessType AccessType = MemoryAccessType::DEFAULT);
 
-  RefVSIB AVX128_LoadVSIB(const X86Tables::DecodedOp& Op, const X86Tables::DecodedOperand& Operand, uint32_t Flags, bool NeedsHigh);
+  RefVSIB AVX128_LoadVSIB(const X86Tables::DecodedOp& Op, const X86Tables::DecodedOperand& Operand, uint32_t Flags, OpSize AddrElementSize,
+                          bool NeedsHigh);
   void AVX128_StoreResult_WithOpSize(FEXCore::X86Tables::DecodedOp Op, const FEXCore::X86Tables::DecodedOperand& Operand, const RefPair Src,
                                      MemoryAccessType AccessType = MemoryAccessType::DEFAULT);
   void AVX128_VMOVScalarImpl(OpcodeArgs, IR::OpSize ElementSize);
