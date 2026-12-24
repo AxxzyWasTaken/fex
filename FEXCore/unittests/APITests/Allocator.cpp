@@ -392,15 +392,19 @@ TEST_CASE("Allocator - gives back a locked page that was only used at its start"
 }
 
 TEST_CASE("Allocator - calloc clears memory that was locked when it was freed") {
-  // Enough for several of the allocator's pages of 4 MB, so that it gives some of them back.
-  constexpr size_t NumBlocks = 240, BlockSize = 256 * 1024;
+  // calloc always clears larger blocks. These come from pages of 64 KB, and the allocator gives back each page that gets empty, except for
+  // its first host page.
+  constexpr size_t NumBlocks = 240, BlockSize = 4096, AllocatorPageSize = 64 * 1024;
   const size_t PageSize = sysconf(_SC_PAGESIZE);
+  if (PageSize >= AllocatorPageSize) {
+    SKIP("Nothing of such a page is given back");
+  }
   // Like at the start of FEX. Without this, rpmalloc gives memory back with a function of its own.
   FEXCore::Allocator::InitializeAllocator(PageSize);
   std::array<uint8_t*, NumBlocks> Blocks {};
-  // The host page in the middle of a block
+  // The first part of the allocator's page that it gives back. The kernel stops there, so all behind it stays as it is.
   const auto LockedPage = [&](uint8_t* Block) {
-    return reinterpret_cast<uint8_t*>(FEXCore::AlignDown(reinterpret_cast<uintptr_t>(Block + BlockSize / 2), PageSize));
+    return reinterpret_cast<uint8_t*>(FEXCore::AlignDown(reinterpret_cast<uintptr_t>(Block), AllocatorPageSize)) + PageSize;
   };
 
   size_t NumLocked = 0;

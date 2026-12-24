@@ -141,6 +141,22 @@ TEST_CASE("ParkedThread - invalidated code is gone, other code stays") {
   CHECK(Env.CallRetStack[0] == 0);
 }
 
+TEST_CASE("ParkedThread - return addresses into invalidated code are gone from locked memory, too") {
+  ParkedThreadEnv Env;
+  // mlockall locks all of it. One page is enough for MADV_DONTNEED to fail, and every user may lock that.
+  if (mlock(Env.CallRetStack, sysconf(_SC_PAGESIZE)) != 0) {
+    SKIP("Not allowed to lock memory");
+  }
+  auto& NotLocked = Env.CallRetStack[Env.CallRetStackSize / 2 / sizeof(uint64_t)];
+
+  Env.AddBlock(0x10010, 0x5000'0000);
+  Env.CallRetStack[0] = 0x10010;
+  NotLocked = 0x10010;
+  Env.Invalidate(0x10000, 0x1000);
+  CHECK(Env.CallRetStack[0] == 0);
+  CHECK(NotLocked == 0);
+}
+
 TEST_CASE("ParkedThread - code that the old thread was still in when it was dropped is gone, too") {
   ParkedThreadEnv Env {true};
   auto& Cache = *Env.Thread->LookupCache;
