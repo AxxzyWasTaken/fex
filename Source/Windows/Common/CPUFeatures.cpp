@@ -84,18 +84,22 @@ namespace FEX::Windows {
   }
 GetSysReg(DCZID_EL0, DCZID_EL0);
 
-class CPUFeaturesFromRegistry final : public FEX::CPUFeatures {
+class CPUFeaturesFromWindows final : public FEX::CPUFeatures {
 public:
-  explicit CPUFeaturesFromRegistry(HKEY Key) {
-    ISAR0.SetReg(ReadRegU64(Key, "CP 4030"));
-    PFR0.SetReg(ReadRegU64(Key, "CP 4020"));
-    PFR1.SetReg(ReadRegU64(Key, "CP 4021"));
-    ISAR1.SetReg(ReadRegU64(Key, "CP 4031"));
-    MMFR0.SetReg(ReadRegU64(Key, "CP 4038"));
-    MMFR2.SetReg(ReadRegU64(Key, "CP 403A"));
-    ZFR0.SetReg(ReadRegU64(Key, "CP 4024"));
-    MMFR1.SetReg(ReadRegU64(Key, "CP 4039"));
-    ISAR2.SetReg(ReadRegU64(Key, "CP 4032"));
+  CPUFeaturesFromWindows(HKEY Key, const FEXUnixLib_CPUFeatureRegisters* UnixRegs) {
+    auto ReadReg = [Key, UnixRegs](const char* Name, uint64_t UnixVal) -> uint64_t {
+      return UnixRegs ? UnixVal : (Key ? ReadRegU64(Key, Name) : 0);
+    };
+
+    ISAR0.SetReg(ReadReg("CP 4030", UnixRegs ? UnixRegs->ISAR0 : 0));
+    PFR0.SetReg(ReadReg("CP 4020", UnixRegs ? UnixRegs->PFR0 : 0));
+    PFR1.SetReg(ReadReg("CP 4021", UnixRegs ? UnixRegs->PFR1 : 0));
+    ISAR1.SetReg(ReadReg("CP 4031", UnixRegs ? UnixRegs->ISAR1 : 0));
+    MMFR0.SetReg(ReadReg("CP 4038", UnixRegs ? UnixRegs->MMFR0 : 0));
+    MMFR2.SetReg(ReadReg("CP 403A", UnixRegs ? UnixRegs->MMFR2 : 0));
+    ZFR0.SetReg(ReadReg("CP 4024", UnixRegs ? UnixRegs->ZFR0 : 0));
+    MMFR1.SetReg(ReadReg("CP 4039", UnixRegs ? UnixRegs->MMFR1 : 0));
+    ISAR2.SetReg(ReadReg("CP 4032", UnixRegs ? UnixRegs->ISAR2 : 0));
     DCZID.SetReg(Get_DCZID_EL0());
     FillFeatureFlags();
   }
@@ -103,20 +107,31 @@ public:
 
 FEXCore::HostFeatures
 CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostFeatures::HostTypeEnum HostType, uint32_t ProcessPID, bool (*CheckWineAPFLGCPSR)()) {
+  FEXUnixLib_CPUFeatureRegisters UnixRegs {};
+  const bool HasUnixRegs = IsWine && FEX::Windows::UnixLib::GetCPUFeatureRegisters(&UnixRegs);
+
   HKEY Key = OpenProcessorKey(0);
-  if (!Key) {
+  if (!Key && !HasUnixRegs) {
     ERROR_AND_DIE_FMT("Couldn't detect CPU features");
   }
 
-  CPUFeaturesFromRegistry Features(Key);
+  CPUFeaturesFromWindows Features(Key, HasUnixRegs ? &UnixRegs : nullptr);
 #ifdef ARCHITECTURE_arm64
   if (Features.Supports(FEX::CPUFeatures::Feature::LSE)) {
     FEXCore::Utils::WritePriorityMutex::SupportsLSEAtomics = true;
   }
 #endif
 
-  uint64_t CTR = ReadRegU64(Key, "CP 5801");
-  uint64_t MIDR = ReadRegU64(Key, "CP 4000");
+  uint64_t CTR = Key ? ReadRegU64(Key, "CP 5801") : 0;
+  uint64_t MIDR = Key ? ReadRegU64(Key, "CP 4000") : 0;
+  if (HasUnixRegs) {
+    if (!CTR) {
+      CTR = UnixRegs.CTR;
+    }
+    if (!MIDR) {
+      MIDR = UnixRegs.MIDR;
+    }
+  }
 
   FEXCore::HostFeatures HostFeatures = {};
 
@@ -125,17 +140,24 @@ CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostFeatures::HostTypeEnum 
     HostFeatures.CPUMIDRs.push_back(static_cast<uint32_t>(ReadRegU64(Key, "CP 4000")));
     RegCloseKey(Key);
   }
+  if (HostFeatures.CPUMIDRs.empty() && MIDR != 0) {
+    HostFeatures.CPUMIDRs.push_back(static_cast<uint32_t>(MIDR));
+  }
 
   FEX::FetchHostFeatures(Features, HostFeatures, IsWine, CTR, MIDR);
 
   // Force-disable SVE until wine/windows gain support for SVE context save/restore
   HostFeatures.ProcessFeatures.SupportsSVE128 = false;
   HostFeatures.ProcessFeatures.SupportsSVE256 = false;
-
-  HostFeatures.SupportsCPUIndexInTPIDRRO = !IsWine || FEX::Windows::UnixLib::SupportsTPIDRRO_CPU();
+  HostFeatures.SVEVectorLengthInBytes = 0;
 
   FEX_CONFIG_OPT(HostFeaturesOpt, HOSTFEATURES);
-  const bool DisableAPFLG = (HostFeaturesOpt() & FEXCore::Config::HostFeatures::DISABLEAPFLG) != 0;
+  const auto Overrides = HostFeaturesOpt();
+  const bool DisableTPIDRRO = (Overrides & FEXCore::Config::HostFeatures::DISABLETPIDRRO) != 0;
+  const bool EnableTPIDRRO = (Overrides & FEXCore::Config::HostFeatures::ENABLETPIDRRO) != 0;
+  HostFeatures.SupportsCPUIndexInTPIDRRO = ((!IsWine || FEX::Windows::UnixLib::SupportsTPIDRRO_CPU()) || EnableTPIDRRO) && !DisableTPIDRRO;
+
+  const bool DisableAPFLG = (Overrides & FEXCore::Config::HostFeatures::DISABLEAPFLG) != 0;
   HostFeatures.SupportsAPFLG = false;
   if (IsWine && !DisableAPFLG && HostFeatures.SupportsFlagM && CheckWineAPFLGCPSR && FEX::Windows::UnixLib::TryEnableAPFLG()) {
     if (CheckWineAPFLGCPSR()) {
@@ -150,8 +172,13 @@ CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostFeatures::HostTypeEnum 
 
   HostFeatures.ProcessPID = ProcessPID;
 
-  // AVX is unsupported for WOW64
-  HostFeatures.ProcessFeatures.SupportsAVX = HostType == FEXCore::HostFeatures::HostTypeEnum::Arm64ec;
+  // AVX is unsupported for WOW64; on ARM64EC preserve FEX_HOSTFEATURES=disableavx.
+  if (HostType != FEXCore::HostFeatures::HostTypeEnum::Arm64ec) {
+    HostFeatures.ProcessFeatures.SupportsAVX = false;
+  }
+  if (!HostFeatures.ProcessFeatures.SupportsAVX) {
+    HostFeatures.SupportsAES256 = false;
+  }
 
   HostFeatures.ProcessFeatures.HostType = HostType;
   HostFeatures.ProcessFeatures.Is64BitMode = HostType == FEXCore::HostFeatures::HostTypeEnum::Arm64ec;

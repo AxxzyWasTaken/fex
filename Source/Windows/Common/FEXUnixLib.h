@@ -72,4 +72,8 @@ bool DisableAPFLG();
 // fallback to Wine's \??\unix\proc\self\auxv AT_PAGESZ and finally FEX_PAGE_SIZE (4096).
 size_t DetectHostPageSize();
 
+// Reads Linux-emulated ARM64 ID_AA64* / CTR_EL0 / MIDR_EL1 registers directly via
+// the companion Unix library when running under Wine.
+bool GetCPUFeatureRegisters(FEXUnixLib_CPUFeatureRegisters* Out);
+
 } // namespace FEX::Windows::UnixLib
