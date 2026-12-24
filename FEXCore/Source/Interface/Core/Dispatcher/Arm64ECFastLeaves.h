@@ -236,8 +236,8 @@ inline Arm64ECFastLeafAddresses EmitArm64ECFastLeaves(ARMEmitter::Emitter& Emit,
   Emit.ldr<IndexType::POST>(XReg::x9, GuestRSP, 8);
   Emit.ldr(CallRetSP, StateReg, Offsets.CallRetSP);
   Emit.ldp<IndexType::POST>(XReg::x10, XReg::x11, CallRetSP, 0x10);
-  Emit.sub(Size::i64Bit, Reg::r10, Reg::r9, Reg::r10);
-  (void)Emit.cbnz(Size::i64Bit, Reg::r10, &l_CallRetMiss);
+  Emit.sub(Size::i64Bit, Reg::r12, Reg::r9, Reg::r10);
+  (void)Emit.cbnz(Size::i64Bit, Reg::r12, &l_CallRetMiss);
   Emit.ret(XReg::x11);
 
   // ---------------------------------------------------------------------------
@@ -282,8 +282,8 @@ inline Arm64ECFastLeafAddresses EmitArm64ECFastLeaves(ARMEmitter::Emitter& Emit,
   Emit.movz(WReg::w8, 1); // x64 RAX = TRUE (zero-extended to x8)
   Emit.ldr<IndexType::POST>(XReg::x9, GuestRSP, 8);
   Emit.ldp<IndexType::POST>(XReg::x10, XReg::x11, CallRetSP, 0x10);
-  Emit.sub(Size::i64Bit, Reg::r10, Reg::r9, Reg::r10);
-  (void)Emit.cbnz(Size::i64Bit, Reg::r10, &l_CallRetMiss);
+  Emit.sub(Size::i64Bit, Reg::r12, Reg::r9, Reg::r10);
+  (void)Emit.cbnz(Size::i64Bit, Reg::r12, &l_CallRetMiss);
   Emit.ret(XReg::x11);
 
   (void)Emit.Bind(&l_QpcShift32);
@@ -336,8 +336,8 @@ inline Arm64ECFastLeafAddresses EmitArm64ECFastLeaves(ARMEmitter::Emitter& Emit,
   Emit.movz(WReg::w8, 0); // STATUS_SUCCESS
   Emit.ldr<IndexType::POST>(XReg::x9, GuestRSP, 8);
   Emit.ldp<IndexType::POST>(XReg::x10, XReg::x11, CallRetSP, 0x10);
-  Emit.sub(Size::i64Bit, Reg::r10, Reg::r9, Reg::r10);
-  (void)Emit.cbnz(Size::i64Bit, Reg::r10, &l_CallRetMiss);
+  Emit.sub(Size::i64Bit, Reg::r12, Reg::r9, Reg::r10);
+  (void)Emit.cbnz(Size::i64Bit, Reg::r12, &l_CallRetMiss);
   Emit.ret(XReg::x11);
 
   (void)Emit.Bind(&l_EcsContended);
@@ -386,8 +386,8 @@ inline Arm64ECFastLeafAddresses EmitArm64ECFastLeaves(ARMEmitter::Emitter& Emit,
   Emit.movz(WReg::w8, 0); // STATUS_SUCCESS
   Emit.ldr<IndexType::POST>(XReg::x9, GuestRSP, 8);
   Emit.ldp<IndexType::POST>(XReg::x10, XReg::x11, CallRetSP, 0x10);
-  Emit.sub(Size::i64Bit, Reg::r10, Reg::r9, Reg::r10);
-  (void)Emit.cbnz(Size::i64Bit, Reg::r10, &l_CallRetMiss);
+  Emit.sub(Size::i64Bit, Reg::r12, Reg::r9, Reg::r10);
+  (void)Emit.cbnz(Size::i64Bit, Reg::r12, &l_CallRetMiss);
   Emit.ret(XReg::x11);
 
   (void)Emit.Bind(&l_LcsRecursive);
@@ -437,8 +437,8 @@ inline Arm64ECFastLeafAddresses EmitArm64ECFastLeaves(ARMEmitter::Emitter& Emit,
   (void)Emit.cbnz(Size::i32Bit, Reg::r10, &l_LeafFallbackEC);
   Emit.ldr<IndexType::POST>(XReg::x9, GuestRSP, 8);
   Emit.ldp<IndexType::POST>(XReg::x10, XReg::x11, CallRetSP, 0x10);
-  Emit.sub(Size::i64Bit, Reg::r10, Reg::r9, Reg::r10);
-  (void)Emit.cbnz(Size::i64Bit, Reg::r10, &l_CallRetMiss);
+  Emit.sub(Size::i64Bit, Reg::r12, Reg::r9, Reg::r10);
+  (void)Emit.cbnz(Size::i64Bit, Reg::r12, &l_CallRetMiss);
   Emit.ret(XReg::x11);
 
   AlignCode16();
@@ -463,8 +463,8 @@ inline Arm64ECFastLeafAddresses EmitArm64ECFastLeaves(ARMEmitter::Emitter& Emit,
   (void)Emit.b(Condition::CC_NE, &l_SrwAcqShRetry);
   Emit.ldr<IndexType::POST>(XReg::x9, GuestRSP, 8);
   Emit.ldp<IndexType::POST>(XReg::x10, XReg::x11, CallRetSP, 0x10);
-  Emit.sub(Size::i64Bit, Reg::r10, Reg::r9, Reg::r10);
-  (void)Emit.cbnz(Size::i64Bit, Reg::r10, &l_CallRetMiss);
+  Emit.sub(Size::i64Bit, Reg::r12, Reg::r9, Reg::r10);
+  (void)Emit.cbnz(Size::i64Bit, Reg::r12, &l_CallRetMiss);
   Emit.ret(XReg::x11);
 
   (void)Emit.Bind(&l_SrwAcqShRetry);
@@ -495,8 +495,8 @@ inline Arm64ECFastLeafAddresses EmitArm64ECFastLeaves(ARMEmitter::Emitter& Emit,
   (void)Emit.b(Condition::CC_NE, &l_SrwRelShRetry);
   Emit.ldr<IndexType::POST>(XReg::x9, GuestRSP, 8);
   Emit.ldp<IndexType::POST>(XReg::x10, XReg::x11, CallRetSP, 0x10);
-  Emit.sub(Size::i64Bit, Reg::r10, Reg::r9, Reg::r10);
-  (void)Emit.cbnz(Size::i64Bit, Reg::r10, &l_CallRetMiss);
+  Emit.sub(Size::i64Bit, Reg::r12, Reg::r9, Reg::r10);
+  (void)Emit.cbnz(Size::i64Bit, Reg::r12, &l_CallRetMiss);
   Emit.ret(XReg::x11);
 
   (void)Emit.Bind(&l_SrwRelShRetry);
@@ -522,8 +522,8 @@ inline Arm64ECFastLeafAddresses EmitArm64ECFastLeaves(ARMEmitter::Emitter& Emit,
   (void)Emit.b(Condition::CC_NE, &l_LeafFallbackEC);
   Emit.ldr<IndexType::POST>(XReg::x9, GuestRSP, 8);
   Emit.ldp<IndexType::POST>(XReg::x10, XReg::x11, CallRetSP, 0x10);
-  Emit.sub(Size::i64Bit, Reg::r10, Reg::r9, Reg::r10);
-  (void)Emit.cbnz(Size::i64Bit, Reg::r10, &l_CallRetMiss);
+  Emit.sub(Size::i64Bit, Reg::r12, Reg::r9, Reg::r10);
+  (void)Emit.cbnz(Size::i64Bit, Reg::r12, &l_CallRetMiss);
   Emit.ret(XReg::x11);
 
   return Addrs;
@@ -600,8 +600,8 @@ inline uint64_t EmitArm64ECInlineQPCFastPath(ARMEmitter::Emitter& Emit, const Ar
     // Tail JMP (e.g. ntdll .hexpthk FFS): pop guest return RIP and verify CallRetStack.
     Emit.ldr<IndexType::POST>(XReg::x9, GuestRSP, 8);
     Emit.ldp<IndexType::POST>(XReg::x10, XReg::x11, CallRetSP, 0x10);
-    Emit.sub(Size::i64Bit, Reg::r10, Reg::r9, Reg::r10);
-    (void)Emit.cbnz(Size::i64Bit, Reg::r10, RetMissColdStub);
+    Emit.sub(Size::i64Bit, Reg::r12, Reg::r9, Reg::r10);
+    (void)Emit.cbnz(Size::i64Bit, Reg::r12, RetMissColdStub);
     Emit.ret(XReg::x11);
   }
 
