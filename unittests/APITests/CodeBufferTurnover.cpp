@@ -20,6 +20,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
@@ -200,6 +201,33 @@ struct Process {
     return Count;
   }
 
+  // What the thread that moves does when it first undoes a link that was added with AddTrigger, in the old code or in a copy of it
+  static inline std::function<void()> OnUndo;
+
+  // Record belongs to no real exit, and nothing is written there.
+  void AddTrigger(uint64_t Target, ExitFunctionLinkData* Record) {
+    auto& Map = *Old->LookupCache;
+    std::lock_guard lk(Map.BlockLinksLock);
+    Map.AddBlockLinkLocked(Target, Record, [](ExitFunctionLinkData*, bool) -> void* {
+      if (const auto Work = std::exchange(OnUndo, nullptr)) {
+        Work();
+      }
+      return nullptr;
+    });
+  }
+
+  // For OnUndo: another thread does Work right after this step of the move, before the next one. Work has to take CodeInvalidationMutex
+  // exclusively at once. This step holds it shared, and once the other thread waits for it, nobody else gets it first.
+  std::thread DoAfterThisStep(auto&& Work) {
+    auto& Mutex = CTX->GetCodeInvalidationMutex();
+    std::thread Other(Work);
+    while (Mutex.try_lock_shared()) {
+      Mutex.unlock_shared();
+      std::this_thread::yield();
+    }
+    return Other;
+  }
+
   // Returns what is wrong after the move, if the code of the pages in Dropped was changed meanwhile. If it was Cut short, blocks can be
   // missing, and exits without a link.
   std::string FindMistake(const std::vector<bool>& Dropped, bool Cut = false) {
@@ -209,7 +237,7 @@ struct Process {
     }
     auto& Map = *New->LookupCache;
     auto& OldMap = *Old->LookupCache;
-    if (Map.CarryPending || !OldMap.BlockLinks->empty() || OldMap.ReuseBlocksLinked) {
+    if (Map.CarryPending || !OldMap.BlockLinks->empty() || OldMap.ReuseBlocksLinked || OldMap.LinkedExits) {
       return "not done";
     }
 
@@ -345,7 +373,99 @@ TEST_CASE("CodeBufferTurnover - the old code buffer is full when the move is abo
   CHECK(P.FindMistake(std::vector<bool>(Process::NumBlocks / 4)) == "");
 }
 
+TEST_CASE("CodeBufferTurnover - a thread gets its old blocks back before the move is done with the links") {
+  // Threads ask for them right after the move, when the first links are severed, or all of them, but the mover isn't done yet. These two
+  // are severed first and last.
+  for (const uint64_t Target : {uint64_t {0}, UINT64_MAX}) {
+    CAPTURE(Target);
+    // Not hot, so these stay in the old code buffer. Their exits lead to others that aren't severed first.
+    constexpr std::array<size_t, 2> Blocks {20004, 20005};
+    Process P;
+    auto& OldMap = *P.Old->LookupCache;
+    ExitFunctionLinkData NoExit {};
+    P.AddTrigger(Target, &NoExit);
+    P.FillUp();
+
+    std::array<uint64_t, 2> OldHosts {}, Hosts {};
+    for (size_t i = 0; i < Blocks.size(); ++i) {
+      REQUIRE_FALSE(Process::IsHot(Blocks[i]));
+      OldHosts[i] = OldMap.FindBlock(Process::Guest(Blocks[i]), OldMap.AcquireReadLock())->HostCode;
+    }
+
+    bool Unfinished {};
+    size_t NumLinked {};
+    std::thread Asker;
+    Process::OnUndo = [&] {
+      Asker = P.DoAfterThisStep([&] {
+        std::unique_lock lk(P.CTX->GetCodeInvalidationMutex());
+        Unfinished = OldMap.ReuseBlocksLinked;
+        for (auto Host : OldHosts) {
+          for (size_t Exit = 0; Exit < Process::NumExits; ++Exit) {
+            NumLinked += Process::LinkedTo(Process::RecordOf(Host - Process::EntryOffset, Exit)) != 0;
+          }
+        }
+        // As in CompileBlock. If this finds nothing, the block is compiled again.
+        P.Thread->CPUBackend->LeaveRetiredCodeBuffer();
+        for (size_t i = 0; i < Blocks.size(); ++i) {
+          Hosts[i] = P.Impl->ReuseRetiredBlock(P.Thread, Process::Guest(Blocks[i]));
+        }
+      });
+    };
+    P.Impl->RetireOldCodeBuffers();
+    if (Asker.joinable()) {
+      Asker.join();
+    }
+    CHECK(Unfinished);
+    CHECK(NumLinked == (Target ? 0 : Blocks.size() * Process::NumExits));
+
+    const auto New = P.Impl->GetLatest();
+    auto& Map = *New->LookupCache;
+    for (size_t i = 0; i < Blocks.size(); ++i) {
+      CAPTURE(i);
+      REQUIRE(Hosts[i] != 0);
+      CHECK(New->FindBlockStart(Hosts[i]) == Hosts[i] - Process::EntryOffset);
+      const auto* Entry = Map.FindBlock(Process::Guest(Blocks[i]), Map.AcquireReadLock());
+      REQUIRE(Entry);
+      CHECK(Entry->HostCode == Hosts[i]);
+      for (size_t Exit = 0; Exit < Process::NumExits; ++Exit) {
+        const auto* Record = Process::RecordOf(Hosts[i] - Process::EntryOffset, Exit);
+        CHECK(Record->GuestRIP == Process::Guest(Process::ExitTarget(Blocks[i], Exit)));
+        CHECK(Process::LinkedTo(Record) == 0);
+      }
+    }
+    CHECK(OldMap.BlockLinks->empty());
+    CHECK_FALSE(OldMap.ReuseBlocksLinked);
+    CHECK_FALSE(OldMap.LinkedExits);
+  }
+}
+
 namespace {
+// Forks, has the child go on with the move, and returns its exit status. If it was Cut short, see FindMistake.
+int ForkAndMove(Process& P, bool Cut) {
+  P.CTX->LockBeforeFork(P.Thread);
+  const pid_t Child = ::fork();
+  if (Child == 0) {
+    ::alarm(60);
+  }
+  P.CTX->UnlockAfterFork(P.Thread, Child == 0);
+  if (Child == 0) {
+    std::string Mistake;
+    if (P.Old->LookupCache->LinkedExits && !P.Old->LookupCache->LinksFrozen) {
+      Mistake = "the list of links stays, but the child can add others";
+    }
+    // What the next compile does
+    P.Impl->RequestNextIfNearlyFull(*P.Impl->GetLatest());
+    if (P.Impl->RetirePending.exchange(false)) {
+      P.Impl->RetireOldCodeBuffers();
+    }
+    Mistake += P.FindMistake(std::vector<bool>(Process::NumBlocks / 4), Cut);
+    (void)!::write(STDERR_FILENO, Mistake.data(), Mistake.size());
+    ::_exit(!Mistake.empty());
+  }
+  int Status = -1;
+  return Child > 0 && ::waitpid(Child, &Status, 0) == Child ? Status : -1;
+}
+
 // Forks after the other thread has had its turn When times. With Full, a thread has run out of space right before.
 void ForkDuringMove(size_t When, bool Full) {
   CAPTURE(When, Full);
@@ -361,25 +481,8 @@ void ForkDuringMove(size_t When, bool Full) {
       std::shared_lock lk(P.CTX->GetCodeInvalidationMutex());
       P.Impl->StartLargerCodeBuffer(P.Old);
     }
-    P.CTX->LockBeforeFork(P.Thread);
-    const pid_t Child = ::fork();
-    if (Child == 0) {
-      ::alarm(60);
-    }
-    P.CTX->UnlockAfterFork(P.Thread, Child == 0);
-    if (Child == 0) {
-      // What the next compile does
-      P.Impl->RequestNextIfNearlyFull(*P.Impl->GetLatest());
-      if (P.Impl->RetirePending.exchange(false)) {
-        P.Impl->RetireOldCodeBuffers();
-      }
-      // If threads use the new code buffer already, the child doesn't copy the rest at once, but takes it from the old one when it runs.
-      const auto Mistake = P.FindMistake(std::vector<bool>(Process::NumBlocks / 4), Full && When);
-      (void)!::write(STDERR_FILENO, Mistake.data(), Mistake.size());
-      ::_exit(!Mistake.empty());
-    }
-    REQUIRE(Child > 0);
-    REQUIRE(::waitpid(Child, &Status, 0) == Child);
+    // If threads use the new code buffer already, the child doesn't copy the rest at once, but takes it from the old one when it runs.
+    Status = ForkAndMove(P, Full && When);
   });
   CHECK(Status == 0);
   CHECK(P.FindMistake(std::vector<bool>(Process::NumBlocks / 4)) == "");
@@ -390,6 +493,31 @@ TEST_CASE("CodeBufferTurnover - a child that was forked during the move can do i
   for (const size_t When : {0, 1, 5, 20, 40}) {
     ForkDuringMove(When, false);
   }
+}
+
+TEST_CASE("CodeBufferTurnover - a child that was forked while blocks are copied") {
+  Process P;
+  auto& OldMap = *P.Old->LookupCache;
+  // In a hot block, in front of its exits, so that the copy of this block starts it
+  const auto Host = OldMap.FindBlock(Process::Guest(0), OldMap.AcquireReadLock())->HostCode - Process::EntryOffset;
+  P.AddTrigger(0, reinterpret_cast<ExitFunctionLinkData*>(Host + 128));
+  P.FillUp();
+
+  bool Listed {};
+  int Status = -1;
+  std::thread Forker;
+  Process::OnUndo = [&] {
+    // Only this thread changes it.
+    Listed = OldMap.LinkedExits.has_value();
+    Forker = P.DoAfterThisStep([&] { Status = ForkAndMove(P, false); });
+  };
+  P.Impl->RetireOldCodeBuffers();
+  if (Forker.joinable()) {
+    Forker.join();
+  }
+  CHECK(Listed);
+  CHECK(Status == 0);
+  CHECK(P.FindMistake(std::vector<bool>(Process::NumBlocks / 4)) == "");
 }
 
 TEST_CASE("CodeBufferTurnover - a child that was forked after the early switch to the next code buffer") {

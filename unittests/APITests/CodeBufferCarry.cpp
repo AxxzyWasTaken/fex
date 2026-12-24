@@ -286,7 +286,7 @@ TEST_CASE("CodeBufferCarry - a retired generation can be reused once its links a
   (void)Env.Map.Retire(Env.Map.AcquireWriteLock());
   CHECK(Severed.empty());
   CHECK(Env.Map.FindBlock(CarryEnv::Guest(0), Env.Map.AcquireReadLock()) == nullptr);
-  // A copy of block 1 would still branch to block 0 in the retired generation
+  // A copy of block 1 would still branch to block 0 in the retired generation, and nothing has listed which links to undo.
   CHECK(!Env.Map.TakeReusableBlock(CarryEnv::Guest(1), Env.Map.AcquireWriteLock()));
 
   std::optional<GuestToHostMap::BlockLinkTag> Last;
@@ -301,6 +301,42 @@ TEST_CASE("CodeBufferCarry - a retired generation can be reused once its links a
   const auto Block = Env.Map.TakeReusableBlock(CarryEnv::Guest(1), lk);
   REQUIRE(Block);
   CHECK(Block->Begin == Env.Host(1));
+}
+
+TEST_CASE("CodeBufferCarry - with a list of its links, a retired generation can be reused before they are severed") {
+  CarryEnv Env;
+  for (size_t i = 0; i < 4; ++i) {
+    Env.AddBlock(i);
+  }
+  Env.Link(0, 1);
+  Env.Link(1, 2);
+  Env.Link(2, 0);
+  {
+    std::lock_guard lk(Env.Map.BlockLinksLock);
+    Env.Map.AddBlockLinkLocked(CarryEnv::Guest(3), reinterpret_cast<ExitFunctionLinkData*>(Env.Host(1) + 48), Delinker);
+  }
+  // Also if the search finds nothing to carry
+  CHECK(Env.Find(64 * 4).Blocks.empty());
+  (void)Env.Map.Retire(Env.Map.AcquireWriteLock());
+
+  {
+    auto lk = Env.Map.AcquireWriteLock();
+    const auto Block = Env.Map.TakeReusableBlock(CarryEnv::Guest(1), lk);
+    REQUIRE(Block);
+    REQUIRE(Block->Links.size() == 2);
+    CHECK(Block->Links[0].Address == Env.Host(1) + 32);
+    CHECK(Block->Links[1].Address == Env.Host(1) + 48);
+    CHECK(Block->Links[0].Delinker == &Delinker);
+    const auto Unlinked = Env.Map.TakeReusableBlock(CarryEnv::Guest(3), lk);
+    REQUIRE(Unlinked);
+    CHECK(Unlinked->Links.empty());
+  }
+
+  CHECK(Env.SeverLinks() == 4);
+  CHECK_FALSE(Env.Map.LinkedExits);
+  const auto Block = Env.Map.TakeReusableBlock(CarryEnv::Guest(0), Env.Map.AcquireWriteLock());
+  REQUIRE(Block);
+  CHECK(Block->Links.empty());
 }
 
 TEST_CASE("CodeBufferCarry - a retired generation without links can be reused right away") {
