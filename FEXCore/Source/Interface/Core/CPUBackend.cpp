@@ -8,6 +8,7 @@
 #include <FEXCore/IR/IR.h>
 #include <FEXCore/Utils/AllocatorHooks.h>
 #include <FEXCore/Utils/PrctlUtils.h>
+#include <FEXCore/Utils/SpinWaitLock.h>
 
 #include <cstdint>
 
@@ -322,6 +323,19 @@ namespace CPU {
     } else {
       SignalHandlerCodeBuffers.clear();
     }
+  }
+
+  static uint32_t* LockOfBlock(uint64_t BlockBegin) {
+    const auto Header = reinterpret_cast<const CPUBackend::JITCodeHeader*>(BlockBegin);
+    return &reinterpret_cast<CPUBackend::JITCodeTail*>(BlockBegin + Header->OffsetToBlockTail)->SpinLockFutex;
+  }
+
+  bool CPUBackend::TryLockBlock(uint64_t BlockBegin) {
+    return FEXCore::Utils::SpinWaitLock::try_lock(LockOfBlock(BlockBegin));
+  }
+
+  void CPUBackend::UnlockBlock(uint64_t BlockBegin) {
+    FEXCore::Utils::SpinWaitLock::unlock(LockOfBlock(BlockBegin));
   }
 
   fextl::shared_ptr<CodeBuffer> CPUBackend::CheckCodeBufferUpdate() {
