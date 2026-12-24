@@ -411,8 +411,9 @@ bool HandleUnalignedAccess(CONTEXT* Context) {
     return false;
   }
 
-  const auto Result =
-    FEXCore::ArchHelpers::Arm64::HandleUnalignedAccess(Thread, HandlerConfig->GetUnalignedHandlerType(), Context->Pc, &Context->X0);
+  FEXCore::ArchHelpers::Arm64::EmulatedAtomicState AtomicState;
+  const auto Result = FEXCore::ArchHelpers::Arm64::HandleUnalignedAccess(Thread, HandlerConfig->GetUnalignedHandlerType(), Context->Pc,
+                                                                         &Context->X0, AtomicState);
   Context->Pc += Result.value_or(0);
   return Result.has_value();
 }

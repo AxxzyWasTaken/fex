@@ -1706,8 +1706,9 @@ SignalDelegator::SignalDelegator(FEXCore::Context::Context* _CTX, const std::str
     // SIGBUS stays blocked, as unblocking it would cost each of these accesses a system call. So one behind the end of a mapped file ends
     // the process.
     BeginFaultingAccess(ThreadObject, 1ULL << (SIGSEGV - 1));
-    const auto Result =
-      FEXCore::ArchHelpers::Arm64::HandleUnalignedAccess(Thread, ThreadObject->SignalInfo.Delegator->GetUnalignedHandlerType(), PCVal, GPRs);
+    FEXCore::ArchHelpers::Arm64::EmulatedAtomicState AtomicState;
+    const auto Result = FEXCore::ArchHelpers::Arm64::HandleUnalignedAccess(
+      Thread, ThreadObject->SignalInfo.Delegator->GetUnalignedHandlerType(), PCVal, GPRs, AtomicState);
     EndFaultingAccess(ThreadObject);
     ArchHelpers::Context::SetPc(ucontext, PCVal + Result.value_or(0));
     return Result.has_value();
