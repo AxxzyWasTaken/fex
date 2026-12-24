@@ -1324,3 +1324,116 @@ TEST_CASE("ConstrainedRAPass - nothing changes a guest register before a check o
   CHECK_FALSE(IsAhead);
   CHECK(Values == 3);
 }
+
+TEST_CASE("ConstrainedRAPass - destructive tied-source non-aliasing avoids scratch copy") {
+  auto RunSingleBlock = [](auto&& Build, auto&& Verify) {
+    FEXCore::Utils::PooledAllocatorMalloc Allocator;
+    IREmitter IREmit(Allocator, false);
+    BuildBlocks(IREmit, 1, Build);
+    auto Pass = CreatePass(Guest64Bit);
+    Pass->Run(&IREmit);
+    Verify(IREmit.ViewIR());
+  };
+
+  // Vector VFMLA is destructive on Args[2] (Addend). When PreferredReg (V0) aliases Mul1
+  // and non-fixed Addend dies at VFMLA, RA should pick Addend's register instead of V0.
+  RunSingleBlock(
+    [](IREmitter& E) {
+      Ref V0 = LoadGuest(E, RegClass::FPR, 0, OpSize::i128Bit);
+      Ref V1 = LoadGuest(E, RegClass::FPR, 1, OpSize::i128Bit);
+      Ref V2 = LoadGuest(E, RegClass::FPR, 2, OpSize::i128Bit);
+      Ref Addend = E._VXor(OpSize::i128Bit, V1, V2);
+      Ref Fma = E._VFMLA(OpSize::i128Bit, OpSize::i32Bit, V0, V2, Addend);
+      StoreGuest(E, RegClass::FPRFixed, 0, Fma, OpSize::i128Bit);
+    },
+    [](const IRListView& IR) {
+      bool Found = false;
+      for (auto [BlockNode, BlockHeader] : IR.GetBlocks()) {
+        for (auto [CodeNode, IROp] : IR.GetCode(BlockNode)) {
+          if (IROp->Op == OP_VFMLA) {
+            Found = true;
+            const PhysicalRegister FmaDst(CodeNode);
+            const PhysicalRegister Mul1Reg(IROp->Args[0]);
+            const PhysicalRegister AddendReg(IROp->Args[2]);
+            CHECK(FmaDst == AddendReg);
+            CHECK(FmaDst != Mul1Reg);
+            CHECK(FmaDst.AsRegClass() == RegClass::FPR);
+          }
+        }
+      }
+      REQUIRE(Found);
+    });
+
+  // Scalar VFMLA (ElementSize == Size) lowers to 4-operand fmadd and must keep PreferredReg (V0).
+  RunSingleBlock(
+    [](IREmitter& E) {
+      Ref V0 = LoadGuest(E, RegClass::FPR, 0, OpSize::i128Bit);
+      Ref V1 = LoadGuest(E, RegClass::FPR, 1, OpSize::i128Bit);
+      Ref V2 = LoadGuest(E, RegClass::FPR, 2, OpSize::i128Bit);
+      Ref Addend = E._VAdd(OpSize::i32Bit, OpSize::i32Bit, V1, V2);
+      Ref Fma = E._VFMLA(OpSize::i32Bit, OpSize::i32Bit, V0, V2, Addend);
+      StoreGuest(E, RegClass::FPRFixed, 0, Fma, OpSize::i128Bit);
+    },
+    [](const IRListView& IR) {
+      bool Found = false;
+      for (auto [BlockNode, BlockHeader] : IR.GetBlocks()) {
+        for (auto [CodeNode, IROp] : IR.GetCode(BlockNode)) {
+          if (IROp->Op == OP_VFMLA) {
+            Found = true;
+            CHECK(PhysicalRegister(CodeNode) == PhysicalRegister(RegClass::FPRFixed, 0));
+          }
+        }
+      }
+      REQUIRE(Found);
+    });
+
+  // Never redirect onto a fixed architectural tied source (V2).
+  RunSingleBlock(
+    [](IREmitter& E) {
+      Ref V0 = LoadGuest(E, RegClass::FPR, 0, OpSize::i128Bit);
+      Ref V1 = LoadGuest(E, RegClass::FPR, 1, OpSize::i128Bit);
+      Ref V2 = LoadGuest(E, RegClass::FPR, 2, OpSize::i128Bit);
+      Ref Fma = E._VFMLA(OpSize::i128Bit, OpSize::i32Bit, V0, V1, V2);
+      StoreGuest(E, RegClass::FPRFixed, 0, Fma, OpSize::i128Bit);
+    },
+    [](const IRListView& IR) {
+      bool Found = false;
+      for (auto [BlockNode, BlockHeader] : IR.GetBlocks()) {
+        for (auto [CodeNode, IROp] : IR.GetCode(BlockNode)) {
+          if (IROp->Op == OP_VFMLA) {
+            Found = true;
+            CHECK(PhysicalRegister(CodeNode) == PhysicalRegister(RegClass::FPRFixed, 0));
+          }
+        }
+      }
+      REQUIRE(Found);
+    });
+
+  // GPR Bfi is destructive on Args[0]. When PreferredReg (R0) aliases Args[1] and non-fixed
+  // Args[0] dies at Bfi, RA should assign Dst = Args[0].
+  RunSingleBlock(
+    [](IREmitter& E) {
+      Ref R0 = LoadGuest(E, RegClass::GPR, 0);
+      Ref R1 = LoadGuest(E, RegClass::GPR, 1);
+      Ref Dest = E._Add(OpSize::i64Bit, R1, E._InlineConstant(7));
+      Ref Ins = E._Bfi(OpSize::i64Bit, 8, 8, Dest, R0);
+      StoreGuest(E, RegClass::GPRFixed, 0, Ins);
+    },
+    [](const IRListView& IR) {
+      bool Found = false;
+      for (auto [BlockNode, BlockHeader] : IR.GetBlocks()) {
+        for (auto [CodeNode, IROp] : IR.GetCode(BlockNode)) {
+          if (IROp->Op == OP_BFI) {
+            Found = true;
+            const PhysicalRegister BfiDst(CodeNode);
+            const PhysicalRegister TiedReg(IROp->Args[0]);
+            const PhysicalRegister SrcReg(IROp->Args[1]);
+            CHECK(BfiDst == TiedReg);
+            CHECK(BfiDst != SrcReg);
+            CHECK(BfiDst.AsRegClass() == RegClass::GPR);
+          }
+        }
+      }
+      REQUIRE(Found);
+    });
+}
