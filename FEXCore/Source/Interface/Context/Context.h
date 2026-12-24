@@ -214,6 +214,10 @@ public:
    */
   void DestroyThread(FEXCore::Core::InternalThreadState* Thread) override;
 
+  bool ParkThread(FEXCore::Core::InternalThreadState* Thread) override;
+  void ResetParkedThread(FEXCore::Core::InternalThreadState* Thread, const FEXCore::Core::CPUState& NewThreadState) override;
+  void UnparkThread(FEXCore::Core::InternalThreadState* Thread) override;
+
 #ifndef _WIN32
   void PauseBeforeFork() override;
   void ResumeAfterFork(bool Child) override;
@@ -221,6 +225,7 @@ public:
   void UnlockAfterFork(FEXCore::Core::InternalThreadState* Thread, bool Child) override;
   bool PrepareForRightsChange() override;
 #endif
+  void PrepareForProcessEnd() override;
   void SetSignalDelegator(FEXCore::SignalDelegator* SignalDelegation) override;
   void SetSyscallHandler(FEXCore::HLE::SyscallHandler* Handler) override;
   void SetThunkHandler(FEXCore::ThunkHandler* Handler) override;
@@ -432,7 +437,9 @@ public:
 
   ContextImpl(const FEXCore::HostFeatures& Features);
 
-  static void ThreadRemoveCodeEntryFromJit(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP);
+  // For a unit that found its guest code changed. ReturnAddress is behind the branch that the check left with. That branch belongs to the
+  // instruction to go on with, whose address this stores in State.rip.
+  static void ThreadRemoveCodeEntryFromJit(FEXCore::Core::CpuStateFrame* Frame, uint64_t ReturnAddress);
   static void SerializeThreadFromJit(FEXCore::Core::CpuStateFrame* Frame);
 
   // This is used as a replacement for the SMC writes in the mono callsite backpatcher that avoids atomic operations
@@ -612,7 +619,7 @@ private:
   std::mutex CodeBufferListLock;
   fextl::vector<std::weak_ptr<CPU::CodeBuffer>> CodeBufferList;
 
-  // Every live thread of this context. Maintained by CreateThread/DestroyThread; only used to kick threads
+  // Every live or parked thread of this context. Maintained by CreateThread/DestroyThread; only used to kick threads
   // out of retired CodeBuffer generations. Locked after CodeInvalidationMutex, never before it.
   FEXCore::ForkableUniqueMutex ThreadListLock;
   fextl::vector<FEXCore::Core::InternalThreadState*> ThreadList;
@@ -636,6 +643,7 @@ private:
   // See QueueRetireOldCodeBuffers. Started at the first code buffer turnover, and again at the next one after PrepareForRightsChange.
   // Last, so that it finishes its work before anything it uses is destroyed.
   FEXCore::ForkableUniqueMutex CodeBufferRetirerLock;
+  bool ProcessEnds {};
   fextl::unique_ptr<WorkQueueThread> CodeBufferRetirer;
 };
 } // namespace FEXCore::Context
