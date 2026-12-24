@@ -341,11 +341,25 @@ TEST_CASE("Allocator - VirtualDontNeed clears locked memory") {
   ::munmap(Memory, PageSize * 3);
 }
 
+TEST_CASE("Allocator - VirtualDontNeed without an address leaves low memory alone") {
+  // A thread without a call-return stack, and a guest with something at 1 MB
+  const size_t PageSize = sysconf(_SC_PAGESIZE);
+  auto* const Low = reinterpret_cast<uint8_t*>(1024 * 1024);
+  auto* const Memory = ::mmap(Low, PageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+  if (Memory != Low) {
+    if (Memory != MAP_FAILED) {
+      ::munmap(Memory, PageSize);
+    }
+    SKIP("Can't map this address");
+  }
+  *Low = 0xCC;
+  FEXCore::Allocator::VirtualDontNeed(nullptr, 4 * 1024 * 1024);
+  CHECK(*Low == 0xCC);
+  ::munmap(Memory, PageSize);
+}
+
 TEST_CASE("Allocator - VirtualDontNeed ignores memory that isn't mapped") {
   const size_t PageSize = sysconf(_SC_PAGESIZE);
-  // Threads that no frontend has created have no call-return stack.
-  FEXCore::Allocator::VirtualDontNeed(nullptr, PageSize);
-
   auto* const Memory = static_cast<uint8_t*>(::mmap(nullptr, PageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
   REQUIRE(Memory != MAP_FAILED);
   REQUIRE(::munmap(Memory, PageSize) == 0);

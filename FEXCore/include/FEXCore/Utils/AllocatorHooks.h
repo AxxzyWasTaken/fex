@@ -213,11 +213,17 @@ inline void VirtualFree(void* Ptr, size_t Size) {
 }
 // Clears private anonymous memory and gives it back to the OS. Callers rely on the zeros.
 inline void VirtualDontNeed(void* Ptr, size_t Size, bool Recommit = true) {
+  // Threads that no frontend has created have no call-return stack. The kernel would skip the part without a mapping, and then clear what
+  // the guest has at a low address.
+  if (!Ptr) {
+    return;
+  }
+
   if (::madvise(Ptr, Size, MADV_DONTNEED) == 0) [[likely]] {
     return;
   }
 
-  // Only locked memory gives EINVAL. ENOMEM means that some of the range isn't mapped, for example because the thread has no such memory.
+  // Only locked memory gives EINVAL. ENOMEM means that some of the range isn't mapped. The rest is cleared then.
   if (errno != EINVAL) {
     return;
   }
@@ -228,8 +234,8 @@ inline void VirtualDontNeed(void* Ptr, size_t Size, bool Recommit = true) {
     return;
   }
 
-  // On older kernels, the memory loses its lock. Writing zeros instead is the last resort, because other threads can read the range
-  // meanwhile, and could find an entry of which only one half is cleared.
+  // On older kernels, the memory loses its lock. Writing zeros instead is the last resort. Other threads can read the range meanwhile, and
+  // could find an entry of which only one half is cleared. And it's a crash if a part isn't writable, as in the lookup tables.
   if (::munlock(Ptr, Size) != 0 || ::madvise(Ptr, Size, MADV_DONTNEED) != 0) {
     memset(Ptr, 0, Size);
   }
