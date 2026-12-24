@@ -226,10 +226,40 @@ void LookupCache::ResizeL1(FEXCore::Core::InternalThreadState* Thread, size_t Nu
   Thread->CurrentFrame->State.L1Mask = GetScaledL1PointerMask();
 }
 
+bool LookupCache::GiveBackGrownL1(FEXCore::Core::InternalThreadState* Thread) {
+  if (L1Committed <= MIN_L1_SIZE) {
+    return true;
+  }
+#ifdef _WIN32
+  return false;
+#else
+  if (!DynamicL1Cache()) {
+    return false;
+  }
+
+  // The first sets can stay as they are: the smallest mask looks for their entries in the same places. The entries behind them are lost, and
+  // looked up again when they are needed.
+  // The kernel doesn't drop locked memory. Its old entries would come back when the table grows again, whatever was invalidated until then.
+  const auto Grown = reinterpret_cast<void*>(L1Pointer + MIN_L1_SIZE);
+  const size_t Size = L1Committed - MIN_L1_SIZE;
+  if (::madvise(Grown, Size, MADV_DONTNEED) != 0 ||
+      !FEXCore::Allocator::VirtualProtect(Grown, Size, FEXCore::Allocator::ProtectOptions::Read)) {
+    return false;
+  }
+
+  L1Committed = MIN_L1_SIZE;
+  L1PointerMask = MIN_L1_SETS - 1;
+  NumReplaced = 0;
+  Thread->CurrentFrame->State.L1Mask = GetScaledL1PointerMask();
+  return true;
+#endif
+}
+
 void LookupCache::UpdateDynamicL1Stats(FEXCore::Core::InternalThreadState* Thread, bool WasReplaced) {
-  if (WasReplaced && ++NumReplaced >= L1ReplacedLimit(L1PointerMask + 1)) {
+  // The largest table can't grow, so nothing is counted for it.
+  if (WasReplaced && L1PointerMask + 1 < MAX_L1_SETS && ++NumReplaced >= L1ReplacedLimit(L1PointerMask + 1)) {
     NumReplaced = 0;
-    if (const size_t NumSets = GrownL1Sets(L1PointerMask + 1, NumCachedBlocks()); NumSets != L1PointerMask + 1) {
+    if (const size_t NumSets = GrownL1Sets(L1PointerMask + 1, NumCachedBlocks(MAX_L1_SETS)); NumSets != L1PointerMask + 1) {
       ResizeL1(Thread, NumSets);
     }
   }
@@ -278,9 +308,10 @@ void LookupCache::UpdateDynamicL1Stats(FEXCore::Core::InternalThreadState* Threa
     NumReplaced = 0;
 
     // The table only gets smaller if most of the code that it was made for is gone. A table of the right size has few misses too. Making
-    // that one smaller would bring them back, and then it would have to grow again.
+    // that one smaller would bring them back, and then it would have to grow again. More blocks than a sixteenth of the sets are enough for
+    // GrownL1Sets to keep the size, so there is no need to count on from there.
     const size_t CurrentSets = L1PointerMask + 1;
-    if (CurrentSets > MIN_L1_SETS && CurrentSets > GrownL1Sets(CurrentSets / 2, NumCachedBlocks())) {
+    if (CurrentSets > MIN_L1_SETS && CurrentSets > GrownL1Sets(CurrentSets / 2, NumCachedBlocks(CurrentSets / 16 + 1))) {
       ResizeL1(Thread, CurrentSets / 2);
     }
   }

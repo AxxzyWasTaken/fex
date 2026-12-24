@@ -54,6 +54,15 @@ TEST_CASE("LookupCacheL1 - a growing table gets a set for each block, but not mo
       CHECK((Grown == NumSets || Grown <= std::max(Min, NumBlocks * 2) * 8));
     }
   }
+  // This many blocks are enough to keep a size, and one less isn't.
+  for (size_t NumSets = Min * 16; NumSets <= Max; NumSets *= 2) {
+    CAPTURE(NumSets);
+    CHECK(LookupCache::GrownL1Sets(NumSets / 2, NumSets / 16 + 1) == NumSets);
+    CHECK(LookupCache::GrownL1Sets(NumSets / 2, NumSets / 16) == NumSets / 2);
+  }
+  for (size_t NumSets = Min * 2; NumSets < Min * 16; NumSets *= 2) {
+    CHECK(LookupCache::GrownL1Sets(NumSets / 2, 0) == NumSets);
+  }
   CHECK(LookupCache::GrownL1Sets(Min, 0) == Min * 2);
   CHECK(LookupCache::GrownL1Sets(Min * 4, 0) == Min * 8);
   CHECK(LookupCache::GrownL1Sets(Min * 8, 0) == Min * 8);

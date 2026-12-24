@@ -876,9 +876,10 @@ public:
     size_t NextReplaced = 0;
     if (TrackDynamicL1) {
       NextHits = L2L3CacheHits + 1;
-      // The thread has looked up this block before, see above.
-      NextReplaced = NumReplaced + IsFull(L1Bucket);
-      if (NextReplaced >= L1ReplacedLimit(L1PointerMask + 1)) {
+      // The thread has looked up this block before, see above. The largest table can't grow, so nothing is counted for it.
+      const size_t NumSets = L1PointerMask + 1;
+      NextReplaced = NumReplaced + (NumSets < MAX_L1_SETS && IsFull(L1Bucket));
+      if (NextReplaced >= L1ReplacedLimit(NumSets)) {
         Unlock();
         return 0;
       }
@@ -917,6 +918,10 @@ public:
 
   // Changes the size of the L1 cache to NumSets sets. Only for the thread that this cache belongs to.
   void ResizeL1(FEXCore::Core::InternalThreadState* Thread, size_t NumSets);
+
+  // Gives all memory back that L1 has grown by, for a thread that ended. Requires CodeInvalidationMutex to be held. Returns false if that
+  // isn't possible. The cache still works then, but isn't worth keeping for another thread.
+  bool GiveBackGrownL1(FEXCore::Core::InternalThreadState* Thread);
 
   GuestToHostMap* Shared = nullptr;
 
@@ -1226,11 +1231,12 @@ public:
     }
   }
 
-  // Whether this uses so little memory that keeping it for another thread is worth it (see Context::ParkThread)
+  // Whether this uses so little memory that keeping it for another thread is worth it (see Context::ParkThread), apart from what L1 has
+  // grown by. GiveBackGrownL1 is for that.
   bool IsSmall() const {
     constexpr size_t MaxL2Size = 1024 * 1024;
     constexpr size_t MaxCodePages = 1024;
-    return L1Committed <= MIN_L1_SIZE && PageMemoryCommitted <= MaxL2Size && CachedCodePages.size() <= MaxCodePages;
+    return PageMemoryCommitted <= MaxL2Size && CachedCodePages.size() <= MaxCodePages;
   }
 
   uintptr_t GetL1Pointer() const {
@@ -1264,10 +1270,14 @@ private:
   }
 
   // How many blocks the thread has looked up since they were last invalidated. One with code from several pages counts for each of them.
-  size_t NumCachedBlocks() const {
+  // Doesn't count on once there are Enough: with code from many pages, that can take as long as a part of a frame.
+  size_t NumCachedBlocks(size_t Enough) const {
     size_t Sum = 0;
     for (const auto& [Page, Entries] : CachedCodePages) {
       Sum += Entries.size();
+      if (Sum >= Enough) {
+        break;
+      }
     }
     return Sum;
   }
