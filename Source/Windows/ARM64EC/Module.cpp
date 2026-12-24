@@ -1212,8 +1212,9 @@ struct alignas(16) KiUserExceptionDispatcherStackLayout {
 static bool HandleUnalignedAccess(const ThreadCPUArea CPUArea, ARM64_NT_CONTEXT& Context, bool IsJIT) {
   auto Thread = CPUArea.ThreadState();
   FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSIGBUSCount, 1);
-  const auto Result =
-    FEXCore::ArchHelpers::Arm64::HandleUnalignedAccess(Thread, HandlerConfig->GetUnalignedHandlerType(), Context.Pc, &Context.X0, IsJIT);
+  FEXCore::ArchHelpers::Arm64::EmulatedAtomicState AtomicState;
+  const auto Result = FEXCore::ArchHelpers::Arm64::HandleUnalignedAccess(Thread, HandlerConfig->GetUnalignedHandlerType(), Context.Pc,
+                                                                         &Context.X0, AtomicState, IsJIT);
   Context.Pc += Result.value_or(0);
   return Result.has_value();
 }

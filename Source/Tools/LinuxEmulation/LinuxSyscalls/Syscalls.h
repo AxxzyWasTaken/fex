@@ -22,8 +22,10 @@ $end_info$
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/HLE/SourcecodeResolver.h>
 #include <FEXCore/IR/IR.h>
+#include <FEXCore/Utils/AllocatorHooks.h>
 #include <FEXCore/Utils/CompilerDefs.h>
 #include <FEXCore/Utils/IntervalList.h>
+#include <FEXCore/Utils/MathUtils.h>
 #include <FEXCore/Utils/SignalScopeGuards.h>
 #include <FEXCore/fextl/fmt.h>
 #include <FEXCore/fextl/functional.h>
@@ -39,6 +41,7 @@ $end_info$
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
+#include <sys/mman.h>
 #include <type_traits>
 #include <unistd.h>
 #include <list>
@@ -303,6 +306,22 @@ public:
   // writable later (the RW half of a W^X double mapping, as .NET uses) must be protected where it aliases an executable view too,
   // or writes through it never reach the code invalidation. Call with VMATracking.Mutex held, after tracking the change.
   void ProtectNewWritableAliases(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length);
+  // Runs Access while the host allows writes to the page, and removes the write access afterwards. For a page without it on the host. The
+  // guest can have write access there anyway, as FEX protects translated code. Meanwhile, writes of other threads don't fault there.
+  // Doesn't run Access for a shared mapping of a file that isn't open for writing. Call with VMATracking.Mutex locked
+  // exclusively, so that nobody else changes the protection of the page meanwhile.
+  void WithWritablePageLocked(uint64_t Address, auto&& Access) {
+    const auto Entry = VMATracking.FindVMAEntry(Address);
+    const size_t PageSize = FEXCore::Allocator::GetHostPageSize();
+    void* const Page = reinterpret_cast<void*>(FEXCore::AlignDown(Address, PageSize));
+    if (Entry == VMATracking.VMAs.end() || ::mprotect(Page, PageSize, PROT_READ | PROT_WRITE) != 0) {
+      return;
+    }
+
+    Access();
+    const auto Prot = Entry->second.Prot;
+    ::mprotect(Page, PageSize, HostProtection((Prot.Readable ? PROT_READ : PROT_NONE) | (Prot.Executable ? PROT_EXEC : PROT_NONE)));
+  }
   void InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override;
   // Prepares guest memory for a system call that a guest signal handler had interrupted, and that goes on now. Runs in a signal handler.
   void ResumeSyscallAfterSignal(FEXCore::Core::CpuStateFrame* Frame);
@@ -434,6 +453,7 @@ private:
 
   bool RecordSMCFaultLocked(uint64_t PageBase, uint64_t NowTicks, uint64_t WindowTicks);
   void EraseSMCFaultPageLocked(uint64_t PageBase);
+  static int HostProtection(int prot);
   void UnprotectSMCPageLocked(FEXCore::Core::InternalThreadState* Thread, uintptr_t MappingBase, const VMATracking::VMAEntry& VMAEntry,
                               uintptr_t FaultAddress, bool BySyscall = false);
   FEXCore::HLE::ExecutableRangeInfo ClipToInlineSMCIntervalsLocked(uint64_t Address, FEXCore::HLE::ExecutableRangeInfo Range) const;

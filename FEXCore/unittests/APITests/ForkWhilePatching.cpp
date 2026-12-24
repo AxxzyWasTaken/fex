@@ -203,8 +203,9 @@ struct Block {
   // As the signal handler does it for an unaligned address. Returns whether the thread can go on with the barrier.
   bool Patch(FEXCore::Core::InternalThreadState* Thread) const {
     std::array<uint64_t, 32> GPRs {};
+    FEXCore::ArchHelpers::Arm64::EmulatedAtomicState AtomicState;
     return FEXCore::ArchHelpers::Arm64::HandleUnalignedAccess(Thread, FEXCore::ArchHelpers::Arm64::UnalignedHandlerType::HalfBarrier,
-                                                              reinterpret_cast<uintptr_t>(Access), GPRs.data()) == -4;
+                                                              reinterpret_cast<uintptr_t>(Access), GPRs.data(), AtomicState) == -4;
   }
 };
 } // namespace
