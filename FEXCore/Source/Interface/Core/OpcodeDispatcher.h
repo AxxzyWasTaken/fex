@@ -154,6 +154,8 @@ public:
     DropLazyPFAF();
     CachedNZCV = nullptr;
     CFInverted = CFInvertedABI;
+    FloatCompareRAX = nullptr;
+    FloatCompareAH = nullptr;
 
     FlushRegisterCache();
     if (GuestInstruction.Mark != InstructionMark::NoInstruction) {
@@ -2052,7 +2054,21 @@ private:
   bool LazyPFDirty {};
   bool LazyAFDirty {};
 
+  // COMISS and similar clear SF, OF and AF, and set PF = ZF & CF. True behind them until any flag is written.
+  bool FloatCompareFlags {};
+  // LAHF behind such a compare: the new RAX, and a value with AH in bits 0 to 7 that has the PF of `test ah, 0x44` in bit 9.
+  Ref FloatCompareRAX {};
+  Ref FloatCompareAH {};
+  // The same value behind that TEST, until any flag is written.
+  Ref FloatComparePF {};
+
+  void DropFloatCompareFlags() {
+    FloatCompareFlags = false;
+    FloatComparePF = nullptr;
+  }
+
   void DropLazyPFAF() {
+    DropFloatCompareFlags();
     LazyPF = nullptr;
     LazyAF = nullptr;
     LazyPFInv = nullptr;
@@ -2062,6 +2078,7 @@ private:
 
   // APFLG: set 0/1 values of PF and/or AF (nullptr keeps the flag).
   void SetAPFLGBits(Ref PF, Ref AF, Ref PFInv = nullptr) {
+    DropFloatCompareFlags();
     if (PF) {
       LazyPF = PF;
       LazyPFInv = PFInv;
@@ -2191,6 +2208,7 @@ private:
   }
 
   void CarryInvert() {
+    DropFloatCompareFlags();
     CFInverted ^= true;
   }
 
@@ -2228,6 +2246,8 @@ private:
   }
 
   void SetRFLAG(Ref Value, unsigned BitOffset, unsigned ValueOffset = 0, bool MustMask = false) {
+    DropFloatCompareFlags();
+
     if (IsNZCV(BitOffset)) {
       InsertNZCV(BitOffset, Value, ValueOffset, MustMask);
       return;
@@ -2872,6 +2892,7 @@ private:
       _AXFlag(CTX->HostFeatures.SupportsFlagM2 ? Invalid() : V_inv);
       CFInverted = true;
       SetAPFLGBits(Unordered, Constant(0), V_inv);
+      FloatCompareFlags = true;
       return;
     }
     SetRFLAG<FEXCore::X86State::RFLAG_PF_RAW_LOC>(V_inv);
@@ -2892,6 +2913,7 @@ private:
     // Our AXFlag emulation on FlagM2-less systems needs V_inv passed.
     _AXFlag(CTX->HostFeatures.SupportsFlagM2 ? Invalid() : V_inv);
     CFInverted = true;
+    FloatCompareFlags = true;
   }
 
   // Set x87 comparison flags based on the result set by Arm FCMP. Clobbers
