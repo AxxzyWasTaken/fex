@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cerrno>
 #include <latch>
+#include <optional>
 #include <sys/mman.h>
 #include <thread>
 #include <vector>
@@ -124,10 +125,10 @@ TEST_CASE("GuestToHostMap - AddBlockLink under shared read lock coexists with co
       CHECK(Map.Erase(0x1000 + i * 16, WLk));
     }
     CHECK(DelinkCount.load() == 64);
-    // Retire hands the links back for the caller to sever
-    for (auto [Record, Delinker] : Map.Retire(WLk, false)) {
-      Delinker(Record, false);
-    }
+    // The links stay until the caller severs them.
+    (void)Map.Retire(WLk);
+    std::optional<FEXCore::GuestToHostMap::BlockLinkTag> Last;
+    while (Map.SeverLinks(Last, [](void*) { })) { }
   }
   CHECK(DelinkCount.load() == 128);
 }
