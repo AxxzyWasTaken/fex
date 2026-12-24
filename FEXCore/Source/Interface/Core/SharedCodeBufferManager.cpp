@@ -329,6 +329,8 @@ void SharedCodeBufferManager::UnlockAfterFork(bool Child) {
     Next->Retired = true;
     Next.reset();
     Latest->LookupCache->LinksFrozen.store(false, std::memory_order_relaxed);
+    // It wouldn't have the links that the child adds now.
+    Latest->LookupCache->LinkedExits.reset();
   }
   if (Latest) {
     Latest->NearlyFull.store(false, std::memory_order_relaxed);

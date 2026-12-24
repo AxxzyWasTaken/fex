@@ -196,8 +196,24 @@ struct GuestToHostMap {
   // (see ContextImpl::ReuseRetiredBlock). Lookups never see them; invalidation removes them like live blocks.
   fextl::robin_map<uint64_t, BlockEntry> ReuseBlockList;
   fextl::robin_map<uint64_t, BlockRecord> ReuseBlocks;
-  // Set while the exits of the reuse blocks are still linked (see Retire): a copy would branch to a stale relative target.
+  // Set while the exits of the reuse blocks can still be linked (see Retire). These branches are relative, so they would lead a copy to the
+  // wrong place. LinkedExits tells which ones to undo in it. Without that, no block can be reused yet.
   bool ReuseBlocksLinked {};
+
+  struct LinkedExit {
+    uint64_t Address;
+    uint64_t Target;
+    FEXCore::Context::BlockDelinkerFunc Delinker;
+  };
+  // The linked exits in address order: the exits of a block are the ones within its host code. SurvivorSearch lists them, and with the
+  // links frozen, no other exit of this generation is linked after that. Some may be severed already, but doing that twice is harmless.
+  // It stays until LinksSevered. Protected by Lock.
+  std::optional<fextl::vector<LinkedExit>> LinkedExits;
+
+  auto LinkedExitsWithin(uint64_t Begin, uint64_t Size) const {
+    return std::ranges::subrange(std::ranges::lower_bound(*LinkedExits, Begin, {}, &LinkedExit::Address),
+                                 std::ranges::lower_bound(*LinkedExits, Begin + Size, {}, &LinkedExit::Address));
+  }
 
   // CodePages of when this generation was retired. A thread can be in a loop in that code for as long as this generation exists, and its
   // links stay until they are severed. Nothing else here knows that code any more.
@@ -209,6 +225,8 @@ struct GuestToHostMap {
     // Guest entry point and its host code in the retired generation
     fextl::vector<std::pair<uint64_t, uint64_t>> Entries;
     fextl::vector<uint64_t> CodePages;
+    // From TakeReusableBlock: the links to undo in the copy
+    fextl::vector<LinkedExit> Links {};
   };
 
   GuestToHostMap();
@@ -313,7 +331,7 @@ struct GuestToHostMap {
 
   // Removes the retired block containing the entry point Address from the reuse tables and returns it, if it is still valid.
   std::optional<ReusableBlock> TakeReusableBlock(uint64_t Address, const LookupCacheWriteLockToken&) {
-    if (ReuseBlocksLinked) {
+    if (ReuseBlocksLinked && !LinkedExits) {
       return std::nullopt;
     }
     auto It = ReuseBlockList.find(Address);
@@ -334,6 +352,10 @@ struct GuestToHostMap {
         Block.Entries.emplace_back(Entry, EntryIt->second.HostCode);
         ReuseBlockList.erase(EntryIt);
       }
+    }
+    if (ReuseBlocksLinked) {
+      const auto Links = LinkedExitsWithin(Block.Begin, Block.Size);
+      Block.Links.assign(Links.begin(), Links.end());
     }
     ReuseBlocks.erase(Record);
     return Block;
@@ -386,6 +408,11 @@ struct GuestToHostMap {
     void Run(auto&& RunStep) {
       while (RunStep([this] { return ListExits(); })) { }
       std::ranges::sort(Exits, {}, &LinkedExit::Address);
+      RunStep([this] {
+        auto lk = Map.AcquireWriteLock();
+        Map.LinkedExits = std::move(Exits);
+        return false;
+      });
       while (RunStep([this] { return FindUsedBlocks(); })) { }
       while (RunStep([this] { return FollowExits(); })) { }
       // In address order, which keeps the copies in the order the code was compiled in
@@ -422,20 +449,10 @@ struct GuestToHostMap {
 
     void Select(uint64_t Begin);
 
-    // Linked exits in address order: the exits of a block are the ones within its host code.
-    struct LinkedExit {
-      uint64_t Address;
-      uint64_t Target;
-      FEXCore::Context::BlockDelinkerFunc Delinker;
-    };
-    auto ExitsWithin(uint64_t Begin, uint64_t Size) const {
-      return std::ranges::subrange(std::ranges::lower_bound(Exits, Begin, {}, &LinkedExit::Address),
-                                   std::ranges::lower_bound(Exits, Begin + Size, {}, &LinkedExit::Address));
-    }
-
     GuestToHostMap& Map;
     const size_t MaxBytes;
 
+    // Becomes LinkedExits once it's complete
     fextl::vector<LinkedExit> Exits;
     std::optional<BlockLinkTag> LastExit;
 
@@ -580,8 +597,9 @@ struct GuestToHostMap {
 
   // Drops every block mapping and code-page record of this (superseded) generation, so that no lookup finds its blocks any more. They
   // stay in the reuse tables. The caller then severs the links with SeverLinks, so that no block of this generation can reach another
-  // one without going through the dispatcher, and calls LinksSevered. None of the blocks can be reused before that. Requires the
-  // CodeInvalidationMutex to be held exclusively, and the generation to be retired already: no link of it is recorded anymore.
+  // one without going through the dispatcher, and calls LinksSevered. Before that, blocks can only be reused if LinkedExits is there.
+  // Requires the CodeInvalidationMutex to be held exclusively, and the generation to be retired already: no link of it is recorded
+  // anymore.
   [[nodiscard]]
   RetiredTables Retire(const LookupCacheWriteLockToken&);
 
@@ -596,10 +614,11 @@ struct GuestToHostMap {
     });
   }
 
-  // The memory that BlockLinks is in
+  // The memory that BlockLinks and LinkedExits are in
   struct LinkStorage {
     fextl::unique_ptr<fextl::pmr::named_monotonic_page_buffer_resource> Resource;
     fextl::unique_ptr<std::pmr::polymorphic_allocator<std::byte>> Allocator;
+    std::optional<fextl::vector<LinkedExit>> Exits;
   };
 
   // Returns the memory of the links, for the caller to free it without holding any lock. Requires CodeInvalidationMutex to be held.

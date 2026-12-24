@@ -360,7 +360,7 @@ GuestToHostMap::RetiredTables GuestToHostMap::Retire(const LookupCacheWriteLockT
     ReuseBlocksLinked = !BlockLinks->empty();
   }
 
-  // No block of this generation may be found through L3 anymore. Once delinked, its blocks can still be copied elsewhere.
+  // No block of this generation may be found through L3 anymore. Its blocks can still be copied elsewhere.
   ReuseBlockList = std::move(BlockList);
   ReuseBlocks = std::move(Blocks);
   RetiredCodePages = std::move(CodePages);
@@ -378,7 +378,7 @@ GuestToHostMap::LinkStorage GuestToHostMap::LinksSevered(const LookupCacheWriteL
   std::lock_guard LinksLk(BlockLinksLock);
   // The map and all of its nodes live in this memory. Nothing references them anymore, so it can be handed back to the OS right away
   // instead of waiting for the final owner.
-  LinkStorage Storage {std::move(BlockLinks_mbr), std::move(BlockLinks_pma)};
+  LinkStorage Storage {std::move(BlockLinks_mbr), std::move(BlockLinks_pma), std::exchange(LinkedExits, std::nullopt)};
   CreateBlockLinks();
   ReuseBlocksLinked = false;
   return Storage;
@@ -449,7 +449,7 @@ bool GuestToHostMap::SurvivorSearch::FollowExits() {
   for (size_t i = 0; i < BlocksPerStep && !Pending.empty(); ++i) {
     const auto From = Pending.back();
     Pending.pop_back();
-    for (const auto& Exit : ExitsWithin(From, Selected.at(From))) {
+    for (const auto& Exit : Map.LinkedExitsWithin(From, Selected.at(From))) {
       if (auto Target = Map.BlockList.find(Exit.Target); Target != Map.BlockList.end() && Target->second.BlockBegin) {
         Select(Target->second.BlockBegin);
       }
@@ -487,7 +487,7 @@ GuestToHostMap::SurvivingBlocks GuestToHostMap::SurvivorSearch::Take(size_t Coun
     if (Block.Entries.empty()) {
       continue;
     }
-    for (const auto& Exit : ExitsWithin(Begin, Size)) {
+    for (const auto& Exit : Map.LinkedExitsWithin(Begin, Size)) {
       Survivors.Links.push_back({reinterpret_cast<FEXCore::Context::ExitFunctionLinkData*>(Exit.Address), Survivors.Blocks.size(), Exit.Delinker});
     }
     Survivors.Blocks.emplace_back(std::move(Block));

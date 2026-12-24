@@ -512,7 +512,7 @@ public:
   // Retired generations that still have links. Only RetireOldCodeBuffers uses this. Invalidation severs the links to the blocks that it
   // drops (see GuestToHostMap::InvalidateRange).
   fextl::vector<fextl::shared_ptr<CPU::CodeBuffer>> UnseveredBuffers;
-  // Severs the links of the above, after which ReuseSource's blocks may be copied.
+  // Severs the links of the above. Threads can copy blocks of ReuseSource meanwhile, see ReuseRetiredBlock.
   void SeverRetiredLinks();
   // Copies the blocks of Source, the generation about to be retired, that are likely to run again into Latest, linked to each other
   // as they were (see GuestToHostMap::SurvivorSearch), so that a code buffer turnover doesn't send every thread back for its

@@ -1524,9 +1524,8 @@ ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t Gu
 
 uintptr_t ContextImpl::ReuseRetiredBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP) {
   // The caller holds CodeInvalidationMutex shared, so ReuseSource and its blocks can't change or go away here, even if the copy
-  // below starts a new generation. Once a retired generation's blocks are delinked (TakeReusableBlock returns
-  // none before), and as invalidation removes the ones whose guest code changed, what is left can run from anywhere, as cached code
-  // from disk does.
+  // below starts a new generation. Invalidation removes the blocks whose guest code changed. What is left can run from anywhere once it
+  // isn't linked, as cached code from disk does.
   if (!ReuseSource) {
     return 0;
   }
@@ -1542,6 +1541,15 @@ uintptr_t ContextImpl::ReuseRetiredBlock(FEXCore::Core::InternalThreadState* Thr
   // Allocations are 16-byte aligned, so the padding up to that is part of the block's allocation.
   auto LoadedCode = Thread->CPUBackend->LoadCachedCode({reinterpret_cast<const uint8_t*>(Block->Begin), AlignUp(Block->Size, 16)});
   const auto Begin = reinterpret_cast<uint64_t>(LoadedCode.BlockBegin);
+
+  // Right after a turnover, the links of the old blocks aren't all severed yet. A thread that is in a loop asks for its blocks just then.
+  // If it had to compile them again, the loop could end up cut into units that are slower for good, so undo the links in the copy.
+  if (!Block->Links.empty()) {
+    for (const auto& Exit : Block->Links) {
+      Exit.Delinker(reinterpret_cast<ExitFunctionLinkData*>(Begin + (Exit.Address - Block->Begin)), false);
+    }
+    ARMEmitter::Emitter::ClearICache(LoadedCode.BlockBegin, LoadedCode.Size);
+  }
 
   fextl::vector<uint64_t> EntryRIPs;
   EntryRIPs.reserve(Block->Entries.size());
@@ -1760,7 +1768,7 @@ void ContextImpl::RetireOldCodeBuffers() {
 
   // 4. Sever every link of the retired generations, so that no block of theirs can reach another one without a cache lookup.
   //    Threads still running their linked code then leave at their next block exit. This needs no exclusive section: no link of a
-  //    retired generation is recorded anymore, and nothing copies their blocks before this is done.
+  //    retired generation is recorded anymore, and ReuseRetiredBlock undoes the links in its copies.
   SeverRetiredLinks();
 
   // 5. Nothing can look these generations up anymore. Any thread still inside one leaves at its next block exit
