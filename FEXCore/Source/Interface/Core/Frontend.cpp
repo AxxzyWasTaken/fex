@@ -844,6 +844,14 @@ Decoder::DecodedBlockStatus Decoder::NormalOpHeader(const FEXCore::X86Tables::X8
       return DecodedBlockStatus::INVALID_INST;
     }
 
+    // VEX has its own bits for what 66, F2, F3 and REX mean, and none of its instructions support LOCK. The CPU raises #UD with one of them
+    // in front of it. Like for other instructions, a REX prefix that isn't the last one is ignored, and doesn't set the flag.
+    constexpr auto ForbiddenPrefixes = DecodeFlags::FLAG_LOCK | DecodeFlags::FLAG_OPERAND_SIZE | DecodeFlags::FLAG_REPNE_PREFIX |
+                                       DecodeFlags::FLAG_REP_PREFIX | DecodeFlags::FLAG_REX_PREFIX;
+    if (DecodeInst->Flags & ForbiddenPrefixes) {
+      return DecodedBlockStatus::INVALID_INST;
+    }
+
     uint16_t map_select = 1;
     uint16_t pp = 0;
     const uint8_t Byte1 = ReadByte();
