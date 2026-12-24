@@ -95,9 +95,7 @@ static bool SendAgainAfterHandler(FEX::HLE::ThreadStateObject* ThreadObject, int
   return true;
 }
 
-// A handler that accesses memory of the guest needs these around it, if that can fault. With the signal blocked, a fault ends the process.
-// If the guest sends one of the signals in between, it waits for the next check for signals.
-static void BeginFaultingAccess(FEX::HLE::ThreadStateObject* ThreadObject, uint64_t Signals) {
+void SignalDelegator::BeginFaultingAccess(FEX::HLE::ThreadStateObject* ThreadObject, uint64_t Signals) {
   auto& SignalInfo = ThreadObject->SignalInfo;
   SignalInfo.SentFaultsAllowed = true;
   std::atomic_signal_fence(std::memory_order_seq_cst);
@@ -107,7 +105,7 @@ static void BeginFaultingAccess(FEX::HLE::ThreadStateObject* ThreadObject, uint6
   }
 }
 
-static void EndFaultingAccess(FEX::HLE::ThreadStateObject* ThreadObject) {
+void SignalDelegator::EndFaultingAccess(FEX::HLE::ThreadStateObject* ThreadObject) {
   std::atomic_signal_fence(std::memory_order_seq_cst);
   ThreadObject->SignalInfo.SentFaultsAllowed = false;
   std::atomic_signal_fence(std::memory_order_seq_cst);
@@ -157,10 +155,11 @@ void SignalDelegator::HandleSignal(FEX::HLE::ThreadStateObject* Thread, int Sign
     if (Signal == SIGSEGV) {
       const auto SigInfo = static_cast<const siginfo_t*>(Info);
       const auto Address = reinterpret_cast<uint64_t>(SigInfo->si_addr);
+      const auto Untagged = ArchHelpers::Context::WithoutIgnoredByte(Address);
       const bool HasAddress = SigInfo->si_code > SI_USER && SigInfo->si_code < SI_KERNEL;
-      if (HasAddress && (Address >> 56) != 0 && !(Address & (1ULL << 55))) {
+      if (HasAddress && Untagged != Address) {
         UntaggedInfo = *SigInfo;
-        UntaggedInfo.si_addr = reinterpret_cast<void*>(Address & ((1ULL << 56) - 1));
+        UntaggedInfo.si_addr = reinterpret_cast<void*>(Untagged);
         HostInfo = &UntaggedInfo;
       }
     }
@@ -176,6 +175,12 @@ void SignalDelegator::HandleSignal(FEX::HLE::ThreadStateObject* Thread, int Sign
     if (Handler.FrontendHandler && Handler.FrontendHandler(Thread->Thread, Signal, HostInfo, UContext)) {
       return;
     }
+
+#ifdef ARCHITECTURE_arm64
+    if (Signal == SIGSEGV && EndUnalignedAccess(Thread, static_cast<const siginfo_t*>(Info), UContext)) {
+      return;
+    }
+#endif
 
     // Now let the frontend handle the signal
     // It's clearly a guest signal and this ends up being an OS specific issue
@@ -1690,8 +1695,7 @@ SignalDelegator::SignalDelegator(FEXCore::Context::Context* _CTX, const std::str
         return true;
       }
     }
-    const auto PCVal = *PC;
-    if (!Thread->CTX->IsAddressInCodeBuffer(Thread, PCVal)) {
+    if (!Thread->CTX->IsAddressInCodeBuffer(Thread, *PC)) {
       // Wasn't a sigbus in JIT code
       return false;
     }
@@ -1701,17 +1705,8 @@ SignalDelegator::SignalDelegator(FEXCore::Context::Context* _CTX, const std::str
       return false;
     }
 
-    FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSIGBUSCount, 1);
     auto ThreadObject = FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread);
-    // SIGBUS stays blocked, as unblocking it would cost each of these accesses a system call. So one behind the end of a mapped file ends
-    // the process.
-    BeginFaultingAccess(ThreadObject, 1ULL << (SIGSEGV - 1));
-    FEXCore::ArchHelpers::Arm64::EmulatedAtomicState AtomicState;
-    const auto Result = FEXCore::ArchHelpers::Arm64::HandleUnalignedAccess(
-      Thread, ThreadObject->SignalInfo.Delegator->GetUnalignedHandlerType(), PCVal, GPRs, AtomicState);
-    EndFaultingAccess(ThreadObject);
-    ArchHelpers::Context::SetPc(ucontext, PCVal + Result.value_or(0));
-    return Result.has_value();
+    return ThreadObject->SignalInfo.Delegator->HandleUnalignedAccess(ThreadObject, ucontext);
   };
 
   RegisterHostSignalHandler(SIGBUS, SigbusHandler, true);
