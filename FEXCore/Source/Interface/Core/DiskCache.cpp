@@ -276,8 +276,13 @@ namespace DiskCache {
     }
     IndexedCacheSize = CacheFOZSize;
 
-    // Most blocks have one extent.
-    IndexRecords.reserve(IndexData.size() / (INDEX_RECORD_MIN_SIZE + 2 * sizeof(uint32_t)));
+    // Most blocks have one extent; partition directly into shards so each shard sorts and searches 64x fewer records.
+    const size_t EstimatedPerShard = (IndexData.size() / (INDEX_RECORD_MIN_SIZE + 2 * sizeof(uint32_t))) / NUM_INDEX_SHARDS;
+    if (EstimatedPerShard > 0) {
+      for (auto& Shard : ShardedRecords) {
+        Shard.Records.reserve(EstimatedPerShard);
+      }
+    }
 
     size_t ReadOffset = 0;
     while (ReadOffset + INDEX_RECORD_MIN_SIZE <= IndexData.size()) {
@@ -294,7 +299,9 @@ namespace DiskCache {
       const auto* FOZKey = reinterpret_cast<const MesaFOZ::foz_payload_key*>(Record);
       const auto* IndexBlobCommon = reinterpret_cast<const MesaFOZ::mesa_index_db_file_entry*>(Record + INDEX_RECORD_HEADER_SIZE);
       if (FOZKey->bytes[39] != 0xFF) {
-        IndexRecords.push_back({IndexBlobCommon->hash, ReadOffset});
+        auto& Shard = ShardedRecords[ShardForKey(IndexBlobCommon->hash)];
+        Shard.Records.push_back({IndexBlobCommon->hash, ReadOffset});
+        ++Shard.UnloadedCount;
       } else if (IndexBlobCommon->cache_db_file_offset <= IndexedCacheSize &&
                  IndexBlobCommon->size <= IndexedCacheSize - IndexBlobCommon->cache_db_file_offset) {
         FoundMetadata = true;
@@ -303,16 +310,23 @@ namespace DiskCache {
     }
 
     // The order by offset makes the newest of several copies of a block win.
-    std::sort(IndexRecords.begin(), IndexRecords.end(), [](const IndexRecord& A, const IndexRecord& B) {
-      return A.LookupKey != B.LookupKey ? A.LookupKey < B.LookupKey : A.Offset < B.Offset;
-    });
+    for (auto& Shard : ShardedRecords) {
+      std::sort(Shard.Records.begin(), Shard.Records.end(), [](const IndexRecord& A, const IndexRecord& B) {
+        return A.LookupKey != B.LookupKey ? A.LookupKey < B.LookupKey : A.Offset < B.Offset;
+      });
+    }
   }
 
   void IndexedDB::LoadEntries(Index& CacheIndex, uint64_t LookupKey) {
-    auto Record = std::lower_bound(IndexRecords.begin(), IndexRecords.end(), LookupKey,
+    auto& Shard = ShardedRecords[ShardForKey(LookupKey)];
+    if (Shard.UnloadedCount == 0) {
+      return;
+    }
+    auto Record = std::lower_bound(Shard.Records.begin(), Shard.Records.end(), LookupKey,
                                    [](const IndexRecord& A, uint64_t Key) { return A.LookupKey < Key; });
-    for (; Record != IndexRecords.end() && Record->LookupKey == LookupKey && Record->Offset != LOADED_RECORD; ++Record) {
+    for (; Record != Shard.Records.end() && Record->LookupKey == LookupKey && Record->Offset != LOADED_RECORD; ++Record) {
       const auto* Data = IndexData.data() + std::exchange(Record->Offset, LOADED_RECORD);
+      --Shard.UnloadedCount;
       const auto* IndexBlobCommon = reinterpret_cast<const MesaFOZ::mesa_index_db_file_entry*>(Data + INDEX_RECORD_HEADER_SIZE);
       const auto* IndexBlobExtra = reinterpret_cast<const IndexExtraBlobHeader*>(IndexBlobCommon + 1);
 
@@ -350,9 +364,14 @@ namespace DiskCache {
 
   fextl::vector<uint64_t> IndexedDB::GetIndexedKeys() const {
     fextl::vector<uint64_t> Keys;
-    for (const auto& Record : IndexRecords) {
-      if (Record.Offset != LOADED_RECORD) {
-        Keys.push_back(Record.LookupKey);
+    for (const auto& Shard : ShardedRecords) {
+      if (Shard.UnloadedCount == 0) {
+        continue;
+      }
+      for (const auto& Record : Shard.Records) {
+        if (Record.Offset != LOADED_RECORD) {
+          Keys.push_back(Record.LookupKey);
+        }
       }
     }
     return Keys;
@@ -579,7 +598,7 @@ namespace DiskCache {
     }
   }
 
-  // The writer has exclusive access to the generations and holds IndexLock.
+  // The writer has exclusive access to the generations and holds AllShardsLock.
   // Remove only entries backed by this DB. Pending stores have no DB yet.
   void DiskCache::RetireGeneration(IndexedDB* Expired) {
     std::lock_guard Guard(MemoryLRULock);
@@ -593,22 +612,25 @@ namespace DiskCache {
       }
       return true;
     };
-    for (auto It = Index.begin(); It != Index.end();) {
-      auto& Head = It->second;
-      if (Head.MoreEntries) {
-        std::erase_if(*Head.MoreEntries, [&](auto& Item) { return Retire(Item.second); });
-      }
-      if (Retire(Head.MainEntry)) {
-        if (!Head.MoreEntries || Head.MoreEntries->empty()) {
-          It = Index.erase(It);
-          continue;
+    for (auto& Shard : IndexShards) {
+      auto& ShardIndex = Shard.Map;
+      for (auto It = ShardIndex.begin(); It != ShardIndex.end();) {
+        auto& Head = It->second;
+        if (Head.MoreEntries) {
+          std::erase_if(*Head.MoreEntries, [&](auto& Item) { return Retire(Item.second); });
         }
-        auto First = Head.MoreEntries->begin();
-        Head.MainEntryFootprint = First->first;
-        Head.MainEntry = std::move(First->second);
-        Head.MoreEntries->erase(First);
+        if (Retire(Head.MainEntry)) {
+          if (!Head.MoreEntries || Head.MoreEntries->empty()) {
+            It = ShardIndex.erase(It);
+            continue;
+          }
+          auto First = Head.MoreEntries->begin();
+          Head.MainEntryFootprint = First->first;
+          Head.MainEntry = std::move(First->second);
+          Head.MoreEntries->erase(First);
+        }
+        ++It;
       }
-      ++It;
     }
   }
 
@@ -642,10 +664,10 @@ namespace DiskCache {
     }
 
     if (RWCacheDB) {
-      // CompileBlock holds this shared across Lookup, including reads after dropping IndexLock.
+      // CompileBlock holds this shared across Lookup, including reads after dropping shard lock.
       // Fork already takes it exclusively. Never retire an entry under either operation.
       std::unique_lock Readers(CTX->GetCodeInvalidationMutex());
-      std::lock_guard Guard(IndexLock);
+      AllShardsLock Guard(IndexShards);
       if (PreviousRWCacheDB) {
         RetireGeneration(PreviousRWCacheDB.get());
         PreviousRWCacheDB.reset();
@@ -657,10 +679,16 @@ namespace DiskCache {
         RetireGeneration(RWCacheDB.get());
         RWCacheDB.reset();
       }
-    }
-    {
-      std::lock_guard Guard(IndexLock);
       RWCacheDB = std::move(DB);
+      if (++DBGenerationEpoch == 0) {
+        DBGenerationEpoch = 1;
+      }
+    } else {
+      AllShardsLock Guard(IndexShards);
+      RWCacheDB = std::move(DB);
+      if (++DBGenerationEpoch == 0) {
+        DBGenerationEpoch = 1;
+      }
     }
     RWGeneration = Generation;
     return true;
@@ -841,16 +869,26 @@ namespace DiskCache {
     Writer.reset();
 
     {
-      std::scoped_lock Lock(IndexLock);
-      Index.clear();
+      AllShardsLock Lock(IndexShards);
+      for (auto& Shard : IndexShards) {
+        Shard.Map.clear();
+      }
       ROCacheDBs.clear();
       PreviousRWCacheDB.reset();
       RWCacheDB.reset();
+      DBGenerationEpoch = 1;
+    }
+    {
+      std::scoped_lock Lock(PendingStoresLock);
+      PendingStores.clear();
+      PendingWorkBytes = 0;
+      QueuedStoreItems = 0;
     }
     {
       std::scoped_lock Lock(MemoryLRULock);
       MemoryLRU.clear();
       MemoryLRUCurrentSize.store(0, std::memory_order_relaxed);
+      PruneLRUQueued.store(false, std::memory_order_relaxed);
     }
 
     BucketHash = {};
@@ -861,21 +899,82 @@ namespace DiskCache {
     Initialized = false;
   }
 
+  struct DiskCache::CacheStoreWorkItem final : WorkQueueThread::WorkItem {
+    DiskCache* Self;
+    WorkQueueThread* Queue;
+    CacheStoreWorkItem(DiskCache* Self, WorkQueueThread* Queue)
+      : Self(Self)
+      , Queue(Queue) {}
+    void Run() override {
+      fextl::vector<PendingStore> Batch;
+      {
+        std::lock_guard Guard(Self->PendingStoresLock);
+        if (Self->QueuedStoreItems > 0) {
+          --Self->QueuedStoreItems;
+        }
+        auto& Pending = Self->PendingStores;
+        for (size_t Size = 0; !Pending.empty() && Size < STORE_BATCH_SIZE; Pending.pop_front()) {
+          Size += Pending.front().BlobRef->size();
+          Batch.push_back(std::move(Pending.front()));
+        }
+      }
+      if (!Batch.empty()) {
+        Self->StoreToRWCacheDB(Batch);
+      }
+      bool Requeue = false;
+      {
+        std::lock_guard Guard(Self->PendingStoresLock);
+        if (!Self->PendingStores.empty() && Self->QueuedStoreItems == 0) {
+          Self->QueuedStoreItems = 1;
+          Self->PendingWorkBytes = 0;
+          Requeue = true;
+        }
+      }
+      if (Requeue) {
+        Queue->QueueWork(fextl::make_unique<CacheStoreWorkItem>(Self, Queue));
+      }
+    }
+  };
+
   void DiskCache::Flush() {
     if (!Writer || StoringStopped) {
       return;
     }
     auto Done = fextl::make_shared<std::atomic<bool>>(false);
     struct BarrierWorkItem final : WorkQueueThread::WorkItem {
+      DiskCache* Self;
+      WorkQueueThread* Queue;
       fextl::shared_ptr<std::atomic<bool>> Done;
-      explicit BarrierWorkItem(fextl::shared_ptr<std::atomic<bool>> Done)
-        : Done(std::move(Done)) {}
+      BarrierWorkItem(DiskCache* Self, WorkQueueThread* Queue, fextl::shared_ptr<std::atomic<bool>> Done)
+        : Self(Self)
+        , Queue(Queue)
+        , Done(std::move(Done)) {}
       void Run() override {
+        bool NeedWaitMore = false;
+        bool NeedQueueStore = false;
+        if (!Self->StoringStopped.load(std::memory_order_acquire)) {
+          std::lock_guard Guard(Self->PendingStoresLock);
+          if (!Self->PendingStores.empty()) {
+            NeedWaitMore = true;
+            if (Self->QueuedStoreItems == 0) {
+              Self->QueuedStoreItems = 1;
+              Self->PendingWorkBytes = 0;
+              NeedQueueStore = true;
+            }
+          }
+        }
+        if (NeedQueueStore) {
+          Queue->QueueWork(fextl::make_unique<CacheStoreWorkItem>(Self, Queue));
+        }
+        if (NeedWaitMore) {
+          Queue->QueueWork(fextl::make_unique<BarrierWorkItem>(Self, Queue, std::move(Done)));
+          return;
+        }
         Done->store(true, std::memory_order_release);
         Done->notify_one();
       }
     };
-    Writer->QueueWork(fextl::make_unique<BarrierWorkItem>(Done));
+    Writer->QueueWork(fextl::make_unique<BarrierWorkItem>(this, Writer.get(), Done));
     Done->wait(false, std::memory_order_acquire);
   }
 
@@ -905,6 +1004,8 @@ namespace DiskCache {
       (void)Writer.release();
       // Neither the writer nor a compiling thread was in the middle of using these: see PauseBeforeFork and CompileBlock.
       PendingStores.clear();
+      PendingWorkBytes = 0;
+      QueuedStoreItems = 0;
       StoreBatches.store(0, std::memory_order_relaxed);
     } else if (Writer) {
       Writer->Resume();
@@ -1025,43 +1126,65 @@ namespace DiskCache {
 
   struct DiskCache::PruneMemoryLRUWorkItem final : WorkQueueThread::WorkItem {
     DiskCache* Self;
-    PruneMemoryLRUWorkItem(DiskCache* Self)
-      : Self(Self) {}
+    bool FromQueue;
+    PruneMemoryLRUWorkItem(DiskCache* Self, bool FromQueue = false)
+      : Self(Self)
+      , FromQueue(FromQueue) {}
     void Run() override {
+      if (FromQueue) {
+        Self->PruneLRUQueued.store(false, std::memory_order_release);
+      }
       if (Self->MemoryLRUCurrentSize <= Self->MemoryLRUMaxSize + Self->MemoryLRUEvictThreshold) {
         return;
       }
-      std::lock_guard IndexGuard(Self->IndexLock);
-      std::lock_guard LRUGuard(Self->MemoryLRULock);
-      if (Self->MemoryLRU.empty()) {
-        return;
-      }
-      auto Last = std::prev(Self->MemoryLRU.end());
-
-      while (Self->MemoryLRUCurrentSize > Self->MemoryLRUMaxSize && !Self->MemoryLRU.empty()) {
-        auto LastKey = *Last;
-        auto IndexEntry = Self->LookupLocked(LastKey.LookupKey, LastKey.GuestHash, LastKey.GuestFootprint);
-        bool AtFront = (Last == Self->MemoryLRU.begin());
-        if (IndexEntry && IndexEntry->MemoryBlob.use_count() > 1) {
-          // being read rn, keep moving
-          if (AtFront) {
-            break;
+      // Snapshot tail candidates under MemoryLRULock, then evict per-shard while strictly respecting
+      // lock order (IndexShard::Lock -> MemoryLRULock) without blocking unrelated shards.
+      size_t SkipFromBack = 0;
+      std::array<MemoryLRUKey, 32> Candidates;
+      while (Self->MemoryLRUCurrentSize.load(std::memory_order_relaxed) > Self->MemoryLRUMaxSize) {
+        size_t CandidateCount = 0;
+        {
+          std::lock_guard LRUGuard(Self->MemoryLRULock);
+          if (Self->MemoryLRUCurrentSize <= Self->MemoryLRUMaxSize || SkipFromBack >= Self->MemoryLRU.size()) {
+            return;
           }
-          Last--;
-          continue;
+          auto It = Self->MemoryLRU.rbegin();
+          std::advance(It, SkipFromBack);
+          while (It != Self->MemoryLRU.rend() && CandidateCount < Candidates.size()) {
+            Candidates[CandidateCount++] = *It++;
+          }
         }
-        if (IndexEntry) {
-          IndexEntry->MemoryBlob.reset();
-          IndexEntry->LRUEntry.reset();
+        if (CandidateCount == 0) {
+          return;
         }
-        Self->MemoryLRUCurrentSize -= LastKey.Size;
-        auto Deleted = Last;
-        if (AtFront) {
-          Self->MemoryLRU.erase(Deleted);
-          break;
+        size_t Evicted = 0;
+        size_t Skipped = 0;
+        for (size_t i = 0; i < CandidateCount; ++i) {
+          if (Self->MemoryLRUCurrentSize.load(std::memory_order_relaxed) <= Self->MemoryLRUMaxSize) {
+            return;
+          }
+          const auto& Key = Candidates[i];
+          auto& Shard = Self->IndexShards[ShardForKey(Key.LookupKey)];
+          std::lock_guard IndexGuard(Shard.Lock);
+          std::lock_guard LRUGuard(Self->MemoryLRULock);
+          auto Entry = Self->LookupLocked(Shard, Key.LookupKey, Key.GuestHash, Key.GuestFootprint);
+          if (!Entry || !Entry->LRUEntry) {
+            ++Skipped;
+            continue;
+          }
+          if (Entry->MemoryBlob.use_count() > 1) {
+            ++Skipped;
+            continue;
+          }
+          Self->MemoryLRU.erase(*Entry->LRUEntry);
+          Entry->MemoryBlob.reset();
+          Entry->LRUEntry.reset();
+          Self->MemoryLRUCurrentSize -= Key.Size;
+          ++Evicted;
         }
-        Last--;
-        Self->MemoryLRU.erase(Deleted);
+        if (Evicted == 0) {
+          SkipFromBack += Skipped;
+        }
       }
     }
   };
@@ -1225,23 +1348,51 @@ namespace DiskCache {
       };
     };
 
-    IndexEntry MainEntry;
-    uint64_t MainEntryFootprint;
+    // Avoid heap-allocating a copy of MainEntry.SparseGuestExtents under the shard lock in the common case.
+    std::array<uint32_t, 16> MainExtentsInline;
+    fextl::vector<uint32_t> MainExtentsOverflow;
+    CandidateSnapshot MainSnapshot {};
+    fextl::shared_ptr<fextl::vector<uint8_t>> MainMemoryBlob;
+    std::optional<fextl::list<MemoryLRUKey>::iterator> MainLRUEntry;
+    uint64_t MainEntryFootprint {};
     fextl::multimap<uint64_t, IndexEntry>::iterator MoreEntriesIt;
     fextl::multimap<uint64_t, IndexEntry>* MapPointer = nullptr;
     CandidateSnapshot Candidate {};
     fextl::shared_ptr<fextl::vector<uint8_t>> BlobRef;
     std::optional<fextl::list<MemoryLRUKey>::iterator> LRUIter;
     uint64_t CurrentFootprint = 0;
+    auto& Shard = IndexShards[ShardForKey(LookupKey)];
     {
-      std::lock_guard Guard(IndexLock);
-      auto It = FindLocked(LookupKey);
-      if (It == Index.end()) {
+      std::lock_guard Guard(Shard.Lock);
+      auto It = FindLocked(Shard, LookupKey);
+      if (It == Shard.Map.end()) {
         // definite miss
         return std::nullopt;
       }
 
-      MainEntry = It->second.MainEntry;
+      const auto& LiveMain = It->second.MainEntry;
+      std::span<const uint32_t> CopiedMainExtents;
+      if (!LiveMain.SparseGuestExtents.empty()) {
+        const size_t Count = LiveMain.SparseGuestExtents.size();
+        if (Count <= MainExtentsInline.size()) {
+          memcpy(MainExtentsInline.data(), LiveMain.SparseGuestExtents.data(), Count * sizeof(uint32_t));
+          CopiedMainExtents = {MainExtentsInline.data(), Count};
+        } else {
+          MainExtentsOverflow = LiveMain.SparseGuestExtents;
+          CopiedMainExtents = MainExtentsOverflow;
+        }
+      }
+      MainSnapshot = {
+        .DB = LiveMain.DB,
+        .Offset = LiveMain.Offset,
+        .Size = LiveMain.Size,
+        .GuestSize = LiveMain.GuestSize,
+        .GuestHash = LiveMain.GuestHash,
+        .SparseGuestExtents = CopiedMainExtents,
+        .Valid = true,
+      };
+      MainMemoryBlob = LiveMain.MemoryBlob;
+      MainLRUEntry = LiveMain.LRUEntry;
       MainEntryFootprint = It->second.MainEntryFootprint;
       MapPointer = It->second.MoreEntries.get();
       if (MapPointer) {
@@ -1253,9 +1404,9 @@ namespace DiskCache {
         LRUIter = MoreEntriesIt->second.LRUEntry;
         CurrentFootprint = MoreEntriesIt->first;
       } else {
-        Candidate = SnapshotEntry(MainEntry);
-        BlobRef = MainEntry.MemoryBlob;
-        LRUIter = MainEntry.LRUEntry;
+        Candidate = MainSnapshot;
+        BlobRef = MainMemoryBlob;
+        LRUIter = MainLRUEntry;
         CurrentFootprint = MainEntryFootprint;
         TriedMainEntry = true;
       }
@@ -1270,15 +1421,15 @@ namespace DiskCache {
     bool Advance = false;
     while (!FoundMatchingHash) {
       if (Advance) {
-        std::lock_guard Guard(IndexLock);
+        std::lock_guard Guard(Shard.Lock);
 
         Candidate = {};
         if (MapPointer && MoreEntriesIt != MapPointer->end()) {
           // if the current footprint is also the main entry's footprint, give main entry a shot next
           if (!TriedMainEntry && MoreEntriesIt->first == MainEntryFootprint) {
-            Candidate = SnapshotEntry(MainEntry);
-            BlobRef = MainEntry.MemoryBlob;
-            LRUIter = MainEntry.LRUEntry;
+            Candidate = MainSnapshot;
+            BlobRef = MainMemoryBlob;
+            LRUIter = MainLRUEntry;
             CurrentFootprint = MainEntryFootprint;
             TriedMainEntry = true;
           } else {
@@ -1290,9 +1441,9 @@ namespace DiskCache {
             // ran out
             break;
           } else {
-            Candidate = SnapshotEntry(MainEntry);
-            BlobRef = MainEntry.MemoryBlob;
-            LRUIter = MainEntry.LRUEntry;
+            Candidate = MainSnapshot;
+            BlobRef = MainMemoryBlob;
+            LRUIter = MainLRUEntry;
             CurrentFootprint = MainEntryFootprint;
             TriedMainEntry = true;
           }
@@ -1437,12 +1588,12 @@ namespace DiskCache {
     const auto Record = std::span {HitData.Blob}.subspan(PageBytes);
     // Separate generations can contain the same block. Lookup tries the secondary entry first,
     // but LookupLocked promotes the matching block to the main entry. Reuse its cached copy.
-    const bool MatchesMainBlock = MainEntry.Size == Entry.Size && MainEntry.GuestSize == Entry.GuestSize &&
-                                  XXH128_isEqual(MainEntry.GuestHash, Entry.GuestHash) &&
-                                  std::ranges::equal(MainEntry.SparseGuestExtents, Entry.SparseGuestExtents);
-    if (!BlobRef && MainEntry.MemoryBlob && MainEntry.LRUEntry && MainEntryFootprint == CurrentFootprint && MatchesMainBlock) {
-      BlobRef = std::move(MainEntry.MemoryBlob);
-      LRUIter = MainEntry.LRUEntry;
+    const bool MatchesMainBlock = MainSnapshot.Size == Entry.Size && MainSnapshot.GuestSize == Entry.GuestSize &&
+                                  XXH128_isEqual(MainSnapshot.GuestHash, Entry.GuestHash) &&
+                                  std::ranges::equal(MainSnapshot.SparseGuestExtents, Entry.SparseGuestExtents);
+    if (!BlobRef && MainMemoryBlob && MainLRUEntry && MainEntryFootprint == CurrentFootprint && MatchesMainBlock) {
+      BlobRef = std::move(MainMemoryBlob);
+      LRUIter = MainLRUEntry;
     }
     const bool FoundInLRU = BlobRef && BlobRef->size() >= Record.size();
     if (FoundInLRU) {
@@ -1500,8 +1651,8 @@ namespace DiskCache {
     if (StoreInMemory) {
       // Save relative entry points and unpatched code. Each caller relocates its own copy below.
       auto NewBlobRef = fextl::make_shared<fextl::vector<uint8_t>>(Record.begin(), Record.end());
-      std::lock_guard Guard(IndexLock);
-      auto CurrentIndexEntry = LookupLocked(LookupKey, Header.GuestHash, LastFootprintHashed);
+      std::lock_guard Guard(Shard.Lock);
+      auto CurrentIndexEntry = LookupLocked(Shard, LookupKey, Header.GuestHash, LastFootprintHashed);
       if (CurrentIndexEntry && !CurrentIndexEntry->MemoryBlob) {
         std::lock_guard LRUGuard(MemoryLRULock);
         MemoryLRU.push_front({LookupKey, Header.GuestHash, LastFootprintHashed, EntrySizeWithoutGuestCode});
@@ -1513,7 +1664,9 @@ namespace DiskCache {
 
     if (StoreInMemory && MemoryLRUCurrentSize > MemoryLRUMaxSize + MemoryLRUEvictThreshold) {
       if (Writer && !StoringStopped) {
-        Writer->QueueWork(fextl::make_unique<PruneMemoryLRUWorkItem>(this));
+        if (!PruneLRUQueued.exchange(true, std::memory_order_acq_rel)) {
+          Writer->QueueWork(fextl::make_unique<PruneMemoryLRUWorkItem>(this, true));
+        }
       } else {
         // A forked child, a cache with only read-only databases, or a process that ends has no writer thread.
         PruneMemoryLRUWorkItem {this}.Run();
@@ -1586,21 +1739,30 @@ namespace DiskCache {
     }
   }
 
-  Index::iterator DiskCache::FindLocked(uint64_t LookupKey) {
+  Index::iterator DiskCache::FindLocked(IndexShard& Shard, uint64_t LookupKey) {
+    auto It = Shard.Map.find(LookupKey);
+    if (It != Shard.Map.end() && It->second.LoadedDBEpoch == DBGenerationEpoch) {
+      return It;
+    }
     for (auto* DB : {RWCacheDB.get(), PreviousRWCacheDB.get()}) {
       if (DB) {
-        DB->LoadEntries(Index, LookupKey);
+        DB->LoadEntries(Shard.Map, LookupKey);
       }
     }
     for (auto& DB : ROCacheDBs) {
-      DB->LoadEntries(Index, LookupKey);
+      DB->LoadEntries(Shard.Map, LookupKey);
     }
-    return Index.find(LookupKey);
+    It = Shard.Map.find(LookupKey);
+    if (It != Shard.Map.end()) {
+      It->second.LoadedDBEpoch = DBGenerationEpoch;
+    }
+    return It;
   }
 
-  IndexEntry* DiskCache::LookupLocked(const uint64_t LookupKey, const XXH128_hash_t& GuestHash, const uint64_t GuestFootprint) {
-    auto It = FindLocked(LookupKey);
-    if (It != Index.end()) {
+  IndexEntry* DiskCache::LookupLocked(IndexShard& Shard, const uint64_t LookupKey, const XXH128_hash_t& GuestHash,
+                                      const uint64_t GuestFootprint) {
+    auto It = FindLocked(Shard, LookupKey);
+    if (It != Shard.Map.end()) {
       if (It->second.MainEntryFootprint == GuestFootprint && XXH128_isEqual(It->second.MainEntry.GuestHash, GuestHash)) {
         return &It->second.MainEntry;
       }
@@ -1618,32 +1780,31 @@ namespace DiskCache {
 
   void DiskCache::PublishStores(std::span<PendingStore> Stores, std::span<const StoreRequest> Requests) {
     bool AddedToLRU = false;
-    {
-      std::lock_guard Guard(IndexLock);
-      for (size_t i = 0; i < Stores.size(); ++i) {
-        const auto& Store = Stores[i];
-        const auto& Request = Requests[i];
-        const uint64_t BlobSize = Request.Blob.size();
-        const auto* IndexAfterHeader = reinterpret_cast<const IndexExtraBlobHeader*>(Store.IndexBlob.data());
+    for (size_t i = 0; i < Stores.size(); ++i) {
+      const auto& Store = Stores[i];
+      const auto& Request = Requests[i];
+      const uint64_t BlobSize = Request.Blob.size();
+      const auto* IndexAfterHeader = reinterpret_cast<const IndexExtraBlobHeader*>(Store.IndexBlob.data());
 
-        auto IndexEntry = LookupLocked(Store.LookupKey, IndexAfterHeader->GuestHash, IndexAfterHeader->GuestFootprint);
-        LOGMAN_THROW_A_FMT(IndexEntry != nullptr, "Stored Index entry not found?");
-        if (!IndexEntry) {
-          continue;
-        }
-        if (Request.Stored) {
-          IndexEntry->DB = RWCacheDB.get();
-          IndexEntry->Offset = Request.IndexEntry.cache_db_file_offset;
-        }
-        if (BlobSize > MemoryLRUMaxSize) {
-          IndexEntry->MemoryBlob.reset();
-        } else if (!IndexEntry->LRUEntry) {
-          std::lock_guard LRUGuard(MemoryLRULock);
-          MemoryLRU.push_front({Store.LookupKey, IndexAfterHeader->GuestHash, IndexAfterHeader->GuestFootprint, (uint32_t)BlobSize});
-          IndexEntry->LRUEntry = MemoryLRU.begin();
-          MemoryLRUCurrentSize += BlobSize;
-          AddedToLRU = true;
-        }
+      auto& Shard = IndexShards[ShardForKey(Store.LookupKey)];
+      std::lock_guard Guard(Shard.Lock);
+      auto IndexEntry = LookupLocked(Shard, Store.LookupKey, IndexAfterHeader->GuestHash, IndexAfterHeader->GuestFootprint);
+      LOGMAN_THROW_A_FMT(IndexEntry != nullptr, "Stored Index entry not found?");
+      if (!IndexEntry) {
+        continue;
+      }
+      if (Request.Stored) {
+        IndexEntry->DB = RWCacheDB.get();
+        IndexEntry->Offset = Request.IndexEntry.cache_db_file_offset;
+      }
+      if (BlobSize > MemoryLRUMaxSize) {
+        IndexEntry->MemoryBlob.reset();
+      } else if (!IndexEntry->LRUEntry) {
+        std::lock_guard LRUGuard(MemoryLRULock);
+        MemoryLRU.push_front({Store.LookupKey, IndexAfterHeader->GuestHash, IndexAfterHeader->GuestFootprint, (uint32_t)BlobSize});
+        IndexEntry->LRUEntry = MemoryLRU.begin();
+        MemoryLRUCurrentSize += BlobSize;
+        AddedToLRU = true;
       }
     }
 
@@ -1657,26 +1818,6 @@ namespace DiskCache {
       PruneMemoryLRUWorkItem {this}.Run();
     }
   }
-
-  struct DiskCache::CacheStoreWorkItem final : WorkQueueThread::WorkItem {
-    DiskCache* Self;
-    CacheStoreWorkItem(DiskCache* Self)
-      : Self(Self) {}
-    void Run() override {
-      fextl::vector<PendingStore> Batch;
-      {
-        std::lock_guard Guard(Self->PendingStoresLock);
-        auto& Pending = Self->PendingStores;
-        for (size_t Size = 0; !Pending.empty() && Size < STORE_BATCH_SIZE; Pending.pop_front()) {
-          Size += Pending.front().BlobRef->size();
-          Batch.push_back(std::move(Pending.front()));
-        }
-      }
-      if (!Batch.empty()) {
-        Self->StoreToRWCacheDB(Batch);
-      }
-    }
-  };
 
   bool DiskCache::Store(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region, uint64_t GuestRIP,
                         uint64_t GuestCodeKey, std::span<const uint8_t> GuestCode, const CPU::CPUBackend::CompiledCode& CompiledCode,
@@ -1762,7 +1903,42 @@ namespace DiskCache {
       EntryIdx++;
     }
 
-    fextl::set<uint64_t> DataMasksConsumed;
+    struct SmallAddressSet {
+      std::array<uint64_t, 16> Inline {};
+      size_t InlineCount {};
+      fextl::unordered_set<uint64_t> Overflow;
+
+      void Insert(uint64_t Value) {
+        if (InlineCount < Inline.size()) {
+          for (size_t i = 0; i < InlineCount; ++i) {
+            if (Inline[i] == Value) {
+              return;
+            }
+          }
+          Inline[InlineCount++] = Value;
+          return;
+        }
+        if (Overflow.empty()) {
+          Overflow.reserve(32);
+          for (size_t i = 0; i < InlineCount; ++i) {
+            Overflow.insert(Inline[i]);
+          }
+        }
+        Overflow.insert(Value);
+      }
+
+      bool Contains(uint64_t Value) const {
+        if (Overflow.empty()) {
+          for (size_t i = 0; i < InlineCount; ++i) {
+            if (Inline[i] == Value) {
+              return true;
+            }
+          }
+          return false;
+        }
+        return Overflow.contains(Value);
+      }
+    } DataMasksConsumed;
 
     // pack relocations
     auto* SmallRelocs = reinterpret_cast<BlobSmallRelocation*>(BlobData + SmallRelocsOffset);
@@ -1812,7 +1988,7 @@ namespace DiskCache {
         SmallRelocs[SmallIdx++] = SmallReloc;
 
         // mark the corresponding data mask consumed
-        DataMasksConsumed.insert(Reloc.GuestPatchableData.SiteAddress);
+        DataMasksConsumed.Insert(Reloc.GuestPatchableData.SiteAddress);
 
         break;
       }
@@ -1850,7 +2026,7 @@ namespace DiskCache {
       }
       // split extents according to data masks as well
       for (auto& Mask : SubBlock.DataMasks) {
-        if (Mask.Type == Frontend::Decoder::DataMaskType::NOP || DataMasksConsumed.find(Mask.FieldAddress) != DataMasksConsumed.end()) {
+        if (Mask.Type == Frontend::Decoder::DataMaskType::NOP || DataMasksConsumed.Contains(Mask.FieldAddress)) {
           if (Mask.FieldAddress > CurStartExtent) {
             ExactGuestCodeExtents.push_back(CurStartExtent - GuestRIP);
             ExactGuestCodeExtents.push_back(Mask.FieldAddress - CurStartExtent);
@@ -1951,10 +2127,11 @@ namespace DiskCache {
       return false;
     }
     {
-      std::lock_guard Guard(IndexLock);
-      auto It = FindLocked(LookupKey);
-      if (It == Index.end()) {
-        Index.emplace(LookupKey, IndexCacheHead {std::move(NewEntry), GuestFootprint, nullptr});
+      auto& Shard = IndexShards[ShardForKey(LookupKey)];
+      std::lock_guard Guard(Shard.Lock);
+      auto It = FindLocked(Shard, LookupKey);
+      if (It == Shard.Map.end()) {
+        Shard.Map.emplace(LookupKey, IndexCacheHead {std::move(NewEntry), GuestFootprint, nullptr, DBGenerationEpoch});
       } else {
         IndexEntry* Existing = nullptr;
         if (It->second.MainEntryFootprint == GuestFootprint && XXH128_isEqual(It->second.MainEntry.GuestHash, Header.GuestHash)) {
@@ -1997,7 +2174,15 @@ namespace DiskCache {
       XXH3_128bits_update(&HashState, &Header.GuestHash, sizeof(Header.GuestHash));
       XXH3_128bits_update(&HashState, &LookupKey, sizeof(LookupKey));
       XXH128_hash_t UniqueKey = XXH3_128bits_digest(&HashState);
-      fextl::fmt::format_to(reinterpret_cast<char*>(Key.bytes), "{:016x}{:016x}", UniqueKey.high64, UniqueKey.low64);
+      static constexpr char HexDigits[16] = {'0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'};
+      auto EncodeHex64 = [](uint8_t* Dst, uint64_t Val) {
+        for (int i = 15; i >= 0; --i) {
+          Dst[i] = static_cast<uint8_t>(HexDigits[Val & 0xFU]);
+          Val >>= 4;
+        }
+      };
+      EncodeHex64(Key.bytes, UniqueKey.high64);
+      EncodeHex64(Key.bytes + 16, UniqueKey.low64);
     }
 
     fextl::vector<uint8_t> IndexBlob;
@@ -2007,12 +2192,22 @@ namespace DiskCache {
     memcpy(IndexBlob.data(), &IndexBlobHeader, sizeof(IndexExtraBlobHeader));
     memcpy(IndexBlob.data() + sizeof(IndexExtraBlobHeader), ExactGuestCodeExtents.data(), ExactGuestCodeExtents.size() * sizeof(uint32_t));
 
-    // hand the rest off to the writer thread
+    // Coalesce writer notifications: queue one bounded CacheStoreWorkItem per STORE_BATCH_SIZE of pending data.
+    bool QueueWork = false;
     {
       std::lock_guard Guard(PendingStoresLock);
+      const size_t StoreBytes = BlobRef->size();
       PendingStores.push_back({Key, LookupKey, std::move(BlobRef), std::move(IndexBlob)});
+      PendingWorkBytes += StoreBytes;
+      if (QueuedStoreItems == 0 || PendingWorkBytes >= STORE_BATCH_SIZE) {
+        ++QueuedStoreItems;
+        PendingWorkBytes = 0;
+        QueueWork = true;
+      }
     }
-    Writer->QueueWork(fextl::make_unique<CacheStoreWorkItem>(this));
+    if (QueueWork) {
+      Writer->QueueWork(fextl::make_unique<CacheStoreWorkItem>(this, Writer.get()));
+    }
     return true;
   }
 } // namespace DiskCache
