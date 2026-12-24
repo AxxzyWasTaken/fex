@@ -19,6 +19,7 @@ $end_info$
 #include "Interface/Core/Frontend.h"
 #include "Interface/Core/OpcodeDispatcher.h"
 #include "Interface/Core/JIT/JITClass.h"
+#include "Interface/Core/Dispatcher/Arm64ECFastLeaves.h"
 #include "Interface/Core/Dispatcher/Dispatcher.h"
 #include "Interface/Core/X86Tables/X86Tables.h"
 #include <Interface/GDBJIT/GDBJIT.h>
@@ -1687,6 +1688,137 @@ uintptr_t ContextImpl::ReuseRetiredBlock(FEXCore::Core::InternalThreadState* Thr
   return HostCode;
 }
 
+uintptr_t ContextImpl::CacheArm64ECNativeTrampolineWithOffsets(FEXCore::Core::CpuStateFrame* Frame, uint64_t NativeECAddr,
+                                                               const CPU::Arm64ECIndirectTrampolineOffsets& Offsets,
+                                                               uint64_t* LastUncacheableOut) {
+  auto* Thread = Frame->Thread;
+  if (!SyscallHandler || !Thread || !Thread->CPUBackend || !Thread->LookupCache || NativeECAddr < 4) {
+    return 0;
+  }
+
+  SyscallHandler->PreCompile();
+
+  uintptr_t CachedHostCode = 0;
+  {
+    auto lk = GuardSignalDeferringSection<std::shared_lock>(CodeInvalidationMutex, Thread);
+    Thread->CPUBackend->LeaveRetiredCodeBuffer();
+    Thread->LookupCache->RetargetCarriedCode();
+
+    std::unique_lock EntryCompileLock(
+      EntryCompileLocks[(NativeECAddr ^ (NativeECAddr >> 10) ^ (NativeECAddr >> 20)) % EntryCompileLocks.size()], std::try_to_lock);
+
+    if (auto Existing = Thread->LookupCache->FindBlock(Thread, NativeECAddr)) {
+      return Existing;
+    }
+
+    if (!EntryCompileLock.owns_lock()) {
+      EntryCompileLock.lock();
+      if (auto Existing = Thread->LookupCache->FindBlock(Thread, NativeECAddr)) {
+        return Existing;
+      }
+    }
+
+    const auto Target = SyscallHandler->ResolveArm64ECIndirectTarget(Thread, NativeECAddr);
+    if (Target.Kind == HLE::Arm64ECIndirectTargetKind::Uncacheable) {
+      if (LastUncacheableOut) {
+        *LastUncacheableOut = NativeECAddr;
+      }
+      return 0;
+    }
+    if (Target.Kind == HLE::Arm64ECIndirectTargetKind::Deferred) {
+      return 0;
+    }
+
+    alignas(16) std::array<uint8_t, CPU::Arm64ECIndirectTrampolineBlock::MaxBufferSize> TrampBuf {};
+    const auto Built = CPU::BuildArm64ECIndirectTrampolineBlock(TrampBuf, Offsets, NativeECAddr, Target);
+    if (Built.TotalAlignedSize == 0) {
+      if (LastUncacheableOut) {
+        *LastUncacheableOut = NativeECAddr;
+      }
+      return 0;
+    }
+
+    // Trampolines are process-specific (ASLR native DLL bases) and never written to DiskCache.
+    auto LoadedCode = Thread->CPUBackend->LoadCachedCode({TrampBuf.data(), Built.TotalAlignedSize});
+    if (!LoadedCode.BlockBegin) {
+      return 0;
+    }
+
+    // Collect every deduplicated 4 KiB native code page referenced by this trampoline so
+    // NtUnmapViewOfSection / NtProtectVirtualMemory / FlushInstructionCache on any of them
+    // immediately purges the trampoline from L3, L2, and every thread's L1 cache.
+    std::array<uint64_t, 4> UniquePages {};
+    size_t UniquePageCount = 0;
+    const auto AddUniquePage = [&](uint64_t Addr) {
+      const uint64_t Page = Addr & FEXCore::Utils::FEX_PAGE_MASK;
+      for (size_t i = 0; i < UniquePageCount; ++i) {
+        if (UniquePages[i] == Page) {
+          return;
+        }
+      }
+      if (UniquePageCount < UniquePages.size()) {
+        UniquePages[UniquePageCount++] = Page;
+      }
+    };
+
+    AddUniquePage(NativeECAddr);
+    if (Target.Kind == HLE::Arm64ECIndirectTargetKind::DirectEntryThunk || Target.Kind == HLE::Arm64ECIndirectTargetKind::ExitThunkReturn) {
+      AddUniquePage(NativeECAddr - 4);
+      if (Target.Kind == HLE::Arm64ECIndirectTargetKind::DirectEntryThunk && Target.EntryThunk != 0) {
+        AddUniquePage(Target.EntryThunk);
+      }
+    } else if (Target.Kind == HLE::Arm64ECIndirectTargetKind::FastLeaf && Target.NativeBodySize > 1) {
+      AddUniquePage(NativeECAddr + (Target.NativeBodySize - 1));
+    }
+
+    const std::span<const uint64_t> PagesSpan {UniquePages.data(), UniquePageCount};
+    const std::array<uint64_t, 1> EntryRIPs {NativeECAddr};
+    void* HostEntry = LoadedCode.BlockBegin + Built.CodeStartOffset;
+
+    {
+      auto WriteLock = Thread->LookupCache->AcquireWriteLock(Thread);
+      for (uint64_t Page : PagesSpan) {
+        Thread->LookupCache->AddBlockExecutableRange(EntryRIPs, Page, FEXCore::Utils::FEX_PAGE_SIZE, WriteLock);
+      }
+      // BlockBegin == 0 keeps trampolines out of CodeBuffer carry/reuse tables: on CodeBuffer
+      // turnover they are cleanly dropped and re-validated on the next miss.
+      Thread->LookupCache->Shared->AddBlockMapping(NativeECAddr, PagesSpan, HostEntry, WriteLock, /*BlockBegin=*/0, /*Counted=*/false);
+    }
+
+    CachedHostCode = reinterpret_cast<uintptr_t>(HostEntry);
+    Thread->LookupCache->CacheBlockMappingNoLock(NativeECAddr, PagesSpan, CachedHostCode, /*L1Only=*/false);
+  }
+
+  if (RetirePending.load(std::memory_order_acquire) && RetirePending.exchange(false, std::memory_order_acq_rel)) {
+    QueueRetireOldCodeBuffers();
+  }
+
+  return CachedHostCode;
+}
+
+#ifdef ARCHITECTURE_arm64ec
+uintptr_t ContextImpl::CacheArm64ECNativeTrampoline(FEXCore::Core::CpuStateFrame* Frame, uint64_t NativeECAddr) {
+  constexpr size_t ExitECReturnOffset =
+    offsetof(FEXCore::Core::InternalThreadState, ExitFunctionECReturn) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+  static_assert(ExitECReturnOffset % 8 == 0 && ExitECReturnOffset <= 32760, "ExitFunctionECReturn offset must fit scaled ldr immediate");
+  constexpr CPU::Arm64ECIndirectTrampolineOffsets Offsets {
+    .CallRetSP = offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp),
+    .ExitFunctionECDirect = offsetof(FEXCore::Core::CpuStateFrame, Pointers.ExitFunctionECDirect),
+    .ExitFunctionECReturn = ExitECReturnOffset,
+    .DirectCallECLeaf0Arg = offsetof(FEXCore::Core::CpuStateFrame, Pointers.DirectCallECLeaf0Arg),
+    .DirectCallECLeaf1Arg = offsetof(FEXCore::Core::CpuStateFrame, Pointers.DirectCallECLeaf1Arg),
+    .FastLeafQPC = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafQPC),
+    .FastLeafEnterCS = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafEnterCS),
+    .FastLeafLeaveCS = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafLeaveCS),
+    .FastLeafAcquireSRWEx = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafAcquireSRWEx),
+    .FastLeafAcquireSRWSh = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafAcquireSRWSh),
+    .FastLeafReleaseSRWSh = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafReleaseSRWSh),
+    .FastLeafReleaseSRWEx = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafReleaseSRWEx),
+  };
+  return CacheArm64ECNativeTrampolineWithOffsets(Frame, NativeECAddr, Offsets, &Frame->Thread->LastUncacheableNativeEC);
+}
+#endif
+
 uintptr_t ContextImpl::CompileSingleStep(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP) {
   FEXCORE_PROFILE_SCOPED("CompileSingleStep");
   auto Thread = Frame->Thread;
@@ -2190,6 +2322,10 @@ void ContextImpl::InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadS
   // Ensures now-modified mappings aren't cached as being in their previous non-executable state.
   // Accessing FrontendDecoder is safe as the thread's code invalidation mutex must be locked here.
   Thread->FrontendDecoder->ResetExecutableRangeCache();
+#ifdef ARCHITECTURE_arm64ec
+  // Re-evaluate previously uncacheable native ARM64EC targets after protection/remap changes.
+  Thread->LastUncacheableNativeEC = 0;
+#endif
 
   // The thread can have return addresses into a dropped block that it never looked up: direct branches between blocks are linked for
   // all threads as soon as one takes them. So what this thread has cached doesn't tell whether its call-return stack is affected.

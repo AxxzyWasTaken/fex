@@ -5,10 +5,13 @@
 #include <FEXCore/Core/CoreState.h>
 #include <FEXCore/Core/SignalDelegator.h>
 #include <FEXCore/HLE/SyscallHandler.h>
+#include "Interface/Core/CPUBackend.h"
 #include "Interface/IR/IR.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <span>
 
 namespace FEXCore::CPU {
 
@@ -238,6 +241,7 @@ inline Arm64ECFastLeafAddresses EmitArm64ECFastLeaves(ARMEmitter::Emitter& Emit,
   Emit.ldp<IndexType::POST>(XReg::x10, XReg::x11, CallRetSP, 0x10);
   Emit.sub(Size::i64Bit, Reg::r12, Reg::r9, Reg::r10);
   (void)Emit.cbnz(Size::i64Bit, Reg::r12, &l_CallRetMiss);
+  (void)Emit.cbz(Size::i64Bit, Reg::r11, &l_CallRetMiss);
   Emit.ret(XReg::x11);
 
   // ---------------------------------------------------------------------------
@@ -284,6 +288,7 @@ inline Arm64ECFastLeafAddresses EmitArm64ECFastLeaves(ARMEmitter::Emitter& Emit,
   Emit.ldp<IndexType::POST>(XReg::x10, XReg::x11, CallRetSP, 0x10);
   Emit.sub(Size::i64Bit, Reg::r12, Reg::r9, Reg::r10);
   (void)Emit.cbnz(Size::i64Bit, Reg::r12, &l_CallRetMiss);
+  (void)Emit.cbz(Size::i64Bit, Reg::r11, &l_CallRetMiss);
   Emit.ret(XReg::x11);
 
   (void)Emit.Bind(&l_QpcShift32);
@@ -338,6 +343,7 @@ inline Arm64ECFastLeafAddresses EmitArm64ECFastLeaves(ARMEmitter::Emitter& Emit,
   Emit.ldp<IndexType::POST>(XReg::x10, XReg::x11, CallRetSP, 0x10);
   Emit.sub(Size::i64Bit, Reg::r12, Reg::r9, Reg::r10);
   (void)Emit.cbnz(Size::i64Bit, Reg::r12, &l_CallRetMiss);
+  (void)Emit.cbz(Size::i64Bit, Reg::r11, &l_CallRetMiss);
   Emit.ret(XReg::x11);
 
   (void)Emit.Bind(&l_EcsContended);
@@ -388,6 +394,7 @@ inline Arm64ECFastLeafAddresses EmitArm64ECFastLeaves(ARMEmitter::Emitter& Emit,
   Emit.ldp<IndexType::POST>(XReg::x10, XReg::x11, CallRetSP, 0x10);
   Emit.sub(Size::i64Bit, Reg::r12, Reg::r9, Reg::r10);
   (void)Emit.cbnz(Size::i64Bit, Reg::r12, &l_CallRetMiss);
+  (void)Emit.cbz(Size::i64Bit, Reg::r11, &l_CallRetMiss);
   Emit.ret(XReg::x11);
 
   (void)Emit.Bind(&l_LcsRecursive);
@@ -439,6 +446,7 @@ inline Arm64ECFastLeafAddresses EmitArm64ECFastLeaves(ARMEmitter::Emitter& Emit,
   Emit.ldp<IndexType::POST>(XReg::x10, XReg::x11, CallRetSP, 0x10);
   Emit.sub(Size::i64Bit, Reg::r12, Reg::r9, Reg::r10);
   (void)Emit.cbnz(Size::i64Bit, Reg::r12, &l_CallRetMiss);
+  (void)Emit.cbz(Size::i64Bit, Reg::r11, &l_CallRetMiss);
   Emit.ret(XReg::x11);
 
   AlignCode16();
@@ -465,6 +473,7 @@ inline Arm64ECFastLeafAddresses EmitArm64ECFastLeaves(ARMEmitter::Emitter& Emit,
   Emit.ldp<IndexType::POST>(XReg::x10, XReg::x11, CallRetSP, 0x10);
   Emit.sub(Size::i64Bit, Reg::r12, Reg::r9, Reg::r10);
   (void)Emit.cbnz(Size::i64Bit, Reg::r12, &l_CallRetMiss);
+  (void)Emit.cbz(Size::i64Bit, Reg::r11, &l_CallRetMiss);
   Emit.ret(XReg::x11);
 
   (void)Emit.Bind(&l_SrwAcqShRetry);
@@ -497,6 +506,7 @@ inline Arm64ECFastLeafAddresses EmitArm64ECFastLeaves(ARMEmitter::Emitter& Emit,
   Emit.ldp<IndexType::POST>(XReg::x10, XReg::x11, CallRetSP, 0x10);
   Emit.sub(Size::i64Bit, Reg::r12, Reg::r9, Reg::r10);
   (void)Emit.cbnz(Size::i64Bit, Reg::r12, &l_CallRetMiss);
+  (void)Emit.cbz(Size::i64Bit, Reg::r11, &l_CallRetMiss);
   Emit.ret(XReg::x11);
 
   (void)Emit.Bind(&l_SrwRelShRetry);
@@ -524,6 +534,7 @@ inline Arm64ECFastLeafAddresses EmitArm64ECFastLeaves(ARMEmitter::Emitter& Emit,
   Emit.ldp<IndexType::POST>(XReg::x10, XReg::x11, CallRetSP, 0x10);
   Emit.sub(Size::i64Bit, Reg::r12, Reg::r9, Reg::r10);
   (void)Emit.cbnz(Size::i64Bit, Reg::r12, &l_CallRetMiss);
+  (void)Emit.cbz(Size::i64Bit, Reg::r11, &l_CallRetMiss);
   Emit.ret(XReg::x11);
 
   return Addrs;
@@ -606,6 +617,204 @@ inline uint64_t EmitArm64ECInlineQPCFastPath(ARMEmitter::Emitter& Emit, const Ar
   }
 
   return StorePC;
+}
+
+struct Arm64ECIndirectTrampolineOffsets {
+  size_t CallRetSP {};
+  size_t ExitFunctionECDirect {};
+  size_t ExitFunctionECReturn {};
+  size_t DirectCallECLeaf0Arg {};
+  size_t DirectCallECLeaf1Arg {};
+  size_t FastLeafQPC {};
+  size_t FastLeafEnterCS {};
+  size_t FastLeafLeaveCS {};
+  size_t FastLeafAcquireSRWEx {};
+  size_t FastLeafAcquireSRWSh {};
+  size_t FastLeafReleaseSRWSh {};
+  size_t FastLeafReleaseSRWEx {};
+
+  constexpr size_t OffsetOfFastLeaf(FEXCore::HLE::Arm64ECFastLeafKind Kind) const {
+    switch (Kind) {
+    case FEXCore::HLE::Arm64ECFastLeafKind::Direct0Arg: return DirectCallECLeaf0Arg;
+    case FEXCore::HLE::Arm64ECFastLeafKind::Direct1Arg: return DirectCallECLeaf1Arg;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastQPC: return FastLeafQPC;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastEnterCS: return FastLeafEnterCS;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastLeaveCS: return FastLeafLeaveCS;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastAcquireSRWEx: return FastLeafAcquireSRWEx;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastAcquireSRWSh: return FastLeafAcquireSRWSh;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastReleaseSRWSh: return FastLeafReleaseSRWSh;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastReleaseSRWEx: return FastLeafReleaseSRWEx;
+    default: return 0;
+    }
+  }
+};
+
+// Materializes a 64-bit constant using the minimal movz/movk sequence (1-3 instructions for
+// 48-bit Windows user VAs, zero data-cache loads, 100% position-independent).
+inline void EmitArm64ECMovImm64(ARMEmitter::Emitter& Emit, ARMEmitter::XRegister Dst, uint64_t Value) {
+  if (Value == 0) {
+    Emit.movz(Dst, 0);
+    return;
+  }
+  bool Emitted = false;
+  for (uint32_t Shift = 0; Shift < 64; Shift += 16) {
+    const uint32_t Part = static_cast<uint32_t>((Value >> Shift) & 0xFFFFU);
+    if (Part != 0) {
+      if (!Emitted) {
+        Emit.movz(Dst, Part, Shift);
+        Emitted = true;
+      } else {
+        Emit.movk(Dst, Part, Shift);
+      }
+    }
+  }
+}
+
+// Emit a per-target L1-cached ARM64EC indirect native-call trampoline directly into Emit.
+// Entry state matches an L1 indirect CALL/JMP/RET hit from JIT code:
+//   x28 = STATE (CpuStateFrame*), x23 = guest RSP, x17 = REG_CALLRET_SP, x18 = TEB,
+//   sp = EmulatorStackBase, InSimulation == 1, x0..x8/x19..x27/v0..v15 live,
+//   x9/x10/x11/x12 scratch.
+// Returns the number of bytes emitted (0 if Target is uncacheable/invalid).
+inline size_t EmitArm64ECIndirectTrampoline(ARMEmitter::Emitter& Emit, const Arm64ECIndirectTrampolineOffsets& Offsets,
+                                            uint64_t NativeECAddr, const FEXCore::HLE::Arm64ECIndirectTarget& Target) {
+  using namespace ARMEmitter;
+
+  constexpr auto StateReg = XReg::x28;
+  constexpr auto GuestRSP = XReg::x23;
+  constexpr auto CallRetSP = XReg::x17;
+
+  const uintptr_t Start = Emit.GetCursorAddress<uintptr_t>();
+
+  switch (Target.Kind) {
+  case FEXCore::HLE::Arm64ECIndirectTargetKind::DirectEntryThunk: {
+    if (!Target.EntryThunk || !Offsets.ExitFunctionECDirect) {
+      return 0;
+    }
+    // Hoist the STATE pointer load before the ALU setup to hide L1D load-use latency.
+    Emit.ldr(XReg::x11, StateReg, Offsets.ExitFunctionECDirect);
+    Emit.str(CallRetSP, StateReg, Offsets.CallRetSP);
+    Emit.add(Size::i64Bit, Reg::rsp, GuestRSP.R(), 0);
+    EmitArm64ECMovImm64(Emit, XReg::x9, NativeECAddr);
+
+    const int64_t Delta = static_cast<int64_t>(Target.EntryThunk - NativeECAddr);
+    const uint64_t AbsDelta = Delta >= 0 ? static_cast<uint64_t>(Delta) : static_cast<uint64_t>(-Delta);
+    if (AbsDelta < (1ULL << 24)) {
+      const uint32_t Hi12 = static_cast<uint32_t>((AbsDelta >> 12) & 0xFFFU);
+      const uint32_t Lo12 = static_cast<uint32_t>(AbsDelta & 0xFFFU);
+      if (Delta >= 0) {
+        if (Hi12 != 0 && Lo12 != 0) {
+          Emit.add(Size::i64Bit, Reg::r10, Reg::r9, Hi12, /*LSL12=*/true);
+          Emit.add(Size::i64Bit, Reg::r10, Reg::r10, Lo12);
+        } else if (Hi12 != 0) {
+          Emit.add(Size::i64Bit, Reg::r10, Reg::r9, Hi12, /*LSL12=*/true);
+        } else {
+          Emit.add(Size::i64Bit, Reg::r10, Reg::r9, Lo12);
+        }
+      } else {
+        if (Hi12 != 0 && Lo12 != 0) {
+          Emit.sub(Size::i64Bit, Reg::r10, Reg::r9, Hi12, /*LSL12=*/true);
+          Emit.sub(Size::i64Bit, Reg::r10, Reg::r10, Lo12);
+        } else if (Hi12 != 0) {
+          Emit.sub(Size::i64Bit, Reg::r10, Reg::r9, Hi12, /*LSL12=*/true);
+        } else {
+          Emit.sub(Size::i64Bit, Reg::r10, Reg::r9, Lo12);
+        }
+      }
+    } else {
+      EmitArm64ECMovImm64(Emit, XReg::x10, Target.EntryThunk);
+    }
+
+    Emit.br(XReg::x11);
+    break;
+  }
+
+  case FEXCore::HLE::Arm64ECIndirectTargetKind::FastLeaf: {
+    const size_t PtrOffset = Offsets.OffsetOfFastLeaf(Target.FastLeafKind);
+    if (!PtrOffset) {
+      return 0;
+    }
+    // Load dynamically from Frame->Pointers.FastLeaf* so RevokedFastLeafMask updates
+    // redirect to LeafFallbackEC without touching the cached trampoline.
+    Emit.ldr(XReg::x11, StateReg, PtrOffset);
+    EmitArm64ECMovImm64(Emit, XReg::x9, NativeECAddr);
+    Emit.br(XReg::x11);
+    break;
+  }
+
+  case FEXCore::HLE::Arm64ECIndirectTargetKind::ExitThunkReturn: {
+    if (!Offsets.ExitFunctionECReturn) {
+      return 0;
+    }
+    Emit.ldr(XReg::x11, StateReg, Offsets.ExitFunctionECReturn);
+    Emit.str(CallRetSP, StateReg, Offsets.CallRetSP);
+    Emit.add(Size::i64Bit, Reg::rsp, GuestRSP.R(), 0);
+    EmitArm64ECMovImm64(Emit, XReg::x9, NativeECAddr);
+    Emit.br(XReg::x11);
+    break;
+  }
+
+  default: return 0;
+  }
+
+  return Emit.GetCursorAddress<uintptr_t>() - Start;
+}
+
+struct Arm64ECIndirectTrampolineBlock {
+  static constexpr size_t MaxBufferSize = 160;
+  size_t TotalAlignedSize {};
+  size_t CodeStartOffset {};
+  size_t CodeSize {};
+};
+
+// Packages a per-target indirect native-EC trampoline into a valid 16-byte-aligned CodeBuffer
+// block with JITCodeHeader and JITCodeTail so BlockStartBitmap, GetBlockInfoFromHostPC, and
+// RestoreRIPFromHostPC handle any host PC inside the trampoline cleanly.
+inline Arm64ECIndirectTrampolineBlock BuildArm64ECIndirectTrampolineBlock(std::span<uint8_t> OutBuf,
+                                                                          const Arm64ECIndirectTrampolineOffsets& Offsets,
+                                                                          uint64_t NativeECAddr,
+                                                                          const FEXCore::HLE::Arm64ECIndirectTarget& Target) {
+  static_assert(sizeof(CPUBackend::JITCodeHeader) == 4, "Unexpected JITCodeHeader size");
+  constexpr size_t CodeStartOffset = sizeof(CPUBackend::JITCodeHeader);
+  constexpr size_t MaxCodeBytes = 48; // <= 11 instructions max (44 bytes)
+  if (OutBuf.size() < CodeStartOffset + MaxCodeBytes + 8 + sizeof(CPUBackend::JITCodeTail) + 16) {
+    return {};
+  }
+
+  std::memset(OutBuf.data(), 0, OutBuf.size());
+
+  ARMEmitter::Emitter Emit(OutBuf.data() + CodeStartOffset, MaxCodeBytes);
+  const size_t CodeSize = EmitArm64ECIndirectTrampoline(Emit, Offsets, NativeECAddr, Target);
+  if (CodeSize == 0) {
+    return {};
+  }
+
+  const size_t TailOffset = (CodeStartOffset + CodeSize + 7U) & ~size_t {7U};
+  const size_t TotalAlignedSize = (TailOffset + sizeof(CPUBackend::JITCodeTail) + 15U) & ~size_t {15U};
+  if (TotalAlignedSize > OutBuf.size()) {
+    return {};
+  }
+
+  CPUBackend::JITCodeHeader Header {};
+  Header.OffsetToBlockTail = static_cast<uint32_t>(TailOffset);
+  std::memcpy(OutBuf.data(), &Header, sizeof(Header));
+
+  CPUBackend::JITCodeTail Tail {};
+  Tail.Size = TotalAlignedSize;
+  Tail.RIP = NativeECAddr;
+  Tail.GuestSize = Target.NativeBodySize ? Target.NativeBodySize : 4;
+  Tail.NumberOfRIPEntries = 0;
+  Tail.OffsetToRIPEntries = 0;
+  Tail.SpinLockFutex = 0;
+  Tail.StackSize = 0;
+  Tail.SingleInst = false;
+  std::memcpy(OutBuf.data() + TailOffset, &Tail, sizeof(Tail));
+
+  return {
+    .TotalAlignedSize = TotalAlignedSize,
+    .CodeStartOffset = CodeStartOffset,
+    .CodeSize = CodeSize,
+  };
 }
 
 } // namespace FEXCore::CPU

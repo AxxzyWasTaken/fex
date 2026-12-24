@@ -129,12 +129,18 @@ struct alignas(FEXCore::Utils::FEX_PAGE_SIZE) InternalThreadState : public FEXCo
   alignas(FEXCore::Utils::FEX_PAGE_SIZE) uint8_t InterruptFaultPage[FEXCore::Utils::FEX_PAGE_SIZE];
 
 #ifdef ARCHITECTURE_arm64ec
-  // Direct exit-thunk return handler used by Dispatcher::l_ExitReturnToEC (placed after
-  // InterruptFaultPage so BaseFrameState -> InterruptFaultPage offset stays 3776 bytes).
+  // Direct exit-thunk return handler used by Dispatcher::l_ExitReturnToEC and indirect
+  // exit-thunk return trampolines (placed after InterruptFaultPage so BaseFrameState ->
+  // InterruptFaultPage offset stays 3776 bytes).
   uint64_t ExitFunctionECReturn {};
   // Fused ARM64EC entry+call+return stubs indexed by (Arm64ECStandardEntryThunkKind - 1).
   // Overwritten with &ExitFunctionEC if fused-entry assumptions are ever revoked.
   uint64_t ExitFunctionECFused[FEXCore::ARM64EC_FUSED_ENTRY_COUNT] {};
+  // Last native ARM64EC target that failed indirect-trampoline cacheability on this thread
+  // (e.g. RWX/JIT native page or [NativePC-4] == 0). Checked in Dispatcher::LoopTopECCheck
+  // before spilling so hot uncacheable native targets skip the cold C++ helper; cleared on
+  // code invalidation so remapped/reprotected targets are re-evaluated.
+  uint64_t LastUncacheableNativeEC {};
 #endif
 };
 static_assert(std::is_standard_layout_v<FEXCore::Core::InternalThreadState>);

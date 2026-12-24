@@ -1271,6 +1271,35 @@ FEXCore::HLE::Arm64ECFastLeafKind ClassifyArm64ECFastLeaf(uint64_t NativeECAddre
   return Revived == FEXCore::HLE::Arm64ECFastLeafKind::None ? FEXCore::HLE::Arm64ECFastLeafKind::NoneUncacheable : Revived;
 }
 
+uint32_t LookupArm64ECFastLeafBodySize(uint64_t NativeECAddress) {
+  const size_t Count = FastLeafCount.load(std::memory_order_acquire);
+  for (size_t i = 0; i < Count; ++i) {
+    const auto& Entry = FastLeafEntries[i];
+    if (Entry.NativeECAddr == NativeECAddress) {
+      return Entry.CodeHashLen ? Entry.CodeHashLen : 4U;
+    }
+  }
+  return 4U;
+}
+
+bool IsArm64ECFastLeafPermanentlyRevoked(uint64_t NativeECAddress) {
+  const size_t Count = FastLeafCount.load(std::memory_order_acquire);
+  const uint32_t Revoked = RevokedFastLeafMask.load(std::memory_order_acquire);
+  for (size_t i = 0; i < Count; ++i) {
+    const auto& Entry = FastLeafEntries[i];
+    if (Entry.NativeECAddr != NativeECAddress) {
+      continue;
+    }
+    if (Entry.NativeRevoked.load(std::memory_order_acquire)) {
+      return true;
+    }
+    if (IsDirectLeafKind(Entry.Kind) && (Revoked & (1U << FEXCore::ToUnderlying(Entry.Kind))) != 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void ApplyFastLeafPointersToFrame(FEXCore::Core::CpuStateFrame* Frame) {
   if (!Frame || !SignalDelegator) {
     return;
@@ -2087,6 +2116,117 @@ private:
     }
 
     return EntryThunk;
+  }
+
+  FEXCore::HLE::Arm64ECIndirectTarget ResolveArm64ECIndirectTarget(FEXCore::Core::InternalThreadState*,
+                                                                   uint64_t NativeECAddress) const override {
+    using Kind = FEXCore::HLE::Arm64ECIndirectTargetKind;
+    if (!InvalidationTracker) {
+      return {Kind::Deferred};
+    }
+
+    if ((NativeECAddress & 3ULL) != 0 || NativeECAddress < 4 || NativeECAddress >= (1ULL << 47) || !RtlIsEcCode(NativeECAddress)) {
+      return {Kind::Uncacheable};
+    }
+
+    const auto EnsureTrackedReadOnlyExec = [](uint64_t Addr) -> bool {
+      const auto Range = InvalidationTracker->QueryExecutableRange(Addr);
+      return Range.Size != 0 && !Range.Writable;
+    };
+
+    // Case B: Verified ARM64EC fast leaf (Direct0Arg, Direct1Arg, FastQPC, EnterCS/LeaveCS, SRWLock).
+    const auto LeafKind = ::ClassifyArm64ECFastLeaf(NativeECAddress);
+    if (LeafKind == FEXCore::HLE::Arm64ECFastLeafKind::NoneUncacheable) {
+      if (!::IsArm64ECFastLeafPermanentlyRevoked(NativeECAddress)) {
+        // Registration or revival was transiently deferred (ThreadCreationMutex busy); retry later.
+        return {Kind::Deferred};
+      }
+      // Permanently revoked fast leaf: fall through to Case A/C entry-thunk resolution.
+    } else if (LeafKind != FEXCore::HLE::Arm64ECFastLeafKind::None) {
+      const uint32_t BodySize = ::LookupArm64ECFastLeafBodySize(NativeECAddress);
+      if (!EnsureTrackedReadOnlyExec(NativeECAddress)) {
+        return {Kind::Uncacheable};
+      }
+      if (BodySize > 1 && (((NativeECAddress + (BodySize - 1)) >> 12) != (NativeECAddress >> 12))) {
+        if (!EnsureTrackedReadOnlyExec(NativeECAddress + (BodySize - 1))) {
+          return {Kind::Uncacheable};
+        }
+      }
+      return {Kind::FastLeaf, LeafKind, 0, BodySize};
+    }
+
+    // Require both [NativeECAddress - 4, NativeECAddress) and [NativeECAddress, NativeECAddress + 4)
+    // to lie in committed PAGE_EXECUTE_READ MEM_IMAGE memory (exact equality rejects PAGE_GUARD
+    // and writable/JIT pages).
+    MEMORY_BASIC_INFORMATION TargetInfo {};
+    if (!::VirtualQuery(reinterpret_cast<LPCVOID>(NativeECAddress - 4), &TargetInfo, sizeof(TargetInfo)) ||
+        TargetInfo.State != MEM_COMMIT || TargetInfo.Type != MEM_IMAGE || TargetInfo.Protect != PAGE_EXECUTE_READ ||
+        !TargetInfo.AllocationBase) {
+      return {Kind::Uncacheable};
+    }
+    const uintptr_t TargetRegionEnd = reinterpret_cast<uintptr_t>(TargetInfo.BaseAddress) + TargetInfo.RegionSize;
+    if (NativeECAddress + 4 > TargetRegionEnd) {
+      // Handle rare page-boundary split where NativeECAddress - 4 and NativeECAddress are in
+      // adjacent PAGE_EXECUTE_READ regions of the same image.
+      if (NativeECAddress > TargetRegionEnd) {
+        return {Kind::Uncacheable};
+      }
+      MEMORY_BASIC_INFORMATION EntryInfo {};
+      if (!::VirtualQuery(reinterpret_cast<LPCVOID>(NativeECAddress), &EntryInfo, sizeof(EntryInfo)) || EntryInfo.State != MEM_COMMIT ||
+          EntryInfo.Type != MEM_IMAGE || EntryInfo.Protect != PAGE_EXECUTE_READ ||
+          EntryInfo.AllocationBase != TargetInfo.AllocationBase) {
+        return {Kind::Uncacheable};
+      }
+      const uintptr_t EntryRegionEnd = reinterpret_cast<uintptr_t>(EntryInfo.BaseAddress) + EntryInfo.RegionSize;
+      if (NativeECAddress + 4 > EntryRegionEnd) {
+        return {Kind::Uncacheable};
+      }
+    }
+
+    if (!EnsureTrackedReadOnlyExec(NativeECAddress - 4)) {
+      return {Kind::Uncacheable};
+    }
+    if (((NativeECAddress - 4) >> 12) != (NativeECAddress >> 12) && !EnsureTrackedReadOnlyExec(NativeECAddress)) {
+      return {Kind::Uncacheable};
+    }
+
+    int32_t RawWord {};
+    if (FEXCore::FaultSafeGuestRead::CopyGuestBytes(&RawWord, reinterpret_cast<const void*>(NativeECAddress - 4), sizeof(RawWord)) !=
+        sizeof(RawWord)) {
+      return {Kind::Uncacheable};
+    }
+
+    if (RawWord == 0) {
+      return {Kind::Uncacheable};
+    }
+
+    // Case C: Return to an ARM64EC exit thunk (`blr x16` == 0xd63f0200 at [NativeECAddress - 4]).
+    if (static_cast<uint32_t>(RawWord) == 0xd63f0200U) {
+      return {Kind::ExitThunkReturn, FEXCore::HLE::Arm64ECFastLeafKind::None, 0, 4};
+    }
+
+    // Case A: Standard ARM64EC entry-thunk export.
+    const int64_t Offset = static_cast<int64_t>(RawWord) & ~int64_t {3};
+    const uint64_t EntryThunk = NativeECAddress + static_cast<uint64_t>(Offset);
+    if (EntryThunk == NativeECAddress || (EntryThunk & 3ULL) != 0 || EntryThunk >= (1ULL << 47) || !RtlIsEcCode(EntryThunk)) {
+      return {Kind::Uncacheable};
+    }
+
+    MEMORY_BASIC_INFORMATION ThunkInfo {};
+    if (!::VirtualQuery(reinterpret_cast<LPCVOID>(EntryThunk), &ThunkInfo, sizeof(ThunkInfo)) || ThunkInfo.State != MEM_COMMIT ||
+        ThunkInfo.Type != MEM_IMAGE || ThunkInfo.Protect != PAGE_EXECUTE_READ || ThunkInfo.AllocationBase != TargetInfo.AllocationBase) {
+      return {Kind::Uncacheable};
+    }
+    const uintptr_t ThunkRegionEnd = reinterpret_cast<uintptr_t>(ThunkInfo.BaseAddress) + ThunkInfo.RegionSize;
+    if (EntryThunk + 4 > ThunkRegionEnd) {
+      return {Kind::Uncacheable};
+    }
+
+    if (!EnsureTrackedReadOnlyExec(EntryThunk)) {
+      return {Kind::Uncacheable};
+    }
+
+    return {Kind::DirectEntryThunk, FEXCore::HLE::Arm64ECFastLeafKind::None, EntryThunk, 4};
   }
 };
 } // namespace Exception

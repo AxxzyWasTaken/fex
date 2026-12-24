@@ -35,6 +35,21 @@ enum class Arm64ECFastLeafKind : uint8_t {
   NoneUncacheable,
 };
 
+enum class Arm64ECIndirectTargetKind : uint8_t {
+  Uncacheable = 0,  // Permanently uncacheable (RWX, non-MEM_IMAGE, [pc-4]==0, etc.)
+  Deferred,         // Temporarily uncacheable (e.g. FastLeaf registration deferred); retry later
+  DirectEntryThunk, // Case A: immutable MEM_IMAGE RX entry thunk resolved
+  FastLeaf,         // Case B: verified Arm64ECFastLeaf target
+  ExitThunkReturn,  // Case C: immutable MEM_IMAGE RX `blr x16` (0xd63f0200) return site
+};
+
+struct Arm64ECIndirectTarget {
+  Arm64ECIndirectTargetKind Kind {Arm64ECIndirectTargetKind::Uncacheable};
+  Arm64ECFastLeafKind FastLeafKind {Arm64ECFastLeafKind::None};
+  uint64_t EntryThunk {};
+  uint32_t NativeBodySize {4};
+};
+
 struct ExecutableRangeInfo {
   uint64_t Base;
   uint64_t Size;
@@ -106,6 +121,14 @@ public:
   // across arbitrary MEM_IMAGE DLLs.
   virtual Arm64ECEntryThunkInfo ResolveArm64ECEntryThunkInfo(uint64_t BlockEntry, uint64_t NativeECAddress) const {
     return {ResolveArm64ECEntryThunk(BlockEntry, NativeECAddress)};
+  }
+
+  // Classifies and validates a native ARM64EC indirect target for per-target L1 trampoline
+  // caching (fast leaf, immutable MEM_IMAGE RX entry thunk, or immutable `blr x16` return site).
+  // Implementations must ensure all referenced native pages are tracked in InvalidationTracker
+  // and non-writable so unload / VirtualProtect invalidation purges the trampoline immediately.
+  virtual Arm64ECIndirectTarget ResolveArm64ECIndirectTarget(FEXCore::Core::InternalThreadState* Thread, uint64_t NativeECAddress) const {
+    return {};
   }
 };
 } // namespace FEXCore::HLE
