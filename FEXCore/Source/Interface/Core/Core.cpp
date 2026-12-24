@@ -572,6 +572,9 @@ bool ContextImpl::ParkThread(FEXCore::Core::InternalThreadState* Thread) {
 
   {
     std::shared_lock lk(CodeInvalidationMutex);
+    if (!Thread->LookupCache->GiveBackGrownL1(Thread)) {
+      return false;
+    }
     if (Thread->CPUBackend->ReleaseOldCodeBuffers()) {
       Thread->CurrentFrame->SeenCodeDrops = STALE_CACHES;
     }
@@ -831,6 +834,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
 
       // Reset any block-specific state
       Thread->OpDispatcher->StartNewBlock();
+      Thread->OpDispatcher->SetGuestBlock({Block.DecodedInstructions, Block.NumInstructions});
 
       const uint64_t InstsInBlock = Block.NumInstructions;
       if (InstsInBlock == 0) {
@@ -1591,6 +1595,25 @@ uintptr_t ContextImpl::CompileSingleStep(FEXCore::Core::CpuStateFrame* Frame, ui
   return (uintptr_t)CodePtr;
 }
 
+void ContextImpl::PrepareForProcessEnd() {
+  // Usually this takes a few milliseconds. But the disk can be slow, and some versions of Wine stop a thread at any point, so it can hold a
+  // lock that the threads of FEXCore wait for. The process must end in any case.
+  const auto Deadline = std::chrono::steady_clock::now() + std::chrono::seconds {2};
+  DiskCache.StopStoring(Deadline);
+
+  {
+    const auto lk = TryLockUntil(CodeBufferRetirerLock, Deadline);
+    if (!lk) {
+      return;
+    }
+    ProcessEnds = true;
+  }
+  // Not under the lock, see PrepareForRightsChange. Nothing starts or replaces the thread any more.
+  if (CodeBufferRetirer) {
+    CodeBufferRetirer->Finish(Deadline);
+  }
+}
+
 void ContextImpl::QueueRetireOldCodeBuffers() {
   struct RetireWork final : WorkQueueThread::WorkItem {
     explicit RetireWork(ContextImpl* CTX)
@@ -1602,6 +1625,10 @@ void ContextImpl::QueueRetireOldCodeBuffers() {
   };
 
   std::scoped_lock lk {CodeBufferRetirerLock};
+  if (ProcessEnds) {
+    // The old code buffers just stay.
+    return;
+  }
   if (!CodeBufferRetirer) {
     CodeBufferRetirer = fextl::make_unique<WorkQueueThread>(FEXCore::Threads::Flags {.Internal = true}, "FEX:CodeBuffers");
   }
