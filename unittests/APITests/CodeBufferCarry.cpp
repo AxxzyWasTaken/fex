@@ -55,7 +55,7 @@ struct CarryEnv {
   GuestToHostMap::SurvivingBlocks Find(size_t MaxBytes) {
     GuestToHostMap::SurvivorSearch Search {Map, MaxBytes};
     Search.Run([](auto&& Step) { return Step(); });
-    auto Survivors = Search.Take(SIZE_MAX);
+    auto Survivors = Search.Take(SIZE_MAX, SIZE_MAX);
     CHECK_FALSE(Search.HasMore());
     return Survivors;
   }
@@ -188,7 +188,7 @@ TEST_CASE("CodeBufferCarry - code that is dropped during the search isn't carrie
     // One at a time, as large generations are copied in several steps too
     size_t NumTaken = 0;
     while (Search.HasMore()) {
-      for (const auto& Block : Search.Take(1).Blocks) {
+      for (const auto& Block : Search.Take(1, SIZE_MAX).Blocks) {
         CHECK(Block.Begin == Env.Host(NumTaken));
         ++NumTaken;
       }
@@ -235,7 +235,7 @@ TEST_CASE("CodeBufferCarry - the search goes through a large generation in small
 
   size_t Next = 0;
   while (Search.HasMore()) {
-    const auto Survivors = Search.Take(64);
+    const auto Survivors = Search.Take(64, SIZE_MAX);
     CHECK(Survivors.Blocks.size() <= 64);
     CHECK(Survivors.Links.size() == Survivors.Blocks.size() - (Next == 0));
     for (const auto& Block : Survivors.Blocks) {
@@ -244,6 +244,28 @@ TEST_CASE("CodeBufferCarry - the search goes through a large generation in small
     }
   }
   CHECK(Next == NumBlocks);
+}
+
+TEST_CASE("CodeBufferCarry - a step takes fewer blocks if they are large") {
+  CarryEnv Env;
+  for (size_t i = 0; i < 8; ++i) {
+    Env.AddBlock(i);
+    Env.Use(i);
+  }
+  GuestToHostMap::SurvivorSearch Search {Env.Map, 64 * 8};
+  Search.Run([](auto&& Step) { return Step(); });
+  REQUIRE(Search.NumFound() == 8);
+
+  CHECK(Search.Take(8, 64 * 4 - 1).Blocks.size() == 3);
+  CHECK(Search.Take(2, 64 * 4).Blocks.size() == 2);
+  // One that is too large alone still gets its turn.
+  CHECK(Search.Take(8, 1).Blocks.size() == 1);
+  CHECK(Search.HasMore());
+  const auto Rest = Search.Take(8, SIZE_MAX);
+  REQUIRE(Rest.Blocks.size() == 2);
+  CHECK(Rest.Blocks[0].Begin == Env.Host(6));
+  CHECK(Rest.Blocks[1].Begin == Env.Host(7));
+  CHECK_FALSE(Search.HasMore());
 }
 
 TEST_CASE("CodeBufferCarry - a retired generation can be reused once its links are severed") {

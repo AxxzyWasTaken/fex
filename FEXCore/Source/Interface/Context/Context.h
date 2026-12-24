@@ -487,12 +487,13 @@ public:
   // For a counted unit that was entered often enough: translates its code again, see Frontend::Decoder::UnitKind.
   uintptr_t CompileHotBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP);
 
-  // Copies the blocks likely to run again into the latest CodeBuffer generation (see CarrySurvivingBlocks), then drops lookup data
-  // of every generation older than the latest one and clears the thread-local caches of all threads still executing from those
-  // generations, so that they return to the dispatcher at their next block exit and migrate to the latest generation. Then severs
-  // the block links of those generations. Runs on CodeBufferRetirer, without the CodeInvalidationMutex held; takes it exclusively
-  // for a short part, and shared for each of many small steps. As soon as a thread that changes code waits for it, all others have to
-  // wait as well, so holding it for long would stop the program.
+  // Copies the blocks likely to run again into the next CodeBuffer generation (see CarrySurvivingBlocks) and makes that the latest one,
+  // if no thread that ran out of space has done so already. Then drops lookup data of every generation older than the latest one and
+  // clears the thread-local caches of all threads still executing from those generations, so that they return to the dispatcher at
+  // their next block exit and migrate to the latest generation. Then severs the block links of those generations. Runs on
+  // CodeBufferRetirer, without the CodeInvalidationMutex held; takes it exclusively for a short part, and shared for each of many small
+  // steps. As soon as a thread that changes code waits for it, all others have to wait as well, so holding it for long would stop the
+  // program.
   void RetireOldCodeBuffers();
   // One RetireOldCodeBuffers at a time. Everything it does is done under CodeInvalidationMutex as well, one consistent step after the
   // other. So a fork, which holds that exclusively, only cuts it short.

@@ -407,11 +407,16 @@ bool GuestToHostMap::SurvivorSearch::FollowExits() {
   return !Pending.empty();
 }
 
-GuestToHostMap::SurvivingBlocks GuestToHostMap::SurvivorSearch::Take(size_t Count) {
+GuestToHostMap::SurvivingBlocks GuestToHostMap::SurvivorSearch::Take(size_t Count, size_t MaxSize) {
   auto lk = Map.AcquireReadLock();
   SurvivingBlocks Survivors;
+  size_t TotalSize = 0;
   for (; Count && HasMore(); --Count) {
-    const auto [Begin, Size] = Found[NumTaken++];
+    const auto [Begin, Size] = Found[NumTaken];
+    if (TotalSize && TotalSize + Size > MaxSize) {
+      break;
+    }
+    ++NumTaken;
     const auto Record = Map.Blocks.find(Begin);
     if (Record == Map.Blocks.end()) {
       continue;
@@ -435,6 +440,7 @@ GuestToHostMap::SurvivingBlocks GuestToHostMap::SurvivorSearch::Take(size_t Coun
       Survivors.Links.push_back({reinterpret_cast<FEXCore::Context::ExitFunctionLinkData*>(Exit.Address), Survivors.Blocks.size(), Exit.Delinker});
     }
     Survivors.Blocks.emplace_back(std::move(Block));
+    TotalSize += Size;
   }
   return Survivors;
 }

@@ -400,9 +400,10 @@ struct GuestToHostMap {
       return Bytes;
     }
 
-    // Returns the next of the found blocks that are still there, out of Count at most. Requires CodeInvalidationMutex to be held until
-    // they are copied. HasMore tells whether there are any left.
-    SurvivingBlocks Take(size_t Count);
+    // Returns the next of the found blocks that are still there, out of Count at most. If they have more than MaxSize bytes of host code
+    // together, it returns fewer of them, but at least one. Requires CodeInvalidationMutex to be held until they are copied. HasMore
+    // tells whether there are any left.
+    SurvivingBlocks Take(size_t Count, size_t MaxSize);
     bool HasMore() const {
       return NumTaken < Found.size();
     }
@@ -450,8 +451,9 @@ struct GuestToHostMap {
   };
 
   // Set once the blocks of this generation are about to be copied into the next one: no link is recorded after that, so that the
-  // copies can be linked as the originals are (see ContextImpl::CarrySurvivingBlocks). Guarded by BlockLinksLock.
-  bool LinksFrozen {};
+  // copies can be linked as the originals are (see ContextImpl::CarrySurvivingBlocks). Set under BlockLinksLock, which whoever wants to
+  // record a link holds when checking this.
+  std::atomic<bool> LinksFrozen {};
 
   // Set from when this generation replaces another one until the blocks carried over from that one are in place: a thread that moves
   // here meanwhile doesn't find its working set yet (see LookupCache::MoveToGuestToHostMap).

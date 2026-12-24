@@ -1631,28 +1631,35 @@ void ContextImpl::RetireOldCodeBuffers() {
   // 1. Copy the blocks that keep running across generations from the one about to be retired into the newest one now,
   //    instead of having every thread come back for them one cache miss at a time. Threads keep running and compiling
   //    meanwhile.
-  auto Latest = GetLatest();
-  if (CanCarryBlocks()) {
-    fextl::shared_ptr<CPU::CodeBuffer> Source;
-    RunRetireStep([&] {
-      {
-        std::scoped_lock lk {CodeBufferListLock};
-        for (auto& Weak : CodeBufferList) {
-          if (auto Strong = Weak.lock(); Strong && Strong != Latest && !Strong->Retired) {
-            Source = std::move(Strong);
-          }
+  fextl::shared_ptr<CPU::CodeBuffer> Latest, Source;
+  RunRetireStep([&] {
+    // Another thread can replace it at any time, also while this one waits for the lock.
+    Latest = GetLatest();
+    if (!CanCarryBlocks()) {
+      return false;
+    }
+    {
+      std::scoped_lock lk {CodeBufferListLock};
+      for (auto& Weak : CodeBufferList) {
+        auto Strong = Weak.lock();
+        if (Strong == Latest) {
+          // What comes after it is newer, and has nothing to carry into this one.
+          break;
+        }
+        if (Strong && !Strong->Retired) {
+          Source = std::move(Strong);
         }
       }
-      if (!Source && Latest->NearlyFull.load(std::memory_order_relaxed)) {
-        // Threads still have some space there, and go on in it until the next one has their blocks.
-        Source = std::move(Latest);
-        Latest = PrepareNextCodeBuffer(Source);
-      }
-      return false;
-    });
-    if (Source) {
-      CarrySurvivingBlocks(*Source, *Latest);
     }
+    if (!Source && Latest->NearlyFull.load(std::memory_order_relaxed)) {
+      // Threads still have some space there, and go on in it until the next one has their blocks.
+      Source = std::move(Latest);
+      Latest = PrepareNextCodeBuffer(Source);
+    }
+    return false;
+  });
+  if (Source) {
+    CarrySurvivingBlocks(*Source, *Latest);
   }
   // Also when nothing was carried. A generation that replaced Latest meanwhile waits for its own turn.
   Latest->LookupCache->CarryPending.store(false, std::memory_order_release);
@@ -1795,7 +1802,7 @@ void ContextImpl::CarrySurvivingBlocks(CPU::CodeBuffer& Source, CPU::CodeBuffer&
   const bool Started = RunRetireStep([&] {
     std::lock_guard LinksLk(SourceMap.BlockLinksLock);
     // If it is set, a parent process has started this before it forked.
-    return !std::exchange(SourceMap.LinksFrozen, true);
+    return !SourceMap.LinksFrozen.exchange(true, std::memory_order_relaxed);
   });
   if (!Started) {
     return;
@@ -1832,6 +1839,7 @@ void ContextImpl::CarrySurvivingBlocks(CPU::CodeBuffer& Source, CPU::CodeBuffer&
   //
   // CarriedStorage lets threads that move into Latest repopulate L1/L2 without touching Map.Lock.
   constexpr size_t BlocksPerStep = 64;
+  constexpr size_t BytesPerStep = 256 * 1024;
   struct CopiedBlocks {
     uint8_t* Begin;
     size_t Size;
@@ -1840,7 +1848,7 @@ void ContextImpl::CarrySurvivingBlocks(CPU::CodeBuffer& Source, CPU::CodeBuffer&
   fextl::vector<CopiedBlocks> Copies;
   size_t NumCopied = 0;
   const auto CopyNext = [&] {
-    const auto Survivors = Search.Take(BlocksPerStep);
+    const auto Survivors = Search.Take(BlocksPerStep, BytesPerStep);
     size_t Size = 0;
     for (const auto& Block : Survivors.Blocks) {
       Size += AlignUp(Block.Size, 16);

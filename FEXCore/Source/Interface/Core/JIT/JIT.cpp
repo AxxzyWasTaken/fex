@@ -651,6 +651,12 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
     }
   }
 
+  // No links are made while the blocks of this generation are being copied, see below. This exit gets here again and again until that is
+  // done, so don't have it take the locks each time.
+  if (HostCode && Thread->LookupCache->Shared->LinksFrozen.load(std::memory_order_relaxed)) {
+    return HostCode;
+  }
+
   // Only record links for callsites that live in the generation currently being written to or in a mapped code
   // cache file. A block of an older generation may still execute (e.g. after returning from a signal handler);
   // linking it would store a delinker for a callsite that outlives the generation's lookup data and its memory.
@@ -688,7 +694,7 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
     std::lock_guard LinksLk(SharedMap->BlockLinksLock);
     // The blocks of this generation are being copied into the next one (see ContextImpl::CarrySurvivingBlocks), which needs to know
     // every link they have. Run the target unlinked; this thread leaves the generation soon.
-    if (SharedMap->LinksFrozen) {
+    if (SharedMap->LinksFrozen.load(std::memory_order_relaxed)) {
       return HostCode;
     }
     // Patched and recorded under one hold of BlockLinksLock, so that whoever freezes the links knows of every patched exit.

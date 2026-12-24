@@ -328,7 +328,7 @@ void SharedCodeBufferManager::UnlockAfterFork(bool Child) {
     // That thread's own reference keeps it alive in the child. Don't take it for one that has blocks to carry.
     Next->Retired = true;
     Next.reset();
-    Latest->LookupCache->LinksFrozen = false;
+    Latest->LookupCache->LinksFrozen.store(false, std::memory_order_relaxed);
   }
   if (Latest) {
     Latest->NearlyFull.store(false, std::memory_order_relaxed);
