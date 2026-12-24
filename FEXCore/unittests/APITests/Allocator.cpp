@@ -352,6 +352,31 @@ TEST_CASE("Allocator - VirtualDontNeed ignores memory that isn't mapped") {
   FEXCore::Allocator::VirtualDontNeed(Memory, PageSize);
 }
 
+TEST_CASE("Allocator - gives back a locked page that was only used at its start") {
+  // Blocks of this size come from pages of 4 MB, and only the part of a page that has been in use is writable. Before Linux 5.18, the
+  // kernel can't clear locked memory. Writing zeros to all of the page would crash.
+  constexpr size_t BlockSize = 40 * 1024, AllocatorPageSize = 4 * 1024 * 1024;
+  const size_t PageSize = sysconf(_SC_PAGESIZE);
+  FEXCore::Allocator::InitializeAllocator(PageSize);
+
+  auto* Block = static_cast<uint8_t*>(FEXCore::Allocator::malloc(BlockSize));
+  REQUIRE(Block != nullptr);
+  memset(Block, 0xCC, BlockSize);
+  // The first host page is never given back.
+  auto* const LockedPage = reinterpret_cast<uint8_t*>(FEXCore::AlignDown(reinterpret_cast<uintptr_t>(Block), AllocatorPageSize)) + PageSize;
+  const bool Locked = ::mlock(LockedPage, PageSize) == 0;
+  FEXCore::Allocator::free(Block);
+
+  Block = static_cast<uint8_t*>(FEXCore::Allocator::malloc(BlockSize));
+  REQUIRE(Block != nullptr);
+  memset(Block, 0xCC, BlockSize);
+  ::munlock(LockedPage, PageSize);
+  FEXCore::Allocator::free(Block);
+  if (!Locked) {
+    SKIP("Not allowed to lock memory");
+  }
+}
+
 TEST_CASE("Allocator - calloc clears memory that was locked when it was freed") {
   // Enough for several of the allocator's pages of 4 MB, so that it gives some of them back.
   constexpr size_t NumBlocks = 240, BlockSize = 256 * 1024;
