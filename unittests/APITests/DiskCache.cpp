@@ -89,8 +89,10 @@ public:
 
 // Exercise the mapped read path too. Closing an fd alone leaves its mapped file alive.
 struct MapCacheFiles {
+  // Live and Peak only count the files with the blocks, one for each database.
   static inline unsigned Live {};
   static inline unsigned Peak {};
+  static inline std::set<void*> Indexes;
   MapCacheFiles() {
     Peak = 0;
     FEXCore::DiskCache::SetFileMapper(
@@ -99,16 +101,22 @@ struct MapCacheFiles {
         if (Base == MAP_FAILED) {
           return nullptr;
         }
-        Peak = std::max(Peak, ++Live);
+        std::error_code Error;
+        if (std::filesystem::read_symlink("/proc/self/fd/" + std::to_string(FD), Error).string().ends_with("_idx.foz")) {
+          Indexes.insert(Base);
+        } else {
+          Peak = std::max(Peak, ++Live);
+        }
         return Base;
       },
       [](void* Address, uint64_t Size) {
-        if (munmap(Address, Size) == 0) {
+        if (munmap(Address, Size) == 0 && Indexes.erase(Address) == 0) {
           --Live;
         }
       });
   }
   ~MapCacheFiles() {
+    CHECK(Indexes.empty());
     FEXCore::DiskCache::SetFileMapper(nullptr, nullptr);
   }
 };
@@ -178,6 +186,14 @@ struct TempDir {
     std::filesystem::remove_all(Path);
   }
 };
+
+// The entries of every record in the index file, while the cache itself only loads the ones it looks up.
+void LoadIndex(FEXCore::DiskCache::IndexedDB& DB, FEXCore::DiskCache::Index& Index, bool& FoundMetadata) {
+  DB.ReadIndex(FoundMetadata);
+  for (const uint64_t LookupKey : DB.GetIndexedKeys()) {
+    DB.LoadEntries(Index, LookupKey);
+  }
+}
 
 void SetupConfig(const TempDir& Dir, uint64_t MaxFileSize) {
   SetThreadPointers();
@@ -441,7 +457,7 @@ TEST_CASE("DiskCache - duplicate writes to one file replay from memory") {
     REQUIRE(Reader.Open(Path.replace_extension().c_str(), true));
     FEXCore::DiskCache::Index Index;
     bool FoundMetadata {};
-    Reader.PopulateIndex(Index, FoundMetadata);
+    LoadIndex(Reader, Index, FoundMetadata);
     REQUIRE(FoundMetadata);
     REQUIRE(Index.size() == 1);
     CHECK_FALSE(Index.begin()->second.MoreEntries);
@@ -451,7 +467,7 @@ TEST_CASE("DiskCache - duplicate writes to one file replay from memory") {
     // A separate database with matching records still needs its own entries.
     FEXCore::DiskCache::IndexedDB Other;
     REQUIRE(Other.Open(Path.c_str(), true));
-    Other.PopulateIndex(Index, FoundMetadata);
+    LoadIndex(Other, Index, FoundMetadata);
     REQUIRE(Index.begin()->second.MoreEntries);
     REQUIRE(Index.begin()->second.MoreEntries->size() == 2);
     CHECK(Index.begin()->second.MoreEntries->begin()->second.DB == &Other);
@@ -1047,7 +1063,7 @@ TEST_CASE("DiskCache - index reads can split a record or span a large extent lis
 
     Index Entries;
     bool FoundMetadata {};
-    DB.PopulateIndex(Entries, FoundMetadata);
+    LoadIndex(DB, Entries, FoundMetadata);
     REQUIRE(Entries.size() == 3);
     CHECK(Entries.at(1).MainEntry.SparseGuestExtents.size() == 2);
     const auto& Large = Entries.at(2).MainEntry.SparseGuestExtents;
@@ -1056,6 +1072,45 @@ TEST_CASE("DiskCache - index reads can split a record or span a large extent lis
     CHECK(Entries.at(3).MainEntry.Offset > Entries.at(2).MainEntry.Offset);
     CHECK_FALSE(Entries.contains(4));
     CHECK_FALSE(FoundMetadata);
+  }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - an entry is loaded once, when its key is looked up") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  {
+    Process P;
+    for (uint32_t i = 0; i < 3; ++i) {
+      P.Compile(i);
+    }
+    P.Reopen();
+
+    const auto Files = CacheFiles(Dir);
+    REQUIRE(Files.size() == 1);
+    auto Path = BucketDir(Dir) / *Files.begin();
+    FEXCore::DiskCache::IndexedDB Reader;
+    REQUIRE(Reader.Open(Path.replace_extension().c_str(), true));
+    bool FoundMetadata {};
+    Reader.ReadIndex(FoundMetadata);
+    CHECK(FoundMetadata);
+    const auto Keys = Reader.GetIndexedKeys();
+    REQUIRE(Keys.size() == 3);
+
+    FEXCore::DiskCache::Index Index;
+    Reader.LoadEntries(Index, Keys[1]);
+    Reader.LoadEntries(Index, Keys[1]);
+    Reader.LoadEntries(Index, Keys[1] + 1);
+    REQUIRE(Index.size() == 1);
+    CHECK(Index.contains(Keys[1]));
+    CHECK_FALSE(Index.begin()->second.MoreEntries);
+
+    // An entry that was loaded and dropped does not come back.
+    Index.clear();
+    Reader.LoadEntries(Index, Keys[1]);
+    CHECK(Index.empty());
+    Reader.LoadEntries(Index, Keys[2]);
+    CHECK(Index.contains(Keys[2]));
   }
   FEXCore::Config::Shutdown();
 }
@@ -1121,7 +1176,7 @@ TEST_CASE("DiskCache - index key validation skips malformed records and keeps th
       REQUIRE(Out.write(reinterpret_cast<const char*>(Key.bytes), sizeof(Key.bytes)).flush());
       FEXCore::DiskCache::Index Index;
       bool FoundMetadata {};
-      Reader.PopulateIndex(Index, FoundMetadata);
+      LoadIndex(Reader, Index, FoundMetadata);
       CHECK(FoundMetadata);
       CHECK(Index.size() == Expected);
     };
@@ -1725,7 +1780,7 @@ TEST_CASE("DiskCache - a mapped reader can load a block appended before it reads
       INFO("Read-only mapping = " << (Reader == &ReadOnly));
       FEXCore::DiskCache::Index Index;
       bool FoundMetadata {};
-      Reader->PopulateIndex(Index, FoundMetadata);
+      LoadIndex(*Reader, Index, FoundMetadata);
       REQUIRE(FoundMetadata);
       REQUIRE(Index.size() == 1);
       const auto& Entry = Index.begin()->second.MainEntry;
@@ -1762,7 +1817,7 @@ TEST_CASE("DiskCache - rejects blob headers whose section counts overflow 32-bit
     REQUIRE(Reader.Open(BasePath, true));
     FEXCore::DiskCache::Index Index;
     bool FoundMetadata {};
-    Reader.PopulateIndex(Index, FoundMetadata);
+    LoadIndex(Reader, Index, FoundMetadata);
     REQUIRE(FoundMetadata);
     REQUIRE(Index.size() == 1);
     const uint64_t BlobOffset = Index.begin()->second.MainEntry.Offset;
@@ -1803,11 +1858,11 @@ TEST_CASE("DiskCache - rejects empty GuestSize and handles zero-length trailing 
     REQUIRE(Reader.Open(BasePath, true));
     FEXCore::DiskCache::Index InitialIndex;
     bool FoundMetadata {};
-    Reader.PopulateIndex(InitialIndex, FoundMetadata);
+    LoadIndex(Reader, InitialIndex, FoundMetadata);
     REQUIRE(InitialIndex.size() == 1);
     const auto& ValidEntry = InitialIndex.begin()->second.MainEntry;
 
-    // (a) Append a syntactically well-formed index record with GuestSize == 0; PopulateIndex must reject it.
+    // (a) Append a syntactically well-formed index record with GuestSize == 0; LoadEntries must reject it.
     struct __attribute__((packed)) IndexExtra {
       XXH128_hash_t GuestHash;
       uint64_t GuestFootprint;
@@ -1848,7 +1903,7 @@ TEST_CASE("DiskCache - rejects empty GuestSize and handles zero-length trailing 
 
     FEXCore::DiskCache::Index Index;
     FoundMetadata = false;
-    Reader.PopulateIndex(Index, FoundMetadata);
+    LoadIndex(Reader, Index, FoundMetadata);
     CHECK(FoundMetadata);
     CHECK(Index.size() == 1);
 
@@ -1969,7 +2024,7 @@ TEST_CASE("DiskCache - concurrent MoreEntries store and lookup with zero memory 
   FEXCore::Config::Shutdown();
 }
 
-TEST_CASE("DiskCache - PopulateIndex recognizes short metadata blobs without duplicating them") {
+TEST_CASE("DiskCache - ReadIndex recognizes short metadata blobs without duplicating them") {
   TempDir Dir;
   SetupConfig(Dir, 1ULL << 30);
   FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEFILEMAPPING, "0");
@@ -1990,7 +2045,7 @@ TEST_CASE("DiskCache - PopulateIndex recognizes short metadata blobs without dup
     REQUIRE(Reader.Open(DBBase, true));
     FEXCore::DiskCache::Index Index;
     bool FoundMetadata = false;
-    Reader.PopulateIndex(Index, FoundMetadata);
+    LoadIndex(Reader, Index, FoundMetadata);
     CHECK(FoundMetadata);
     CHECK(Index.empty());
   }
