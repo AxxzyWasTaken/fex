@@ -1243,11 +1243,12 @@ void CodeCache::FinalizeCodePages(MappedCodeCacheFile& Code, std::span<std::byte
 
   // Release resident file pages fully contained within this finalized range,
   // aligned inward to host page boundaries so adjacent metadata is untouched.
+  // This isn't VirtualDontNeed, because these pages must keep what is in the file, and they can just stay if the guest has locked them.
   const uintptr_t FileRangeStart = reinterpret_cast<uintptr_t>(Code.CodeBufferInFile.data() + StartOffset);
   const uintptr_t DontNeedStart = AlignUp(FileRangeStart, HostPageSize);
   const uintptr_t DontNeedEnd = AlignDown(FileRangeStart + Size, HostPageSize);
   if (DontNeedEnd > DontNeedStart) {
-    Allocator::VirtualDontNeed(reinterpret_cast<void*>(DontNeedStart), DontNeedEnd - DontNeedStart);
+    ::madvise(reinterpret_cast<void*>(DontNeedStart), DontNeedEnd - DontNeedStart, MADV_DONTNEED);
   }
 #else
   // TODO: Implement lazy mapping on Windows

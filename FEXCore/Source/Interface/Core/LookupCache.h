@@ -857,7 +857,7 @@ public:
       // Require every guest code page of this block to already be tracked in this thread's
       // CachedCodePages so this path performs zero heap allocations. First-time blocks fall
       // back once to CompileBlock -> FindBlock -> CacheBlockMapping.
-      for (const auto CodePage : Entry.CodePages()) {
+      for (const auto CodePage : PagesToList(Address, Entry.CodePages())) {
         auto PageIt = CachedCodePages.find(CodePage >> 12);
         if (PageIt == CachedCodePages.end() || !PageIt->second.contains(Address)) {
           Unlock();
@@ -998,7 +998,7 @@ public:
   // Returns whether this is new to the thread, or was invalidated since it had it.
   bool CacheBlockMappingNoLock(uint64_t Address, std::span<const uint64_t> CodePages, uintptr_t HostCode, bool L1Only) {
     bool IsNew = false;
-    for (const auto CodePage : CodePages) {
+    for (const auto CodePage : PagesToList(Address, CodePages)) {
       IsNew |= CachedCodePages[CodePage >> 12].insert(Address).second;
     }
     CacheHostCodeNoLock(Address, HostCode, L1Only);
@@ -1148,6 +1148,12 @@ public:
   }
 
 private:
+  // The pages that CachedCodePages lists a block on. Code for a thunk isn't made from guest code, so it has none. It's listed on the page
+  // of its own address then: L1 must not have an entry that isn't listed, as it would stay there when its code buffer is freed.
+  static std::span<const uint64_t> PagesToList(const uint64_t& Address, std::span<const uint64_t> CodePages) {
+    return CodePages.empty() ? std::span {&Address, 1} : CodePages;
+  }
+
   void DropCacheEntry(uint64_t Address) {
     // Do 2-way L1
     auto& L1Bucket = reinterpret_cast<L1Set*>(L1Pointer)[HashL1Index(Address) & L1PointerMask];

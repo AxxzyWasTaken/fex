@@ -1,16 +1,20 @@
 // SPDX-License-Identifier: MIT
 #include "Common/HostFeatures.h"
 #include "Interface/Context/Context.h"
+#include "Interface/Core/CPUBackend.h"
 #include "Interface/Core/LookupCache.h"
 
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/Context.h>
+#include <FEXCore/Core/CoreState.h>
 #include <FEXCore/Core/HostFeatures.h>
 #include <FEXCore/Core/SignalDelegator.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/Utils/Allocator.h>
 #include <FEXCore/Utils/SignalScopeGuards.h>
+#include <FEXCore/fextl/memory.h>
+#include <FEXCore/fextl/vector.h>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -18,6 +22,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <shared_mutex>
 #include <span>
@@ -86,12 +91,12 @@ struct MoveEnv {
     FEXCore::Config::Shutdown();
   }
 
-  static void Add(GuestToHostMap& Map, uint64_t Guest, uint64_t Host) {
+  static void Add(GuestToHostMap& Map, uint64_t Guest, uint64_t Host, uint64_t CodePage = Page) {
     auto lk = Map.AcquireWriteLock();
-    const std::array Pages {Page};
+    const std::array Pages {CodePage};
     const std::array Entries {Guest};
     Map.AddBlockMapping(Guest, Pages, reinterpret_cast<void*>(Host), lk);
-    Map.AddBlockExecutableRange(Entries, Page, 0x1000, lk);
+    Map.AddBlockExecutableRange(Entries, CodePage, 0x1000, lk);
   }
 
   auto SharedLock() {
@@ -149,6 +154,114 @@ TEST_CASE("CodeBufferMove - mappings own their pages across growth, replacement 
   const auto Block = Map.TakeReusableBlock(Guest, Lock);
   REQUIRE(Block);
   CHECK(std::ranges::equal(Block->CodePages, std::span {Pages}.first(2)));
+}
+
+TEST_CASE("CodeBufferMove - code for a thunk moves like any other") {
+  // It isn't made from guest code, so it has no pages.
+  MoveEnv Env;
+  auto& Cache = *Env.Thread->LookupCache;
+  GuestToHostMap Old, New;
+  const auto AddThunk = [](GuestToHostMap& Map, uint64_t Host) {
+    Map.AddBlockMapping(MoveEnv::A, {}, reinterpret_cast<void*>(Host), Map.AcquireWriteLock());
+  };
+  AddThunk(Old, 0x1000);
+  constexpr uint64_t OtherPage = MoveEnv::Page + 0x5000;
+  // As CarrySurvivingBlocks does
+  const auto Carry = [&New](uint64_t Guest, uint64_t Host, fextl::vector<uint64_t> Pages) {
+    auto Snapshot = fextl::make_unique<GuestToHostMap::CarriedSnapshot>();
+    const GuestToHostMap::ReusableBlock Block {0x1000, 64, {{Guest, 0x1000}}, std::move(Pages)};
+    auto lk = New.AcquireWriteLock();
+    New.AddCarriedBlock(Block, Host, lk, Snapshot.get());
+    New.PublishCarriedSnapshot(std::move(Snapshot), lk);
+  };
+
+  SECTION("a fast lookup only finds what the thread has listed") {
+    Cache.Shared = &Old;
+    auto lk = Env.SharedLock();
+    CHECK(Cache.TryFindBlockNoFP(Env.Thread, MoveEnv::A) == 0);
+    REQUIRE(Cache.FindBlock(Env.Thread, MoveEnv::A) == 0x1000);
+    Cache.InvalidateCache(MoveEnv::A, Old.AcquireWriteLock());
+    CHECK(Cache.TryFindBlockNoFP(Env.Thread, MoveEnv::A) == 0x1000);
+  }
+  SECTION("another thread retires the old buffer") {
+    Env.Run(Old, MoveEnv::A);
+    {
+      auto lk = FEXCore::GuardSignalDeferringSection(Env.CTX->GetCodeInvalidationMutex(), Env.Thread);
+      Cache.InvalidateAllCachedCode();
+    }
+    CHECK(Env.Cached(MoveEnv::A) == 0);
+  }
+  SECTION("the thread moves") {
+    Env.Run(Old, MoveEnv::A);
+    SECTION("the new buffer is empty") {}
+    SECTION("the new buffer has code from another page") {
+      MoveEnv::Add(New, OtherPage, 0x3000, OtherPage);
+    }
+    SECTION("the new buffer has code from the same page") {
+      MoveEnv::Add(New, MoveEnv::B, 0x3000);
+    }
+    SECTION("code from another page was carried over") {
+      Carry(OtherPage, 0x3000, {OtherPage});
+    }
+    SECTION("code from the same page was carried over") {
+      Carry(MoveEnv::B, 0x3000, {MoveEnv::Page});
+    }
+    Env.Move(New);
+    CHECK(Env.Cached(MoveEnv::A) == 0);
+  }
+  SECTION("the thread moves to a buffer that has it") {
+    Env.Run(Old, MoveEnv::A);
+    SECTION("and nothing else") {
+      AddThunk(New, 0x2000);
+    }
+    SECTION("and code from the same page") {
+      AddThunk(New, 0x2000);
+      MoveEnv::Add(New, MoveEnv::B, 0x3000);
+    }
+    SECTION("because it was carried over") {
+      Carry(MoveEnv::A, 0x2000, {});
+    }
+    Env.Move(New);
+    auto lk = Env.SharedLock();
+    CHECK(Cache.FindBlock(Env.Thread, MoveEnv::A) == 0x2000);
+  }
+}
+
+TEST_CASE("CodeBufferMove - a thunk isn't looked up in a buffer that was freed") {
+  MoveEnv Env;
+  auto* Impl = static_cast<FEXCore::Context::ContextImpl*>(Env.CTX.get());
+  auto* Frame = Env.Thread->CurrentFrame;
+  FEXCore::Core::CPUState::gdt_segment GDT[32] {};
+  GDT[FEXCore::Core::CPUState::DEFAULT_USER_CS].L = 1;
+  Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_GDT] = &GDT[0];
+  Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT] = &GDT[0];
+  Frame->State.cs_idx = FEXCore::Core::CPUState::DEFAULT_USER_CS << 3;
+
+  // Calls to this host function go to the guest function at B.
+  static const uint8_t HostFunction[16] {};
+  const auto Address = reinterpret_cast<uint64_t>(HostFunction);
+  Env.CTX->AddThunkTrampolineIRHandler(Address, MoveEnv::B);
+
+  const auto IsInNewest = [&](uint64_t Host) {
+    const auto Newest = Impl->GetLatest();
+    const auto Base = reinterpret_cast<uint64_t>(Newest->GetBufferBase());
+    return Host >= Base && Host < Base + Newest->UsableSize();
+  };
+  REQUIRE(IsInNewest(Impl->CompileBlock(Frame, Address)));
+
+  const std::weak_ptr First = Impl->GetLatest();
+  // The buffer before the newest one is kept, as blocks are copied from there.
+  for (int i = 0; i < 2; ++i) {
+    (void)Impl->StartLargerCodeBuffer(Impl->GetLatest());
+    // Otherwise the next compile starts a thread for what the next line does.
+    Impl->RetirePending = false;
+    Impl->RetireOldCodeBuffers();
+    auto lk = Env.SharedLock();
+    Env.Thread->CPUBackend->LeaveRetiredCodeBuffer();
+  }
+  Env.OrigShared = Env.Thread->LookupCache->Shared;
+  REQUIRE(First.expired());
+  CHECK(IsInNewest(Impl->CompileBlock(Frame, Address)));
 }
 
 TEST_CASE("CodeBufferMove - a lookup tracks every page before a fast hit") {
