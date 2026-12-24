@@ -320,25 +320,59 @@ static __uint128_t DoLoad128(uint64_t Addr) {
   return Result;
 }
 
+template<typename T>
+static bool TakeBackHalf(const HalfStore& Store, uint64_t& Result) {
+  const std::atomic_ref<T> Half {*reinterpret_cast<T*>(Store.Address)};
+  const T Changed = (Store.Old ^ Store.New) & Store.Mask;
+  T Actual = Half.load();
+  if (Changed == 0) {
+    // The store didn't change the operand, so no thread has seen a half result.
+    Result = Actual;
+    return true;
+  }
+  while (((Actual ^ Store.Old) & Store.Mask) != 0) {
+    if (((Actual ^ Store.New) & Store.Mask) != 0) {
+      Result = Actual;
+      return false;
+    }
+    if (Half.compare_exchange_strong(Actual, Actual ^ Changed)) {
+      Actual ^= Changed;
+    }
+  }
+  Result = Actual;
+  return true;
+}
+
+bool HalfStore::TakeBack(uint64_t& Actual) const {
+  switch (Size) {
+  case 1: return TakeBackHalf<uint8_t>(*this, Actual);
+  case 4: return TakeBackHalf<uint32_t>(*this, Actual);
+  case 8: return TakeBackHalf<uint64_t>(*this, Actual);
+  default: FEX_UNREACHABLE;
+  }
+}
+
 enum class SplitResult {
   Stored,
-  // Nothing was stored.
+  // Nothing was stored, or the upper half was taken back.
   Failed,
-  // Only the upper half was stored, as another thread changed the lower one in between. We can't really solve this. A compare-exchange
-  // tells the guest that the values weren't expected. Other atomics can't report it.
+  // Only the upper half was stored, as another thread changed the lower one in between. Then a thread changed the operand's part of the
+  // upper half, so it can't be taken back. We can't really solve this. A compare-exchange tells the guest that the values weren't expected.
+  // Other atomics can't report it.
   Torn,
 };
 
-// An atomic that crosses 16 bytes, so it needs two stores of a T at Addr. Wide has both halves. With StrictInProcessSplitLocks, only one
-// thread at a time does that.
+// An atomic that crosses 16 bytes, so it needs two stores of a T at Addr. Wide has both halves, and Mask the bits of the operand in them.
+// With StrictInProcessSplitLocks, only one thread at a time does that.
 template<typename T, typename Wide>
 class SplitAtomic final {
   static_assert(sizeof(Wide) == 2 * sizeof(T));
 
 public:
-  SplitAtomic(EmulatedAtomicState& State, uint64_t Addr)
+  SplitAtomic(EmulatedAtomicState& State, uint64_t Addr, Wide Mask)
     : State {State}
     , Addr {Addr}
+    , UpperMask {static_cast<T>(Mask >> Bits)}
     , Lower {*reinterpret_cast<T*>(Addr)}
     , Upper {*reinterpret_cast<T*>(Addr + sizeof(T))} {
     if (State.StrictLock) {
@@ -363,7 +397,8 @@ public:
     return Join(UpperValue, Lower.load(std::memory_order_acquire));
   }
 
-  // Stores the upper half, then the lower one. If one of them isn't the expected one, its value goes to Expected.
+  // Stores the upper half, then the lower one. If one of them isn't the expected one, its value goes to Expected, and the upper half is
+  // taken back.
   SplitResult CompareExchange(Wide& Expected, Wide Desired) {
     T ExpectedLower = Expected;
     T ExpectedUpper = Expected >> Bits;
@@ -375,13 +410,18 @@ public:
     }
 
     // Another thread of the guest can still take the write access away.
-    State.Half = {.Address = Addr + sizeof(T), .Old = ExpectedUpper, .New = DesiredUpper, .Size = sizeof(T)};
+    State.Half = {.Address = Addr + sizeof(T), .Old = ExpectedUpper, .New = DesiredUpper, .Mask = UpperMask, .Size = sizeof(T)};
     std::atomic_signal_fence(std::memory_order_seq_cst);
-    const bool Stored = Lower.compare_exchange_strong(ExpectedLower, DesiredLower);
+    auto Result = SplitResult::Stored;
+    if (!Lower.compare_exchange_strong(ExpectedLower, DesiredLower)) {
+      uint64_t ActualUpper;
+      Result = State.Half.TakeBack(ActualUpper) ? SplitResult::Failed : SplitResult::Torn;
+      ExpectedUpper = ActualUpper;
+    }
     std::atomic_signal_fence(std::memory_order_seq_cst);
     State.Half.Size = 0;
     Expected = Join(ExpectedUpper, ExpectedLower);
-    return Stored ? SplitResult::Stored : SplitResult::Torn;
+    return Result;
   }
 
 private:
@@ -392,6 +432,7 @@ private:
 
   EmulatedAtomicState& State;
   const uint64_t Addr;
+  const T UpperMask;
   const std::atomic_ref<T> Lower;
   const std::atomic_ref<T> Upper;
 };
@@ -409,7 +450,7 @@ static ValueType DoSplitCAS(ValueType DesiredSrc, ValueType ExpectedSrc, uint64_
 
   const size_t Shift = (Addr & (sizeof(T) - 1)) * 8;
   const Wide Mask = static_cast<Wide>(static_cast<ValueType>(~ValueType {})) << Shift;
-  SplitAtomic<T, Wide> Split {AtomicState, Addr & ~(sizeof(T) - 1)};
+  SplitAtomic<T, Wide> Split {AtomicState, Addr & ~(sizeof(T) - 1), Mask};
 
   while (true) {
     Wide Actual = Split.Load();
@@ -433,10 +474,9 @@ static ValueType DoSplitCAS(ValueType DesiredSrc, ValueType ExpectedSrc, uint64_
       } else {
         FEXCORE_TELEMETRY_SET(TYPE_CAS_64BIT_TEAR, 1);
       }
+      // Half of it is done, so it can't be done again.
       // XXX: Resolve with TME
-      if ((Actual & ~Mask) == Neighbours) {
-        return Actual >> Shift;
-      }
+      return Actual >> Shift;
     }
 
     // If only bytes beside the operand have changed, a CAS can still work.
@@ -1266,7 +1306,8 @@ static bool HandleAtomicStore(uint32_t Instr, uint64_t* GPRs, int64_t Offset, Em
 
   uint64_t Addr = GPRs[AddressReg] + Offset;
 
-  constexpr bool DoRetry = false;
+  // A store doesn't compare anything, so it can't fail.
+  constexpr bool DoRetry = true;
   uint64_t Data = DataReg == 31 ? 0 : GPRs[DataReg];
 
   if (Size == 2) {

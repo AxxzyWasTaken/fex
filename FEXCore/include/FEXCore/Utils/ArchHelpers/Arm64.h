@@ -24,8 +24,14 @@ struct HalfStore {
   uint64_t Address;
   uint64_t Old;
   uint64_t New;
+  // The bits of the operand. Other threads can change the bytes beside it at any time.
+  uint64_t Mask;
   // 0 if there is none
   size_t Size;
+
+  // Puts the old bytes of the operand back. Returns false if the store has changed the operand and another thread has stored different
+  // bytes since, so it can have used the half result. The value that is there in the end goes to Actual.
+  FEX_DEFAULT_VISIBILITY bool TakeBack(uint64_t& Actual) const;
 };
 
 // How far HandleUnalignedAccess has come with an atomic that it emulates.
