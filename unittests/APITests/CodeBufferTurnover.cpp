@@ -287,6 +287,14 @@ struct Process {
 
 TEST_CASE("CodeBufferTurnover - threads go on in the old code buffer until the next one has their blocks") {
   Process P;
+  auto& OldMap = *P.Old->LookupCache;
+  // Two hot blocks. The move copies one in the first step and the other in the last one, and undoes a link in each copy.
+  for (const size_t Block : {size_t {0}, Process::NumBlocks - 16}) {
+    REQUIRE(Process::IsHot(Block));
+    const auto Host = OldMap.FindBlock(Process::Guest(Block), OldMap.AcquireReadLock())->HostCode - Process::EntryOffset;
+    P.AddTrigger(0, reinterpret_cast<ExitFunctionLinkData*>(Host + 128));
+  }
+
   P.Impl->RequestNextIfNearlyFull(*P.Old);
   CHECK_FALSE(P.Impl->RetirePending);
   P.FillUp();
@@ -298,18 +306,23 @@ TEST_CASE("CodeBufferTurnover - threads go on in the old code buffer until the n
     auto Lock = P.SharedLock();
     return P.Thread->LookupCache->FindBlock(P.Thread, Process::Guest(0));
   }();
-  size_t NumInOld = 0;
-  const auto Count = P.MoveWhile([&](size_t) {
-    std::unique_lock lk(P.CTX->GetCodeInvalidationMutex());
-    if (P.Impl->GetLatest() == P.Old) {
-      ++NumInOld;
+  // Another thread asks for its turn during the first of these steps. It has to get it before the last one.
+  bool LastCopied {}, InTime {};
+  std::thread Other;
+  Process::OnUndo = [&] {
+    Process::OnUndo = [&] { LastCopied = true; };
+    Other = P.DoAfterThisStep([&] {
+      std::unique_lock lk(P.CTX->GetCodeInvalidationMutex());
       // Also no thread is sent back to look up its code meanwhile.
-      CHECK(!P.Old->Retired);
-    }
-  });
-  // The other thread gets its turn between any two steps. If the move kept others out for all of its time, this would be one or two.
-  CAPTURE(Count, NumInOld);
-  CHECK(NumInOld > 20);
+      InTime = !LastCopied && P.Impl->GetLatest() == P.Old && !P.Old->Retired;
+    });
+  };
+  P.Impl->RetireOldCodeBuffers();
+  if (Other.joinable()) {
+    Other.join();
+  }
+  CHECK(LastCopied);
+  CHECK(InTime);
   CHECK(P.FindMistake(std::vector<bool>(Process::NumBlocks / 4)) == "");
 
   auto Lock = P.SharedLock();
@@ -440,6 +453,9 @@ TEST_CASE("CodeBufferTurnover - a thread gets its old blocks back before the mov
 }
 
 namespace {
+// How often a test does its move again if the other thread has had too few turns
+constexpr size_t MaxTries = 10;
+
 // Forks, has the child go on with the move, and returns its exit status. If it was Cut short, see FindMistake.
 int ForkAndMove(Process& P, bool Cut) {
   P.CTX->LockBeforeFork(P.Thread);
@@ -466,13 +482,14 @@ int ForkAndMove(Process& P, bool Cut) {
   return Child > 0 && ::waitpid(Child, &Status, 0) == Child ? Status : -1;
 }
 
-// Forks after the other thread has had its turn When times. With Full, a thread has run out of space right before.
-void ForkDuringMove(size_t When, bool Full) {
+// Forks after the other thread has had its turn When times. With Full, a thread has run out of space right before. Returns false if the
+// move was done before the other thread got there.
+bool ForkDuringMove(size_t When, bool Full) {
   CAPTURE(When, Full);
   Process P;
   P.FillUp();
   int Status = -1;
-  P.MoveWhile([&](size_t Count) {
+  const auto NumTurns = P.MoveWhile([&](size_t Count) {
     if (Count != When) {
       std::unique_lock lk(P.CTX->GetCodeInvalidationMutex());
       return;
@@ -484,15 +501,30 @@ void ForkDuringMove(size_t When, bool Full) {
     // If threads use the new code buffer already, the child doesn't copy the rest at once, but takes it from the old one when it runs.
     Status = ForkAndMove(P, Full && When);
   });
-  CHECK(Status == 0);
   CHECK(P.FindMistake(std::vector<bool>(Process::NumBlocks / 4)) == "");
+  if (NumTurns <= When) {
+    return false;
+  }
+  CHECK(Status == 0);
+  return true;
+}
+
+// On a busy machine, the other thread can get too few turns. Whether a move lets others in at all is tested above.
+void ForkDuringMoves(bool Full) {
+  for (const size_t When : {0, 1, 5, 20, 40}) {
+    size_t Try = 0;
+    while (Try < MaxTries && !ForkDuringMove(When, Full)) {
+      ++Try;
+    }
+    if (Try == MaxTries) {
+      WARN("Too few turns in each of " << MaxTries << " moves, so there was no fork after " << When);
+    }
+  }
 }
 } // namespace
 
 TEST_CASE("CodeBufferTurnover - a child that was forked during the move can do it as well") {
-  for (const size_t When : {0, 1, 5, 20, 40}) {
-    ForkDuringMove(When, false);
-  }
+  ForkDuringMoves(false);
 }
 
 TEST_CASE("CodeBufferTurnover - a child that was forked while blocks are copied") {
@@ -521,7 +553,5 @@ TEST_CASE("CodeBufferTurnover - a child that was forked while blocks are copied"
 }
 
 TEST_CASE("CodeBufferTurnover - a child that was forked after the early switch to the next code buffer") {
-  for (const size_t When : {0, 1, 5, 20, 40}) {
-    ForkDuringMove(When, true);
-  }
+  ForkDuringMoves(true);
 }
