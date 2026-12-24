@@ -64,6 +64,7 @@ struct procmap_query {
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/Utils/Allocator.h>
 #include <FEXCore/Utils/AllocatorHooks.h>
+#include <FEXCore/Utils/ELFLoaderHelpers.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/MathUtils.h>
 #include <FEXCore/Utils/OwnFDs.h>
@@ -812,7 +813,8 @@ struct ReadELFHeadersResult {
   bool HasCodeRelocations;
 };
 
-static ReadELFHeadersResult ReadELFHeaders(int FD) {
+// Only the code cache needs the relocations. Large files have many, so callers can leave them out.
+static ReadELFHeadersResult ReadELFHeaders(int FD, bool WithRelocations) {
   char Magic[SELFMAG];
   if (!ELFParser::PreadExact(FD, Magic, sizeof(Magic), 0) || std::memcmp(ELFMAG, Magic, sizeof(Magic)) != 0) {
     // Not an ELF file. ReadElf below would log an error for it.
@@ -828,8 +830,12 @@ static ReadELFHeadersResult ReadELFHeaders(int FD) {
     return {};
   }
 
-  auto Relocations = Parser.PopulateRelocations();
-  auto HasCodeRelocations = Parser.HasCodeRelocations();
+  fextl::robin_map<uint32_t, FEXCore::GuestRelocationType> Relocations;
+  bool HasCodeRelocations = false;
+  if (WithRelocations) {
+    Relocations = Parser.PopulateRelocations();
+    HasCodeRelocations = Parser.HasCodeRelocations();
+  }
   auto buildid = Parser.GetBuildID();
   return ReadELFHeadersResult {std::move(Parser.phdrs), std::move(Relocations), buildid, HasCodeRelocations};
 }
@@ -1542,20 +1548,21 @@ SyscallHandler::TrackMmap(FEXCore::Core::InternalThreadState* Thread, uint64_t a
         Resource->MappedFile = fextl::make_unique<VMATracking::ExecutableFileState>();
         Resource->MappedFile->Filename = fextl::string(Tmp, PathLength);
 
-        // Read ELF headers if applicable and needed for code caching.
-        // For performance, skip ELF checks if we're not mapping the file header
-        bool CheckForElfFile = (offset == 0) && EnableCodeCaching;
-        bool CheckForElfFileDiskCache = (offset == 0) && EnableDiskCache;
-
+        // Read ELF headers if applicable and needed for the code cache or the disk cache.
+        bool ForCodeCache = EnableCodeCaching;
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
-        CheckForElfFile = offset == 0;
+        // Always read what the code cache needs, to test that code.
+        ForCodeCache = true;
 #endif
-        if (CheckForElfFile) {
-          auto ELFResult = ReadELFHeaders(fd);
+        // For performance, skip ELF checks if we're not mapping the file header
+        if (offset == 0 && (ForCodeCache || EnableDiskCache)) {
+          auto ELFResult = ReadELFHeaders(fd, ForCodeCache);
           Resource->ProgramHeaders = std::move(ELFResult.ProgramHeaders);
           Resource->MappedFile->Relocations = std::move(ELFResult.Relocations);
           Resource->RequiresDelayedCacheLoad = ELFResult.HasCodeRelocations;
           Resource->MappedFile->FileId = ComputeCodeMapId(Resource->MappedFile->Filename, &ELFResult.BuildID);
+          Resource->MappedFile->MappedSize =
+            FEXCore::Utils::ELFLoader::CalculateDynElfSpan(Resource->ProgramHeaders, FEXCore::Utils::FEX_PAGE_SIZE).value_or(0);
 
           // GuestRelocationType::Skip indicates to FEXOfflineCompiler that
           // any blocks covered by the relocation may not be cached.
@@ -1567,25 +1574,6 @@ SyscallHandler::TrackMmap(FEXCore::Core::InternalThreadState* Thread, uint64_t a
               ++it;
             }
           }
-
-          uint64_t MinAddress = 0;
-          uint64_t MaxAddress = 0;
-          for (auto& ProgramHeader : Resource->ProgramHeaders) {
-            if (ProgramHeader.p_type == PT_LOAD) {
-              if (!MinAddress && !MaxAddress) {
-                MinAddress = ProgramHeader.p_vaddr;
-                MaxAddress = ProgramHeader.p_vaddr + ProgramHeader.p_memsz;
-              }
-              MinAddress = std::min(MinAddress, ProgramHeader.p_vaddr);
-              MaxAddress = std::max(MaxAddress, ProgramHeader.p_vaddr + ProgramHeader.p_memsz);
-            }
-          }
-          if (MaxAddress > MinAddress) {
-            Resource->MappedFile->MappedSize = MaxAddress - MinAddress;
-          }
-        } else if (CheckForElfFileDiskCache) {
-          auto ELFResult = ReadELFHeaders(fd);
-          Resource->MappedFile->FileId = ComputeCodeMapId(Resource->MappedFile->Filename, &ELFResult.BuildID);
         } else {
           Resource->MappedFile->FileId = ComputeCodeMapId(Resource->MappedFile->Filename);
         }
