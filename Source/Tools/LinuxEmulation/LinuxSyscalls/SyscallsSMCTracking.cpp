@@ -162,7 +162,7 @@ void SyscallHandler::UnprotectSMCPageLocked(FEXCore::Core::InternalThreadState* 
       bool OverflowedMirrors = false;
 
       bool Invalidated = false;
-      VMAEntry.Resource->ForEachOverlappingOffset(Offset, OffsetEnd, [&](VMATracking::VMAEntry* VMA) {
+      VMATracking.ForEachMirror(*VMAEntry.Resource, Offset, OffsetEnd, [&](VMATracking::VMAEntry* VMA) {
         if (NumMirrors < std::size(Mirrors)) {
           Mirrors[NumMirrors++] = VMA;
         } else {
@@ -180,7 +180,7 @@ void SyscallHandler::UnprotectSMCPageLocked(FEXCore::Core::InternalThreadState* 
             Fn(Mirrors[i]);
           }
         } else {
-          VMAEntry.Resource->ForEachOverlappingOffset(Offset, OffsetEnd, Fn);
+          VMATracking.ForEachMirror(*VMAEntry.Resource, Offset, OffsetEnd, Fn);
         }
       };
 
@@ -562,7 +562,7 @@ void SyscallHandler::MarkGuestExecutableRange(FEXCore::Core::InternalThreadState
 
           LOGMAN_THROW_A_FMT(Mapping->second.Resource->VMARoot, "VMA tracking error");
 
-          Mapping->second.Resource->ForEachOverlappingOffset(OffsetBase, OffsetTop, [&](VMATracking::VMAEntry* VMA) {
+          VMATracking.ForEachMirror(*Mapping->second.Resource, OffsetBase, OffsetTop, [&](VMATracking::VMAEntry* VMA) {
             if (!VMA->Prot.Writable) {
               return;
             }
@@ -615,7 +615,7 @@ void SyscallHandler::ProtectNewWritableAliases(FEXCore::Core::InternalThreadStat
     const auto OffsetTop = OffsetBase + (std::min(View.Base + View.Length, Top) - ViewBase);
 
     // The view's own code (if it is also executable) was invalidated by the mmap or mprotect that made it writable
-    View.Resource->ForEachOverlappingOffset(OffsetBase, OffsetTop, [&](VMATracking::VMAEntry* VMA) {
+    VMATracking.ForEachMirror(*View.Resource, OffsetBase, OffsetTop, [&](VMATracking::VMAEntry* VMA) {
       const bool Decodable = VMA->Prot.Executable || (ReadImpliesExec && VMA->Prot.Readable);
       if (VMA == &View || !Decodable) {
         return;
