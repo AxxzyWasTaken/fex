@@ -4,6 +4,8 @@
 #include <FEXCore/Utils/IntervalList.h>
 #include <FEXCore/HLE/SyscallHandler.h>
 #include "HotSMCPageTracker.h"
+#include "SharedMutex.h"
+#include <atomic>
 #include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
@@ -54,6 +56,9 @@ public:
   // block was compiled, this drops the block and returns true, and the program has to go on at the same address.
   // NOTE: As for all invalidation, Threads must not change meanwhile.
   bool HandleStaleExecuteFault(FEXCore::Core::CpuStateFrame* Frame);
+
+  // Fast shared-lock pre-check for access violations before taking ThreadCreationMutex.
+  bool MayBeRWXFault(uint64_t FaultAddress);
 
   // Whether memory with protection Prot is executable to the decoder (any readable memory with DEP disabled).
   bool IsExecutableProt(ULONG Prot);
@@ -107,11 +112,11 @@ private:
   // Writable code ranges that are never trapped, code from them is validated inline instead.
   FEXCore::IntervalList<uint64_t> InlineSMCIntervals;
   HotSMCPageTracker SMCFaultTracker;
-  std::shared_mutex IntervalsLock;
+  SharedMutex IntervalsLock;
   FEXCore::Context::Context& CTX;
   const std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*>& Threads;
   bool SMCDetectionDisabled {false};                    // Protected by IntervalsLock
-  bool DEPDisabled {false};                             // Protected by IntervalsLock
+  std::atomic<bool> DEPDisabled {false};                // Writes protected by IntervalsLock; lock-free reads in IsExecutableProt
   FEXCore::IntervalList<uint64_t> DEPPromotedIntervals; // Protected by IntervalsLock
   // Pages QueryExecutableRange refused. They may hold NoExec blocks until their code is invalidated, also if the page is executable
   // by now, so only remove a page together with that. Protected by IntervalsLock

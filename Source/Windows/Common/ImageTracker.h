@@ -14,6 +14,7 @@
 
 #include "Common/VolatileMetadata.h"
 #include "Module.h"
+#include "SharedMutex.h"
 
 namespace FEXCore::Core {
 struct InternalThreadState;
@@ -67,7 +68,7 @@ private:
   FEX_CONFIG_OPT(ExtendedVolatileMetadataConfig, EXTENDEDVOLATILEMETADATA);
   fextl::unordered_map<fextl::string, FEX::VolatileMetadata::ExtendedVolatileMetadata> ExtendedMetaData;
 
-  std::shared_mutex ImagesLock;
+  SharedMutex ImagesLock;
   std::map<uint64_t, MappedImageInfo> MappedImages;
   std::map<fextl::string, AOTImageInfo> AOTImages;
 
