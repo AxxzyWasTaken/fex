@@ -332,6 +332,24 @@ TEST_CASE("CodeBufferTurnover - threads go on in the old code buffer until the n
   CHECK(Host != HostInOld);
 }
 
+TEST_CASE("CodeBufferTurnover - the move doesn't list the links while a thread is linking an exit") {
+  Process P;
+  auto& OldMap = *P.Old->LookupCache;
+  P.FillUp();
+  std::thread Mover;
+  {
+    // As a thread that links an exit does
+    auto lk = OldMap.AcquireReadLock();
+    Mover = std::thread([&] { P.Impl->RetireOldCodeBuffers(); });
+    while (!OldMap.HasWaitingWriters()) {
+      std::this_thread::yield();
+    }
+    CHECK_FALSE(OldMap.LinksFrozen.load());
+  }
+  Mover.join();
+  CHECK(P.FindMistake(std::vector<bool>(Process::NumBlocks / 4)) == "");
+}
+
 TEST_CASE("CodeBufferTurnover - code that threads change during the move isn't in the next code buffer") {
   Process P;
   P.FillUp();

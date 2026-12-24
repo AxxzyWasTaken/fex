@@ -1841,7 +1841,9 @@ void ContextImpl::CarrySurvivingBlocks(CPU::CodeBuffer& Source, CPU::CodeBuffer&
   auto& Map = *Latest.LookupCache;
 
   const bool Started = RunRetireStep([&] {
-    std::lock_guard LinksLk(SourceMap.BlockLinksLock);
+    // A thread that links an exit has this lock while it waits for BlockLinksLock. From here on, none does. Otherwise it could wait there
+    // for as long as the search lists the links, as that takes BlockLinksLock again right after each step.
+    auto WriteLock = SourceMap.AcquireWriteLock();
     // If it is set, a parent process has started this before it forked.
     return !SourceMap.LinksFrozen.exchange(true, std::memory_order_relaxed);
   });

@@ -691,13 +691,14 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
       return HostCode;
     }
 
-    std::lock_guard LinksLk(SharedMap->BlockLinksLock);
     // The blocks of this generation are being copied into the next one (see ContextImpl::CarrySurvivingBlocks), which needs to know
-    // every link they have. Run the target unlinked; this thread leaves the generation soon.
+    // every link they have. Run the target unlinked; this thread leaves the generation soon. The links can't be frozen while ReadLk is
+    // held.
     if (SharedMap->LinksFrozen.load(std::memory_order_relaxed)) {
       return HostCode;
     }
-    // Patched and recorded under one hold of BlockLinksLock, so that whoever freezes the links knows of every patched exit.
+    std::lock_guard LinksLk(SharedMap->BlockLinksLock);
+    // Patched and recorded under one hold of BlockLinksLock, so that whoever severs links knows of every patched exit.
     const auto Patch = PatchBlockLink(Record, HostCode);
     SharedMap->AddBlockLinkLocked(GuestRip, Record, Patch.Delinker);
     ClearICacheAddr = Patch.Address;

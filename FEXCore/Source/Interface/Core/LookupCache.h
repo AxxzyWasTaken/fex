@@ -501,8 +501,8 @@ struct GuestToHostMap {
   };
 
   // Set once the blocks of this generation are about to be copied into the next one: no link is recorded after that, so that the
-  // copies can be linked as the originals are (see ContextImpl::CarrySurvivingBlocks). Set under BlockLinksLock, which whoever wants to
-  // record a link holds when checking this.
+  // copies can be linked as the originals are (see ContextImpl::CarrySurvivingBlocks). Set with Lock held exclusively. Whoever wants to
+  // record a link holds it shared from before checking this until the link is recorded.
   std::atomic<bool> LinksFrozen {};
 
   // Set from when this generation replaces another one until the blocks carried over from that one are in place: a thread that moves
