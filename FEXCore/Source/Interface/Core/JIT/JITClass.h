@@ -216,6 +216,7 @@ private:
   PendingOpStub& AddOpStub(OpType Emit, const IR::IROp_Header* IROp, IR::Ref Node);
   void EmitVMAddUBSStub(const IR::IROp_Header* IROp, IR::Ref Node);
   void EmitVMAddUBSWDStub(const IR::IROp_Header* IROp, IR::Ref Node);
+  void EmitSetRoundingModeStub(const IR::IROp_Header* IROp, IR::Ref Node);
 
   // Raises #DE for one division.
   struct PendingDivideErrorStub {
