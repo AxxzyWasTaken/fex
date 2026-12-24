@@ -716,6 +716,11 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
   Frame->State.ss_idx = (5 << 3) | 3;
   Frame->State.cs_cached = Frame->State.CalculateGDTBase(*Frame->State.GetSegmentFromIndex(Frame->State, Frame->State.cs_idx));
   Frame->State.ss_cached = Frame->State.CalculateGDTBase(*Frame->State.GetSegmentFromIndex(Frame->State, Frame->State.ss_idx));
+  if (!Is64BitMode) {
+    // The handler of a 32-bit process also starts with the flat segment in DS and ES. FS and GS stay as they are.
+    Frame->State.ds_idx = Frame->State.es_idx = Frame->State.ss_idx;
+    Frame->State.ds_cached = Frame->State.es_cached = Frame->State.ss_cached;
+  }
 
   // The guest starts its signal frame with a zero initialized FPU
   // Set that up now. Little bit costly but it's a requirement
