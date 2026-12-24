@@ -822,6 +822,8 @@ enum OpKind : uint32_t {
   KIND_VECTOR_EXTRACT = 1U << 22,
   // FoldCSSC: an OP_NZCVSELECT paired with a preceding SUBNZCV/ADDNZCV/TESTNZ/SUBWITHFLAGS.
   KIND_NZCV_SELECT = 1U << 23,
+  // PartialRegisterBfiElimination: a Bfi/Bfxil/And or zero-offset Bfe/Sbfe candidate.
+  KIND_PARTIAL_REG = 1U << 24,
 };
 
 // What the ops of a block say about it: the kinds that it has in the lower half, and in the upper half the kinds that come after an op that
@@ -912,6 +914,8 @@ constexpr auto OpKinds = [] {
   Are({OP_ATOMICFETCHADD, OP_ATOMICFETCHSUB, OP_ATOMICFETCHAND, OP_ATOMICFETCHCLR, OP_ATOMICFETCHOR, OP_ATOMICFETCHXOR, OP_ATOMICSWAP},
       KIND_ATOMIC_FETCH);
 
+  Are({OP_BFI, OP_BFXIL, OP_AND}, KIND_PARTIAL_REG);
+
   for (auto Op : {OP_LOADNAMEDVECTORCONSTANT, OP_VECTORIMM, OP_VINSELEMENT, OP_VSTOFGPRINSERT, OP_VSTOFVECTORINSERT,
                   OP_VFADDSCALARINSERT, OP_VFSUBSCALARINSERT, OP_VFMULSCALARINSERT, OP_VFDIVSCALARINSERT, OP_VFSQRTSCALARINSERT,
                   OP_VFTOFSCALARINSERT, OP_VFMINSCALARINSERT, OP_VFMAXSCALARINSERT, OP_VFRECPSCALARINSERT, OP_VFRSQRTSCALARINSERT,
@@ -963,24 +967,30 @@ constexpr auto OpKinds = [] {
     }
     return Base;
   case OP_BFE: {
-    if (IROp->Size == OpSize::i64Bit) {
-      const auto* Bfe = IROp->C<IROp_Bfe>();
-      if (Bfe->lsb == 0 && Bfe->Width == 32) {
+    BlockKinds Kind = Base;
+    const auto* Bfe = IROp->C<IROp_Bfe>();
+    if (Bfe->lsb == 0) {
+      Kind |= KIND_PARTIAL_REG;
+      if (IROp->Size == OpSize::i64Bit && Bfe->Width == 32) {
         const auto SrcOp = View.GetOp<IROp_Header>(Bfe->Src)->Op;
         if (SrcOp != OP_LOADREGISTER && SrcOp != OP_LOADCONTEXT && SrcOp != OP_CONSTANT && SrcOp != OP_INLINECONSTANT) {
-          return Base | KIND_BFE;
+          Kind |= KIND_BFE;
         }
       }
     }
-    return Base;
+    return Kind;
   }
   case OP_SBFE: {
+    BlockKinds Kind = 0;
     const auto* Sbfe = IROp->C<IROp_Sbfe>();
-    if (Sbfe->lsb == 0 && (Sbfe->Width == 8 || Sbfe->Width == 16 || Sbfe->Width == 32) &&
-        View.GetOp<IROp_Header>(Sbfe->Src)->Op == OP_LOADMEM) {
-      return KIND_BFE;
+    if (Sbfe->lsb == 0) {
+      Kind = KIND_PARTIAL_REG;
+      if ((Sbfe->Width == 8 || Sbfe->Width == 16 || Sbfe->Width == 32) &&
+          View.GetOp<IROp_Header>(Sbfe->Src)->Op == OP_LOADMEM) {
+        Kind |= KIND_BFE;
+      }
     }
-    return 0;
+    return Kind;
   }
   case OP_SELECT:
     if ((IROp->Size == OpSize::i32Bit || IROp->Size == OpSize::i64Bit) && IROp->C<IROp_Select>()->CompareSize == IROp->Size) {
@@ -5063,10 +5073,13 @@ bool DeadFlagCalculationEliminination::FoldBitwiseExtrAndBitfield(IREmitter* IRE
                   const uint8_t Lsb = static_cast<uint8_t>(ShiftAmt - LeftAmt);
                   IREmit->SetWriteCursorBefore(CodeNode);
                   Ref NewOp = (Op == OP_LSHR) ? IREmit->_Bfe(Size, Width, Lsb, SrcNode) : IREmit->_Sbfe(Size, Width, Lsb, SrcNode);
-                  if (Lsb == 0 && ((Op == OP_LSHR && Size == OpSize::i64Bit && Width == 32) ||
-                                   (Op == OP_ASHR && (Width == 8 || Width == 16 || Width == 32)))) {
-                    BlockCandidates[BlockID] |= KIND_BFE;
-                    CreatedBfe = true;
+                  if (Lsb == 0) {
+                    BlockCandidates[BlockID] |= KIND_PARTIAL_REG;
+                    if ((Op == OP_LSHR && Size == OpSize::i64Bit && Width == 32) ||
+                        (Op == OP_ASHR && (Width == 8 || Width == 16 || Width == 32))) {
+                      BlockCandidates[BlockID] |= KIND_BFE;
+                      CreatedBfe = true;
+                    }
                   }
                   if (CodeNode->GetUses() != 0) {
                     IREmit->ReplaceUsesWithAfter(CodeNode, NewOp, CurrentIR.at(CodeNode));
@@ -5091,9 +5104,12 @@ bool DeadFlagCalculationEliminination::FoldBitwiseExtrAndBitfield(IREmitter* IRE
                     Ref SrcNode = CurrentIR.GetNode(AndSrc);
                     IREmit->SetWriteCursorBefore(CodeNode);
                     Ref NewOp = IREmit->_Bfe(Size, Width, ShiftAmt, SrcNode);
-                    if (ShiftAmt == 0 && Size == OpSize::i64Bit && Width == 32) {
-                      BlockCandidates[BlockID] |= KIND_BFE;
-                      CreatedBfe = true;
+                    if (ShiftAmt == 0) {
+                      BlockCandidates[BlockID] |= KIND_PARTIAL_REG;
+                      if (Size == OpSize::i64Bit && Width == 32) {
+                        BlockCandidates[BlockID] |= KIND_BFE;
+                        CreatedBfe = true;
+                      }
                     }
                     if (CodeNode->GetUses() != 0) {
                       IREmit->ReplaceUsesWithAfter(CodeNode, NewOp, CurrentIR.at(CodeNode));
@@ -5170,9 +5186,12 @@ bool DeadFlagCalculationEliminination::FoldBitwiseExtrAndBitfield(IREmitter* IRE
             Ref SrcNode = CurrentIR.GetNode(ProdHeader->Args[0]);
             IREmit->SetWriteCursorBefore(CodeNode);
             Ref NewOp = IREmit->_Bfe(Size, Width, Lsb, SrcNode);
-            if (Lsb == 0 && Size == OpSize::i64Bit && Width == 32) {
-              BlockCandidates[BlockID] |= KIND_BFE;
-              CreatedBfe = true;
+            if (Lsb == 0) {
+              BlockCandidates[BlockID] |= KIND_PARTIAL_REG;
+              if (Size == OpSize::i64Bit && Width == 32) {
+                BlockCandidates[BlockID] |= KIND_BFE;
+                CreatedBfe = true;
+              }
             }
             if (CodeNode->GetUses() != 0) {
               IREmit->ReplaceUsesWithAfter(CodeNode, NewOp, CurrentIR.at(CodeNode));
@@ -6975,6 +6994,16 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
   if (!SVE256 && CurrentIR.GetHeader()->HasAVXHigh) {
     LowerZeroAVXHighStores(IREmit);
   }
+
+  CurrentIR = IREmit->ViewIR();
+  bool AnyPartialReg = false;
+  for (auto [BlockNode, BlockHeader] : CurrentIR.GetBlocks()) {
+    auto* Block = BlockHeader->CW<IROp_CodeBlock>();
+    const bool HasCand = (BlockCandidates[Block->ID] & KIND_PARTIAL_REG) != 0;
+    Block->PartialRegFlags = HasCand ? 0x81U : 0x80U;
+    AnyPartialReg |= HasCand;
+  }
+  CurrentIR.GetHeader()->HasPartialRegCandidate = AnyPartialReg;
 }
 
 fextl::unique_ptr<Pass> CreateDeadFlagCalculationEliminination(bool APFLG, bool CSSC, bool SHA3, bool AFP, bool SVE256) {
