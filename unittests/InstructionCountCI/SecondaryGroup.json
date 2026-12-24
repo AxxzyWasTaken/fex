@@ -308,12 +308,11 @@
       ]
     },
     "lock bts word [rax], 0": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 6,
       "Comment": "GROUP8 0x0F 0xBA /6",
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
-        "add x21, x4, #0x0 (0)",
-        "ldsetalb w20, w20, [x21]",
+        "ldsetalb w20, w20, [x4]",
         "eor x20, x20, #0x1",
         "mrs x21, nzcv",
         "bfi w21, w20, #29, #1",
@@ -321,12 +320,11 @@
       ]
     },
     "lock bts dword [rax], 0": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 6,
       "Comment": "GROUP8 0x0F 0xBA /6",
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
-        "add x21, x4, #0x0 (0)",
-        "ldsetalb w20, w20, [x21]",
+        "ldsetalb w20, w20, [x4]",
         "eor x20, x20, #0x1",
         "mrs x21, nzcv",
         "bfi w21, w20, #29, #1",
@@ -334,12 +332,11 @@
       ]
     },
     "lock bts qword [rax], 0": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 6,
       "Comment": "GROUP8 0x0F 0xBA /6",
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
-        "add x21, x4, #0x0 (0)",
-        "ldsetalb w20, w20, [x21]",
+        "ldsetalb w20, w20, [x4]",
         "eor x20, x20, #0x1",
         "mrs x21, nzcv",
         "bfi w21, w20, #29, #1",
@@ -541,12 +538,11 @@
       ]
     },
     "lock btr word [rax], 0": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 6,
       "Comment": "GROUP8 0x0F 0xBA /6",
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
-        "add x21, x4, #0x0 (0)",
-        "ldclralb w20, w20, [x21]",
+        "ldclralb w20, w20, [x4]",
         "eor x20, x20, #0x1",
         "mrs x21, nzcv",
         "bfi w21, w20, #29, #1",
@@ -554,12 +550,11 @@
       ]
     },
     "lock btr dword [rax], 0": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 6,
       "Comment": "GROUP8 0x0F 0xBA /6",
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
-        "add x21, x4, #0x0 (0)",
-        "ldclralb w20, w20, [x21]",
+        "ldclralb w20, w20, [x4]",
         "eor x20, x20, #0x1",
         "mrs x21, nzcv",
         "bfi w21, w20, #29, #1",
@@ -567,12 +562,11 @@
       ]
     },
     "lock btr qword [rax], 0": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 6,
       "Comment": "GROUP8 0x0F 0xBA /6",
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
-        "add x21, x4, #0x0 (0)",
-        "ldclralb w20, w20, [x21]",
+        "ldclralb w20, w20, [x4]",
         "eor x20, x20, #0x1",
         "mrs x21, nzcv",
         "bfi w21, w20, #29, #1",
@@ -762,12 +756,11 @@
       ]
     },
     "lock btc word [rax], 0": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 6,
       "Comment": "GROUP8 0x0F 0xBA /6",
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
-        "add x21, x4, #0x0 (0)",
-        "ldeoralb w20, w20, [x21]",
+        "ldeoralb w20, w20, [x4]",
         "eor x20, x20, #0x1",
         "mrs x21, nzcv",
         "bfi w21, w20, #29, #1",
@@ -775,12 +768,11 @@
       ]
     },
     "lock btc dword [rax], 0": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 6,
       "Comment": "GROUP8 0x0F 0xBA /6",
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
-        "add x21, x4, #0x0 (0)",
-        "ldeoralb w20, w20, [x21]",
+        "ldeoralb w20, w20, [x4]",
         "eor x20, x20, #0x1",
         "mrs x21, nzcv",
         "bfi w21, w20, #29, #1",
@@ -788,12 +780,11 @@
       ]
     },
     "lock btc qword [rax], 0": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 6,
       "Comment": "GROUP8 0x0F 0xBA /6",
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
-        "add x21, x4, #0x0 (0)",
-        "ldeoralb w20, w20, [x21]",
+        "ldeoralb w20, w20, [x4]",
         "eor x20, x20, #0x1",
         "mrs x21, nzcv",
         "bfi w21, w20, #29, #1",

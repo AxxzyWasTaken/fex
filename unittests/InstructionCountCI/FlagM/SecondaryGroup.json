@@ -247,34 +247,31 @@
       ]
     },
     "lock bts word [rax], 0": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": "GROUP8 0x0F 0xBA /6",
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
-        "add x21, x4, #0x0 (0)",
-        "ldsetalb w20, w20, [x21]",
+        "ldsetalb w20, w20, [x4]",
         "eor x20, x20, #0x1",
         "rmif x20, #63, #nzCv"
       ]
     },
     "lock bts dword [rax], 0": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": "GROUP8 0x0F 0xBA /6",
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
-        "add x21, x4, #0x0 (0)",
-        "ldsetalb w20, w20, [x21]",
+        "ldsetalb w20, w20, [x4]",
         "eor x20, x20, #0x1",
         "rmif x20, #63, #nzCv"
       ]
     },
     "lock bts qword [rax], 0": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": "GROUP8 0x0F 0xBA /6",
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
-        "add x21, x4, #0x0 (0)",
-        "ldsetalb w20, w20, [x21]",
+        "ldsetalb w20, w20, [x4]",
         "eor x20, x20, #0x1",
         "rmif x20, #63, #nzCv"
       ]
@@ -435,34 +432,31 @@
       ]
     },
     "lock btr word [rax], 0": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": "GROUP8 0x0F 0xBA /6",
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
-        "add x21, x4, #0x0 (0)",
-        "ldclralb w20, w20, [x21]",
+        "ldclralb w20, w20, [x4]",
         "eor x20, x20, #0x1",
         "rmif x20, #63, #nzCv"
       ]
     },
     "lock btr dword [rax], 0": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": "GROUP8 0x0F 0xBA /6",
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
-        "add x21, x4, #0x0 (0)",
-        "ldclralb w20, w20, [x21]",
+        "ldclralb w20, w20, [x4]",
         "eor x20, x20, #0x1",
         "rmif x20, #63, #nzCv"
       ]
     },
     "lock btr qword [rax], 0": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": "GROUP8 0x0F 0xBA /6",
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
-        "add x21, x4, #0x0 (0)",
-        "ldclralb w20, w20, [x21]",
+        "ldclralb w20, w20, [x4]",
         "eor x20, x20, #0x1",
         "rmif x20, #63, #nzCv"
       ]
@@ -611,34 +605,31 @@
       ]
     },
     "lock btc word [rax], 0": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": "GROUP8 0x0F 0xBA /6",
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
-        "add x21, x4, #0x0 (0)",
-        "ldeoralb w20, w20, [x21]",
+        "ldeoralb w20, w20, [x4]",
         "eor x20, x20, #0x1",
         "rmif x20, #63, #nzCv"
       ]
     },
     "lock btc dword [rax], 0": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": "GROUP8 0x0F 0xBA /6",
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
-        "add x21, x4, #0x0 (0)",
-        "ldeoralb w20, w20, [x21]",
+        "ldeoralb w20, w20, [x4]",
         "eor x20, x20, #0x1",
         "rmif x20, #63, #nzCv"
       ]
     },
     "lock btc qword [rax], 0": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": "GROUP8 0x0F 0xBA /6",
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
-        "add x21, x4, #0x0 (0)",
-        "ldeoralb w20, w20, [x21]",
+        "ldeoralb w20, w20, [x4]",
         "eor x20, x20, #0x1",
         "rmif x20, #63, #nzCv"
       ]
