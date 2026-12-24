@@ -807,7 +807,7 @@ public:
     }
 
     auto& Map = *Shared;
-    if (!Map.Lock.TryLockSharedNoFP()) [[unlikely]] {
+    if (!Map.Lock.TryLockSharedNoFP(OutWakeSharedLock)) [[unlikely]] {
       return 0;
     }
 
