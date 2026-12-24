@@ -6603,7 +6603,57 @@ void OpDispatchBuilder::VFMAddSubImpl(OpcodeArgs, bool AddSub, uint8_t Src1Idx, 
   StoreResultFPR(Op, Result);
 }
 
-OpDispatchBuilder::RefVSIB OpDispatchBuilder::LoadVSIB(const X86Tables::DecodedOp& Op, const X86Tables::DecodedOperand& Operand, uint32_t Flags) {
+OpSize OpDispatchBuilder::GetGatherAddressSize(const X86Tables::DecodedOp& Op) const {
+  // See AddSegmentToVSIB
+  const bool HasSegment = (Op->Flags & X86Tables::DecodeFlags::FLAG_SEGMENTS) != 0;
+  return Is64BitMode && HasSegment ? OpSize::i64Bit : GetAddressSize(Op->Flags);
+}
+
+void OpDispatchBuilder::AddSegmentToVSIB(const X86Tables::DecodedOp& Op, RefVSIB* A, OpSize AddrElementSize) {
+  Ref Segment = GetSegment(Op->Flags);
+  if (!Segment) {
+    return;
+  }
+
+  if (GetGatherAddressSize(Op) == GetAddressSize(Op->Flags)) {
+    // The segment base can be a part of the base address, because the order of the additions doesn't matter.
+    A->BaseAddr = A->BaseAddr ? Add(OpSize::i64Bit, A->BaseAddr, Segment) : Segment;
+    return;
+  }
+
+  // The address size prefix in 64-bit code truncates each offset to 32 bits, and the 64-bit segment base is added after that. The gather
+  // operations can only truncate the whole sum. So calculate the truncated offsets here, and let them add the segment with 64 bits.
+  const auto VectorSize = GetGuestVectorLength();
+
+  // They sign-extend 32-bit indexes. So move the offsets from [0, 4GB) to [-2GB, 2GB), and the segment base the other way.
+  const int64_t Bias = AddrElementSize == OpSize::i32Bit ? 0x8000'0000LL : 0;
+  const int64_t Displacement = A->Displacement - Bias;
+  Ref Offset = A->BaseAddr ? Add(OpSize::i64Bit, A->BaseAddr, Displacement) : Constant(Displacement);
+  Offset = _VDupFromGPR(VectorSize, OpSize::i32Bit, Offset);
+
+  const auto Truncate = [&](Ref Index) -> Ref {
+    if (A->Scale != 1) {
+      Index = _VShlI(VectorSize, OpSize::i32Bit, Index, FEXCore::ilog2(A->Scale));
+    }
+    Index = _VAdd(VectorSize, OpSize::i32Bit, Index, Offset);
+    if (AddrElementSize == OpSize::i64Bit) {
+      // Clear the upper half of each offset.
+      Index = _VTrn(VectorSize, OpSize::i32Bit, Index, LoadZeroVector(VectorSize));
+    }
+    return Index;
+  };
+
+  A->Low = Truncate(A->Low);
+  if (A->High && A->High != Invalid()) {
+    A->High = Truncate(A->High);
+  }
+  A->BaseAddr = Bias ? Add(OpSize::i64Bit, Segment, Bias) : Segment;
+  A->Displacement = 0;
+  A->Scale = 1;
+}
+
+OpDispatchBuilder::RefVSIB OpDispatchBuilder::LoadVSIB(const X86Tables::DecodedOp& Op, const X86Tables::DecodedOperand& Operand,
+                                                       uint32_t Flags, OpSize AddrElementSize) {
   const bool IsVSIB = (Op->Flags & X86Tables::DecodeFlags::FLAG_VSIB_BYTE) != 0;
   LOGMAN_THROW_A_FMT((Operand.IsSIB() || Operand.IsSIBRelocation()) && IsVSIB, "Trying to load VSIB for something that isn't the correct "
                                                                                "type!");
@@ -6635,12 +6685,7 @@ OpDispatchBuilder::RefVSIB OpDispatchBuilder::LoadVSIB(const X86Tables::DecodedO
     A.Displacement = static_cast<int32_t>(Operand.Data.SIB.Offset);
   }
 
-  // The segment base can be a part of the base address, because the order of the additions doesn't matter.
-  // TODO: It does with the address size prefix, because the gather operations truncate the whole sum, and not only what comes before the segment.
-  if (Ref Segment = GetSegment(Op->Flags)) {
-    A.BaseAddr = A.BaseAddr ? Add(OpSize::i64Bit, A.BaseAddr, Segment) : Segment;
-  }
-
+  AddSegmentToVSIB(Op, &A, AddrElementSize);
   return A;
 }
 
@@ -6649,8 +6694,7 @@ void OpDispatchBuilder::VPGATHER(OpcodeArgs, OpSize AddrElementSize) {
 
   const auto Size = OpSizeFromDst(Op);
   const auto Is128Bit = Size == OpSize::i128Bit;
-  const auto GPRSize = GetGPROpSize();
-  auto AddrSize = (Op->Flags & X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE) != 0 ? (GPRSize >> 1) : GPRSize;
+  const auto AddrSize = GetGatherAddressSize(Op);
 
   ///< Element size is determined by W flag.
   const OpSize ElementLoadSize = Op->Flags & X86Tables::DecodeFlags::FLAG_OPTION_AVX_W ? OpSize::i64Bit : OpSize::i32Bit;
@@ -6661,7 +6705,7 @@ void OpDispatchBuilder::VPGATHER(OpcodeArgs, OpSize AddrElementSize) {
   const size_t NumAddrElementBytes = std::min<size_t>(IR::OpSizeToSize(Size), (NumDataElements * IR::OpSizeToSize(AddrElementSize)));
   const bool Needs128BitHighAddrBytes = NumAddrElementBytes > IR::OpSizeToSize(OpSize::i128Bit);
 
-  auto VSIB = LoadVSIB(Op, Op->Src[0], Op->Flags);
+  auto VSIB = LoadVSIB(Op, Op->Src[0], Op->Flags, AddrElementSize);
 
   const bool SupportsSVELoad = (VSIB.Scale == 1 || VSIB.Scale == IR::OpSizeToSize(AddrElementSize)) && (AddrElementSize == ElementLoadSize);
 

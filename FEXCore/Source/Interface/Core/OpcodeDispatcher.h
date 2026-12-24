@@ -316,6 +316,36 @@ public:
     return CanHaveSideEffects;
   }
 
+  // Repeats a string instruction with 16-bit addresses. Element handles one element, and writes back SI and DI.
+  template<typename F>
+  void RepeatStringElement(F&& Element) {
+    // Calculate flags early. because end of block
+    CalculateDeferredFlags();
+
+    auto EnterLoop = Jump();
+    auto LoopStart = CreateNewCodeBlockAfter(GetCurrentBlock());
+    SetJumpTarget(EnterLoop, LoopStart);
+    SetCurrentCodeBlock(LoopStart);
+    StartNewBlock();
+
+    auto LeaveLoop = CondJump(LoadGPRRegister(X86State::REG_RCX, OpSize::i16Bit), CondClass::EQ);
+
+    auto LoopBody = CreateNewCodeBlockAfter(LoopStart);
+    SetFalseJumpTarget(LeaveLoop, LoopBody);
+    SetCurrentCodeBlock(LoopBody);
+    StartNewBlock();
+    {
+      Element();
+      StoreStringCounter(Sub(OpSize::i32Bit, LoadGPRRegister(X86State::REG_RCX), 1), OpSize::i16Bit);
+      Jump(LoopStart);
+    }
+
+    auto LoopEnd = CreateNewCodeBlockAfter(LoopBody);
+    SetTrueJumpTarget(LeaveLoop, LoopEnd);
+    SetCurrentCodeBlock(LoopEnd);
+    StartNewBlock();
+  }
+
   template<typename F>
   void ForeachDirection(F&& Routine) {
     // Load raw signed DF (+1 for forward, -1 for backward).
@@ -922,7 +952,10 @@ public:
     uint8_t Scale;
   };
 
-  RefVSIB LoadVSIB(const X86Tables::DecodedOp& Op, const X86Tables::DecodedOperand& Operand, uint32_t Flags);
+  RefVSIB LoadVSIB(const X86Tables::DecodedOp& Op, const X86Tables::DecodedOperand& Operand, uint32_t Flags, OpSize AddrElementSize);
+  void AddSegmentToVSIB(const X86Tables::DecodedOp& Op, RefVSIB* A, OpSize AddrElementSize);
+  // The size of the addresses that the gather operations calculate from what LoadVSIB returns.
+  OpSize GetGatherAddressSize(const X86Tables::DecodedOp& Op) const;
   void VPGATHER(OpcodeArgs, OpSize AddrElementSize);
 
   void AVXExtendVectorElements(OpcodeArgs, IR::OpSize ElementSize, IR::OpSize DstElementSize, bool Signed);
@@ -986,7 +1019,8 @@ public:
   RefPair AVX128_LoadSource_WithOpSize(const X86Tables::DecodedOp& Op, const X86Tables::DecodedOperand& Operand, uint32_t Flags,
                                        bool NeedsHigh, MemoryAccessType AccessType = MemoryAccessType::DEFAULT);
 
-  RefVSIB AVX128_LoadVSIB(const X86Tables::DecodedOp& Op, const X86Tables::DecodedOperand& Operand, uint32_t Flags, bool NeedsHigh);
+  RefVSIB AVX128_LoadVSIB(const X86Tables::DecodedOp& Op, const X86Tables::DecodedOperand& Operand, uint32_t Flags, OpSize AddrElementSize,
+                          bool NeedsHigh);
   void AVX128_StoreResult_WithOpSize(FEXCore::X86Tables::DecodedOp Op, const FEXCore::X86Tables::DecodedOperand& Operand, const RefPair Src,
                                      MemoryAccessType AccessType = MemoryAccessType::DEFAULT);
   void AVX128_VMOVScalarImpl(OpcodeArgs, IR::OpSize ElementSize);
@@ -1798,6 +1832,8 @@ private:
   Ref AppendSegmentOffset(Ref Value, uint32_t Flags, uint32_t DefaultPrefix = 0, bool Override = false);
   // Writes back RCX, RSI or RDI after a repeated string instruction. Counter is the value before the instruction.
   void StoreRepeatedStringRegister(uint32_t GPR, Ref Value, Ref Counter, IR::OpSize AddrSize);
+  // Writes back RCX in the loop of a repeated string instruction.
+  void StoreStringCounter(Ref Counter, IR::OpSize AddrSize);
   Ref GetSegment(uint32_t Flags, uint32_t DefaultPrefix = FEXCore::X86Tables::DecodeFlags::FLAG_NO_PREFIX, bool Override = false);
 
   void UpdatePrefixFromSegment(Ref Segment, uint32_t SegmentReg);
@@ -1966,9 +2002,6 @@ private:
   IR::OpSize OpSizeFromSrc(X86Tables::DecodedOp Op) const {
     return IR::SizeToOpSize(GetSrcSize(Op));
   }
-
-  [[nodiscard]]
-  IR::OpSize GetStringOpSize(X86Tables::DecodedOp Op) const;
 
   // Set flag tracking to prepare for an operation that directly writes NZCV.
   void HandleNZCVWrite() {

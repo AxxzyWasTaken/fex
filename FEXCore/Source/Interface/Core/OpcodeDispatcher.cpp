@@ -3525,18 +3525,17 @@ void OpDispatchBuilder::StoreRepeatedStringRegister(uint32_t GPR, Ref Value, Ref
   StoreGPRRegister(GPR, Value);
 }
 
-void OpDispatchBuilder::STOSOp(OpcodeArgs) {
-  if (!Is64BitMode && (Op->Flags & FEXCore::X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE)) {
-    LogMan::Msg::EFmt("STOSOp: Address size override (0x67) not supported in 32-bit mode (OP: 0x{:04X}).", Op->OP);
-    DecodeFailure = true;
-    return;
-  }
+void OpDispatchBuilder::StoreStringCounter(Ref Counter, IR::OpSize AddrSize) {
+  // A write to ECX in 64-bit code clears the upper half of RCX, which it already is in Counter. A write to CX keeps the rest of ECX.
+  StoreGPRRegister(X86State::REG_RCX, Counter, AddrSize == OpSize::i16Bit ? AddrSize : GetGPROpSize());
+}
 
+void OpDispatchBuilder::STOSOp(OpcodeArgs) {
   const auto Size = OpSizeFromSrc(Op);
-  const auto AddrSize = GetStringOpSize(Op);
+  const auto AddrSize = GetAddressSize(Op->Flags);
   const bool Repeat = (Op->Flags & (FEXCore::X86Tables::DecodeFlags::FLAG_REP_PREFIX | FEXCore::X86Tables::DecodeFlags::FLAG_REPNE_PREFIX)) != 0;
 
-  if (!Repeat) {
+  const auto StoreElement = [&]() {
     // Src is used only for a store of the same size so allow garbage
     Ref Src = LoadGPRRegister(X86State::REG_RAX, Size, 0, true);
 
@@ -3553,6 +3552,13 @@ void OpDispatchBuilder::STOSOp(OpcodeArgs) {
 
     // Offset the pointer
     StoreGPRResultWithZExtSemantics(X86State::REG_RDI, OffsetByDir(RDI, IR::OpSizeToSize(Size)), AddrSize);
+  };
+
+  if (!Repeat) {
+    StoreElement();
+  } else if (AddrSize == OpSize::i16Bit) {
+    // MemSet doesn't wrap the address at 64KB.
+    RepeatStringElement(StoreElement);
   } else {
     // FEX doesn't support partial faulting REP instructions.
     // Converting this to a `MemSet` IR op optimizes this quite significantly in our codegen.
@@ -3573,17 +3579,42 @@ void OpDispatchBuilder::STOSOp(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::MOVSOp(OpcodeArgs) {
-  if (!Is64BitMode && (Op->Flags & FEXCore::X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE)) {
-    LogMan::Msg::EFmt("MOVSOp: Address size override (0x67) not supported in 32-bit mode (OP: 0x{:04X}).", Op->OP);
-    DecodeFailure = true;
-    return;
-  }
-
   // RA now can handle these to be here, to avoid DF accesses
   const auto Size = OpSizeFromSrc(Op);
-  const auto AddrSize = GetStringOpSize(Op);
+  const auto AddrSize = GetAddressSize(Op->Flags);
+  const bool Repeat = (Op->Flags & (FEXCore::X86Tables::DecodeFlags::FLAG_REP_PREFIX | FEXCore::X86Tables::DecodeFlags::FLAG_REPNE_PREFIX)) != 0;
 
-  if (Op->Flags & (FEXCore::X86Tables::DecodeFlags::FLAG_REP_PREFIX | FEXCore::X86Tables::DecodeFlags::FLAG_REPNE_PREFIX)) {
+  const auto MoveElement = [&]() {
+    Ref RSI = LoadGPRRegister(X86State::REG_RSI, AddrSize);
+    Ref RDI = LoadGPRRegister(X86State::REG_RDI, AddrSize);
+
+    // The segment bases are only a part of the addresses, and not of what gets written back.
+    Ref SrcAddr = AppendSegmentOffset(RSI, Op->Flags, X86Tables::DecodeFlags::FLAG_DS_PREFIX);
+    Ref DstAddr = AppendSegmentOffset(RDI, 0, X86Tables::DecodeFlags::FLAG_ES_PREFIX, true);
+
+    if (CTX->IsMemcpyAtomicTSOEnabled()) {
+      auto Src = _LoadMemGPRAutoTSO(Size, SrcAddr, Size);
+
+      // Store to memory where RDI points
+      _StoreMemGPRAutoTSO(Size, DstAddr, Src, Size);
+    } else {
+      auto Src = _LoadMem(RegClass::GPR, Size, SrcAddr, Invalid(), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+      _StoreMem(RegClass::GPR, Size, Src, DstAddr, Invalid(), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    }
+
+    RSI = OffsetByDir(RSI, IR::OpSizeToSize(Size));
+    RDI = OffsetByDir(RDI, IR::OpSizeToSize(Size));
+
+    StoreGPRResultWithZExtSemantics(X86State::REG_RSI, RSI, AddrSize);
+    StoreGPRResultWithZExtSemantics(X86State::REG_RDI, RDI, AddrSize);
+  };
+
+  if (!Repeat) {
+    MoveElement();
+  } else if (AddrSize == OpSize::i16Bit) {
+    // MemCpy doesn't wrap the addresses at 64KB.
+    RepeatStringElement(MoveElement);
+  } else {
     LeaveBlockAtOnce();
     auto SrcAddr = LoadGPRRegister(X86State::REG_RSI, AddrSize);
     auto DstAddr = LoadGPRRegister(X86State::REG_RDI, AddrSize);
@@ -3615,46 +3646,12 @@ void OpDispatchBuilder::MOVSOp(OpcodeArgs) {
     StoreRepeatedStringRegister(X86State::REG_RCX, Constant(0), Counter, AddrSize);
     StoreRepeatedStringRegister(X86State::REG_RDI, Result_Dst, Counter, AddrSize);
     StoreRepeatedStringRegister(X86State::REG_RSI, Result_Src, Counter, AddrSize);
-  } else {
-    Ref RSI = LoadGPRRegister(X86State::REG_RSI, AddrSize);
-    Ref RDI = LoadGPRRegister(X86State::REG_RDI, AddrSize);
-
-    // The segment bases are only a part of the addresses, and not of what gets written back.
-    Ref SrcAddr = AppendSegmentOffset(RSI, Op->Flags, X86Tables::DecodeFlags::FLAG_DS_PREFIX);
-    Ref DstAddr = AppendSegmentOffset(RDI, 0, X86Tables::DecodeFlags::FLAG_ES_PREFIX, true);
-
-    if (CTX->IsMemcpyAtomicTSOEnabled()) {
-      auto Src = _LoadMemGPRAutoTSO(Size, SrcAddr, Size);
-
-      // Store to memory where RDI points
-      _StoreMemGPRAutoTSO(Size, DstAddr, Src, Size);
-    } else {
-      auto Src = _LoadMem(RegClass::GPR, Size, SrcAddr, Invalid(), OpSize::i8Bit, MemOffsetType::SXTX, 1);
-      _StoreMem(RegClass::GPR, Size, Src, DstAddr, Invalid(), OpSize::i8Bit, MemOffsetType::SXTX, 1);
-    }
-
-    RSI = OffsetByDir(RSI, IR::OpSizeToSize(Size));
-    RDI = OffsetByDir(RDI, IR::OpSizeToSize(Size));
-
-    StoreGPRResultWithZExtSemantics(X86State::REG_RSI, RSI, AddrSize);
-    StoreGPRResultWithZExtSemantics(X86State::REG_RDI, RDI, AddrSize);
   }
-}
-
-IR::OpSize OpDispatchBuilder::GetStringOpSize(X86Tables::DecodedOp Op) const {
-  LOGMAN_THROW_A_FMT(Is64BitMode || !(Op->Flags & FEXCore::X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE), "Invalid modifier on 32bit address");
-  return !Is64BitMode || (Op->Flags & FEXCore::X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE) ? OpSize::i32Bit : OpSize::i64Bit;
 }
 
 void OpDispatchBuilder::CMPSOp(OpcodeArgs) {
-  if (!Is64BitMode && (Op->Flags & FEXCore::X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE)) {
-    LogMan::Msg::EFmt("CMPSOp: Address size override (0x67) not supported in 32-bit mode (OP: 0x{:04X}).", Op->OP);
-    DecodeFailure = true;
-    return;
-  }
-
   const auto Size = OpSizeFromSrc(Op);
-  OpSize AddrSize = GetStringOpSize(Op);
+  OpSize AddrSize = GetAddressSize(Op->Flags);
 
   bool Repeat = Op->Flags & (FEXCore::X86Tables::DecodeFlags::FLAG_REPNE_PREFIX | FEXCore::X86Tables::DecodeFlags::FLAG_REP_PREFIX);
   if (!Repeat) {
@@ -3738,9 +3735,9 @@ void OpDispatchBuilder::CMPSOp(OpcodeArgs) {
         TailCounter = SubWithFlags(OpSize::i64Bit, TailCounter, 1);
 
         // Store the counter since we don't have phis
-        StoreGPRRegister(X86State::REG_RCX, TailCounter);
+        StoreStringCounter(TailCounter, AddrSize);
 
-        Dest_RDI = Add(AddrSize, Src_RDI, PtrDir * static_cast<int32_t>(IR::OpSizeToSize(Size)));
+        Dest_RDI = Add(std::max(AddrSize, OpSize::i32Bit), Src_RDI, PtrDir * static_cast<int32_t>(IR::OpSizeToSize(Size)));
         if (Is64BitMode && AddrSize == OpSize::i32Bit) {
           Dest_RDI = _Bfe(OpSize::i64Bit, 32, 0, Dest_RDI);
           StoreGPRRegister(X86State::REG_RDI, Dest_RDI);
@@ -3748,7 +3745,7 @@ void OpDispatchBuilder::CMPSOp(OpcodeArgs) {
           StoreGPRRegister(X86State::REG_RDI, Dest_RDI, AddrSize);
         }
 
-        Dest_RSI = Add(AddrSize, Src_RSI, PtrDir * static_cast<int32_t>(IR::OpSizeToSize(Size)));
+        Dest_RSI = Add(std::max(AddrSize, OpSize::i32Bit), Src_RSI, PtrDir * static_cast<int32_t>(IR::OpSizeToSize(Size)));
         if (Is64BitMode && AddrSize == OpSize::i32Bit) {
           Dest_RSI = _Bfe(OpSize::i64Bit, 32, 0, Dest_RSI);
           StoreGPRRegister(X86State::REG_RSI, Dest_RSI);
@@ -3798,14 +3795,8 @@ void OpDispatchBuilder::CMPSOp(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::LODSOp(OpcodeArgs) {
-  if (!Is64BitMode && (Op->Flags & FEXCore::X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE)) {
-    LogMan::Msg::EFmt("LODSOp: Address size override (0x67) not supported in 32-bit mode (OP: 0x{:04X}).", Op->OP);
-    DecodeFailure = true;
-    return;
-  }
-
   const auto Size = OpSizeFromSrc(Op);
-  OpSize AddrSize = GetStringOpSize(Op);
+  OpSize AddrSize = GetAddressSize(Op->Flags);
 
   const bool Repeat = (Op->Flags & (FEXCore::X86Tables::DecodeFlags::FLAG_REP_PREFIX | FEXCore::X86Tables::DecodeFlags::FLAG_REPNE_PREFIX)) != 0;
 
@@ -3872,10 +3863,10 @@ void OpDispatchBuilder::LODSOp(OpcodeArgs) {
         TailCounter = Sub(OpSize::i64Bit, TailCounter, 1);
 
         // Store the counter since we don't have phis
-        StoreGPRRegister(X86State::REG_RCX, TailCounter);
+        StoreStringCounter(TailCounter, AddrSize);
 
         // Offset the pointer
-        TailDest_RSI = Add(AddrSize, TailDest_RSI, PtrDir * static_cast<int32_t>(IR::OpSizeToSize(Size)));
+        TailDest_RSI = Add(std::max(AddrSize, OpSize::i32Bit), TailDest_RSI, PtrDir * static_cast<int32_t>(IR::OpSizeToSize(Size)));
         if (Is64BitMode && AddrSize == OpSize::i32Bit) {
           TailDest_RSI = _Bfe(OpSize::i64Bit, 32, 0, TailDest_RSI);
           StoreGPRRegister(X86State::REG_RSI, TailDest_RSI);
@@ -3896,14 +3887,8 @@ void OpDispatchBuilder::LODSOp(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::SCASOp(OpcodeArgs) {
-  if (!Is64BitMode && (Op->Flags & FEXCore::X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE)) {
-    LogMan::Msg::EFmt("SCASOp: Address size override (0x67) not supported in 32-bit mode (OP: 0x{:04X}).", Op->OP);
-    DecodeFailure = true;
-    return;
-  }
-
   const auto Size = OpSizeFromSrc(Op);
-  OpSize AddrSize = GetStringOpSize(Op);
+  OpSize AddrSize = GetAddressSize(Op->Flags);
   const bool Repeat = (Op->Flags & (FEXCore::X86Tables::DecodeFlags::FLAG_REPNE_PREFIX | FEXCore::X86Tables::DecodeFlags::FLAG_REP_PREFIX)) != 0;
 
   if (!Repeat) {
@@ -3969,9 +3954,9 @@ void OpDispatchBuilder::SCASOp(OpcodeArgs) {
         TailCounter = Sub(OpSize::i64Bit, TailCounter, 1);
 
         // Store the counter since we don't have phis
-        StoreGPRRegister(X86State::REG_RCX, TailCounter);
+        StoreStringCounter(TailCounter, AddrSize);
 
-        Ref TailDest_RDI = Add(AddrSize, Src_RDI_Tail, Dir * static_cast<int32_t>(IR::OpSizeToSize(Size)));
+        Ref TailDest_RDI = Add(std::max(AddrSize, OpSize::i32Bit), Src_RDI_Tail, Dir * static_cast<int32_t>(IR::OpSizeToSize(Size)));
         if (Is64BitMode && AddrSize == OpSize::i32Bit) {
           TailDest_RDI = _Bfe(OpSize::i64Bit, 32, 0, TailDest_RDI);
           StoreGPRRegister(X86State::REG_RDI, TailDest_RDI);
