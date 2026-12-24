@@ -428,6 +428,10 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
   // Left set, the next signal in the JIT would skip spilling the live registers and build its frame from a stale RSP,
   // over live stack.
   Thread->CurrentFrame->InSyscallInfo = Context->InSyscallInfo;
+  if (Type != RestoreType::TYPE_PAUSE && Context->InSyscallInfo != 0) {
+    // Uses the arguments of the system call, which the handler can change below.
+    FEX::HLE::_SyscallHandler->ResumeSyscallAfterSignal(Thread->CurrentFrame);
+  }
 
   uint64_t RestoredGuestMask = Context->GuestSigMask;
   if (Context->UContextLocation) {
