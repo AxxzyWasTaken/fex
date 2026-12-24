@@ -194,7 +194,11 @@ namespace DiskCache {
     bool IsDamaged() const {
       return CacheFOZ.IsDamaged() || IndexFOZ.IsDamaged() || OnlyIndex;
     }
-    void PopulateIndex(Index& CacheIndex, bool& FoundMetadata);
+    // Finds the records of the index file. LoadEntries has to be called for a key before looking it up in CacheIndex.
+    void ReadIndex(bool& FoundMetadata);
+    void LoadEntries(Index& CacheIndex, uint64_t LookupKey);
+    // One for each record that isn't loaded yet.
+    fextl::vector<uint64_t> GetIndexedKeys() const;
     bool ReadCacheBlob(uint64_t Offset, std::span<uint8_t> OutBlob);
     bool StoreCacheBlob(const MesaFOZ::foz_payload_key& UniqueKey, uint64_t LookupKey, std::span<const uint8_t> Blob,
                         MesaFOZ::mesa_index_db_file_entry& IndexEntry, std::span<const uint8_t> IndexBlob);
@@ -217,6 +221,22 @@ namespace DiskCache {
     void (*Unmap)(void*, uint64_t) {};
     std::atomic<uint64_t> CacheFileSize;
     FOZFile IndexFOZ;
+
+    // The file has the blocks of every program that shares the cache, and most programs use few of them.
+    // So only this is kept for a record until its key is looked up.
+    struct IndexRecord {
+      uint64_t LookupKey;
+      uint64_t Offset; // in IndexData
+    };
+    static constexpr uint64_t LOADED_RECORD = ~0ULL;
+    fextl::vector<IndexRecord> IndexRecords; // sorted by key, then in the order of the file
+    uint64_t IndexedCacheSize {};
+    std::span<const uint8_t> IndexData; // the records of the index file, in IndexFileMapping or IndexCopy
+    uint8_t* IndexFileMapping = nullptr;
+    uint64_t IndexMappingSize {};
+    fextl::vector<uint8_t> IndexCopy;
+    bool AllowMapping = false;
+
     bool OnlyIndex = false;
     bool ReadOnly = false;
     bool MaxSizeReached = false;
@@ -291,6 +311,7 @@ namespace DiskCache {
     void StoreToRWCacheDB(std::span<PendingStore> Stores);
     void PublishStores(std::span<PendingStore> Stores, std::span<const StoreRequest> Requests);
     uint64_t MakeLookupKey(Core::InternalThreadState* Thread, const uint64_t ModuleOffset, bool Writable, bool MonoBackpatcher);
+    Index::iterator FindLocked(uint64_t LookupKey);
     IndexEntry* LookupLocked(const uint64_t LookupKey, const XXH128_hash_t& GuestHash, const uint64_t GuestFootprint);
 
     bool Initialized {};
@@ -300,7 +321,7 @@ namespace DiskCache {
     FEXCore::Context::ContextImpl* CTX;
     XXH128_hash_t BucketHash;
     fextl::vector<fextl::unique_ptr<IndexedDB>> ROCacheDBs;
-    // After Init, RWCacheDB and RWGeneration are only used by the Writer.
+    // After Init, only the Writer changes these, and the pointers only while it holds IndexLock: FindLocked uses them.
     fextl::unique_ptr<IndexedDB> RWCacheDB;
     fextl::unique_ptr<IndexedDB> PreviousRWCacheDB;
     uint32_t RWGeneration {};
