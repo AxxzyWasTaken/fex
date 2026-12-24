@@ -293,14 +293,13 @@
       ]
     },
     "cvttps2dq xmm0, xmm1": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "Comment": "0xf3 0x0f 0x5b",
       "ExpectedArm64ASM": [
         "ldr q2, [x28, #3504]",
         "ldr q3, [x28, #3408]",
         "fcvtzs v4.4s, v17.4s",
-        "fcmgt v3.4s, v3.4s, v17.4s",
-        "mov v16.16b, v3.16b",
+        "fcmgt v16.4s, v3.4s, v17.4s",
         "bsl v16.16b, v4.16b, v2.16b"
       ]
     },

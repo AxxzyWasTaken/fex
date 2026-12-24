@@ -3219,23 +3219,17 @@ Ref OpDispatchBuilder::VFCMPOpImpl(OpSize Size, IR::OpSize ElementSize, Ref Src1
   case VectorCompareType::GE_OS: return _VFCMPLE(Size, ElementSize, Src2, Src1);
   case VectorCompareType::EQ_UQ:
   case VectorCompareType::EQ_US: {
-    // If either of the sources are unordered, then returns true.
-    Ref Src1_U = _VFCMPEQ(Size, ElementSize, Src1, Src1);
-    Ref Src2_U = _VFCMPEQ(Size, ElementSize, Src2, Src2);
-    auto Ordered = _VAnd(Size, Src1_U, Src2_U);
-
-    Ref Compare_Ordered = _VFCMPEQ(Size, ElementSize, Src1, Src2);
-    return _VOrn(Size, Compare_Ordered, Ordered);
+    // Unordered or equal is the exact complement of ordered not-equal: ~((a < b) | (b < a)).
+    Ref Less = _VFCMPLT(Size, ElementSize, Src1, Src2);
+    Ref Greater = _VFCMPLT(Size, ElementSize, Src2, Src1);
+    return _VNot(Size, _VOr(Size, Less, Greater));
   }
   case VectorCompareType::NEQ_OQ:
   case VectorCompareType::NEQ_OS: {
-    // If either of the sources are unordered, then returns false.
-    Ref Src1_U = _VFCMPEQ(Size, ElementSize, Src1, Src1);
-    Ref Src2_U = _VFCMPEQ(Size, ElementSize, Src2, Src2);
-
-    Ref Compare_Ordered = _VFCMPEQ(Size, ElementSize, Src1, Src2);
-    Ref Result = _VAndn(Size, Src1_U, Compare_Ordered);
-    return _VAnd(Size, Result, Src2_U);
+    // Ordered and not-equal holds iff (a < b) | (b < a); both are false when either operand is NaN.
+    Ref Less = _VFCMPLT(Size, ElementSize, Src1, Src2);
+    Ref Greater = _VFCMPLT(Size, ElementSize, Src2, Src1);
+    return _VOr(Size, Less, Greater);
   }
   case VectorCompareType::FALSE_OQ:
   case VectorCompareType::FALSE_OS: return LoadZeroVector(Size);

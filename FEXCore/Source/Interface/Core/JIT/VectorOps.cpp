@@ -1976,10 +1976,12 @@ DEF_OP(VUMin) {
       if (Dst != Vector1 && Dst != Vector2) {
         cmhi(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());
         bsl(Dst.Q(), Vector2.Q(), Vector1.Q());
+      } else if (Dst == Vector1) {
+        cmhi(SubRegSize, VTMP1.Q(), Vector1.Q(), Vector2.Q());
+        bit(Dst.Q(), Vector2.Q(), VTMP1.Q());
       } else {
         cmhi(SubRegSize, VTMP1.Q(), Vector1.Q(), Vector2.Q());
-        bsl(VTMP1.Q(), Vector2.Q(), Vector1.Q());
-        mov(Dst.Q(), VTMP1.Q());
+        bif(Dst.Q(), Vector1.Q(), VTMP1.Q());
       }
       break;
     }
@@ -2029,10 +2031,12 @@ DEF_OP(VSMin) {
       if (Dst != Vector1 && Dst != Vector2) {
         cmgt(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());
         bsl(Dst.Q(), Vector2.Q(), Vector1.Q());
+      } else if (Dst == Vector1) {
+        cmgt(SubRegSize, VTMP1.Q(), Vector1.Q(), Vector2.Q());
+        bit(Dst.Q(), Vector2.Q(), VTMP1.Q());
       } else {
         cmgt(SubRegSize, VTMP1.Q(), Vector1.Q(), Vector2.Q());
-        bsl(VTMP1.Q(), Vector2.Q(), Vector1.Q());
-        mov(Dst.Q(), VTMP1.Q());
+        bif(Dst.Q(), Vector1.Q(), VTMP1.Q());
       }
       break;
     }
@@ -2082,10 +2086,12 @@ DEF_OP(VUMax) {
       if (Dst != Vector1 && Dst != Vector2) {
         cmhi(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());
         bsl(Dst.Q(), Vector1.Q(), Vector2.Q());
+      } else if (Dst == Vector1) {
+        cmhi(SubRegSize, VTMP1.Q(), Vector1.Q(), Vector2.Q());
+        bif(Dst.Q(), Vector2.Q(), VTMP1.Q());
       } else {
         cmhi(SubRegSize, VTMP1.Q(), Vector1.Q(), Vector2.Q());
-        bsl(VTMP1.Q(), Vector1.Q(), Vector2.Q());
-        mov(Dst.Q(), VTMP1.Q());
+        bit(Dst.Q(), Vector1.Q(), VTMP1.Q());
       }
       break;
     }
@@ -2135,10 +2141,12 @@ DEF_OP(VSMax) {
       if (Dst != Vector1 && Dst != Vector2) {
         cmgt(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());
         bsl(Dst.Q(), Vector1.Q(), Vector2.Q());
+      } else if (Dst == Vector1) {
+        cmgt(SubRegSize, VTMP1.Q(), Vector1.Q(), Vector2.Q());
+        bif(Dst.Q(), Vector2.Q(), VTMP1.Q());
       } else {
         cmgt(SubRegSize, VTMP1.Q(), Vector1.Q(), Vector2.Q());
-        bsl(VTMP1.Q(), Vector1.Q(), Vector2.Q());
-        mov(Dst.Q(), VTMP1.Q());
+        bit(Dst.Q(), Vector1.Q(), VTMP1.Q());
       }
       break;
     }
@@ -3537,16 +3545,15 @@ DEF_OP(VUShrNI2) {
     }
     splice<ARMEmitter::OpType::Destructive>(SubRegSize, Dst.Z(), Mask, Dst.Z(), VTMP2.Z());
   } else {
-    auto Lower = VectorLower;
-    if (Dst != VectorLower) {
+    if (Dst == VectorLower) {
+      shrn2(SubRegSize, Dst.Q(), VectorUpper.Q(), BitShift);
+    } else if (Dst != VectorUpper) {
+      mov(Dst.Q(), VectorLower.Q());
+      shrn2(SubRegSize, Dst.Q(), VectorUpper.Q(), BitShift);
+    } else {
       mov(VTMP1.Q(), VectorLower.Q());
-      Lower = VTMP1;
-    }
-
-    shrn2(SubRegSize, Lower.Q(), VectorUpper.Q(), BitShift);
-
-    if (Dst != VectorLower) {
-      mov(Dst.Q(), Lower.Q());
+      shrn2(SubRegSize, VTMP1.Q(), VectorUpper.Q(), BitShift);
+      mov(Dst.Q(), VTMP1.Q());
     }
   }
 }
@@ -3807,6 +3814,9 @@ DEF_OP(VSQXTN2) {
     } else {
       if (Dst == VectorLower) {
         sqxtn2(SubRegSize, VectorLower, VectorUpper);
+      } else if (Dst != VectorUpper) {
+        mov(Dst.Q(), VectorLower.Q());
+        sqxtn2(SubRegSize, Dst, VectorUpper);
       } else {
         mov(VTMP1.Q(), VectorLower.Q());
         sqxtn2(SubRegSize, VTMP1, VectorUpper);
@@ -3910,16 +3920,15 @@ DEF_OP(VSQXTUN2) {
       mov(Dst.Q(), VectorLower.Q());
       ins(ARMEmitter::SubRegSize::i32Bit, Dst, 1, VTMP2, 0);
     } else {
-      auto Lower = VectorLower;
-      if (Dst != VectorLower) {
+      if (Dst == VectorLower) {
+        sqxtun2(SubRegSize, VectorLower, VectorUpper);
+      } else if (Dst != VectorUpper) {
+        mov(Dst.Q(), VectorLower.Q());
+        sqxtun2(SubRegSize, Dst, VectorUpper);
+      } else {
         mov(VTMP1.Q(), VectorLower.Q());
-        Lower = VTMP1;
-      }
-
-      sqxtun2(SubRegSize, Lower, VectorUpper);
-
-      if (Dst != VectorLower) {
-        mov(Dst.Q(), Lower.Q());
+        sqxtun2(SubRegSize, VTMP1, VectorUpper);
+        mov(Dst.Q(), VTMP1.Q());
       }
     }
   }
@@ -4639,24 +4648,32 @@ DEF_OP(VTBX1) {
   const auto VectorTable = GetVReg(Op->VectorTable);
 
   if (Dst != VectorSrcDst) {
+    const bool DirectDst = Dst != VectorTable && Dst != VectorIndices;
+    const auto TmpDst = DirectDst ? Dst : VTMP1;
     switch (OpSize) {
     case IR::OpSize::i64Bit: {
-      mov(VTMP1.D(), VectorSrcDst.D());
-      tbx(VTMP1.D(), VectorTable.Q(), VectorIndices.D());
-      mov(Dst.D(), VTMP1.D());
+      mov(TmpDst.D(), VectorSrcDst.D());
+      tbx(TmpDst.D(), VectorTable.Q(), VectorIndices.D());
+      if (!DirectDst) {
+        mov(Dst.D(), VTMP1.D());
+      }
       break;
     }
     case IR::OpSize::i128Bit: {
-      mov(VTMP1.Q(), VectorSrcDst.Q());
-      tbx(VTMP1.Q(), VectorTable.Q(), VectorIndices.Q());
-      mov(Dst.Q(), VTMP1.Q());
+      mov(TmpDst.Q(), VectorSrcDst.Q());
+      tbx(TmpDst.Q(), VectorTable.Q(), VectorIndices.Q());
+      if (!DirectDst) {
+        mov(Dst.Q(), VTMP1.Q());
+      }
       break;
     }
     case IR::OpSize::i256Bit: {
       LOGMAN_THROW_A_FMT(HostSupportsSVE256, "Host does not support SVE. Cannot perform 256-bit table lookup");
-      mov(VTMP1.Z(), VectorSrcDst.Z());
-      tbx(ARMEmitter::SubRegSize::i8Bit, VTMP1.Z(), VectorTable.Z(), VectorIndices.Z());
-      mov(Dst.Z(), VTMP1.Z());
+      mov(TmpDst.Z(), VectorSrcDst.Z());
+      tbx(ARMEmitter::SubRegSize::i8Bit, TmpDst.Z(), VectorTable.Z(), VectorIndices.Z());
+      if (!DirectDst) {
+        mov(Dst.Z(), VTMP1.Z());
+      }
       break;
     }
     default: LOGMAN_MSG_A_FMT("Unknown OpSize: {}", OpSize); break;

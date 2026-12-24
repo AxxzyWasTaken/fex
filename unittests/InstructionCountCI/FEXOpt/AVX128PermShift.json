@@ -15,14 +15,13 @@
   ],
   "Instructions": {
     "vpermilpd xmm0, xmm1, xmm2": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 6,
       "ExpectedArm64ASM": [
         "shl v2.2d, v18.2d, #62",
-        "cmlt v2.2d, v2.2d, #0",
-        "dup v3.2d, v17.d[0]",
-        "dup v4.2d, v17.d[1]",
-        "mov v16.16b, v2.16b",
-        "bsl v16.16b, v4.16b, v3.16b",
+        "cmlt v16.2d, v2.2d, #0",
+        "dup v2.2d, v17.d[0]",
+        "dup v3.2d, v17.d[1]",
+        "bsl v16.16b, v3.16b, v2.16b",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
@@ -39,15 +38,14 @@
       ]
     },
     "vpermilpd ymm0, ymm1, ymm2": {
-      "ExpectedInstructionCount": 13,
+      "ExpectedInstructionCount": 12,
       "ExpectedArm64ASM": [
         "ldp q2, q3, [x28, #208]",
         "shl v4.2d, v18.2d, #62",
-        "cmlt v4.2d, v4.2d, #0",
-        "dup v5.2d, v17.d[0]",
-        "dup v6.2d, v17.d[1]",
-        "mov v16.16b, v4.16b",
-        "bsl v16.16b, v6.16b, v5.16b",
+        "cmlt v16.2d, v4.2d, #0",
+        "dup v4.2d, v17.d[0]",
+        "dup v5.2d, v17.d[1]",
+        "bsl v16.16b, v5.16b, v4.16b",
         "shl v3.2d, v3.2d, #62",
         "cmlt v3.2d, v3.2d, #0",
         "dup v4.2d, v2.d[0]",
@@ -57,16 +55,15 @@
       ]
     },
     "vpermilpd ymm0, ymm1, [rax]": {
-      "ExpectedInstructionCount": 14,
+      "ExpectedInstructionCount": 13,
       "ExpectedArm64ASM": [
         "ldr q2, [x28, #208]",
         "ldp q3, q4, [x4]",
         "shl v3.2d, v3.2d, #62",
-        "cmlt v3.2d, v3.2d, #0",
-        "dup v5.2d, v17.d[0]",
-        "dup v6.2d, v17.d[1]",
-        "mov v16.16b, v3.16b",
-        "bsl v16.16b, v6.16b, v5.16b",
+        "cmlt v16.2d, v3.2d, #0",
+        "dup v3.2d, v17.d[0]",
+        "dup v5.2d, v17.d[1]",
+        "bsl v16.16b, v5.16b, v3.16b",
         "shl v4.2d, v4.2d, #62",
         "cmlt v3.2d, v4.2d, #0",
         "dup v4.2d, v2.d[0]",
