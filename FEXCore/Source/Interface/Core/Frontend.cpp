@@ -691,6 +691,17 @@ Decoder::DecodedBlockStatus Decoder::NormalOp(const FEXCore::X86Tables::X86InstI
     DecodeInst->Src[CurrentSrc].Data.GPR.HighBits = false;
     DecodeInst->Src[CurrentSrc].Data.GPR.GPR = MapVEXToReg(Options.vvvv, HasXMMSrc);
     ++CurrentSrc;
+
+    if (Info->Flags & FEXCore::X86Tables::InstFlags::FLAGS_VEX_VSIB) {
+      // A gather needs a SIB byte, which registers and 16-bit addresses don't have. Its destination, index and mask have to be three
+      // different registers. The CPU raises #UD for everything else.
+      const auto Dest = DecodeInst->Dest.Data.GPR.GPR;
+      const auto Index = DecodeInst->Src[0].Data.SIB.Index;
+      const auto Mask = DecodeInst->Src[1].Data.GPR.GPR;
+      if (!(DecodeInst->Flags & DecodeFlags::FLAG_VSIB_BYTE) || Dest == Index || Dest == Mask || Index == Mask) {
+        return DecodedBlockStatus::INVALID_INST;
+      }
+    }
   }
 
   if (VEXOperand == FEXCore::X86Tables::InstFlags::FLAGS_VEX_DST) {
