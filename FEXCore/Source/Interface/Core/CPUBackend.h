@@ -125,6 +125,14 @@ namespace CPU {
       uint32_t OffsetToPendingState;
     };
 
+    // The lock in the block's tail. ArchHelpers::Arm64::HandleUnalignedAccess holds it while it patches an access and the barrier next
+    // to it, one after the other. Threads can still run a block while it's copied, so that needs the lock as well. Otherwise the copy
+    // could get the new access without its barrier. The copy is locked at first, like the original, and has to be unlocked, too.
+    // Don't wait for it: a thread that holds it may be suspended, or only exist in the process that this one was forked from.
+    [[nodiscard]]
+    static bool TryLockBlock(uint64_t BlockBegin);
+    static void UnlockBlock(uint64_t BlockBegin);
+
     /**
      * @brief Tells this CPUBackend to compile code for the provided IR and DebugData
      *

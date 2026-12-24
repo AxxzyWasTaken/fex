@@ -1538,9 +1538,15 @@ uintptr_t ContextImpl::ReuseRetiredBlock(FEXCore::Core::InternalThreadState* Thr
     return 0;
   }
 
+  // If another thread is patching the block right now, translate it again.
+  if (!CPU::CPUBackend::TryLockBlock(Block->Begin)) {
+    return 0;
+  }
   // Allocations are 16-byte aligned, so the padding up to that is part of the block's allocation.
   auto LoadedCode = Thread->CPUBackend->LoadCachedCode({reinterpret_cast<const uint8_t*>(Block->Begin), AlignUp(Block->Size, 16)});
   const auto Begin = reinterpret_cast<uint64_t>(LoadedCode.BlockBegin);
+  CPU::CPUBackend::UnlockBlock(Block->Begin);
+  CPU::CPUBackend::UnlockBlock(Begin);
 
   // Right after a turnover, the links of the old blocks aren't all severed yet. A thread that is in a loop asks for its blocks just then.
   // If it had to compile them again, the loop could end up cut into units that are slower for good, so undo the links in the copy.
@@ -1897,16 +1903,28 @@ void ContextImpl::CarrySurvivingBlocks(CPU::CodeBuffer& Source, CPU::CodeBuffer&
     }
 
     auto& Copy = Copies.emplace_back(CopiedBlocks {Allocation.BufferAllocationOffset, Size, {}});
+    // A block that another thread is patching right now is left out, with 0 for its copy. If it runs again, ReuseRetiredBlock can still
+    // copy it.
     auto Dest = Copy.Begin;
     fextl::vector<uint64_t> NewBegins;
     NewBegins.reserve(Survivors.Blocks.size());
     for (const auto& Block : Survivors.Blocks) {
+      if (!CPU::CPUBackend::TryLockBlock(Block.Begin)) {
+        NewBegins.push_back(0);
+        continue;
+      }
       memcpy(Dest, reinterpret_cast<const void*>(Block.Begin), AlignUp(Block.Size, 16));
+      CPU::CPUBackend::UnlockBlock(Block.Begin);
+      CPU::CPUBackend::UnlockBlock(reinterpret_cast<uint64_t>(Dest));
+      ++NumCopied;
       NewBegins.push_back(reinterpret_cast<uint64_t>(Dest));
       Dest += AlignUp(Block.Size, 16);
     }
     Copy.Exits.reserve(Survivors.Links.size());
     for (const auto& [OldRecord, Block, Delinker] : Survivors.Links) {
+      if (!NewBegins[Block]) {
+        continue;
+      }
       auto Record =
         reinterpret_cast<ExitFunctionLinkData*>(NewBegins[Block] + (reinterpret_cast<uint64_t>(OldRecord) - Survivors.Blocks[Block].Begin));
       // Flushed once for the whole step below.
@@ -1916,14 +1934,17 @@ void ContextImpl::CarrySurvivingBlocks(CPU::CodeBuffer& Source, CPU::CodeBuffer&
     ARMEmitter::Emitter::ClearICache(Copy.Begin, Copy.Size);
     // Before anything can run them: signal handling finds the block of a host PC through these
     for (auto Begin : NewBegins) {
-      Latest.MarkBlockStart(reinterpret_cast<const void*>(Begin));
+      if (Begin) {
+        Latest.MarkBlockStart(reinterpret_cast<const void*>(Begin));
+      }
     }
 
     auto WriteLock = Map.AcquireWriteLock();
     for (size_t i = 0; i < Survivors.Blocks.size(); ++i) {
-      Map.AddCarriedBlock(Survivors.Blocks[i], NewBegins[i], WriteLock, Map.CarriedStorage.get());
+      if (NewBegins[i]) {
+        Map.AddCarriedBlock(Survivors.Blocks[i], NewBegins[i], WriteLock, Map.CarriedStorage.get());
+      }
     }
-    NumCopied += Survivors.Blocks.size();
     return Search.HasMore();
   };
   while (RunRetireStep(CopyNext)) { }
