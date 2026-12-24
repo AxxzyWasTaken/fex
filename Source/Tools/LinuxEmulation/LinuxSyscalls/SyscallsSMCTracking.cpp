@@ -883,7 +883,7 @@ LoadCodeCache(FEXCore::Core::InternalThreadState& Thread, VMATracking::VMATracki
 // The emulated CPU has no protection keys, and on such x86 CPUs Linux makes PROT_EXEC memory readable. Arm64 with EPAN maps
 // PROT_EXEC alone as execute-only, where the frontend could not read the guest code it translates: a decode fault there
 // holds the code invalidation lock into the guest's SIGSEGV handler. So exec implies read on the host, as on that x86.
-static int HostProtection(int prot) {
+int SyscallHandler::HostProtection(int prot) {
   return (prot & PROT_EXEC) ? (prot | PROT_READ) : prot;
 }
 
