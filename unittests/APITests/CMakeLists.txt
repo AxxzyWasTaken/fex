@@ -1,6 +1,7 @@
 set(TESTS
   AddrCacheAnchor
   Allocator
+  Arm64ECExceptionDispatch
   Arm64ECFastLeaves
   BlockStartBitmap
   CallReturnNopPadding

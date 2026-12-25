@@ -30,6 +30,7 @@ $end_info$
 #include <FEXCore/Utils/SignalScopeGuards.h>
 
 #include "Windows/Common/Allocator.h"
+#include "Windows/Common/Arm64ECExceptionDispatch.h"
 #include "Windows/Common/Arm64ECFPCRState.h"
 #include "Windows/Common/EnvironmentVariablesHandling.h"
 #include "Windows/Common/FEXUnixLib.h"
@@ -163,6 +164,7 @@ struct FrontendThreadData {
   FEX::Windows::MemoryNotifyLock<std::recursive_mutex>::Mode AllocNotifyMode {};
   FEX::Windows::MemoryNotifyLock<std::recursive_mutex>::Mode ProtectNotifyMode {};
   FEX::Windows::MemoryNotifyLock<std::recursive_mutex>::Mode UnmapNotifyMode {};
+  FEX::Windows::ARM64EC::PendingConsistentExceptionState PendingConsistentException {};
   FrontendThreadData(FEX::Windows::ScopedHandle&& ThreadHandle)
     : ThreadHandle {std::move(ThreadHandle)} {}
 };
@@ -1211,6 +1213,23 @@ struct alignas(16) KiUserExceptionDispatcherStackLayout {
   uint64_t Redzone[2];
 };
 
+// Wine's ARM64 KiUserExceptionDispatcher stack layout (dlls/ntdll/unix/signal_arm64.c).
+struct alignas(16) WineExcStackLayout {
+  ARM64_NT_CONTEXT Context;
+  CONTEXT_EX ContextEx;
+  EXCEPTION_RECORD Rec;
+  uint64_t Align;
+  uint64_t Sp;
+  uint64_t Pc;
+  uint64_t Redzone[2];
+};
+static_assert(offsetof(WineExcStackLayout, ContextEx) == FEX::Windows::ARM64EC::WineExcStackContextExOffset);
+static_assert(offsetof(WineExcStackLayout, Rec) == FEX::Windows::ARM64EC::WineExcStackRecOffset);
+static_assert(offsetof(WineExcStackLayout, Sp) == FEX::Windows::ARM64EC::WineExcStackSpOffset);
+static_assert(offsetof(WineExcStackLayout, Pc) == FEX::Windows::ARM64EC::WineExcStackPcOffset);
+static_assert(offsetof(WineExcStackLayout, Redzone) == FEX::Windows::ARM64EC::WineExcStackRedzoneOffset);
+static_assert(sizeof(WineExcStackLayout) == FEX::Windows::ARM64EC::WineExcStackLayoutSize);
+
 static bool HandleUnalignedAccess(const ThreadCPUArea CPUArea, ARM64_NT_CONTEXT& Context, bool IsJIT) {
   auto Thread = CPUArea.ThreadState();
   FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSIGBUSCount, 1);
@@ -1481,6 +1500,47 @@ static void RaiseException(FEXCore::Core::InternalThreadState* Thread, const EXC
   } else if (GuestRec.ExceptionCode == EXCEPTION_BREAKPOINT) {
     // INT3 will set RIP to the instruction following it, undo this (any edge cases with multibyte instructions that trigger breakpoints are bugs present in Windows also)
     GuestContext.Pc -= 1;
+  }
+
+  const auto CPUArea = GetCPUArea();
+  const auto* Teb = reinterpret_cast<__TEB*>(NtCurrentTeb());
+  const uint32_t Doorbell = CPUArea.Area && CPUArea.Area->SuspendDoorbell ? *CPUArea.Area->SuspendDoorbell : 1U;
+  const auto DirectCheck = FEX::Windows::ARM64EC::CheckDirectDispatchGuestException(
+    FirstChance != FALSE, WineSyscallDispatcher != nullptr, KiUserExceptionDispatcher != 0,
+    Teb && Teb->Peb ? Teb->Peb->BeingDebugged != FALSE : true, Doorbell, GuestContext.Sp,
+    Teb ? reinterpret_cast<uint64_t>(Teb->Tib.StackLimit) : 0, Teb ? reinterpret_cast<uint64_t>(Teb->Tib.StackBase) : 0);
+
+  if (DirectCheck.Allowed) {
+    auto* Layout = reinterpret_cast<WineExcStackLayout*>(DirectCheck.TargetSp);
+    Layout->Context = GuestContext;
+    FEX::Windows::ARM64EC::InitWineEmptyXState(
+      Layout->ContextEx, static_cast<uint32_t>(sizeof(Layout->Context)),
+      static_cast<int32_t>(offsetof(WineExcStackLayout, Redzone) - offsetof(WineExcStackLayout, ContextEx)));
+    Layout->Rec = GuestRec;
+    Layout->Align = 0;
+    Layout->Sp = GuestContext.Sp;
+    Layout->Pc = GuestContext.Pc;
+    Layout->Redzone[0] = 0;
+    Layout->Redzone[1] = 0;
+
+    // Sync hardware FPCR/FPSR to the sanitized guest context (in particular clearing FEX's
+    // internal FEAT_AFP NEP/AH bits) because jumping directly to KiUserExceptionDispatcher
+    // bypasses Wine's syscall-return FPCR/FPSR reload.
+    uint64_t CurFPCR, CurFPSR;
+    __asm volatile("mrs %[fpcr], fpcr; mrs %[fpsr], fpsr" : [fpcr] "=r"(CurFPCR), [fpsr] "=r"(CurFPSR));
+    if (CurFPCR != GuestContext.Fpcr) {
+      const uint64_t TargetFPCR = GuestContext.Fpcr;
+      __asm volatile("msr fpcr, %[fpcr]" ::[fpcr] "r"(TargetFPCR));
+    }
+    if (CurFPSR != GuestContext.Fpsr) {
+      const uint64_t TargetFPSR = GuestContext.Fpsr;
+      __asm volatile("msr fpsr, %[fpsr]" ::[fpsr] "r"(TargetFPSR));
+    }
+
+    if (auto* FrontendData = GetFrontendThreadData(Thread)) {
+      FrontendData->PendingConsistentException.Arm(GuestContext.Pc, GuestContext.Sp, GuestRec.ExceptionCode);
+    }
+    JumpSetStack(KiUserExceptionDispatcher, DirectCheck.TargetSp);
   }
 
   NtRaiseExceptionNative(&GuestRec, &GuestContext, FirstChance);
@@ -1923,6 +1983,15 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
 }
 
 NTSTATUS ResetToConsistentState(EXCEPTION_RECORD* Exception, CONTEXT* GuestContext, ARM64_NT_CONTEXT* NativeContext) {
+  if (const auto CPUArea = GetCPUArea(); CPUArea.Area && CPUArea.ThreadState()) {
+    if (auto* FrontendData = GetFrontendThreadData(CPUArea.ThreadState());
+        FrontendData && FrontendData->PendingConsistentException.ConsumeIfMatch(NativeContext->Pc, NativeContext->Sp, Exception->ExceptionCode)) {
+      CPUArea.Area->InSimulation = false;
+      CPUArea.Area->InSyscallCallback = false;
+      return STATUS_SUCCESS;
+    }
+  }
+
   if (FEX::Windows::CPUFeatures::HandleAPFLGProbeException(
         Exception, NativeContext, [](ARM64_NT_CONTEXT* Context, BOOLEAN Alert) { return NtContinueNative(Context, Alert); })) {
     return STATUS_SUCCESS;
