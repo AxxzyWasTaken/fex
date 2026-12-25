@@ -374,9 +374,15 @@ struct FEX_PACKED X80SoftFloat {
   }
 
   int16_t ToI16(softfloat_state* state) const {
+    if (Top.Exponent != 0 && (Significand & IntegerBit) == 0) {
+      ///< Unsupported x87 formats (unnormals, pseudo-infinities, pseudo-NaNs).
+      state->exceptionFlags |= softfloat_flag_invalid;
+      return INT16_MIN;
+    }
     auto rv = extF80_to_i32(state, *this, state->roundingMode, false);
     if (rv > INT16_MAX || rv < INT16_MIN) {
       ///< Indefinite value for 16-bit conversions.
+      state->exceptionFlags |= softfloat_flag_invalid;
       return INT16_MIN;
     } else {
       return rv;

@@ -383,3 +383,56 @@ TEST_CASE("X87Math: FRNDINT") {
     }
   }
 }
+
+TEST_CASE("X80SoftFloat: 16-bit FIST/FISTTP invalid flag and indefinite value") {
+  struct Case {
+    double Value;
+    int16_t Expected[4];
+    bool ExpectedIE[4];
+  };
+  // Rounding modes in FCW order: RN (0x37F), RD (0x77F), RU (0xB7F), RZ (0xF7F).
+  constexpr uint16_t ControlWords[4] = {0x37F, 0x77F, 0xB7F, 0xF7F};
+  constexpr Case Cases[] = {
+    {32767.0, {32767, 32767, 32767, 32767}, {false, false, false, false}},
+    {32767.25, {32767, 32767, INT16_MIN, 32767}, {false, false, true, false}},
+    {32767.5, {INT16_MIN, 32767, INT16_MIN, 32767}, {true, false, true, false}},
+    {32767.75, {INT16_MIN, 32767, INT16_MIN, 32767}, {true, false, true, false}},
+    {32768.0, {INT16_MIN, INT16_MIN, INT16_MIN, INT16_MIN}, {true, true, true, true}},
+    {-32768.0, {INT16_MIN, INT16_MIN, INT16_MIN, INT16_MIN}, {false, false, false, false}},
+    {-32768.25, {INT16_MIN, INT16_MIN, INT16_MIN, INT16_MIN}, {false, true, false, false}},
+    {-32768.5, {INT16_MIN, INT16_MIN, INT16_MIN, INT16_MIN}, {false, true, false, false}},
+    {-32768.75, {INT16_MIN, INT16_MIN, INT16_MIN, INT16_MIN}, {true, true, false, false}},
+    {-32769.0, {INT16_MIN, INT16_MIN, INT16_MIN, INT16_MIN}, {true, true, true, true}},
+  };
+
+  for (const auto& C : Cases) {
+    softfloat_state InitState = MakeState(0x37F);
+    const X80SoftFloat Val(&InitState, C.Value);
+
+    for (int m = 0; m < 4; ++m) {
+      softfloat_state State = MakeState(ControlWords[m]);
+      const int16_t Res = Val.ToI16(&State);
+      CHECK(Res == C.Expected[m]);
+      CHECK(((State.exceptionFlags & softfloat_flag_invalid) != 0) == C.ExpectedIE[m]);
+    }
+  }
+
+  // Unsupported 80-bit formats (unnormals, pseudo-infinities, pseudo-NaNs) must return
+  // the 16-bit integer indefinite value and raise IE; pseudo-denormals remain valid.
+  const X80SoftFloat Unsupported[] = {
+    X80SoftFloat(0, 0x4000, 1ULL),
+    X80SoftFloat(0, 0x7FFF, 0ULL),
+    X80SoftFloat(0, 0x7FFF, 0x4000000000000000ULL),
+  };
+  for (const auto& Val : Unsupported) {
+    softfloat_state State = MakeState(0x37F);
+    CHECK(Val.ToI16(&State) == INT16_MIN);
+    CHECK((State.exceptionFlags & softfloat_flag_invalid) != 0);
+  }
+  {
+    const X80SoftFloat PseudoDenormal(0, 0x0000, (1ULL << 63) | 1ULL);
+    softfloat_state State = MakeState(0x37F);
+    CHECK(PseudoDenormal.ToI16(&State) == 0);
+    CHECK((State.exceptionFlags & softfloat_flag_invalid) == 0);
+  }
+}
