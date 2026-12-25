@@ -506,6 +506,20 @@ private:
   FlatDescendingSet BlocksToDecode;
   FlatOrderedSet VisitedBlocks;
   FlatOrderedSet SwitchCaseTargets;
+  struct SwitchLocalBase final {
+    uint64_t TableBaseDefPC {};
+    uint64_t TableBaseVal {};
+    uint64_t AddBaseDefPC {};
+    uint64_t AddBaseVal {};
+    uint8_t TableBaseReg {FEXCore::X86State::REG_INVALID};
+    uint8_t AddBaseReg {FEXCore::X86State::REG_INVALID};
+    bool TableBaseIsRIPRel {};
+    bool TableBaseOverwrittenBeforeJmp {};
+    bool AddBaseIsRIPRel {};
+    bool AddBaseOverwrittenBeforeAdd {};
+    bool AddBaseOverwrittenBeforeJmp {};
+  };
+  fextl::robin_map<uint64_t, SwitchLocalBase> SwitchLocalBases;
   fextl::set<uint64_t>* ExternalBranches {nullptr};
 
   const fextl::robin_map<uint32_t, GuestRelocationType>* Relocations {nullptr};

@@ -337,8 +337,8 @@ struct SwitchTestEnv {
     uint64_t DynamicInstructions {};
   };
 
-  SimResult
-  RunGuest(size_t EntryOffset, uint64_t RAX = 0, uint64_t RCX = 0, uint64_t RDX = 0, uint64_t RBX = 0, uint64_t R12 = 0, uint64_t R13 = 0) {
+  SimResult RunGuest(size_t EntryOffset, uint64_t RAX = 0, uint64_t RCX = 0, uint64_t RDX = 0, uint64_t RBX = 0, uint64_t R12 = 0,
+                     uint64_t R13 = 0, uint64_t RSI = 0) {
     auto* Frame = Thread->CurrentFrame;
     std::memset(Frame->State.gregs, 0, sizeof(Frame->State.gregs));
     std::memset(Frame->State.flags, 0, sizeof(Frame->State.flags));
@@ -347,6 +347,7 @@ struct SwitchTestEnv {
     Frame->State.gregs[FEXCore::X86State::REG_RBX] = RBX;
     Frame->State.gregs[FEXCore::X86State::REG_RCX] = RCX;
     Frame->State.gregs[FEXCore::X86State::REG_RDX] = RDX;
+    Frame->State.gregs[FEXCore::X86State::REG_RSI] = RSI;
     Frame->State.gregs[FEXCore::X86State::REG_R12] = R12;
     Frame->State.gregs[FEXCore::X86State::REG_R13] = R13;
 
@@ -1073,6 +1074,229 @@ TEST_CASE("SwitchJumpTable - negative safety checks and SMC invalidation") {
     Env.Thread->LookupCache->InvalidateCacheRange(TablePage, FEXCore::Utils::FEX_PAGE_SIZE);
   }
   CHECK(Env.Thread->LookupCache->FindBlock(Env.Thread, EntryPC) == 0);
+}
+
+TEST_CASE("SwitchJumpTable - GCC -O2 hoisted-base movzbl+and+movslq loop and backedge split guard") {
+  // Subcase 1: Separate preheader block with `lea table(%rip), %r8`, SSE/ALU setup, and multi-byte alignment NOPs,
+  // followed by the exact GCC -O2 loop dispatch:
+  //   movzbl (%rsi,%rax,1), %edx
+  //   and $7, %edx
+  //   movslq (%r8,%rdx,4), %rdx
+  //   add %r8, %rdx
+  //   jmp *%rdx
+  {
+    SwitchTestEnv Env(/*Is64Bit=*/true);
+
+    constexpr size_t NumCases = 8;
+    constexpr size_t TableOff = 0x100;
+    constexpr size_t InputOff = 0x400;
+    constexpr size_t CaseBaseOff = 0x200;
+    constexpr size_t CaseStride = 0x20;
+    constexpr size_t DoneOff = 0x1C0;
+    const uint64_t TableBaseAddr = Env.TableAddr(TableOff);
+
+    std::vector<uint8_t> Prog;
+    // Preheader block:
+    //   lea r8, [rip + TableOff] (4C 8D 05 disp32)
+    Prog.insert(Prog.end(), {0x4C, 0x8D, 0x05});
+    const size_t LeaDisp = Prog.size();
+    EmitI32(Prog, 0);
+    const size_t AfterLea = Prog.size();
+    //   pxor xmm0, xmm0 (66 0F EF C0)
+    Prog.insert(Prog.end(), {0x66, 0x0F, 0xEF, 0xC0});
+    //   imul r10d, ecx, 3 (44 6B D1 03)
+    Prog.insert(Prog.end(), {0x44, 0x6B, 0xD1, 0x03});
+    //   neg r10d (41 F7 DA)
+    Prog.insert(Prog.end(), {0x41, 0xF7, 0xDA});
+    //   test rcx, rcx (48 85 C9); je DoneOff (0F 84 rel32)
+    Prog.insert(Prog.end(), {0x48, 0x85, 0xC9, 0x0F, 0x84});
+    const size_t JeDisp = Prog.size();
+    EmitI32(Prog, 0);
+    const size_t AfterJe = Prog.size();
+
+    // Fallthrough pre-loop setup + 11-byte GCC alignment NOP:
+    //   xor eax, eax (31 C0); xor ebx, ebx (31 DB)
+    Prog.insert(Prog.end(), {0x31, 0xC0, 0x31, 0xDB});
+    //   data16 cs nop WORD PTR [rax+rax*1+0x0]
+    Prog.insert(Prog.end(), {0x66, 0x66, 0x2E, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00});
+
+    // Loop header:
+    const size_t LoopOff = Prog.size();
+    //   movzbl (%rsi,%rax,1), %edx (0F B6 14 06)
+    Prog.insert(Prog.end(), {0x0F, 0xB6, 0x14, 0x06});
+    //   and $7, %edx (83 E2 07)
+    Prog.insert(Prog.end(), {0x83, 0xE2, 0x07});
+    //   movslq (%r8,%rdx,4), %rdx (49 63 14 90)
+    Prog.insert(Prog.end(), {0x49, 0x63, 0x14, 0x90});
+    //   add %r8, %rdx (4C 01 C2)
+    Prog.insert(Prog.end(), {0x4C, 0x01, 0xC2});
+    //   jmp *%rdx (FF E2)
+    const size_t JmpOff = Prog.size();
+    Prog.insert(Prog.end(), {0xFF, 0xE2});
+
+    Env.WriteCodeVec(0x000, Prog);
+    const int32_t LeaRel = static_cast<int32_t>(static_cast<int64_t>(TableBaseAddr) - static_cast<int64_t>(Env.CodeAddr(AfterLea)));
+    std::memcpy(Env.CodeBuf + LeaDisp, &LeaRel, 4);
+    EmitRel32At(Env.CodeBuf, JeDisp, AfterJe, DoneOff);
+
+    // Done: xor eax, eax; ret
+    Env.WriteCode(DoneOff, {0x31, 0xC0, 0xC3});
+
+    for (size_t i = 0; i < NumCases; ++i) {
+      const size_t CaseOff = CaseBaseOff + i * CaseStride;
+      const int32_t Delta = static_cast<int32_t>(static_cast<int64_t>(Env.CodeAddr(CaseOff)) - static_cast<int64_t>(TableBaseAddr));
+      std::memcpy(Env.TableBuf + TableOff + i * 4, &Delta, 4);
+
+      std::vector<uint8_t> CaseCode;
+      // add ebx, (i * 11 + 5) (83 C3 imm8)
+      CaseCode.insert(CaseCode.end(), {0x83, 0xC3, static_cast<uint8_t>(i * 11 + 5)});
+      // add rax, 1 (48 83 C0 01); cmp rax, rcx (48 39 C8); jne LoopOff (0F 85 rel32)
+      CaseCode.insert(CaseCode.end(), {0x48, 0x83, 0xC0, 0x01, 0x48, 0x39, 0xC8, 0x0F, 0x85});
+      const size_t JneDisp = CaseCode.size();
+      EmitI32(CaseCode, 0);
+      const size_t AfterJne = CaseCode.size();
+      // mov eax, ebx (89 D8); ret (C3)
+      CaseCode.insert(CaseCode.end(), {0x89, 0xD8, 0xC3});
+
+      Env.WriteCodeVec(CaseOff, CaseCode);
+      EmitRel32At(Env.CodeBuf, CaseOff + JneDisp, CaseOff + AfterJne, LoopOff);
+    }
+
+    REQUIRE(Env.CompileAt(0x000) != 0);
+    const auto* Decoded = Env.Thread->FrontendDecoder->GetDecodedBlockInfo();
+    const uint64_t JmpPC = Env.CodeAddr(JmpOff);
+    REQUIRE(Decoded->SwitchTables.contains(JmpPC));
+    const auto& Table = Decoded->SwitchTables.at(JmpPC);
+    CHECK(Table.Count == NumCases);
+    CHECK(Table.IndexReg == FEXCore::X86State::REG_RDX);
+    CHECK(Table.GuardBaseReg == FEXCore::X86State::REG_R8);
+    CHECK(Table.BaseIsRIPRelative);
+    CHECK(Table.IndexOverwrittenBeforeJmp);
+    CHECK(!Table.BaseOverwrittenBeforeJmp);
+
+#ifdef VIXL_SIMULATOR
+    constexpr size_t InputLen = 32;
+    uint32_t ExpectedSum = 0;
+    for (size_t i = 0; i < InputLen; ++i) {
+      const uint8_t Val = static_cast<uint8_t>((i * 37 + 13) & 0xFF);
+      Env.TableBuf[InputOff + i] = Val;
+      ExpectedSum += static_cast<uint32_t>((Val & 7) * 11 + 5);
+    }
+    // Pass upper-32-bit garbage in RDX to verify 32-bit `and $7, %edx` zero-extension feeds 64-bit `movslq`.
+    const auto Res = Env.RunGuest(0x000, /*RAX=*/0, /*RCX=*/InputLen, /*RDX=*/0xDEAD'BEEF'FFFF'FF00ULL, /*RBX=*/0, /*R12=*/0, /*R13=*/0,
+                                  /*RSI=*/Env.TableAddr(InputOff));
+    CHECK(Res.RAX == ExpectedSum);
+    CHECK(Env.RunGuest(0x000, 0, /*RCX=*/0, 0, 0, 0, 0, Env.TableAddr(InputOff)).RAX == 0);
+#endif
+  }
+
+  // Subcase 2: Same-block `lea table(%rip), %r8` + `loop:` later split at `loop:` by a loop backedge (`jne loop`).
+  // Splitting between `lea` and `movslq` MUST promote `GuardBaseReg = R8` so mutating R8 inside a case triggers fallback.
+  {
+    SwitchTestEnv Env(/*Is64Bit=*/true);
+
+    constexpr size_t NumCases = 8;
+    constexpr size_t TableOff = 0x100;
+    constexpr size_t AltTableOff = 0x200;
+    constexpr size_t InputOff = 0x400;
+    constexpr size_t CaseBaseOff = 0x200;
+    constexpr size_t CaseStride = 0x30;
+    constexpr size_t AltCaseOff = 0x400;
+    const uint64_t TableBaseAddr = Env.TableAddr(TableOff);
+    const uint64_t AltTableBaseAddr = Env.TableAddr(AltTableOff);
+
+    std::vector<uint8_t> Prog;
+    //   lea r8, [rip + TableOff] (4C 8D 05 disp32)
+    Prog.insert(Prog.end(), {0x4C, 0x8D, 0x05});
+    const size_t LeaDisp = Prog.size();
+    EmitI32(Prog, 0);
+    const size_t AfterLea = Prog.size();
+    //   xor eax, eax (31 C0); xor ebx, ebx (31 DB)
+    Prog.insert(Prog.end(), {0x31, 0xC0, 0x31, 0xDB});
+    // Loop:
+    const size_t LoopOff = Prog.size();
+    Prog.insert(Prog.end(), {0x0F, 0xB6, 0x14, 0x06}); // movzbl (%rsi,%rax,1), %edx
+    Prog.insert(Prog.end(), {0x83, 0xE2, 0x07});       // and $7, %edx
+    Prog.insert(Prog.end(), {0x49, 0x63, 0x14, 0x90}); // movslq (%r8,%rdx,4), %rdx
+    Prog.insert(Prog.end(), {0x4C, 0x01, 0xC2});       // add %r8, %rdx
+    const size_t JmpOff = Prog.size();
+    Prog.insert(Prog.end(), {0xFF, 0xE2}); // jmp *%rdx
+
+    Env.WriteCodeVec(0x000, Prog);
+    const int32_t LeaRel = static_cast<int32_t>(static_cast<int64_t>(TableBaseAddr) - static_cast<int64_t>(Env.CodeAddr(AfterLea)));
+    std::memcpy(Env.CodeBuf + LeaDisp, &LeaRel, 4);
+
+    for (size_t i = 0; i < NumCases; ++i) {
+      const size_t CaseOff = CaseBaseOff + i * CaseStride;
+      const int32_t Delta = static_cast<int32_t>(static_cast<int64_t>(Env.CodeAddr(CaseOff)) - static_cast<int64_t>(TableBaseAddr));
+      std::memcpy(Env.TableBuf + TableOff + i * 4, &Delta, 4);
+
+      const int32_t AltDelta = static_cast<int32_t>(static_cast<int64_t>(Env.CodeAddr(AltCaseOff)) - static_cast<int64_t>(AltTableBaseAddr));
+      std::memcpy(Env.TableBuf + AltTableOff + i * 4, &AltDelta, 4);
+
+      std::vector<uint8_t> CaseCode;
+      if (i == 3) {
+        // add ebx, 100 (83 C3 64)
+        CaseCode.insert(CaseCode.end(), {0x83, 0xC3, 100});
+        // lea r8, [rip + AltTableOff] (4C 8D 05 disp32) — mutates hoisted R8 before looping back!
+        CaseCode.insert(CaseCode.end(), {0x4C, 0x8D, 0x05});
+        const size_t AltLeaDisp = CaseCode.size();
+        EmitI32(CaseCode, 0);
+        const size_t AfterAltLea = CaseCode.size();
+        // add rax, 1; cmp rax, rcx; jne LoopOff; mov eax, ebx; ret
+        CaseCode.insert(CaseCode.end(), {0x48, 0x83, 0xC0, 0x01, 0x48, 0x39, 0xC8, 0x0F, 0x85});
+        const size_t JneDisp = CaseCode.size();
+        EmitI32(CaseCode, 0);
+        const size_t AfterJne = CaseCode.size();
+        CaseCode.insert(CaseCode.end(), {0x89, 0xD8, 0xC3});
+
+        Env.WriteCodeVec(CaseOff, CaseCode);
+        const int32_t AltLeaRel =
+          static_cast<int32_t>(static_cast<int64_t>(AltTableBaseAddr) - static_cast<int64_t>(Env.CodeAddr(CaseOff + AfterAltLea)));
+        std::memcpy(Env.CodeBuf + CaseOff + AltLeaDisp, &AltLeaRel, 4);
+        EmitRel32At(Env.CodeBuf, CaseOff + JneDisp, CaseOff + AfterJne, LoopOff);
+      } else {
+        // add ebx, (i + 1)
+        CaseCode.insert(CaseCode.end(), {0x83, 0xC3, static_cast<uint8_t>(i + 1)});
+        CaseCode.insert(CaseCode.end(), {0x48, 0x83, 0xC0, 0x01, 0x48, 0x39, 0xC8, 0x0F, 0x85});
+        const size_t JneDisp = CaseCode.size();
+        EmitI32(CaseCode, 0);
+        const size_t AfterJne = CaseCode.size();
+        CaseCode.insert(CaseCode.end(), {0x89, 0xD8, 0xC3});
+
+        Env.WriteCodeVec(CaseOff, CaseCode);
+        EmitRel32At(Env.CodeBuf, CaseOff + JneDisp, CaseOff + AfterJne, LoopOff);
+      }
+    }
+
+    // AltCase: add ebx, 1000 (81 C3 E8 03 00 00); add rax, 1; cmp rax, rcx; jne LoopOff; mov eax, ebx; ret
+    {
+      std::vector<uint8_t> AltCode {0x81, 0xC3, 0xE8, 0x03, 0x00, 0x00, 0x48, 0x83, 0xC0, 0x01, 0x48, 0x39, 0xC8, 0x0F, 0x85};
+      const size_t JneDisp = AltCode.size();
+      EmitI32(AltCode, 0);
+      const size_t AfterJne = AltCode.size();
+      AltCode.insert(AltCode.end(), {0x89, 0xD8, 0xC3});
+      Env.WriteCodeVec(AltCaseOff, AltCode);
+      EmitRel32At(Env.CodeBuf, AltCaseOff + JneDisp, AltCaseOff + AfterJne, LoopOff);
+    }
+
+    REQUIRE(Env.CompileAt(0x000) != 0);
+    const auto* Decoded = Env.Thread->FrontendDecoder->GetDecodedBlockInfo();
+    const uint64_t JmpPC = Env.CodeAddr(JmpOff);
+    REQUIRE(Decoded->SwitchTables.contains(JmpPC));
+    const auto& Table = Decoded->SwitchTables.at(JmpPC);
+    CHECK(Table.Count == NumCases);
+    CHECK(Table.GuardBaseReg == FEXCore::X86State::REG_R8);
+    CHECK(Table.BaseIsRIPRelative);
+
+#ifdef VIXL_SIMULATOR
+    const std::array<uint8_t, 4> Inputs {0, 1, 3, 2};
+    std::memcpy(Env.TableBuf + InputOff, Inputs.data(), Inputs.size());
+    // Iter 0 (case 0): +1; Iter 1 (case 1): +2; Iter 2 (case 3): +100 & R8=AltTable; Iter 3 (AltCase): +1000 -> 1103.
+    const auto Res = Env.RunGuest(0x000, 0, Inputs.size(), 0, 0, 0, 0, Env.TableAddr(InputOff));
+    CHECK(Res.RAX == 1103);
+#endif
+  }
 }
 
 #ifdef VIXL_SIMULATOR

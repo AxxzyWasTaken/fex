@@ -145,7 +145,8 @@ bool InvalidationTracker::IsRangeReadOnly(uint64_t Address, uint64_t Size, uint6
     const ULONG BaseProt = Info.Protect & 0xFF;
     const bool PureReadOnly = (BaseProt == PAGE_READONLY || BaseProt == PAGE_EXECUTE_READ);
     const bool HasSpecialFlags = (Info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0;
-    if (Info.State != MEM_COMMIT || !PureReadOnly || HasSpecialFlags) {
+    const bool IsPrivateOrImage = (Info.Type == MEM_IMAGE || Info.Type == MEM_PRIVATE);
+    if (Info.State != MEM_COMMIT || !PureReadOnly || HasSpecialFlags || !IsPrivateOrImage) {
       return false;
     }
     if (AllSameImage && (Info.Type != MEM_IMAGE || Info.AllocationBase != CodeInfo.AllocationBase)) {
