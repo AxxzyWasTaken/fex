@@ -519,10 +519,32 @@ void OpDispatchBuilder::CALLOp(OpcodeArgs) {
 
   BlockSetRIP = true;
 
+  const auto ConstantPC = GetRelocatedPC(Op);
+
+  if (Op->Src[0].IsLiteralLiveSMC()) {
+    const uint64_t NextRIP = Op->PC + Op->InstSize;
+    const uint64_t FieldAddr = Op->PC + Op->Src[0].Data.LiteralPatchable.FieldOffset;
+    const uint8_t Width = Op->Src[0].Data.LiteralPatchable.Width;
+    const auto LoadSize = Width == 1 ? OpSize::i8Bit : OpSize::i32Bit;
+    Ref Rel = _LoadMemGPRAutoTSO(LoadSize, Constant(FieldAddr), OpSize::i8Bit);
+    Ref RelExt = Width * 8 < IR::OpSizeAsBits(GPRSize) ? _Sbfe(GPRSize, Width * 8, 0, Rel) : Rel;
+    Ref Target = Add(GPRSize, Constant(NextRIP), RelExt);
+
+    // Push the return address after reading the guest displacement.
+    Push(GPRSize, ConstantPC);
+
+    ExitFunction(Target, BranchHint::Call, ConstantPC, [&]() {
+      auto CallReturnJumpTarget = JumpTargets.find(NextRIP);
+      if (CallReturnJumpTarget != JumpTargets.end() && CallReturnJumpTarget->second.IsEntryPoint) {
+        return CallReturnJumpTarget->second.BlockEntry;
+      }
+      return InvalidNode;
+    }());
+    return;
+  }
+
   // Call instruction only uses up to 32-bit signed displacement
   const int64_t TargetOffset = Op->Src[0].Literal();
-
-  const auto ConstantPC = GetRelocatedPC(Op);
 
   // Push the return address.
   Push(GPRSize, ConstantPC);
@@ -688,6 +710,32 @@ void OpDispatchBuilder::CondJUMPOp(OpcodeArgs) {
   CalculateDeferredFlags();
 
   BlockSetRIP = true;
+
+  if (Op->Src[0].IsLiteralLiveSMC()) {
+    const auto GPRSize = GetGPROpSize();
+    const uint64_t NextRIP = Op->PC + Op->InstSize;
+    const uint64_t FieldAddr = Op->PC + Op->Src[0].Data.LiteralPatchable.FieldOffset;
+    const uint8_t Width = Op->Src[0].Data.LiteralPatchable.Width;
+    const auto LoadSize = Width == 1 ? OpSize::i8Bit : OpSize::i32Bit;
+    Ref Rel = _LoadMemGPRAutoTSO(LoadSize, Constant(FieldAddr), OpSize::i8Bit);
+    Ref RelExt = Width * 8 < IR::OpSizeAsBits(GPRSize) ? _Sbfe(GPRSize, Width * 8, 0, Rel) : Rel;
+    Ref NextPC = Constant(NextRIP);
+    Ref TakenPC = Add(GPRSize, NextPC, RelExt);
+    Ref TargetPC {};
+    const uint8_t OP = Op->OP & 0xF;
+    if (const auto Cond = DecodeNZCVCondition(OP)) {
+      TargetPC = _NZCVSelect(GPRSize, *Cond, TakenPC, NextPC);
+    } else {
+      // Bit 0 is PF when FloatPF is extracted or LoadPFRaw(..., true) is used.
+      // SaveNZCV preserves guest flags across _TestNZ so ExitFunction restores them intact.
+      Ref PFBit = FloatPF ? _Bfe(OpSize::i32Bit, 1, 9, FloatPF) : LoadPFRaw(false, true);
+      SaveNZCV();
+      _TestNZ(OpSize::i32Bit, PFBit, _InlineConstant(1));
+      TargetPC = _NZCVSelect(GPRSize, ParityJumpIsJP(OP) ? CondClass::NEQ : CondClass::EQ, TakenPC, NextPC);
+    }
+    ExitFunction(TargetPC);
+    return;
+  }
 
   // Jump instruction only uses up to 32-bit signed displacement
   int64_t TargetOffset = Op->Src[0].Literal();
@@ -891,6 +939,18 @@ void OpDispatchBuilder::JUMPOp(OpcodeArgs) {
   CalculateDeferredFlags();
 
   BlockSetRIP = true;
+
+  if (Op->Src[0].IsLiteralLiveSMC()) {
+    const auto GPRSize = GetGPROpSize();
+    const uint64_t NextRIP = Op->PC + Op->InstSize;
+    const uint64_t FieldAddr = Op->PC + Op->Src[0].Data.LiteralPatchable.FieldOffset;
+    const uint8_t Width = Op->Src[0].Data.LiteralPatchable.Width;
+    const auto LoadSize = Width == 1 ? OpSize::i8Bit : OpSize::i32Bit;
+    Ref Rel = _LoadMemGPRAutoTSO(LoadSize, Constant(FieldAddr), OpSize::i8Bit);
+    Ref RelExt = Width * 8 < IR::OpSizeAsBits(GPRSize) ? _Sbfe(GPRSize, Width * 8, 0, Rel) : Rel;
+    ExitFunction(Add(GPRSize, Constant(NextRIP), RelExt));
+    return;
+  }
 
   // Jump instruction only uses up to 32-bit signed displacement
   int64_t TargetOffset = Op->Src[0].Literal();
@@ -4897,6 +4957,19 @@ Ref OpDispatchBuilder::LoadSource_WithOpSize(RegClass Class, const X86Tables::De
       return LoadGPRRegister(gpr, OpSize, highIndex ? 8 : 0, AllowUpperGarbage);
     }
   };
+
+  if (!ForceLoad && Operand.IsLiteralLiveSMC()) {
+    const uint64_t FieldAddr = Op->PC + Operand.Data.LiteralPatchable.FieldOffset;
+    const uint8_t Width = Operand.Data.LiteralPatchable.Width;
+    const auto LoadSize = Width == 8 ? OpSize::i64Bit : (Width == 4 ? OpSize::i32Bit : OpSize::i8Bit);
+    Ref Loaded = _LoadMemGPRAutoTSO(LoadSize, Constant(FieldAddr), OpSize::i8Bit);
+    const uint8_t LogicalSize = Operand.Data.LiteralPatchable.Size;
+    if (Width < LogicalSize) {
+      const auto ExtSize = LogicalSize == 8 ? OpSize::i64Bit : OpSize::i32Bit;
+      Loaded = _Sbfe(ExtSize, Width * 8, 0, Loaded);
+    }
+    return Loaded;
+  }
 
   // Most sources are registers and immediates, which don't need the way through the address code. It still handles the prefixes for them.
   if (!ForceLoad && !(Op->Flags & (X86Tables::DecodeFlags::FLAG_SEGMENTS | X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE))) {

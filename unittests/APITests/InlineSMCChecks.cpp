@@ -1,23 +1,32 @@
 // SPDX-License-Identifier: MIT
 #include "Common/HostFeatures.h"
 #include "Interface/Context/Context.h"
+#include "Interface/Core/Dispatcher/Dispatcher.h"
+#include "Interface/Core/Frontend.h"
 #include "Interface/Core/LookupCache.h"
 
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/Context.h>
 #include <FEXCore/Core/CoreState.h>
 #include <FEXCore/Core/SignalDelegator.h>
+#include <FEXCore/Core/X86Enums.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SourcecodeResolver.h>
 #include <FEXCore/HLE/SyscallHandler.h>
+#include <FEXCore/Utils/Allocator.h>
+#include <FEXCore/Utils/Threads.h>
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <optional>
+#include <pthread.h>
+#include <string>
 #include <sys/mman.h>
+#include <unistd.h>
 #include <vector>
 
 // Code on pages that are written often checks itself for changes, see DEF_OP(ValidateCode). These tests look at how such code leaves when
@@ -223,6 +232,10 @@ TEST_CASE("InlineSMCChecks - block invalidation drops only the modified block an
 
   const auto BranchesA = P.FindLeavingBranches(HostA);
   REQUIRE(BranchesA.size() == 3);
+
+  // Mutate the instruction checked by BranchesA[1] (add eax, ecx -> sub eax, ecx) so the parked
+  // SMC variant for the original bytes does not match when recompiling RIPA below.
+  P.Code[2] = 0x29;
 
   auto* Frame = P.Thread->CurrentFrame;
   Frame->State.rip = 0x1234;
@@ -464,3 +477,802 @@ TEST_CASE("InlineSMCChecks - block starting on trapped page and running into inl
   P.Thread->CallRetStackBase = nullptr;
   munmap(CallRetStack, StackSize);
 }
+
+namespace {
+class LiveSMCExecSyscallHandler final : public FEXCore::HLE::SyscallHandler {
+public:
+  FEXCore::Context::Context* CTX {};
+  FEXCore::Core::InternalThreadState* Thread {};
+  bool InlineSMC {true};
+  size_t BlockInvalidations {};
+  size_t RangeInvalidations {};
+
+  void HandleSyscall(FEXCore::Core::CpuStateFrame*) override {}
+  std::optional<FEXCore::ExecutableFileSectionInfo> LookupExecutableFileSection(FEXCore::Core::InternalThreadState*, uint64_t) override {
+    return std::nullopt;
+  }
+  FEXCore::HLE::ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState*, uint64_t) override {
+    return {0, UINT64_MAX, true, InlineSMC};
+  }
+  void InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState*, uint64_t Start, uint64_t Length) override {
+    ++RangeInvalidations;
+    std::scoped_lock lk(CTX->GetCodeInvalidationMutex());
+    const bool Dropped = CTX->InvalidateCodeBuffersCodeRange(Start, Length);
+    CTX->InvalidateThreadCachedCodeRange(Thread, Start, Length, Dropped);
+    if (Dropped) {
+      CTX->CountCodeDrop();
+    }
+  }
+  void InvalidateGuestCodeBlock(FEXCore::Core::InternalThreadState* CallingThread, uint64_t EntryRIP, uint64_t FailingRIP,
+                                uint64_t HostBlockBegin) override {
+    ++BlockInvalidations;
+    std::scoped_lock lk(CTX->GetCodeInvalidationMutex());
+    fextl::vector<uint64_t> DroppedEntries;
+    fextl::vector<uint64_t> DroppedPages;
+    const bool Invalidated = CTX->InvalidateCodeBuffersBlock(EntryRIP, FailingRIP, DroppedEntries, DroppedPages, HostBlockBegin);
+    if (!Invalidated) {
+      DroppedEntries.push_back(EntryRIP);
+      DroppedPages.push_back(EntryRIP >> 12);
+    }
+    CTX->InvalidateThreadCachedBlock(Thread, DroppedEntries, DroppedPages, !Invalidated || Thread == CallingThread);
+    if (Invalidated) {
+      CTX->CountCodeDrop();
+    }
+  }
+};
+
+class LiveSMCPThread final : public FEXCore::Threads::Thread {
+public:
+  pthread_t Handle {};
+  bool Joinable = true;
+  bool joinable() override {
+    return Joinable;
+  }
+  bool join(void** Ret) override {
+    Joinable = false;
+    return pthread_join(Handle, Ret) == 0;
+  }
+  bool detach() override {
+    Joinable = false;
+    return pthread_detach(Handle) == 0;
+  }
+  bool IsSelf() override {
+    return pthread_equal(Handle, pthread_self());
+  }
+};
+
+fextl::unique_ptr<FEXCore::Threads::Thread> CreateLiveSMCPThread(FEXCore::Threads::ThreadFunc Func, void* Arg, FEXCore::Threads::Flags, const char*) {
+  auto T = fextl::make_unique<LiveSMCPThread>();
+  REQUIRE(pthread_create(&T->Handle, nullptr, Func, Arg) == 0);
+  return T;
+}
+
+struct LiveSMCExecEnv {
+  static constexpr size_t PageSize = 4096;
+  static constexpr size_t CodePages = 2;
+  static constexpr size_t DataPages = 2;
+  static constexpr uint64_t SentinelStopRIP = 0x0000'7FFE'DEAD'BEE0ULL;
+
+  fextl::unique_ptr<FEXCore::Context::Context> CTX;
+  DummySignalDelegator SignalDelegation;
+  LiveSMCExecSyscallHandler SyscallHandler;
+  FEXCore::Core::InternalThreadState* Thread {};
+  FEXCore::Core::CPUState::gdt_segment GDT[32] {};
+  void* OwnedCallRetStack {};
+  uint8_t* Mem {};
+  std::filesystem::path TempDiskCacheDir;
+
+  explicit LiveSMCExecEnv(bool EnableDiskCacheAnon = false, bool InlineSMC = true, int32_t HotCount = 0) {
+    FEXCore::Threads::Thread::SetInternalPointers({.CreateThread = CreateLiveSMCPThread, .CleanupAfterFork = [] {}});
+    FEXCore::Config::Shutdown();
+    FEXCore::Config::Initialize();
+    FEXCore::Config::AddLayer(fextl::make_unique<EmptyLayer>());
+    FEXCore::Config::ReloadMetaLayer();
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_MULTIBLOCK, "1");
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLETELEMETRY, "1");
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_HOTCOUNT, std::to_string(HotCount).c_str());
+#ifdef VIXL_SIMULATOR
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLE_VIXL_INDIRECT_RUNTIME_CALLS, "0");
+#else
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLE_VIXL_INDIRECT_RUNTIME_CALLS, "1");
+#endif
+    if (EnableDiskCacheAnon) {
+      TempDiskCacheDir = std::filesystem::temp_directory_path() /
+                         ("fex-live-smc-dc-" + std::to_string(getpid()) + "-" +
+                          std::to_string(reinterpret_cast<uintptr_t>(this)));
+      std::filesystem::create_directories(TempDiskCacheDir);
+      FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHE, "1");
+      FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEANONCACHING, "1");
+      FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEPATH, (TempDiskCacheDir.string() + "/").c_str());
+    } else {
+      FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHE, "0");
+    }
+
+    SyscallHandler.InlineSMC = InlineSMC;
+    CTX = FEXCore::Context::Context::CreateNewContext(FEX::FetchHostFeatures(true));
+    CTX->SetSignalDelegator(&SignalDelegation);
+    CTX->SetSyscallHandler(&SyscallHandler);
+    REQUIRE(CTX->InitCore());
+
+    Thread = CTX->CreateThread();
+    SyscallHandler.CTX = CTX.get();
+    SyscallHandler.Thread = Thread;
+
+    auto* Frame = Thread->CurrentFrame;
+    Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_GDT] = &GDT[0];
+    Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT] = &GDT[0];
+    Frame->State.cs_idx = FEXCore::Core::CPUState::DEFAULT_USER_CS << 3;
+    auto* CSGDT = FEXCore::Core::CPUState::GetSegmentFromIndex(Frame->State, Frame->State.cs_idx);
+    FEXCore::Core::CPUState::SetGDTBase(CSGDT, 0);
+    FEXCore::Core::CPUState::SetGDTLimit(CSGDT, 0xF'FFFFU);
+    CSGDT->L = 1;
+    CSGDT->D = 0;
+    Frame->State.cs_cached = FEXCore::Core::CPUState::CalculateGDTBase(*CSGDT);
+
+    OwnedCallRetStack = FEXCore::Allocator::mmap(nullptr, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE, PROT_READ | PROT_WRITE,
+                                                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    REQUIRE(OwnedCallRetStack != MAP_FAILED);
+    Thread->CallRetStackBase = OwnedCallRetStack;
+    Frame->State.callret_sp =
+      reinterpret_cast<uint64_t>(Thread->CallRetStackBase) + FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE / 2;
+
+    Mem = static_cast<uint8_t*>(
+      FEXCore::Allocator::mmap(nullptr, (CodePages + DataPages) * PageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    REQUIRE(Mem != MAP_FAILED);
+    std::memset(Mem, 0xCC, CodePages * PageSize);
+    std::memset(Mem + CodePages * PageSize, 0, DataPages * PageSize);
+
+    const auto SigCfg = Impl()->Dispatcher->MakeSignalDelegatorConfig();
+    Thread->LookupCache->AddBlockMapping(Thread, SentinelStopRIP, {},
+                                         reinterpret_cast<void*>(SigCfg.ThreadStopHandlerAddressSpillSRA));
+  }
+
+  ~LiveSMCExecEnv() {
+    if (Mem && Mem != MAP_FAILED) {
+      FEXCore::Allocator::munmap(Mem, (CodePages + DataPages) * PageSize);
+    }
+    if (Thread) {
+      Thread->CallRetStackBase = nullptr;
+      CTX->DestroyThread(Thread);
+    }
+    if (OwnedCallRetStack && OwnedCallRetStack != MAP_FAILED) {
+      FEXCore::Allocator::munmap(OwnedCallRetStack, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
+    }
+    CTX.reset();
+    FEXCore::Config::Shutdown();
+    if (!TempDiskCacheDir.empty()) {
+      std::error_code EC;
+      std::filesystem::remove_all(TempDiskCacheDir, EC);
+    }
+  }
+
+  FEXCore::Context::ContextImpl* Impl() const {
+    return static_cast<FEXCore::Context::ContextImpl*>(CTX.get());
+  }
+  uint8_t* Code() const {
+    return Mem;
+  }
+  uint64_t RIP(size_t Offset) const {
+    return reinterpret_cast<uint64_t>(Mem + Offset);
+  }
+  uint64_t StackTop() const {
+    return reinterpret_cast<uint64_t>(Mem + (CodePages + DataPages) * PageSize - 0x200);
+  }
+  uint8_t* ScratchData() const {
+    return Mem + CodePages * PageSize + 0x100;
+  }
+  void WriteBytes(size_t Offset, std::initializer_list<uint8_t> Bytes) const {
+    std::memcpy(Mem + Offset, Bytes.begin(), Bytes.size());
+  }
+  void WriteU32(size_t Offset, uint32_t Val) const {
+    std::memcpy(Mem + Offset, &Val, sizeof(Val));
+  }
+  void WriteI32(size_t Offset, int32_t Val) const {
+    std::memcpy(Mem + Offset, &Val, sizeof(Val));
+  }
+  void WriteU64(size_t Offset, uint64_t Val) const {
+    std::memcpy(Mem + Offset, &Val, sizeof(Val));
+  }
+  uintptr_t Find(uint64_t Addr) const {
+    return Thread->LookupCache->FindBlock(Thread, Addr);
+  }
+  void RunAt(size_t Offset) const {
+    auto* Frame = Thread->CurrentFrame;
+    const uint64_t SP = StackTop();
+    *reinterpret_cast<uint64_t*>(SP) = SentinelStopRIP;
+    Frame->State.gregs[FEXCore::X86State::REG_RSP] = SP;
+    Frame->State.callret_sp =
+      reinterpret_cast<uint64_t>(Thread->CallRetStackBase) + FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE / 2;
+    Frame->State.rip = RIP(Offset);
+    CTX->ExecuteThread(Thread);
+  }
+};
+} // namespace
+
+TEST_CASE("InlineSMCChecks - AllowInlineSMCDedup deduplicates non-entry blocks even with DiskCacheAnonCaching enabled") {
+  // With DiskCache + DiskCacheAnonCaching enabled, inline-SMC units are never stored in DiskCache,
+  // so non-entry blocks already compiled must be deduplicated instead of re-decoded into the unit.
+  {
+    LiveSMCExecEnv Env(/*EnableDiskCacheAnon=*/true, /*InlineSMC=*/true, /*HotCount=*/0);
+    // Block B at +0x100: add eax, 7; ret
+    Env.WriteBytes(0x100, {0x83, 0xC0, 0x07, 0xC3});
+    // Block A at +0x000: add eax, 1; jmp +0x100 (rel32 = 0x100 - 8 = 0xF8)
+    Env.WriteBytes(0x000, {0x83, 0xC0, 0x01, 0xE9, 0xF8, 0x00, 0x00, 0x00});
+
+    Env.Impl()->CompileBlock(Env.Thread->CurrentFrame, Env.RIP(0x100));
+    REQUIRE(Env.Find(Env.RIP(0x100)) != 0);
+
+    Env.Impl()->CompileBlock(Env.Thread->CurrentFrame, Env.RIP(0x000));
+    REQUIRE(Env.Find(Env.RIP(0x000)) != 0);
+    const auto* Decoded = Env.Thread->FrontendDecoder->GetDecodedBlockInfo();
+    REQUIRE(Decoded != nullptr);
+    CHECK(Decoded->Blocks.size() == 1);
+  }
+
+  // Control: on a non-inline-SMC page with DiskCacheAnonCaching enabled, DiskCache keeps non-entry blocks in the unit.
+  {
+    LiveSMCExecEnv Env(/*EnableDiskCacheAnon=*/true, /*InlineSMC=*/false, /*HotCount=*/0);
+    Env.WriteBytes(0x100, {0x83, 0xC0, 0x07, 0xC3});
+    Env.WriteBytes(0x000, {0x83, 0xC0, 0x01, 0xE9, 0xF8, 0x00, 0x00, 0x00});
+
+    Env.Impl()->CompileBlock(Env.Thread->CurrentFrame, Env.RIP(0x100));
+    REQUIRE(Env.Find(Env.RIP(0x100)) != 0);
+
+    Env.Impl()->CompileBlock(Env.Thread->CurrentFrame, Env.RIP(0x000));
+    REQUIRE(Env.Find(Env.RIP(0x000)) != 0);
+    const auto* Decoded = Env.Thread->FrontendDecoder->GetDecodedBlockInfo();
+    REQUIRE(Decoded != nullptr);
+    CHECK(Decoded->Blocks.size() == 2);
+  }
+}
+
+#if defined(ARCHITECTURE_arm64) || defined(VIXL_SIMULATOR)
+TEST_CASE("InlineSMCChecks - LiteralLiveSMC 0xE9 rel32 graduates from 2-state toggle and handles forward/backward targets") {
+  LiveSMCExecEnv Env;
+  // Targets before AND after stub at +0x200 so negative and positive rel32 are both exercised.
+  const std::array<size_t, 5> Targets {0x100, 0x140, 0x180, 0x260, 0x2A0};
+  for (size_t i = 0; i < Targets.size(); ++i) {
+    // mov eax, (0x10 + i); ret
+    Env.WriteBytes(Targets[i], {0xB8, static_cast<uint8_t>(0x10 + i), 0x00, 0x00, 0x00, 0xC3});
+  }
+
+  constexpr size_t StubOff = 0x200;
+  const auto PatchJmp = [&](size_t TargetOff) {
+    Env.Code()[StubOff] = 0xE9;
+    Env.WriteI32(StubOff + 1, static_cast<int32_t>(static_cast<int64_t>(TargetOff) - static_cast<int64_t>(StubOff + 5)));
+  };
+
+  // Toggle between 2 states: A -> B -> A triggers graduation to LiteralLiveSMC on mutation #2.
+  PatchJmp(Targets[0]);
+  Env.RunAt(StubOff);
+  CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == 0x10);
+
+  PatchJmp(Targets[1]);
+  Env.RunAt(StubOff);
+  CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == 0x11);
+
+  PatchJmp(Targets[0]);
+  Env.RunAt(StubOff);
+  CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == 0x10);
+  REQUIRE(Env.Thread->LookupCache->Shared->IsHotMutatedSMCRIP(Env.RIP(StubOff)));
+
+  const uintptr_t GraduatedHost = Env.Find(Env.RIP(StubOff));
+  REQUIRE(GraduatedHost != 0);
+  const size_t InvalAfterGrad = Env.SyscallHandler.BlockInvalidations;
+
+  // Now patch across all 5 forward and negative backward targets: zero invalidations, identical HostCode!
+  for (size_t i = 0; i < Targets.size(); ++i) {
+    PatchJmp(Targets[i]);
+    Env.RunAt(StubOff);
+    CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == 0x10 + i);
+    CHECK(Env.SyscallHandler.BlockInvalidations == InvalAfterGrad);
+    CHECK(Env.Find(Env.RIP(StubOff)) == GraduatedHost);
+  }
+}
+
+TEST_CASE("InlineSMCChecks - LiteralLiveSMC 0xE8 rel32 pushes exact return address and stops before TinyLeafInline") {
+  LiveSMCExecEnv Env;
+  // Callees before and after stub at +0x200: mov rbx, [rsp]; mov eax, tag; ret
+  const std::array<size_t, 3> Callees {0x100, 0x260, 0x2A0};
+  for (size_t i = 0; i < Callees.size(); ++i) {
+    Env.WriteBytes(Callees[i], {
+                                 0x48, 0x8B, 0x1C, 0x24,                         // mov rbx, [rsp]
+                                 0xB8, static_cast<uint8_t>(0x30 + i), 0, 0, 0,  // mov eax, 0x30 + i
+                                 0xC3,                                           // ret
+                               });
+  }
+
+  // Stub at +0x200: call rel32; add eax, 0x100; ret
+  constexpr size_t StubOff = 0x200;
+  Env.WriteBytes(StubOff + 5, {0x05, 0x00, 0x01, 0x00, 0x00, 0xC3});
+  const auto PatchCall = [&](int32_t Rel) {
+    Env.Code()[StubOff] = 0xE8;
+    Env.WriteI32(StubOff + 1, Rel);
+  };
+  const auto RelTo = [&](size_t TargetOff) {
+    return static_cast<int32_t>(static_cast<int64_t>(TargetOff) - static_cast<int64_t>(StubOff + 5));
+  };
+
+  PatchCall(RelTo(Callees[0]));
+  Env.RunAt(StubOff);
+  CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == 0x130);
+  CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RBX] == Env.RIP(StubOff + 5));
+
+  PatchCall(RelTo(Callees[1]));
+  Env.RunAt(StubOff);
+  CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == 0x131);
+
+  PatchCall(RelTo(Callees[2]));
+  Env.RunAt(StubOff);
+  CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == 0x132);
+  REQUIRE(Env.Thread->LookupCache->Shared->IsHotMutatedSMCRIP(Env.RIP(StubOff)));
+
+  const uintptr_t GraduatedHost = Env.Find(Env.RIP(StubOff));
+  const size_t InvalAfterGrad = Env.SyscallHandler.BlockInvalidations;
+
+  // Verify InstCanContinue() returned false: the entry block must contain only the single CALL instruction.
+  Env.Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Env.Thread, Env.RIP(StubOff), 64, false, false);
+  Env.Thread->FrontendDecoder->DecodeLoop(reinterpret_cast<const uint8_t*>(Env.RIP(StubOff)), 0);
+  const auto* Decoded = Env.Thread->FrontendDecoder->GetDecodedBlockInfo();
+  REQUIRE(Decoded != nullptr);
+  REQUIRE(!Decoded->Blocks.empty());
+  CHECK(Decoded->Blocks[0].NumInstructions == 1);
+
+  // Patch backward (negative rel32) and forward: zero invalidations and exact return address on stack.
+  for (size_t i = 0; i < Callees.size(); ++i) {
+    Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RBX] = 0;
+    PatchCall(RelTo(Callees[i]));
+    Env.RunAt(StubOff);
+    CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == 0x130 + i);
+    CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RBX] == Env.RIP(StubOff + 5));
+    CHECK(Env.SyscallHandler.BlockInvalidations == InvalAfterGrad);
+    CHECK(Env.Find(Env.RIP(StubOff)) == GraduatedHost);
+  }
+}
+
+TEST_CASE("InlineSMCChecks - LiteralLiveSMC 0xB8..0xBF mov r32/r64 and 0x68 push imm32") {
+  // Also enable DiskCacheAnonCaching to verify DetectDataMasks' LiteralPatchable does not block mov r64, imm64 graduation.
+  LiveSMCExecEnv Env(/*EnableDiskCacheAnon=*/true, /*InlineSMC=*/true, /*HotCount=*/0);
+
+  // 1) 0xB8 mov eax, imm32 (zero-extends into 64-bit RAX even when bit 31 is set)
+  constexpr size_t Mov32Off = 0x100;
+  Env.WriteBytes(Mov32Off, {0xB8, 0, 0, 0, 0, 0xC3});
+  const std::array<uint32_t, 5> Imm32Vals {0x11111111U, 0x22222222U, 0x80001234U, 0xFFFFFEDCU, 0x00000007U};
+  uintptr_t GradHost32 = 0;
+  size_t Inval32 = 0;
+  for (size_t i = 0; i < Imm32Vals.size(); ++i) {
+    Env.WriteU32(Mov32Off + 1, Imm32Vals[i]);
+    Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] = 0xDEADBEEF00000000ULL;
+    Env.RunAt(Mov32Off);
+    CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == static_cast<uint64_t>(Imm32Vals[i]));
+    if (i == 2) {
+      REQUIRE(Env.Thread->LookupCache->Shared->IsHotMutatedSMCRIP(Env.RIP(Mov32Off)));
+      GradHost32 = Env.Find(Env.RIP(Mov32Off));
+      Inval32 = Env.SyscallHandler.BlockInvalidations;
+    } else if (i > 2) {
+      CHECK(Env.Find(Env.RIP(Mov32Off)) == GradHost32);
+      CHECK(Env.SyscallHandler.BlockInvalidations == Inval32);
+    }
+  }
+
+  // 2) REX.W + REX.B 0xBC mov r12, imm64 (49 BC imm64; mov rax, r12; ret)
+  constexpr size_t Mov64Off = 0x140;
+  Env.WriteBytes(Mov64Off, {0x49, 0xBC, 0, 0, 0, 0, 0, 0, 0, 0, 0x4C, 0x89, 0xE0, 0xC3});
+  const std::array<uint64_t, 5> Imm64Vals {
+    0x0123456789ABCDEFULL, 0xFEDCBA9876543210ULL, 0x8000000000000001ULL, 0x00007FFF12345678ULL, 0xFFFFFFFFFFFFFFFFULL,
+  };
+  uintptr_t GradHost64 = 0;
+  size_t Inval64 = 0;
+  for (size_t i = 0; i < Imm64Vals.size(); ++i) {
+    Env.WriteU64(Mov64Off + 2, Imm64Vals[i]);
+    Env.RunAt(Mov64Off);
+    CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == Imm64Vals[i]);
+    if (i == 2) {
+      REQUIRE(Env.Thread->LookupCache->Shared->IsHotMutatedSMCRIP(Env.RIP(Mov64Off)));
+      GradHost64 = Env.Find(Env.RIP(Mov64Off));
+      Inval64 = Env.SyscallHandler.BlockInvalidations;
+    } else if (i > 2) {
+      CHECK(Env.Find(Env.RIP(Mov64Off)) == GradHost64);
+      CHECK(Env.SyscallHandler.BlockInvalidations == Inval64);
+    }
+  }
+
+  // 3) 0x68 push imm32; pop rax; ret (sign-extends imm32 to 64 bits)
+  constexpr size_t PushOff = 0x180;
+  Env.WriteBytes(PushOff, {0x68, 0, 0, 0, 0, 0x58, 0xC3});
+  const std::array<int32_t, 5> PushVals {0x00012345, -1, static_cast<int32_t>(0xFFFF8001U), INT32_MIN, 0x7FFFFFFF};
+  uintptr_t GradHostPush = 0;
+  size_t InvalPush = 0;
+  for (size_t i = 0; i < PushVals.size(); ++i) {
+    Env.WriteI32(PushOff + 1, PushVals[i]);
+    Env.RunAt(PushOff);
+    CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == static_cast<uint64_t>(static_cast<int64_t>(PushVals[i])));
+    if (i == 2) {
+      REQUIRE(Env.Thread->LookupCache->Shared->IsHotMutatedSMCRIP(Env.RIP(PushOff)));
+      GradHostPush = Env.Find(Env.RIP(PushOff));
+      InvalPush = Env.SyscallHandler.BlockInvalidations;
+    } else if (i > 2) {
+      CHECK(Env.Find(Env.RIP(PushOff)) == GradHostPush);
+      CHECK(Env.SyscallHandler.BlockInvalidations == InvalPush);
+    }
+  }
+}
+
+TEST_CASE("InlineSMCChecks - LiteralLiveSMC 0xEB rel8 and 0x0F 80..8F jcc rel32 including parity and RFLAGS preservation") {
+  LiveSMCExecEnv Env;
+
+  // Targets around +0x200: mov eax, tag; pushfq; pop rdx; ret
+  const std::array<size_t, 4> Targets {0x1D0, 0x1E0, 0x220, 0x240};
+  for (size_t i = 0; i < Targets.size(); ++i) {
+    Env.WriteBytes(Targets[i], {0xB8, static_cast<uint8_t>(0x50 + i), 0, 0, 0, 0x9C, 0x5A, 0xC3});
+  }
+
+  // 1) 0xEB jmp rel8 (forward and backward signed int8_t)
+  constexpr size_t Jmp8Off = 0x200;
+  uintptr_t GradHostEB = 0;
+  size_t InvalEB = 0;
+  for (size_t i = 0; i < Targets.size(); ++i) {
+    Env.Code()[Jmp8Off] = 0xEB;
+    Env.Code()[Jmp8Off + 1] =
+      static_cast<uint8_t>(static_cast<int8_t>(static_cast<int64_t>(Targets[i]) - static_cast<int64_t>(Jmp8Off + 2)));
+    Env.RunAt(Jmp8Off);
+    CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == 0x50 + i);
+    if (i == 2) {
+      REQUIRE(Env.Thread->LookupCache->Shared->IsHotMutatedSMCRIP(Env.RIP(Jmp8Off)));
+      GradHostEB = Env.Find(Env.RIP(Jmp8Off));
+      InvalEB = Env.SyscallHandler.BlockInvalidations;
+    } else if (i > 2) {
+      CHECK(Env.Find(Env.RIP(Jmp8Off)) == GradHostEB);
+      CHECK(Env.SyscallHandler.BlockInvalidations == InvalEB);
+    }
+  }
+
+  // 2) 0x0F 82 JB rel32 (tests inverted CF after cmp rdi, rsi; fallthrough sets eax=0x99; pushfq; pop rdx; ret)
+  constexpr size_t JbOff = 0x300;
+  // cmp rdi, rsi (48 39 F7); jb rel32 (0F 82 rel32); mov eax, 0x99; pushfq; pop rdx; ret
+  Env.WriteBytes(JbOff, {0x48, 0x39, 0xF7, 0x0F, 0x82, 0, 0, 0, 0, 0xB8, 0x99, 0, 0, 0, 0x9C, 0x5A, 0xC3});
+  const auto PatchJb = [&](size_t TargetOff) {
+    Env.WriteI32(JbOff + 5, static_cast<int32_t>(static_cast<int64_t>(TargetOff) - static_cast<int64_t>(JbOff + 9)));
+  };
+  // Graduate JB across 3 targets
+  for (size_t i = 0; i < 3; ++i) {
+    PatchJb(Targets[i]);
+    Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDI] = 1;
+    Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RSI] = 2; // 1 < 2 -> CF=1 -> taken
+    Env.RunAt(JbOff);
+    CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == 0x50 + i);
+  }
+  REQUIRE(Env.Thread->LookupCache->Shared->IsHotMutatedSMCRIP(Env.RIP(JbOff)));
+  const uintptr_t GradHostJB = Env.Find(Env.RIP(JbOff));
+  const size_t InvalJB = Env.SyscallHandler.BlockInvalidations;
+
+  // Test backward negative rel32 taken & not-taken with zero invalidations
+  PatchJb(Targets[0]); // negative rel32 (0x1D0 - 0x309)
+  Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDI] = 1;
+  Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RSI] = 2;
+  Env.RunAt(JbOff);
+  CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == 0x50);
+  CHECK((Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDX] & 1ULL) == 1ULL); // CF preserved
+
+  PatchJb(Targets[3]);
+  Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDI] = 5;
+  Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RSI] = 2; // 5 >= 2 -> CF=0 -> fallthrough
+  Env.RunAt(JbOff);
+  CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == 0x99);
+  CHECK((Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDX] & 1ULL) == 0ULL); // CF preserved
+  CHECK(Env.Find(Env.RIP(JbOff)) == GradHostJB);
+  CHECK(Env.SyscallHandler.BlockInvalidations == InvalJB);
+
+  // 3) 0x0F 8A JP rel32 and 0x0F 8B JNP rel32: test BOTH integer parity and RFLAGS preservation (CF/ZF/SF/OF/PF)!
+  for (uint8_t Op2 : {uint8_t {0x8A}, uint8_t {0x8B}}) {
+    const size_t StubOff = Op2 == 0x8A ? 0x380 : 0x400;
+    // cmp rdi, rsi (sets CF/ZF/SF/OF/PF from rdi - rsi); j(n)p rel32; mov eax, 0xAA; pushfq; pop rdx; ret
+    Env.WriteBytes(StubOff, {0x48, 0x39, 0xF7, 0x0F, Op2, 0, 0, 0, 0, 0xB8, 0xAA, 0, 0, 0, 0x9C, 0x5A, 0xC3});
+    const auto PatchJpp = [&](size_t TargetOff) {
+      Env.WriteI32(StubOff + 5, static_cast<int32_t>(static_cast<int64_t>(TargetOff) - static_cast<int64_t>(StubOff + 9)));
+    };
+    // Graduate across 3 target values
+    for (size_t i = 0; i < 3; ++i) {
+      PatchJpp(Targets[i]);
+      Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDI] = 3;
+      Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RSI] = 0; // diff=3 (2 bits -> PF=1)
+      Env.RunAt(StubOff);
+    }
+    REQUIRE(Env.Thread->LookupCache->Shared->IsHotMutatedSMCRIP(Env.RIP(StubOff)));
+    const uintptr_t GradHost = Env.Find(Env.RIP(StubOff));
+    const size_t InvalCount = Env.SyscallHandler.BlockInvalidations;
+
+    // Even parity (0x00 - 0xFD = -0xFD = 0x...03: CF=1, SF=1, ZF=0, PF=1)
+    PatchJpp(Targets[0]);
+    Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDI] = 0;
+    Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RSI] = 0xFD;
+    Env.RunAt(StubOff);
+    const bool ExpectTakenEven = (Op2 == 0x8A);
+    CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == (ExpectTakenEven ? 0x50ULL : 0xAAULL));
+    const uint64_t FlagsEven = Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDX];
+    CHECK((FlagsEven & 0x01ULL) == 0x01ULL); // CF=1 preserved
+    CHECK((FlagsEven & 0x04ULL) == 0x04ULL); // PF=1 preserved
+    CHECK((FlagsEven & 0x40ULL) == 0x00ULL); // ZF=0 preserved
+    CHECK((FlagsEven & 0x80ULL) == 0x80ULL); // SF=1 preserved
+
+    // Odd parity (0x01 - 0x00 = 1: CF=0, SF=0, ZF=0, PF=0)
+    PatchJpp(Targets[3]);
+    Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDI] = 1;
+    Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RSI] = 0;
+    Env.RunAt(StubOff);
+    const bool ExpectTakenOdd = (Op2 == 0x8B);
+    CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == (ExpectTakenOdd ? 0x53ULL : 0xAAULL));
+    const uint64_t FlagsOdd = Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDX];
+    CHECK((FlagsOdd & 0x01ULL) == 0x00ULL); // CF=0 preserved
+    CHECK((FlagsOdd & 0x04ULL) == 0x00ULL); // PF=0 preserved
+    CHECK((FlagsOdd & 0x40ULL) == 0x00ULL); // ZF=0 preserved
+    CHECK((FlagsOdd & 0x80ULL) == 0x00ULL); // SF=0 preserved
+
+    CHECK(Env.Find(Env.RIP(StubOff)) == GradHost);
+    CHECK(Env.SyscallHandler.BlockInvalidations == InvalCount);
+  }
+}
+
+TEST_CASE("InlineSMCChecks - LiteralLiveSMC 0xC7 /0 mov r/m32/64, imm32 and 0x81 /0..7 ALU (plus LOCK exclusion)") {
+  LiveSMCExecEnv Env;
+  auto* const MemSlot = reinterpret_cast<uint64_t*>(Env.ScratchData());
+
+  // 1) 0xC7 /0 mov eax, imm32 (zero-extends even for negative imm32)
+  {
+    constexpr size_t Off = 0x100;
+    Env.WriteBytes(Off, {0xC7, 0xC0, 0, 0, 0, 0, 0xC3});
+    const std::array<uint32_t, 4> Vals {0x11111111U, 0x22222222U, 0x8000ABCDU, 0xFFFF0001U};
+    uintptr_t GradHost = 0;
+    size_t Invals = 0;
+    for (size_t i = 0; i < Vals.size(); ++i) {
+      Env.WriteU32(Off + 2, Vals[i]);
+      Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] = 0xCAFEBABE00000000ULL;
+      Env.RunAt(Off);
+      CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == static_cast<uint64_t>(Vals[i]));
+      if (i == 2) {
+        REQUIRE(Env.Thread->LookupCache->Shared->IsHotMutatedSMCRIP(Env.RIP(Off)));
+        GradHost = Env.Find(Env.RIP(Off));
+        Invals = Env.SyscallHandler.BlockInvalidations;
+      } else if (i > 2) {
+        CHECK(Env.Find(Env.RIP(Off)) == GradHost);
+        CHECK(Env.SyscallHandler.BlockInvalidations == Invals);
+      }
+    }
+  }
+
+  // 2) REX.W 0xC7 /0 mov rax, imm32 (sign-extends negative imm32 to 64 bits)
+  {
+    constexpr size_t Off = 0x120;
+    Env.WriteBytes(Off, {0x48, 0xC7, 0xC0, 0, 0, 0, 0, 0xC3});
+    const std::array<int32_t, 4> Vals {1, 2, static_cast<int32_t>(0x8000ABCDU), 0x7FFF1234};
+    uintptr_t GradHost = 0;
+    size_t Invals = 0;
+    for (size_t i = 0; i < Vals.size(); ++i) {
+      Env.WriteI32(Off + 3, Vals[i]);
+      Env.RunAt(Off);
+      CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == static_cast<uint64_t>(static_cast<int64_t>(Vals[i])));
+      if (i == 2) {
+        REQUIRE(Env.Thread->LookupCache->Shared->IsHotMutatedSMCRIP(Env.RIP(Off)));
+        GradHost = Env.Find(Env.RIP(Off));
+        Invals = Env.SyscallHandler.BlockInvalidations;
+      } else if (i > 2) {
+        CHECK(Env.Find(Env.RIP(Off)) == GradHost);
+        CHECK(Env.SyscallHandler.BlockInvalidations == Invals);
+      }
+    }
+  }
+
+  // 3) 0xC7 /0 memory destinations: dword [rdi] and qword [rdi]
+  {
+    constexpr size_t Off32 = 0x140;
+    Env.WriteBytes(Off32, {0xC7, 0x07, 0, 0, 0, 0, 0xC3});
+    const std::array<uint32_t, 4> Vals {0x10U, 0x20U, 0x800055AAU, 0xFEDCBA98U};
+    uintptr_t GradHost = 0;
+    size_t Invals = 0;
+    for (size_t i = 0; i < Vals.size(); ++i) {
+      *MemSlot = 0x1122334455667788ULL;
+      Env.WriteU32(Off32 + 2, Vals[i]);
+      Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDI] = reinterpret_cast<uint64_t>(MemSlot);
+      Env.RunAt(Off32);
+      CHECK(*MemSlot == (0x1122334400000000ULL | Vals[i]));
+      if (i == 2) {
+        GradHost = Env.Find(Env.RIP(Off32));
+        Invals = Env.SyscallHandler.BlockInvalidations;
+      } else if (i > 2) {
+        CHECK(Env.Find(Env.RIP(Off32)) == GradHost);
+        CHECK(Env.SyscallHandler.BlockInvalidations == Invals);
+      }
+    }
+
+    constexpr size_t Off64 = 0x160;
+    Env.WriteBytes(Off64, {0x48, 0xC7, 0x07, 0, 0, 0, 0, 0xC3});
+    for (size_t i = 0; i < Vals.size(); ++i) {
+      *MemSlot = 0;
+      Env.WriteU32(Off64 + 3, Vals[i]);
+      Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDI] = reinterpret_cast<uint64_t>(MemSlot);
+      Env.RunAt(Off64);
+      CHECK(*MemSlot == static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(Vals[i]))));
+      if (i == 2) {
+        GradHost = Env.Find(Env.RIP(Off64));
+        Invals = Env.SyscallHandler.BlockInvalidations;
+      } else if (i > 2) {
+        CHECK(Env.Find(Env.RIP(Off64)) == GradHost);
+        CHECK(Env.SyscallHandler.BlockInvalidations == Invals);
+      }
+    }
+  }
+
+  // 4) REX.W 0x81 /0..7 (ADD/OR/ADC/SBB/AND/SUB/XOR/CMP) on RAX with negative & positive imm32
+  for (uint8_t RegOp = 0; RegOp < 8; ++RegOp) {
+    const size_t Off = 0x200 + RegOp * 0x20;
+    // stc (for ADC/SBB carry-in=1 when RSI!=0; clc otherwise -> test rsi, rsi; jz +1; stc)
+    // Simpler: clc (F8) or stc (F9) controlled via byte 0? No, keep byte 0 immutable!
+    // Use: bt rsi, 0 (48 0F BA E6 00) to set CF = rsi & 1; then 48 81 (0xC0 | RegOp<<3) imm32; pushfq; pop rdx; ret
+    Env.WriteBytes(Off, {0x48, 0x0F, 0xBA, 0xE6, 0x00, 0x48, 0x81, static_cast<uint8_t>(0xC0 | (RegOp << 3)), 0, 0, 0, 0, 0x9C, 0x5A, 0xC3});
+    const std::array<int32_t, 5> Imms {1, 2, -4095, static_cast<int32_t>(0x80000005U), 0x12345678};
+    uintptr_t GradHost = 0;
+    size_t Invals = 0;
+    for (size_t i = 0; i < Imms.size(); ++i) {
+      Env.WriteI32(Off + 8, Imms[i]);
+      const uint64_t InA = 0x00000002'00000100ULL;
+      const uint64_t CFIn = (i & 1U);
+      const uint64_t Imm64 = static_cast<uint64_t>(static_cast<int64_t>(Imms[i]));
+      Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] = InA;
+      Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RSI] = CFIn;
+      Env.RunAt(Off);
+
+      uint64_t Expected = InA;
+      switch (RegOp) {
+      case 0: Expected = InA + Imm64; break;          // ADD
+      case 1: Expected = InA | Imm64; break;          // OR
+      case 2: Expected = InA + Imm64 + CFIn; break;   // ADC
+      case 3: Expected = InA - Imm64 - CFIn; break;   // SBB
+      case 4: Expected = InA & Imm64; break;          // AND
+      case 5: Expected = InA - Imm64; break;          // SUB
+      case 6: Expected = InA ^ Imm64; break;          // XOR
+      case 7: Expected = InA; break;                  // CMP (RAX unchanged)
+      }
+      CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == Expected);
+      if (RegOp == 7) {
+        // Verify CMP ZF and CF
+        const uint64_t Flags = Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDX];
+        CHECK(((Flags >> 6) & 1ULL) == (InA == Imm64 ? 1ULL : 0ULL));
+        CHECK((Flags & 1ULL) == (InA < Imm64 ? 1ULL : 0ULL));
+      }
+
+      if (i == 2) {
+        REQUIRE(Env.Thread->LookupCache->Shared->IsHotMutatedSMCRIP(Env.RIP(Off)));
+        GradHost = Env.Find(Env.RIP(Off));
+        Invals = Env.SyscallHandler.BlockInvalidations;
+      } else if (i > 2) {
+        CHECK(Env.Find(Env.RIP(Off)) == GradHost);
+        CHECK(Env.SyscallHandler.BlockInvalidations == Invals);
+      }
+    }
+  }
+
+  // 5) 32-bit 0x81 /0 (add eax, imm32 zero-extends upper 32b) + memory 48 81 07 (add qword [rdi], imm32)
+  {
+    constexpr size_t Off = 0x320;
+    Env.WriteBytes(Off, {0x81, 0xC0, 0, 0, 0, 0, 0xC3});
+    const std::array<uint32_t, 4> Vals {1U, 2U, 0x80000010U, 0x00000020U};
+    uintptr_t GradHost = 0;
+    size_t Invals = 0;
+    for (size_t i = 0; i < Vals.size(); ++i) {
+      Env.WriteU32(Off + 2, Vals[i]);
+      Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] = 0xDEADBEEF00000005ULL;
+      Env.RunAt(Off);
+      CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == static_cast<uint64_t>(static_cast<uint32_t>(5U + Vals[i])));
+      if (i == 2) {
+        GradHost = Env.Find(Env.RIP(Off));
+        Invals = Env.SyscallHandler.BlockInvalidations;
+      } else if (i > 2) {
+        CHECK(Env.Find(Env.RIP(Off)) == GradHost);
+        CHECK(Env.SyscallHandler.BlockInvalidations == Invals);
+      }
+    }
+
+    constexpr size_t OffMem = 0x340;
+    Env.WriteBytes(OffMem, {0x48, 0x81, 0x07, 0, 0, 0, 0, 0xC3});
+    const std::array<int32_t, 4> MemVals {10, 20, -50, -1000};
+    for (size_t i = 0; i < MemVals.size(); ++i) {
+      *MemSlot = 0x100000000ULL;
+      Env.WriteI32(OffMem + 3, MemVals[i]);
+      Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDI] = reinterpret_cast<uint64_t>(MemSlot);
+      Env.RunAt(OffMem);
+      CHECK(*MemSlot == (0x100000000ULL + static_cast<uint64_t>(static_cast<int64_t>(MemVals[i]))));
+      if (i == 2) {
+        GradHost = Env.Find(Env.RIP(OffMem));
+        Invals = Env.SyscallHandler.BlockInvalidations;
+      } else if (i > 2) {
+        CHECK(Env.Find(Env.RIP(OffMem)) == GradHost);
+        CHECK(Env.SyscallHandler.BlockInvalidations == Invals);
+      }
+    }
+  }
+
+  // 6) LOCK 0x81 /0 (F0 81 07 imm32: lock add dword [rdi], imm32) must NOT become LiteralLiveSMC.
+  {
+    constexpr size_t LockOff = 0x360;
+    Env.WriteBytes(LockOff, {0xF0, 0x81, 0x07, 0, 0, 0, 0, 0xC3});
+    const std::array<uint32_t, 4> LockVals {1U, 2U, 3U, 4U};
+    uintptr_t PrevHost = 0;
+    for (size_t i = 0; i < LockVals.size(); ++i) {
+      *MemSlot = 100;
+      Env.WriteU32(LockOff + 3, LockVals[i]);
+      Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDI] = reinterpret_cast<uint64_t>(MemSlot);
+      Env.RunAt(LockOff);
+      CHECK(*MemSlot == 100 + LockVals[i]);
+      const uintptr_t CurHost = Env.Find(Env.RIP(LockOff));
+      CHECK(CurHost != PrevHost);
+      PrevHost = CurHost;
+    }
+    // Check decoded ValidateSize equals full InstSize (7 bytes) even after hot mutation.
+    REQUIRE(Env.Thread->LookupCache->Shared->IsHotMutatedSMCRIP(Env.RIP(LockOff)));
+    Env.Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Env.Thread, Env.RIP(LockOff), 64, false, false);
+    Env.Thread->FrontendDecoder->DecodeLoop(reinterpret_cast<const uint8_t*>(Env.RIP(LockOff)), 0);
+    const auto* Decoded = Env.Thread->FrontendDecoder->GetDecodedBlockInfo();
+    REQUIRE(Decoded != nullptr);
+    CHECK_FALSE(Decoded->HasLiveSMCCandidate);
+    CHECK(Decoded->Blocks[0].DecodedInstructions[0].ValidateSize == Decoded->Blocks[0].DecodedInstructions[0].InstSize);
+  }
+}
+
+TEST_CASE("InlineSMCChecks - SMCVariants reuses 4 toggling opcode states with zero recompiles and preserves InlineSMC/Used==0") {
+  LiveSMCExecEnv Env;
+  constexpr size_t Off = 0x100;
+  // 4 distinct non-immediate opcode variants at the exact same RIP:
+  // 0: add eax, ecx; ret (01 C8 C3)
+  // 1: sub eax, ecx; ret (29 C8 C3)
+  // 2: xor eax, ecx; ret (31 C8 C3)
+  // 3: or  eax, ecx; ret (09 C8 C3)
+  const std::array<uint8_t, 4> Ops {0x01, 0x29, 0x31, 0x09};
+  const std::array<uint64_t, 4> Expected {0x30 + 0x15, 0x30 - 0x15, 0x30 ^ 0x15, 0x30 | 0x15};
+  std::array<uintptr_t, 4> CompiledHosts {};
+
+  // Warm all 4 states once (each compiles a fresh variant and parks the previous one).
+  for (size_t s = 0; s < 4; ++s) {
+    Env.WriteBytes(Off, {Ops[s], 0xC8, 0xC3});
+    Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] = 0x30;
+    Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RCX] = 0x15;
+    Env.RunAt(Off);
+    CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == Expected[s]);
+    CompiledHosts[s] = Env.Find(Env.RIP(Off));
+    REQUIRE(CompiledHosts[s] != 0);
+  }
+
+  const size_t InvalBeforeToggle = Env.SyscallHandler.BlockInvalidations;
+
+  // Toggle repeatedly across all 4 states: every toggle must reactivate the parked variant in place
+  // with ZERO new invalidations and ZERO recompilations!
+  for (int Round = 0; Round < 3; ++Round) {
+    for (size_t s = 0; s < 4; ++s) {
+      Env.WriteBytes(Off, {Ops[s], 0xC8, 0xC3});
+      Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] = 0x30;
+      Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RCX] = 0x15;
+      Env.RunAt(Off);
+      CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == Expected[s]);
+      CHECK(Env.Find(Env.RIP(Off)) == CompiledHosts[s]);
+      CHECK(Env.SyscallHandler.BlockInvalidations == InvalBeforeToggle);
+
+      // Mandatory Fix 1 check: reactivated variant MUST stay BlockOrigin::InlineSMC with Used == 0.
+      auto* Shared = Env.Thread->LookupCache->Shared;
+      {
+        auto RLk = Shared->AcquireReadLock();
+        const auto* Entry = Shared->FindBlock(Env.RIP(Off), RLk);
+        REQUIRE(Entry != nullptr);
+        CHECK(Entry->Used == 0);
+        auto RecIt = Shared->Blocks.find(Entry->BlockBegin);
+        REQUIRE(RecIt != Shared->Blocks.end());
+        CHECK(RecIt->second.Origin == FEXCore::GuestToHostMap::BlockOrigin::InlineSMC);
+      }
+    }
+  }
+
+  // Verify SurvivorSearch excludes the reactivated InlineSMC variant.
+  FEXCore::GuestToHostMap::SurvivorSearch Search {*Env.Thread->LookupCache->Shared, 0x10000};
+  Search.Run([](auto&& Step) { return Step(); });
+  CHECK(Search.NumFound() == 0);
+}
+#endif

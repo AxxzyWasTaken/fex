@@ -3,18 +3,27 @@
 
 #include "Interface/Context/Context.h"
 #include "Interface/Core/LookupCache.h"
+#include "Utils/crc32.h"
 
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/HostFeatures.h>
 #include <FEXCore/HLE/SyscallHandler.h>
+#include <FEXCore/Utils/FaultSafeGuestRead.h>
 
+#include <array>
 #include <atomic>
 #include <cerrno>
+#include <cstring>
 #include <latch>
 #include <optional>
 #include <sys/mman.h>
 #include <thread>
 #include <vector>
+#if defined(ARCHITECTURE_arm64) && defined(__linux__)
+#include <csignal>
+#include <ucontext.h>
+#include <unistd.h>
+#endif
 
 namespace {
 class OvercommitHandler final : public FEXCore::HLE::SyscallHandler {
@@ -818,4 +827,307 @@ TEST_CASE("LookupCache - InlineSMC blocks skip SurvivorSearch carry and preserve
     REQUIRE(StaticReused.has_value());
     CHECK(StaticReused->Origin == FEXCore::GuestToHostMap::BlockOrigin::New);
   }
+}
+
+TEST_CASE("GuestToHostMap - SMCVariants enforces bounds, InlineSMC/Used==0, single-entry/single-page guard, and clean purge") {
+  FEXCore::GuestToHostMap Map;
+
+  constexpr uint64_t Page1 = 0x5100'0000ULL;
+  constexpr uint64_t Page2 = 0x5100'1000ULL;
+  constexpr uint64_t RIP1 = Page1 + 0x40;
+  constexpr uint64_t RIP2 = Page2 + 0x80;
+
+  const auto InstallSingleInline = [&](uint64_t RIP, uint64_t Page, uint64_t Begin, uint32_t CRC, bool HasLive = false) {
+    auto WLk = Map.AcquireWriteLock();
+    const std::array<uint64_t, 1> Entries {RIP};
+    const std::array<uint64_t, 1> Pages {Page};
+    Map.AddBlockExecutableRange(Entries, Page, 0x1000, WLk);
+    Map.AddBlockMapping(RIP, Pages, reinterpret_cast<void*>(Begin), WLk, Begin);
+    fextl::vector<FEXCore::GuestToHostMap::ValidateSpan> Spans {{0, 4, CRC}};
+    Map.AddBlockRecord(Begin, 0x40, Entries, WLk, FEXCore::GuestToHostMap::BlockOrigin::InlineSMC, RIP, std::move(Spans), HasLive);
+  };
+
+  // 1) Park 5 distinct variants at RIP1 -> capped at MAX_SMC_VARIANTS_PER_RIP (4) with FIFO eviction of the oldest.
+  fextl::vector<uint64_t> DroppedEntries;
+  fextl::vector<uint64_t> DroppedPages;
+  for (uint64_t i = 0; i < 5; ++i) {
+    const uint64_t Begin = 0x8000'0000ULL + (i << 8);
+    InstallSingleInline(RIP1, Page1, Begin, static_cast<uint32_t>(0x100 + i));
+    DroppedEntries.clear();
+    DroppedPages.clear();
+    REQUIRE(Map.InvalidateBlock(RIP1, RIP1, DroppedEntries, DroppedPages, Begin));
+  }
+
+  CHECK(Map.TotalSMCVariantsAtomic.load(std::memory_order_acquire) == FEXCore::GuestToHostMap::MAX_SMC_VARIANTS_PER_RIP);
+  CHECK(Map.MayHaveSMCVariant(RIP1));
+  CHECK(Map.IsHotMutatedSMCRIP(RIP1));
+  {
+    auto RLk = Map.AcquireReadLock();
+    auto It = Map.SMCVariants.find(RIP1);
+    REQUIRE(It != Map.SMCVariants.end());
+    REQUIRE(It->second.size() == FEXCore::GuestToHostMap::MAX_SMC_VARIANTS_PER_RIP);
+    // Oldest (i == 0, Begin == 0x8000'0000) was evicted; i == 1..4 remain.
+    CHECK(It->second.front().BlockBegin == 0x8000'0100ULL);
+    CHECK(It->second.back().BlockBegin == 0x8000'0400ULL);
+  }
+
+  // 2) Reactivating variant i==2 installs with BlockOrigin::InlineSMC and Used == 0 (excluded from SurvivorSearch).
+  uint64_t ActivatedHost = 0;
+  uint64_t ActivatedPage = 0;
+  {
+    auto WLk = Map.AcquireWriteLock();
+    REQUIRE(Map.TryActivateSpecificSMCVariantLocked(RIP1, 0x8000'0200ULL, WLk, ActivatedHost, ActivatedPage));
+    CHECK(ActivatedHost == 0x8000'0200ULL);
+    CHECK(ActivatedPage == Page1);
+    auto ActiveIt = Map.BlockList.find(RIP1);
+    REQUIRE(ActiveIt != Map.BlockList.end());
+    CHECK(ActiveIt->second.Used == 0);
+    auto RecIt = Map.Blocks.find(0x8000'0200ULL);
+    REQUIRE(RecIt != Map.Blocks.end());
+    CHECK(RecIt->second.Origin == FEXCore::GuestToHostMap::BlockOrigin::InlineSMC);
+    CHECK(Map.TotalSMCVariantsAtomic.load(std::memory_order_acquire) == 3);
+  }
+  {
+    FEXCore::GuestToHostMap::SurvivorSearch Search {Map, 0x10000};
+    Search.Run([](auto&& Step) { return Step(); });
+    CHECK(Search.NumFound() == 0);
+  }
+
+  // 3) Single-entry/single-page guard: TryActivateSpecificSMCVariantLocked refuses to overwrite:
+  //    a) a non-InlineSMC live block, b) a Counted block, c) a multi-entry or multi-page live block.
+  {
+    auto WLk = Map.AcquireWriteLock();
+    // Clear active RIP1 first via Erase
+    REQUIRE(Map.Erase(RIP1, WLk));
+    // Install a BlockOrigin::New block at RIP1
+    const std::array<uint64_t, 1> Entries {RIP1};
+    const std::array<uint64_t, 1> Pages {Page1};
+    Map.AddBlockExecutableRange(Entries, Page1, 0x1000, WLk);
+    Map.AddBlockMapping(RIP1, Pages, reinterpret_cast<void*>(0x8100'0000ULL), WLk, 0x8100'0000ULL);
+    Map.AddBlockRecord(0x8100'0000ULL, 0x40, Entries, WLk, FEXCore::GuestToHostMap::BlockOrigin::New);
+    CHECK_FALSE(Map.TryActivateSpecificSMCVariantLocked(RIP1, 0x8000'0300ULL, WLk, ActivatedHost, ActivatedPage));
+    // Active block must remain intact with zero orphans.
+    REQUIRE(Map.BlockList.contains(RIP1));
+    CHECK(Map.BlockList.at(RIP1).HostCode == 0x8100'0000ULL);
+    REQUIRE(Map.Blocks.contains(0x8100'0000ULL));
+
+    // Replace with a multi-entry InlineSMC block spanning Page1 + Page2: must also refuse swap!
+    REQUIRE(Map.Erase(RIP1, WLk));
+    const std::array<uint64_t, 2> MultiEntries {RIP1, Page2 + 0x10};
+    const std::array<uint64_t, 2> MultiPages {Page1, Page2};
+    Map.AddBlockExecutableRange(MultiEntries, Page1, 0x1000, WLk);
+    Map.AddBlockExecutableRange(MultiEntries, Page2, 0x1000, WLk);
+    Map.AddBlockMapping(RIP1, MultiPages, reinterpret_cast<void*>(0x8200'0000ULL), WLk, 0x8200'0000ULL);
+    Map.AddBlockMapping(Page2 + 0x10, MultiPages, reinterpret_cast<void*>(0x8200'0020ULL), WLk, 0x8200'0000ULL);
+    Map.AddBlockRecord(0x8200'0000ULL, 0x60, MultiEntries, WLk, FEXCore::GuestToHostMap::BlockOrigin::InlineSMC, RIP1,
+                       fextl::vector<FEXCore::GuestToHostMap::ValidateSpan> {{0, 4, 0x999}});
+    CHECK_FALSE(Map.TryActivateSpecificSMCVariantLocked(RIP1, 0x8000'0300ULL, WLk, ActivatedHost, ActivatedPage));
+    CHECK(Map.BlockList.at(RIP1).HostCode == 0x8200'0000ULL);
+    CHECK(Map.BlockList.at(Page2 + 0x10).HostCode == 0x8200'0020ULL);
+    CHECK(Map.Blocks.contains(0x8200'0000ULL));
+    CHECK(Map.CodePages.contains(Page2 >> 12));
+  }
+
+  // Invalidating that multi-entry/multi-page block must NOT park it into SMCVariants.
+  DroppedEntries.clear();
+  DroppedPages.clear();
+  REQUIRE(Map.InvalidateBlock(RIP1, RIP1, DroppedEntries, DroppedPages, 0x8200'0000ULL));
+  {
+    auto RLk = Map.AcquireReadLock();
+    auto It = Map.SMCVariants.find(RIP1);
+    REQUIRE(It != Map.SMCVariants.end());
+    for (const auto& Var : It->second) {
+      CHECK(Var.BlockBegin != 0x8200'0000ULL);
+    }
+  }
+
+  // 4) Park a variant on Page2, then verify InvalidateRange(Page1) drops ONLY Page1 variants and keeps Page2.
+  InstallSingleInline(RIP2, Page2, 0x8300'0000ULL, 0x555);
+  DroppedEntries.clear();
+  DroppedPages.clear();
+  REQUIRE(Map.InvalidateBlock(RIP2, RIP2, DroppedEntries, DroppedPages, 0x8300'0000ULL));
+  CHECK(Map.TotalSMCVariantsAtomic.load(std::memory_order_acquire) == 4);
+
+  CHECK(Map.InvalidateRange(Page1, 0x1000));
+  CHECK(Map.TotalSMCVariantsAtomic.load(std::memory_order_acquire) == 1);
+  {
+    auto RLk = Map.AcquireReadLock();
+    CHECK_FALSE(Map.SMCVariants.contains(RIP1));
+    CHECK(Map.SMCVariants.contains(RIP2));
+    CHECK_FALSE(Map.SMCVariantCodePages.contains(Page1 >> 12));
+    CHECK(Map.SMCVariantCodePages.contains(Page2 >> 12));
+  }
+
+  // 5) Retire() purges all remaining SMCVariants, SMCMutationCounts, Bloom filters, and atomic counters cleanly.
+  {
+    auto WLk = Map.AcquireWriteLock();
+    auto Retired = Map.Retire(WLk);
+    CHECK(Retired.SMCVariants.contains(RIP2));
+  }
+  CHECK(Map.TotalSMCVariantsAtomic.load(std::memory_order_acquire) == 0);
+  CHECK_FALSE(Map.MayHaveSMCVariant(RIP1));
+  CHECK_FALSE(Map.MayHaveSMCVariant(RIP2));
+  CHECK_FALSE(Map.IsHotMutatedSMCRIP(RIP1));
+  CHECK_FALSE(Map.IsHotMutatedSMCRIP(RIP2));
+
+  // 6) ClearCache() also purges SMC state cleanly.
+  InstallSingleInline(RIP2, Page2, 0x8400'0000ULL, 0x666);
+  DroppedEntries.clear();
+  DroppedPages.clear();
+  REQUIRE(Map.InvalidateBlock(RIP2, RIP2, DroppedEntries, DroppedPages, 0x8400'0000ULL));
+  InstallSingleInline(RIP2, Page2, 0x8400'0100ULL, 0x667);
+  DroppedEntries.clear();
+  DroppedPages.clear();
+  REQUIRE(Map.InvalidateBlock(RIP2, RIP2, DroppedEntries, DroppedPages, 0x8400'0100ULL));
+  REQUIRE(Map.TotalSMCVariantsAtomic.load(std::memory_order_acquire) == 2);
+  REQUIRE(Map.IsHotMutatedSMCRIP(RIP2));
+  {
+    auto WLk = Map.AcquireWriteLock();
+    Map.ClearCache(WLk);
+  }
+  CHECK(Map.TotalSMCVariantsAtomic.load(std::memory_order_acquire) == 0);
+  CHECK_FALSE(Map.MayHaveSMCVariant(RIP2));
+  CHECK_FALSE(Map.IsHotMutatedSMCRIP(RIP2));
+}
+
+TEST_CASE("GuestToHostMap - MatchesLiveGuestBytes handles chunked spans and rejects short/faulting reads safely") {
+  // Multi-chunk (> 256B stack buffer) valid read matches full crc32 bit-for-bit.
+  std::array<uint8_t, 600> GuestBytes {};
+  for (size_t i = 0; i < GuestBytes.size(); ++i) {
+    GuestBytes[i] = static_cast<uint8_t>((i * 37 + 13) & 0xFF);
+  }
+  const uint64_t BaseRIP = reinterpret_cast<uint64_t>(GuestBytes.data());
+  const std::array<FEXCore::GuestToHostMap::ValidateSpan, 2> Spans {
+    FEXCore::GuestToHostMap::ValidateSpan {0, 300, FEXCore::Utils::crc32(GuestBytes.data(), 300)},
+    FEXCore::GuestToHostMap::ValidateSpan {320, 260, FEXCore::Utils::crc32(GuestBytes.data() + 320, 260)},
+  };
+
+  CHECK(FEXCore::GuestToHostMap::MatchesLiveGuestBytes(BaseRIP, Spans, true));
+
+  // Mutating 1 byte inside span 1 must fail.
+  GuestBytes[450] ^= 0x01;
+  CHECK_FALSE(FEXCore::GuestToHostMap::MatchesLiveGuestBytes(BaseRIP, Spans, true));
+  GuestBytes[450] ^= 0x01;
+  CHECK(FEXCore::GuestToHostMap::MatchesLiveGuestBytes(BaseRIP, Spans, true));
+
+  // Short read via injected reader (simulating SIGSEGV/PROT_NONE truncation mid-span) returns false safely.
+  const auto ShortReader = +[](void* Dst, const void* Src, size_t Size) -> size_t {
+    if (Size > 16) {
+      std::memcpy(Dst, Src, 16);
+      return 16;
+    }
+    return 0;
+  };
+  CHECK_FALSE(FEXCore::GuestToHostMap::MatchesLiveGuestBytes(BaseRIP, Spans, true, ShortReader));
+  CHECK_FALSE(FEXCore::GuestToHostMap::MatchesLiveGuestBytes(BaseRIP, std::span<const FEXCore::GuestToHostMap::ValidateSpan> {}, true));
+
+#if defined(ARCHITECTURE_arm64) && defined(__linux__)
+  // Real PROT_NONE page fault test on ARM64 Linux using FaultSafeGuestRead::TryHandleFault.
+  static volatile sig_atomic_t CaughtFaults = 0;
+  CaughtFaults = 0;
+  struct sigaction SA {};
+  struct sigaction OldSegv {};
+  SA.sa_sigaction = [](int, siginfo_t*, void* UCtx) {
+    auto* UC = reinterpret_cast<ucontext_t*>(UCtx);
+    uint64_t PC = UC->uc_mcontext.pc;
+    uint64_t X0 = UC->uc_mcontext.regs[0];
+    if (FEXCore::FaultSafeGuestRead::TryHandleFault(PC, X0, UC->uc_mcontext.regs[30])) {
+      UC->uc_mcontext.pc = PC;
+      UC->uc_mcontext.regs[0] = X0;
+      CaughtFaults = CaughtFaults + 1;
+      return;
+    }
+    _exit(99);
+  };
+  SA.sa_flags = SA_SIGINFO;
+  REQUIRE(sigaction(SIGSEGV, &SA, &OldSegv) == 0);
+
+  const size_t PageSize = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+  auto* ProtNone = static_cast<uint8_t*>(mmap(nullptr, PageSize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  REQUIRE(ProtNone != MAP_FAILED);
+  const std::array<FEXCore::GuestToHostMap::ValidateSpan, 1> FaultSpan {
+    FEXCore::GuestToHostMap::ValidateSpan {0, 8, 0x12345678U},
+  };
+  CHECK_FALSE(FEXCore::GuestToHostMap::MatchesLiveGuestBytes(reinterpret_cast<uint64_t>(ProtNone), FaultSpan, true));
+  CHECK(CaughtFaults > 0);
+
+  munmap(ProtNone, PageSize);
+  sigaction(SIGSEGV, &OldSegv, nullptr);
+#endif
+}
+
+TEST_CASE("GuestToHostMap - concurrent SMCVariants swaps, invalidations, and lock-free Bloom queries") {
+  FEXCore::GuestToHostMap Map;
+  constexpr uint64_t BasePage = 0x5200'0000ULL;
+  constexpr size_t NumPages = 8;
+  constexpr size_t NumWorkers = 6;
+
+  std::atomic<bool> Stop {false};
+  std::latch Ready {static_cast<ptrdiff_t>(NumWorkers + 1)};
+  std::vector<std::thread> Threads;
+
+  // Workers perform lock-free Bloom queries + install/invalidate/swap cycles on distinct RIPs.
+  for (size_t w = 0; w < NumWorkers; ++w) {
+    Threads.emplace_back([&, w]() {
+      Ready.count_down();
+      Ready.wait();
+      fextl::vector<uint64_t> DroppedEntries;
+      fextl::vector<uint64_t> DroppedPages;
+      for (uint64_t iter = 0; iter < 150 && !Stop.load(std::memory_order_relaxed); ++iter) {
+        const uint64_t Page = BasePage + ((w + iter) % NumPages) * 0x1000ULL;
+        const uint64_t RIP = Page + 0x40 + (w * 0x20);
+        const uint64_t Begin = 0x9000'0000ULL + (w << 20) + ((iter & 7) << 8);
+        (void)Map.MayHaveSMCVariant(RIP);
+        (void)Map.IsHotMutatedSMCRIP(RIP);
+
+        {
+          auto WLk = Map.AcquireWriteLock();
+          if (!Map.BlockList.contains(RIP)) {
+            uint64_t ActHost = 0;
+            uint64_t ActPage = 0;
+            if (!Map.TryActivateSpecificSMCVariantLocked(RIP, Begin, WLk, ActHost, ActPage)) {
+              const std::array<uint64_t, 1> Entries {RIP};
+              const std::array<uint64_t, 1> Pages {Page};
+              Map.AddBlockExecutableRange(Entries, Page, 0x1000, WLk);
+              Map.AddBlockMapping(RIP, Pages, reinterpret_cast<void*>(Begin), WLk, Begin);
+              fextl::vector<FEXCore::GuestToHostMap::ValidateSpan> Spans {{0, 4, static_cast<uint32_t>(iter)}};
+              Map.AddBlockRecord(Begin, 0x40, Entries, WLk, FEXCore::GuestToHostMap::BlockOrigin::InlineSMC, RIP, std::move(Spans));
+            }
+          }
+        }
+        DroppedEntries.clear();
+        DroppedPages.clear();
+        Map.InvalidateBlock(RIP, RIP, DroppedEntries, DroppedPages, Begin);
+      }
+    });
+  }
+
+  // Concurrent range invalidator + Retire thread.
+  Threads.emplace_back([&]() {
+    Ready.count_down();
+    Ready.wait();
+    for (uint64_t round = 0; round < 60; ++round) {
+      const uint64_t Page = BasePage + (round % NumPages) * 0x1000ULL;
+      Map.InvalidateRange(Page, 0x1000);
+      if ((round % 20) == 19) {
+        auto WLk = Map.AcquireWriteLock();
+        (void)Map.Retire(WLk);
+      }
+    }
+    Stop.store(true, std::memory_order_relaxed);
+  });
+
+  for (auto& T : Threads) {
+    T.join();
+  }
+
+  // Final accounting invariant: TotalSMCVariantsAtomic == TotalSMCVariants == sum of variant vectors.
+  auto RLk = Map.AcquireReadLock();
+  size_t Counted = 0;
+  for (const auto& [RIP, Vec] : Map.SMCVariants) {
+    CHECK_FALSE(Vec.empty());
+    Counted += Vec.size();
+  }
+  CHECK(Counted == Map.TotalSMCVariants);
+  CHECK(Counted == Map.TotalSMCVariantsAtomic.load(std::memory_order_acquire));
 }

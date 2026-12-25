@@ -306,7 +306,7 @@ public:
 
       // This isn't guaranteed that all of these types will access memory, but be safe.
       return Operand.IsGPRDirect() || Operand.IsGPRIndirect() || Operand.IsGPRIndirectRelocation() || Operand.IsRIPRelative() ||
-             Operand.IsRIPRelativeRelocation() || Operand.IsSIB() || Operand.IsSIBRelocation();
+             Operand.IsRIPRelativeRelocation() || Operand.IsSIB() || Operand.IsSIBRelocation() || Operand.IsLiteralLiveSMC();
     };
 
     CanHaveSideEffects |= HasPotentialMemoryAccess(Op->Dest);
@@ -1888,7 +1888,8 @@ private:
   [[nodiscard]]
   static bool IsOperandMem(const X86Tables::DecodedOperand& Operand, bool Load) {
     // Literals are immediates as sources but memory addresses as destinations.
-    return !(Load && (Operand.IsLiteral() || Operand.IsLiteralRelocation() || Operand.IsLiteralPatchable())) && !Operand.IsGPR();
+    return !(Load && (Operand.IsLiteral() || Operand.IsLiteralRelocation() || Operand.IsLiteralPatchable() || Operand.IsLiteralLiveSMC())) &&
+           !Operand.IsGPR();
   }
 
   [[nodiscard]]
