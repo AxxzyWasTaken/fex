@@ -119,8 +119,7 @@ namespace {
       if (IR::IRDest[Op]) {
         Traits[Op] |= TRAIT_HAS_DEST;
       }
-      if (const int TiedIdx = GetTiedSourceForCoalesce(IR::IROps(Op));
-          TiedIdx >= 0 && TiedIdx < int(NumArgs) && !IR::HasSideEffects_[Op] && Op != IR::OP_VBSL) {
+      if (const int TiedIdx = GetTiedSourceForCoalesce(IR::IROps(Op)); TiedIdx >= 0 && TiedIdx < int(NumArgs) && !IR::HasSideEffects_[Op]) {
         Traits[Op] |= TRAIT_PROPAGATES;
       }
       if (IR::HasSideEffects_[Op]) {

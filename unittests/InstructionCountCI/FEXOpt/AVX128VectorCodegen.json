@@ -1,0 +1,109 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "RPRES",
+      "AFP",
+      "MOPS"
+    ]
+  },
+  "Comment": [
+    "Verify AVX-128 AdvSIMD codegen improvements for VFCMPOpImpl NEQ_OQ/EQ_UQ",
+    "(ordered-not-equal and unordered-or-equal), VBSL SRA preference propagation,",
+    "and pack narrowing without redundant VTMP1 copies."
+  ],
+  "Instructions": {
+    "vcmpps xmm0, xmm1, xmm2, 0x0C (NEQ_OQ)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "vcmpps xmm0, xmm1, xmm2, 0x0C"
+      ],
+      "ExpectedArm64ASM": [
+        "fcmgt v2.4s, v18.4s, v17.4s",
+        "fcmgt v3.4s, v17.4s, v18.4s",
+        "orr v16.16b, v2.16b, v3.16b",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "vcmpps ymm0, ymm1, ymm2, 0x0C (NEQ_OQ)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 8,
+      "x86Insts": [
+        "vcmpps ymm0, ymm1, ymm2, 0x0C"
+      ],
+      "ExpectedArm64ASM": [
+        "ldp q2, q3, [x28, #208]",
+        "fcmgt v4.4s, v18.4s, v17.4s",
+        "fcmgt v5.4s, v17.4s, v18.4s",
+        "orr v16.16b, v4.16b, v5.16b",
+        "fcmgt v4.4s, v3.4s, v2.4s",
+        "fcmgt v2.4s, v2.4s, v3.4s",
+        "orr v2.16b, v4.16b, v2.16b",
+        "str q2, [x28, #192]"
+      ]
+    },
+    "vcmpps xmm0, xmm1, xmm2, 0x08 (EQ_UQ)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "vcmpps xmm0, xmm1, xmm2, 0x08"
+      ],
+      "ExpectedArm64ASM": [
+        "fcmgt v2.4s, v18.4s, v17.4s",
+        "fcmgt v3.4s, v17.4s, v18.4s",
+        "orr v2.16b, v2.16b, v3.16b",
+        "mvn v16.16b, v2.16b",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "vcmpps ymm0, ymm1, ymm2, 0x08 (EQ_UQ)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 10,
+      "x86Insts": [
+        "vcmpps ymm0, ymm1, ymm2, 0x08"
+      ],
+      "ExpectedArm64ASM": [
+        "ldp q2, q3, [x28, #208]",
+        "fcmgt v4.4s, v18.4s, v17.4s",
+        "fcmgt v5.4s, v17.4s, v18.4s",
+        "orr v4.16b, v4.16b, v5.16b",
+        "mvn v16.16b, v4.16b",
+        "fcmgt v4.4s, v3.4s, v2.4s",
+        "fcmgt v2.4s, v2.4s, v3.4s",
+        "orr v2.16b, v4.16b, v2.16b",
+        "mvn v2.16b, v2.16b",
+        "str q2, [x28, #192]"
+      ]
+    },
+    "vcmppd xmm0, xmm1, xmm2, 0x0C (NEQ_OQ)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "vcmppd xmm0, xmm1, xmm2, 0x0C"
+      ],
+      "ExpectedArm64ASM": [
+        "fcmgt v2.2d, v18.2d, v17.2d",
+        "fcmgt v3.2d, v17.2d, v18.2d",
+        "orr v16.16b, v2.16b, v3.16b",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "vcmppd xmm0, xmm1, xmm2, 0x08 (EQ_UQ)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "vcmppd xmm0, xmm1, xmm2, 0x08"
+      ],
+      "ExpectedArm64ASM": [
+        "fcmgt v2.2d, v18.2d, v17.2d",
+        "fcmgt v3.2d, v17.2d, v18.2d",
+        "orr v2.16b, v2.16b, v3.16b",
+        "mvn v16.16b, v2.16b",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    }
+  }
+}

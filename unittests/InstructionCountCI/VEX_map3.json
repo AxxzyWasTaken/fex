@@ -3917,13 +3917,12 @@
       ]
     },
     "vblendvps xmm0, xmm1, xmm2, xmm3": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "Comment": [
         "Map 3 0b01 0x4a 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "sshr v2.4s, v19.4s, #31",
-        "mov v16.16b, v2.16b",
+        "sshr v16.4s, v19.4s, #31",
         "bsl v16.16b, v18.16b, v17.16b"
       ]
     },
@@ -3940,13 +3939,12 @@
       ]
     },
     "vblendvpd xmm0, xmm1, xmm2, xmm3": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "Comment": [
         "Map 3 0b01 0x4b 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "sshr v2.2d, v19.2d, #63",
-        "mov v16.16b, v2.16b",
+        "sshr v16.2d, v19.2d, #63",
         "bsl v16.16b, v18.16b, v17.16b"
       ]
     },
@@ -3963,13 +3961,12 @@
       ]
     },
     "vpblendvb xmm0, xmm1, xmm2, xmm3": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "Comment": [
         "Map 3 0b01 0x4c 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "sshr v2.16b, v19.16b, #7",
-        "mov v16.16b, v2.16b",
+        "sshr v16.16b, v19.16b, #7",
         "bsl v16.16b, v18.16b, v17.16b"
       ]
     },
