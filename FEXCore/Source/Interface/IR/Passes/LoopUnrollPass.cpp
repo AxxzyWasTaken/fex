@@ -1,0 +1,1690 @@
+// SPDX-License-Identifier: MIT
+/*
+$info$
+tags: ir|opts
+$end_info$
+*/
+
+#include "Interface/IR/IR.h"
+#include "Interface/IR/IREmitter.h"
+#include "Interface/IR/Passes.h"
+#include "Interface/IR/PassManager.h"
+#include "Interface/IR/RegisterAllocationData.h"
+
+#include <FEXCore/Core/CoreState.h>
+#include <FEXCore/Core/X86Enums.h>
+#include <FEXCore/IR/IR.h>
+#include <FEXCore/Utils/Profiler.h>
+#include <FEXCore/fextl/vector.h>
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+
+namespace FEXCore::IR {
+
+namespace {
+
+  // Flag bit masks matching RedundantFlagCalculationElimination.
+  constexpr unsigned FLAG_V = 1U << 0;
+  constexpr unsigned FLAG_C = 1U << 1;
+  constexpr unsigned FLAG_Z = 1U << 2;
+  constexpr unsigned FLAG_N = 1U << 3;
+  constexpr unsigned FLAG_P = 1U << 4;
+  constexpr unsigned FLAG_A = 1U << 5;
+  constexpr unsigned FLAG_ZCV = FLAG_Z | FLAG_C | FLAG_V;
+  constexpr unsigned FLAG_NZCV = FLAG_N | FLAG_ZCV;
+  constexpr unsigned FLAG_ALL = FLAG_NZCV | FLAG_A | FLAG_P;
+
+  // Conservative code-size and compile-time caps.
+  constexpr uint32_t MaxFunctionBlocks = 256;
+  constexpr uint32_t MaxFunctionSSANodes = 4096;
+  constexpr uint32_t MaxUnrolledLoopsPerFunction = 8;
+  constexpr uint32_t MaxEffectiveBodyOps = 40;
+  constexpr uint32_t MaxRawBodyOps = 96;
+  constexpr uint32_t MaxGuestOpcodes = 16;
+  constexpr uint64_t MaxStep = 1ULL << 28; // Guarantees 4 * Step never overflows signed 32-bit.
+
+  constexpr uint32_t NumGuestGPRs = 16;
+
+  constexpr unsigned FlagsForCondClass(CondClass Cond) {
+    switch (Cond) {
+    case CondClass::AL: return 0;
+    case CondClass::MI:
+    case CondClass::PL: return FLAG_N;
+    case CondClass::EQ:
+    case CondClass::NEQ: return FLAG_Z;
+    case CondClass::UGE:
+    case CondClass::ULT: return FLAG_C;
+    case CondClass::VS:
+    case CondClass::VC:
+    case CondClass::FU:
+    case CondClass::FNU: return FLAG_V;
+    case CondClass::UGT:
+    case CondClass::ULE: return FLAG_Z | FLAG_C;
+    case CondClass::SGE:
+    case CondClass::SLT:
+    case CondClass::FLU:
+    case CondClass::FGE: return FLAG_N | FLAG_V;
+    case CondClass::SGT:
+    case CondClass::SLE:
+    case CondClass::FLEU:
+    case CondClass::FGT: return FLAG_N | FLAG_Z | FLAG_V;
+    default: return FLAG_NZCV;
+    }
+  }
+
+  constexpr bool IsSupportedLoopCond(CondClass Cond) {
+    switch (Cond) {
+    case CondClass::EQ:
+    case CondClass::NEQ:
+    case CondClass::ULT:
+    case CondClass::ULE:
+    case CondClass::UGT:
+    case CondClass::UGE:
+    case CondClass::SLT:
+    case CondClass::SLE:
+    case CondClass::SGT:
+    case CondClass::SGE: return true;
+    default: return false;
+    }
+  }
+
+  constexpr CondClass InvertCond(CondClass Cond) {
+    switch (Cond) {
+    case CondClass::EQ: return CondClass::NEQ;
+    case CondClass::NEQ: return CondClass::EQ;
+    case CondClass::ULT: return CondClass::UGE;
+    case CondClass::UGE: return CondClass::ULT;
+    case CondClass::ULE: return CondClass::UGT;
+    case CondClass::UGT: return CondClass::ULE;
+    case CondClass::SLT: return CondClass::SGE;
+    case CondClass::SGE: return CondClass::SLT;
+    case CondClass::SLE: return CondClass::SGT;
+    case CondClass::SGT: return CondClass::SLE;
+    default: return CondClass::AL;
+    }
+  }
+
+  constexpr CondClass SwapCompareCond(CondClass Cond) {
+    switch (Cond) {
+    case CondClass::EQ: return CondClass::EQ;
+    case CondClass::NEQ: return CondClass::NEQ;
+    case CondClass::ULT: return CondClass::UGT;
+    case CondClass::UGT: return CondClass::ULT;
+    case CondClass::ULE: return CondClass::UGE;
+    case CondClass::UGE: return CondClass::ULE;
+    case CondClass::SLT: return CondClass::SGT;
+    case CondClass::SGT: return CondClass::SLT;
+    case CondClass::SLE: return CondClass::SGE;
+    case CondClass::SGE: return CondClass::SLE;
+    default: return CondClass::AL;
+    }
+  }
+
+  struct FlagRW {
+    unsigned Read = 0;
+    unsigned Write = 0;
+  };
+
+  FlagRW ClassifyFlags(const IROp_Header* IROp, bool APFLG) {
+    FlagRW RW {};
+    switch (IROp->Op) {
+    case OP_ANDWITHFLAGS:
+    case OP_ADDWITHFLAGS:
+    case OP_SUBWITHFLAGS:
+    case OP_ADDNZCV:
+    case OP_SUBNZCV:
+    case OP_TESTNZ:
+    case OP_TESTZ:
+    case OP_FCMP:
+    case OP_STORENZCV: RW.Write = FLAG_NZCV; break;
+    case OP_ADCWITHFLAGS:
+    case OP_ADCZEROWITHFLAGS:
+    case OP_SBBWITHFLAGS:
+    case OP_ADCNZCV:
+    case OP_SBBNZCV:
+      RW.Read = FLAG_C;
+      RW.Write = FLAG_NZCV;
+      break;
+    case OP_ADC:
+    case OP_ADCZERO:
+    case OP_SBB: RW.Read = FLAG_C; break;
+    case OP_SHIFTFLAGS:
+      RW.Read = FLAG_NZCV | FLAG_P;
+      RW.Write = FLAG_NZCV | FLAG_P;
+      break;
+    case OP_ROTATEFLAGS:
+      RW.Read = FLAG_C | FLAG_V;
+      RW.Write = FLAG_C | FLAG_V;
+      break;
+    case OP_AXFLAG:
+      RW.Read = FLAG_ZCV;
+      RW.Write = FLAG_NZCV;
+      break;
+    case OP_CMPPAIRZ: RW.Write = FLAG_Z; break;
+    case OP_CARRYINVERT:
+      RW.Read = FLAG_C;
+      RW.Write = FLAG_C;
+      break;
+    case OP_SETSMALLNZV: RW.Write = FLAG_N | FLAG_Z | FLAG_V; break;
+    case OP_LOADNZCV:
+    case OP_LOADNZCVONLY: RW.Read = FLAG_NZCV; break;
+    case OP_LOADPF: RW.Read = FLAG_P; break;
+    case OP_LOADAF: RW.Read = FLAG_A; break;
+    case OP_STOREPF: RW.Write = FLAG_P; break;
+    case OP_STOREAF: RW.Write = FLAG_A; break;
+    case OP_APFLGFROMCOMPARE: RW.Write = FLAG_P | FLAG_A; break;
+    case OP_STOREAPFLG: {
+      const auto* Op = IROp->C<IROp_StoreAPFLG>();
+      RW.Write = ((Op->Mask & 1U) ? FLAG_P : 0U) | ((Op->Mask & 2U) ? FLAG_A : 0U);
+      break;
+    }
+    case OP_NZCVSELECT:
+    case OP_NZCVSELECTINCREMENT: {
+      const auto* Op = IROp->C<IROp_NZCVSelect>();
+      RW.Read = FlagsForCondClass(Op->Cond);
+      break;
+    }
+    case OP_NZCVSELECTV: {
+      const auto* Op = IROp->C<IROp_NZCVSelectV>();
+      RW.Read = FlagsForCondClass(Op->Cond);
+      break;
+    }
+    case OP_NEG: {
+      const auto* Op = IROp->C<IROp_Neg>();
+      RW.Read = FlagsForCondClass(Op->Cond);
+      break;
+    }
+    case OP_CONDJUMP: {
+      const auto* Op = IROp->C<IROp_CondJump>();
+      if (Op->FromNZCV) {
+        RW.Read = FlagsForCondClass(Op->Cond);
+      }
+      break;
+    }
+    case OP_CONDSUBNZCV:
+    case OP_CONDADDNZCV: {
+      const auto* Op = IROp->C<IROp_CondAddNZCV>();
+      RW.Read = FlagsForCondClass(Op->Cond);
+      RW.Write = FLAG_NZCV;
+      break;
+    }
+    case OP_RMIFNZCV: {
+      const auto* Op = IROp->C<IROp_RmifNZCV>();
+      RW.Write = Op->Mask;
+      break;
+    }
+    case OP_INVALIDATEFLAGS: {
+      const auto* Op = IROp->C<IROp_InvalidateFlags>();
+      if (Op->Flags & (1U << X86State::RFLAG_SF_RAW_LOC)) {
+        RW.Write |= FLAG_N;
+      }
+      if (Op->Flags & (1U << X86State::RFLAG_ZF_RAW_LOC)) {
+        RW.Write |= FLAG_Z;
+      }
+      if (Op->Flags & (1U << X86State::RFLAG_CF_RAW_LOC)) {
+        RW.Write |= FLAG_C;
+      }
+      if (Op->Flags & (1U << X86State::RFLAG_OF_RAW_LOC)) {
+        RW.Write |= FLAG_V;
+      }
+      if (Op->Flags & (1U << X86State::RFLAG_PF_RAW_LOC)) {
+        RW.Write |= FLAG_P;
+      }
+      if (Op->Flags & (1U << X86State::RFLAG_AF_RAW_LOC)) {
+        RW.Write |= FLAG_A;
+      }
+      break;
+    }
+    default:
+      if (IR::ImplicitFlagClobber(IROp->Op)) {
+        RW.Read = FLAG_ALL;
+      }
+      break;
+    }
+
+    if (APFLG) {
+      switch (IROp->Op) {
+      case OP_RMIFNZCV:
+      case OP_CARRYINVERT:
+      case OP_ROTATEFLAGS:
+      case OP_CMPPAIRZ:
+      case OP_INVALIDATEFLAGS: break;
+      case OP_LOADNZCV: RW.Read |= FLAG_P | FLAG_A; break;
+      case OP_CONDADDNZCV:
+      case OP_CONDSUBNZCV:
+      case OP_SHIFTFLAGS:
+        RW.Read |= FLAG_P | FLAG_A;
+        RW.Write |= FLAG_P | FLAG_A;
+        break;
+      default:
+        if (RW.Write & FLAG_NZCV) {
+          RW.Write |= FLAG_P | FLAG_A;
+        }
+        break;
+      }
+    }
+
+    return RW;
+  }
+
+  bool IsPureFlagWriter(IROps Op) {
+    switch (Op) {
+    case OP_RMIFNZCV:
+    case OP_STORENZCV:
+    case OP_CARRYINVERT:
+    case OP_STOREPF:
+    case OP_STOREAF:
+    case OP_STOREAPFLG:
+    case OP_APFLGFROMCOMPARE:
+    case OP_ADDNZCV:
+    case OP_SUBNZCV:
+    case OP_TESTNZ:
+    case OP_TESTZ:
+    case OP_CONDADDNZCV:
+    case OP_CONDSUBNZCV:
+    case OP_FCMP:
+    case OP_CMPPAIRZ:
+    case OP_SETSMALLNZV:
+    case OP_SHIFTFLAGS:
+    case OP_ROTATEFLAGS:
+    case OP_AXFLAG:
+    case OP_INVALIDATEFLAGS: return true;
+    default: return false;
+    }
+  }
+
+  bool IsDeadEliminableFlagValueOp(IROps Op) {
+    // Pure value-producing ops that only read flags or extract/combine flag bits.
+    // When all their SSA users are dead, RFCE deletes them and their flag reads disappear.
+    switch (Op) {
+    case OP_NZCVSELECT:
+    case OP_NZCVSELECTINCREMENT:
+    case OP_NZCVSELECTV:
+    case OP_LOADNZCV:
+    case OP_LOADNZCVONLY:
+    case OP_LOADPF:
+    case OP_LOADAF:
+    case OP_BFE:
+    case OP_BFI:
+    case OP_COPY: return true;
+    default: return false;
+    }
+  }
+
+  bool IsProfitableFlagFixup(IROps Op) {
+    // Partial-flag preservation, carry-polarity rectification, and narrow APFLG fixups whose
+    // removal across both unrolled iterations breaks NZCV serialization and restores fused branches.
+    switch (Op) {
+    case OP_RMIFNZCV:
+    case OP_STORENZCV:
+    case OP_CARRYINVERT:
+    case OP_APFLGFROMCOMPARE:
+    case OP_STOREAPFLG: return true;
+    default: return false;
+    }
+  }
+
+  unsigned ComputeExitLiveIn(const IRListView& CurrentIR, Ref ExitBlockNode, bool APFLG) {
+    if (!ExitBlockNode) {
+      return FLAG_ALL;
+    }
+
+    // Scan straight-line exit blocks (following up to 4 unconditional jumps) to determine which
+    // architectural flags may be live-out of the loop exit edge.
+    unsigned Read = 0;
+    unsigned Written = 0;
+    std::array<Ref, 4> Visited {};
+    uint32_t VisitedCount = 0;
+    uint32_t ScannedOps = 0;
+    constexpr uint32_t MaxExitScanOps = 64;
+
+    Ref CurBlock = ExitBlockNode;
+    while (CurBlock && VisitedCount < Visited.size()) {
+      for (uint32_t i = 0; i < VisitedCount; ++i) {
+        if (Visited[i] == CurBlock) {
+          return Read | (FLAG_ALL & ~Written);
+        }
+      }
+      Visited[VisitedCount++] = CurBlock;
+
+      Ref NextBlock = nullptr;
+      for (auto [Node, Header] : CurrentIR.GetCode(CurBlock)) {
+        if (++ScannedOps > MaxExitScanOps) {
+          return Read | (FLAG_ALL & ~Written);
+        }
+
+        if (Header->Op == OP_JUMP) {
+          const auto Target = Header->C<IROp_Jump>()->TargetBlock;
+          if (!Target.IsInvalid()) {
+            NextBlock = CurrentIR.GetNode(Target);
+          }
+          break;
+        }
+
+        const FlagRW RW = ClassifyFlags(Header, APFLG);
+        Read |= (RW.Read & ~Written);
+        Written |= RW.Write;
+        if ((Read | Written) == FLAG_ALL) {
+          return Read;
+        }
+
+        if (Header->Op == OP_CONDJUMP || Header->Op == OP_EXITFUNCTION || Header->Op == OP_SYSCALL || Header->Op == OP_THUNK ||
+            Header->Op == OP_BREAK || Header->Op == OP_CALLBACKRETURN) {
+          return Read | (FLAG_ALL & ~Written);
+        }
+      }
+
+      if (!NextBlock) {
+        return Read | (FLAG_ALL & ~Written);
+      }
+      CurBlock = NextBlock;
+    }
+
+    return Read | (FLAG_ALL & ~Written);
+  }
+
+  bool IsForbiddenInLoopBody(const IROp_Header* IROp) {
+    const IROps Op = IROp->Op;
+    if (Op >= OP_F64ATAN) {
+      // Reject all F64 transcendental and F80/x87 stack ops.
+      return true;
+    }
+
+    switch (Op) {
+    // Control flow, calls, exits, traps, inline SMC checks, CPUID/XGETBV.
+    case OP_JUMP:
+    case OP_CONDJUMP:
+    case OP_EXITFUNCTION:
+    case OP_BREAK:
+    case OP_CALLBACKRETURN:
+    case OP_SYSCALL:
+    case OP_THUNK:
+    case OP_CPUID:
+    case OP_XGETBV:
+    case OP_VALIDATECODE:
+    // Atomics, barriers, cache maintenance, bulk string ops, backpatching.
+    case OP_CAS:
+    case OP_CASPAIR:
+    case OP_ATOMICSWAP:
+    case OP_ATOMICFETCHADD:
+    case OP_ATOMICFETCHSUB:
+    case OP_ATOMICFETCHAND:
+    case OP_ATOMICFETCHCLR:
+    case OP_ATOMICFETCHOR:
+    case OP_ATOMICFETCHXOR:
+    case OP_ATOMICFETCHNEG:
+    case OP_TELEMETRYSETVALUE:
+    case OP_FENCE:
+    case OP_CACHELINECLEAR:
+    case OP_CACHELINECLEAN:
+    case OP_CACHELINEZERO:
+    case OP_MEMSET:
+    case OP_MEMCPY:
+    case OP_MONOBACKPATCHERWRITE:
+    // Stack-modifying / RMW / rounding-mode / non-deterministic / debug / patchable ops.
+    case OP_PUSH:
+    case OP_PUSHTWO:
+    case OP_POP:
+    case OP_POPTWO:
+    case OP_RMWHANDLE:
+    case OP_SETROUNDINGMODE:
+    case OP_PUSHROUNDINGMODE:
+    case OP_POPROUNDINGMODE:
+    case OP_PROCESSORID:
+    case OP_RDRAND:
+    case OP_YIELD:
+    case OP_WFET:
+    case OP_CYCLECOUNTER:
+    case OP_PRINT:
+    case OP_PRINTMSG:
+    case OP_PATCHABLEGUESTDATA:
+    case OP_PATCHABLEGUESTRIP:
+    case OP_PATCHABLEGUESTCRC:
+    // High-latency division ops (no benefit from unrolling and may trap #DE).
+    case OP_DIV:
+    case OP_UDIV:
+    // Special RA/pair/indexed-context ops not produced in ordinary scalar/vector loop bodies.
+    case OP_ALLOCATEGPR:
+    case OP_ALLOCATEFPR:
+    case OP_ALLOCATEGPRAFTER:
+    case OP_LOADCONTEXTPAIR:
+    case OP_STORECONTEXTPAIR:
+    case OP_LOADCONTEXTINDEXED:
+    case OP_STORECONTEXTINDEXED:
+    case OP_FORMCONTEXTADDRESS:
+    case OP_SPILLREGISTER:
+    case OP_FILLREGISTER:
+    case OP_LOADMEMPAIR:
+    case OP_STOREMEMPAIR:
+    case OP_STOREMEMX87SVEOPTPREDICATE:
+    case OP_LOADMEMX87SVEOPTPREDICATE:
+    case OP_CONTEXTCLEAR: return true;
+    case OP_GUESTOPCODE: return IROp->C<IROp_GuestOpcode>()->LeaveAtOnce;
+    case OP_STORECONTEXT: {
+      const auto* Ctx = IROp->C<IROp_StoreContext>();
+      return Ctx->Offset < offsetof(Core::CPUState, gregs) + sizeof(Core::CPUState::gregs);
+    }
+    default: return false;
+    }
+  }
+
+  bool IsMetadataOrFlagOverheadOp(IROps Op) {
+    switch (Op) {
+    case OP_GUESTOPCODE:
+    case OP_INLINECONSTANT:
+    case OP_INLINEENTRYPOINTOFFSET:
+    case OP_INVALIDATEFLAGS:
+    case OP_STOREPF:
+    case OP_STOREAF:
+    case OP_STOREAPFLG:
+    case OP_APFLGFROMCOMPARE:
+    case OP_CARRYINVERT:
+    case OP_RMIFNZCV: return true;
+    default: return false;
+    }
+  }
+
+  uint64_t MaskToWidth(uint64_t Val, OpSize Width) {
+    return Width == OpSize::i32Bit ? (Val & 0xFFFF'FFFFULL) : Val;
+  }
+
+  int64_t SignExtendToWidth(uint64_t Val, OpSize Width) {
+    return Width == OpSize::i32Bit ? static_cast<int64_t>(static_cast<int32_t>(Val)) : static_cast<int64_t>(Val);
+  }
+
+  bool TryGetConstant(const IRListView& IR, OrderedNodeWrapper W, uint64_t& Out) {
+    if (W.IsImmediate() || !W.ID().IsValid()) {
+      return false;
+    }
+    const auto* H = IR.GetOp<IROp_Header>(W);
+    if (H->Op == OP_INLINECONSTANT) {
+      Out = H->C<IROp_InlineConstant>()->Constant;
+      return true;
+    }
+    if (H->Op == OP_CONSTANT) {
+      Out = H->C<IROp_Constant>()->Constant;
+      return true;
+    }
+    return false;
+  }
+
+  enum class NodeOriginKind : uint8_t {
+    Unknown = 0,
+    PreUpdateGPR,
+    PostUpdateGPR,
+  };
+
+  struct NodeOrigin {
+    NodeOriginKind Kind = NodeOriginKind::Unknown;
+    uint8_t Reg = 0;
+  };
+
+  struct LoopCandidate {
+    Ref LoopBlockNode = nullptr;
+    Ref CondJumpNode = nullptr;
+    uint32_t GuestEntryOffset = 0;
+
+    OpSize Width = OpSize::iInvalid;
+    OpSize GPRLoadSize = OpSize::iInvalid;
+    uint8_t IVReg = 0;
+    bool IsCountUp = false;
+    uint64_t Step = 0;
+
+    CondClass RelCond = CondClass::AL;
+    bool BoundIsConst = false;
+    uint64_t BoundConst = 0;
+    uint8_t BoundReg = 0;
+
+    // Precomputed constant-bound limit for relational checks (valid when BoundIsConst && RelCond != NEQ).
+    uint64_t ConstLimit = 0;
+    uint64_t ConstLimitNeg = 0;
+    bool UseAddNZCVForNegLimit = false;
+  };
+
+  class LoopUnrollPass final : public Pass {
+  public:
+    explicit LoopUnrollPass(bool APFLG)
+      : APFLG {APFLG} { }
+
+    void Run(IREmitter* IREmit) override;
+
+  private:
+    bool AnalyzeLoop(const IRListView& CurrentIR, Ref LoopBlockNode, const IROp_CodeBlock* BlockOp, LoopCandidate& Out);
+    bool ComputeConstantRelationalLimit(LoopCandidate& Cand) const;
+    void TransformLoop(IREmitter* IREmit, const LoopCandidate& Cand);
+    void EmitRangeCheck(IREmitter* IREmit, const LoopCandidate& Cand, bool IsGuard, Ref UnrolledNode, Ref EpilogueNode) const;
+    void EmitSubNZCVConst(IREmitter* IREmit, OpSize Width, Ref LHS, uint64_t ConstVal) const;
+    void EmitAddNZCVConst(IREmitter* IREmit, OpSize Width, Ref LHS, uint64_t ConstVal) const;
+    void EmitCondSubNZCVConst(IREmitter* IREmit, OpSize Width, Ref Diff, uint64_t Step2, CondClass Cond) const;
+    Ref EmitConstMinusVal(IREmitter* IREmit, OpSize Width, uint64_t ConstVal, Ref Val) const;
+    Ref EmitValMinusConst(IREmitter* IREmit, OpSize Width, Ref Val, uint64_t ConstVal) const;
+
+    const bool APFLG;
+
+    // Reusable scratch buffers to keep CompileBlock allocation-free across blocks.
+    fextl::vector<Ref> BodyNodes;
+    fextl::vector<NodeOrigin> Origins;
+    fextl::vector<uint32_t> OriginGen;
+    fextl::vector<uint32_t> NeededGen;
+    fextl::vector<Ref> Remap;
+    fextl::vector<uint32_t> RemapGen;
+    fextl::vector<Ref> ExternalPreds;
+    uint32_t CurrentOriginGen = 0;
+    uint32_t CurrentNeededGen = 0;
+    uint32_t CurrentRemapGen = 0;
+  };
+
+  bool LoopUnrollPass::ComputeConstantRelationalLimit(LoopCandidate& Cand) const {
+    const uint64_t Step2 = Cand.Step * 2ULL;
+    const bool Is32 = Cand.Width == OpSize::i32Bit;
+    const bool IsStrict =
+      (Cand.RelCond == CondClass::ULT || Cand.RelCond == CondClass::SLT || Cand.RelCond == CondClass::UGT || Cand.RelCond == CondClass::SGT);
+    const bool IsSigned =
+      (Cand.RelCond == CondClass::SLT || Cand.RelCond == CondClass::SLE || Cand.RelCond == CondClass::SGT || Cand.RelCond == CondClass::SGE);
+
+    Cand.UseAddNZCVForNegLimit = false;
+
+    if (!IsSigned) {
+      const uint64_t BoundU = MaskToWidth(Cand.BoundConst, Cand.Width);
+      const uint64_t MaxU = Is32 ? std::numeric_limits<uint32_t>::max() : std::numeric_limits<uint64_t>::max();
+      if (Cand.IsCountUp) {
+        // Need IV + 2*Step < Bound (strict) or <= Bound (non-strict) without unsigned wrap.
+        if (IsStrict ? (BoundU <= Step2) : (BoundU < Step2)) {
+          return false;
+        }
+        Cand.ConstLimit = BoundU - Step2;
+      } else {
+        // Need IV - 2*Step > Bound (strict) or >= Bound (non-strict) without unsigned underflow.
+        const uint64_t DistToMax = MaxU - BoundU;
+        if (IsStrict ? (DistToMax <= Step2) : (DistToMax < Step2)) {
+          return false;
+        }
+        Cand.ConstLimit = BoundU + Step2;
+      }
+      return true;
+    }
+
+    // Signed relational check.
+    const int64_t BoundS = SignExtendToWidth(Cand.BoundConst, Cand.Width);
+    const uint64_t MinSU = Is32 ? static_cast<uint64_t>(static_cast<int64_t>(std::numeric_limits<int32_t>::min())) :
+                                  static_cast<uint64_t>(std::numeric_limits<int64_t>::min());
+    const uint64_t MaxSU =
+      Is32 ? static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) : static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+
+    int64_t LimitS = 0;
+    if (Cand.IsCountUp) {
+      // Distance from MinS up to BoundS in unsigned 64-bit arithmetic (exact even for full 64-bit range).
+      const uint64_t DistFromMin = static_cast<uint64_t>(BoundS) - MinSU;
+      if (IsStrict ? (DistFromMin <= Step2) : (DistFromMin < Step2)) {
+        return false;
+      }
+      LimitS = static_cast<int64_t>(static_cast<uint64_t>(BoundS) - Step2);
+    } else {
+      // Distance from BoundS up to MaxS in unsigned 64-bit arithmetic.
+      const uint64_t DistToMax = MaxSU - static_cast<uint64_t>(BoundS);
+      if (IsStrict ? (DistToMax <= Step2) : (DistToMax < Step2)) {
+        return false;
+      }
+      LimitS = static_cast<int64_t>(static_cast<uint64_t>(BoundS) + Step2);
+    }
+
+    Cand.ConstLimit = MaskToWidth(static_cast<uint64_t>(LimitS), Cand.Width);
+
+    // Use `cmn iv, #(-LimitS)` when LimitS is negative and -LimitS fits in AddSub immediate.
+    if (LimitS < 0) {
+      const uint64_t NegLimit = 0ULL - static_cast<uint64_t>(LimitS);
+      const uint64_t SignBit = Is32 ? (1ULL << 31) : (1ULL << 63);
+      if (NegLimit != SignBit && ARMEmitter::IsImmAddSub(NegLimit)) {
+        Cand.UseAddNZCVForNegLimit = true;
+        Cand.ConstLimitNeg = NegLimit;
+      }
+    }
+    return true;
+  }
+
+  bool LoopUnrollPass::AnalyzeLoop(const IRListView& CurrentIR, Ref LoopBlockNode, const IROp_CodeBlock* BlockOp, LoopCandidate& Out) {
+    // Never unroll the fragment entry block or internal sub-instruction loops (e.g. REP MOVS)
+    // which have GuestEntryOffset == 0 (StartsWithInterruptCheck requires GuestEntryOffset != 0).
+    if (BlockOp->GuestEntryOffset == 0) {
+      return false;
+    }
+
+    auto CodeIt = CurrentIR.at(BlockOp->Last);
+    if (CodeIt == CurrentIR.at(BlockOp->Begin)) {
+      return false;
+    }
+    --CodeIt;
+    auto [CondJumpNode, CondHeader] = CodeIt();
+    if (CondHeader->Op != OP_CONDJUMP) {
+      return false;
+    }
+
+    const auto* CondOp = CondHeader->C<IROp_CondJump>();
+    const Ref TrueTarget = CurrentIR.GetNode(CondOp->TrueBlock);
+    const Ref FalseTarget = CurrentIR.GetNode(CondOp->FalseBlock);
+    const bool TrueIsSelf = (TrueTarget == LoopBlockNode);
+    const bool FalseIsSelf = (FalseTarget == LoopBlockNode);
+    if (TrueIsSelf == FalseIsSelf) {
+      return false;
+    }
+
+    if (!IsSupportedLoopCond(CondOp->Cond)) {
+      return false;
+    }
+
+    const CondClass BackedgeCond = TrueIsSelf ? CondOp->Cond : InvertCond(CondOp->Cond);
+    const Ref ExitBlockNode = TrueIsSelf ? FalseTarget : TrueTarget;
+
+    // Single forward pass over L (strictly between BeginBlock and CondJump):
+    // - Enforce op safety filters and body size limits.
+    // - Verify every SSA argument is block-local (or global InlineConstant / IRHeader).
+    // - Track GPR writes and PreUpdate/PostUpdate GPR origins.
+    BodyNodes.clear();
+    const uint32_t SSACount = CurrentIR.GetSSACount();
+    if (Origins.size() < SSACount) {
+      Origins.resize(SSACount);
+      OriginGen.resize(SSACount, 0);
+    }
+    if (++CurrentOriginGen == 0) {
+      std::fill(OriginGen.begin(), OriginGen.end(), 0);
+      CurrentOriginGen = 1;
+    }
+
+    std::array<uint32_t, NumGuestGPRs> GPRWriteCount {};
+    std::array<OrderedNodeWrapper, NumGuestGPRs> GPRStoreVal;
+    OpSize ObservedGPRSize = OpSize::iInvalid;
+
+    uint32_t RawOpCount = 0;
+    uint32_t EffectiveOpCount = 0;
+    uint32_t GuestOpcodeCount = 0;
+    uint64_t LastGuestEntryOffset = std::numeric_limits<uint64_t>::max();
+
+    auto It = CurrentIR.at(BlockOp->Begin);
+    ++It; // Skip BeginBlock.
+    for (; It != CodeIt; ++It) {
+      auto [Node, Header] = It();
+      if (++RawOpCount > MaxRawBodyOps) {
+        return false;
+      }
+
+      if (IsForbiddenInLoopBody(Header)) {
+        return false;
+      }
+
+      if (Header->Op == OP_GUESTOPCODE) {
+        const uint64_t GuestOff = static_cast<uint64_t>(Header->C<IROp_GuestOpcode>()->GuestEntryOffset);
+        if (GuestOff != LastGuestEntryOffset) {
+          LastGuestEntryOffset = GuestOff;
+          if (++GuestOpcodeCount > MaxGuestOpcodes) {
+            return false;
+          }
+        }
+      } else if (!IsMetadataOrFlagOverheadOp(Header->Op)) {
+        if (++EffectiveOpCount > MaxEffectiveBodyOps) {
+          return false;
+        }
+      }
+
+      // Verify all SSA arguments are block-local or globally pooled constants before any IR mutation.
+      const uint8_t NumArgs = IR::GetArgs(Header->Op);
+      for (uint8_t i = 0; i < NumArgs; ++i) {
+        const OrderedNodeWrapper Arg = Header->Args[i];
+        if (Arg.IsImmediate() || !Arg.ID().IsValid()) {
+          continue;
+        }
+        const uint32_t ArgID = Arg.ID().Value;
+        if (ArgID >= SSACount) {
+          return false;
+        }
+        if (OriginGen[ArgID] != CurrentOriginGen) {
+          const IROps ArgOp = CurrentIR.GetOp<IROp_Header>(Arg)->Op;
+          if (ArgOp != OP_INLINECONSTANT && ArgOp != OP_IRHEADER) {
+            return false;
+          }
+        }
+      }
+
+      const uint32_t NodeIDVal = CurrentIR.GetID(Node).Value;
+      if (NodeIDVal >= SSACount) {
+        return false;
+      }
+      OriginGen[NodeIDVal] = CurrentOriginGen;
+      Origins[NodeIDVal] = {};
+
+      if (Header->Op == OP_LOADREGISTER) {
+        const auto* Load = Header->C<IROp_LoadRegister>();
+        if (Load->Class == RegClass::GPR && Load->Reg < NumGuestGPRs) {
+          if (Load->Header.Size != OpSize::i32Bit && Load->Header.Size != OpSize::i64Bit) {
+            return false;
+          }
+          if (ObservedGPRSize == OpSize::iInvalid) {
+            ObservedGPRSize = Load->Header.Size;
+          } else if (ObservedGPRSize != Load->Header.Size) {
+            return false;
+          }
+          if (GPRWriteCount[Load->Reg] == 0) {
+            Origins[NodeIDVal] = {NodeOriginKind::PreUpdateGPR, static_cast<uint8_t>(Load->Reg)};
+          } else if (GPRWriteCount[Load->Reg] == 1) {
+            Origins[NodeIDVal] = {NodeOriginKind::PostUpdateGPR, static_cast<uint8_t>(Load->Reg)};
+          }
+        }
+      } else if (Header->Op == OP_STOREREGISTER) {
+        const PhysicalRegister PhyReg(Node);
+        if (PhyReg.AsRegClass() == RegClass::GPRFixed && PhyReg.Reg < NumGuestGPRs) {
+          if (Header->Size != OpSize::i32Bit && Header->Size != OpSize::i64Bit) {
+            return false;
+          }
+          if (ObservedGPRSize == OpSize::iInvalid) {
+            ObservedGPRSize = Header->Size;
+          } else if (ObservedGPRSize != Header->Size) {
+            return false;
+          }
+          const uint8_t Reg = PhyReg.Reg;
+          ++GPRWriteCount[Reg];
+          if (GPRWriteCount[Reg] == 1) {
+            GPRStoreVal[Reg] = Header->C<IROp_StoreRegister>()->Value;
+          }
+        }
+      }
+
+      BodyNodes.push_back(Node);
+    }
+
+    if (BodyNodes.empty() || ObservedGPRSize == OpSize::iInvalid) {
+      return false;
+    }
+
+    // Identify a trailing OP_CARRYINVERT that RFCE::SinkCarryInvert will already sink out of
+    // LoopBlockNode into ExitBlockNode (matching DeadFlagCalculationEliminination::SinkCarryInvert).
+    // Counting an already-sinkable CarryInvert as a live per-iteration fixup would unroll already
+    // macro-fused loops like `add rcx, 1; jnz` that execute zero `cfinv` inside the loop body.
+    Ref SinkableCarryInvert = nullptr;
+    if (!CondOp->FromNZCV || (CondOp->Cond != CondClass::ULE && CondOp->Cond != CondClass::UGT)) {
+      Ref CandidateCarryInv = nullptr;
+      for (auto RevIt = BodyNodes.rbegin(); RevIt != BodyNodes.rend(); ++RevIt) {
+        Ref Node = *RevIt;
+        const IROps Op = CurrentIR.GetOp<IROp_Header>(Node)->Op;
+        if (Op == OP_CARRYINVERT) {
+          CandidateCarryInv = Node;
+          break;
+        }
+        if (Op == OP_STOREREGISTER || Op == OP_STOREPF || Op == OP_STOREAF || Op == OP_STOREAPFLG || Op == OP_INVALIDATEFLAGS ||
+            Op == OP_GUESTOPCODE || Op == OP_INLINECONSTANT) {
+          continue;
+        }
+        break;
+      }
+
+      if (CandidateCarryInv) {
+        const auto* ExitBlockOp = CurrentIR.GetOp<IROp_CodeBlock>(ExitBlockNode);
+        if (!ExitBlockOp->EntryPoint && ExitBlockNode != LoopBlockNode) {
+          bool SawLoopBeforeExit = false;
+          bool SawExit = false;
+          uint32_t ExitPredCount = 0;
+          for (auto [BNode, BHeader] : CurrentIR.GetBlocks()) {
+            if (BNode == LoopBlockNode) {
+              if (!SawExit) {
+                SawLoopBeforeExit = true;
+              }
+            } else if (BNode == ExitBlockNode) {
+              SawExit = true;
+            }
+            const auto* BOp = BHeader->C<IROp_CodeBlock>();
+            if (BOp->Last == BOp->Begin) {
+              continue;
+            }
+            auto BLast = CurrentIR.at(BOp->Last);
+            --BLast;
+            const auto* TermHdr = BLast().Header;
+            if (TermHdr->Op == OP_JUMP) {
+              const auto Target = TermHdr->C<IROp_Jump>()->TargetBlock;
+              if (!Target.IsInvalid() && CurrentIR.GetNode(Target) == ExitBlockNode) {
+                ++ExitPredCount;
+              }
+            } else if (TermHdr->Op == OP_CONDJUMP) {
+              const auto* CJ = TermHdr->C<IROp_CondJump>();
+              if (!CJ->TrueBlock.IsInvalid() && CurrentIR.GetNode(CJ->TrueBlock) == ExitBlockNode) {
+                ++ExitPredCount;
+              }
+              if (!CJ->FalseBlock.IsInvalid() && CurrentIR.GetNode(CJ->FalseBlock) == ExitBlockNode) {
+                ++ExitPredCount;
+              }
+            }
+          }
+          if (SawLoopBeforeExit && ExitPredCount == 1) {
+            SinkableCarryInvert = CandidateCarryInv;
+          }
+        }
+      }
+    }
+
+    // Exact backward flag liveness + dead-flag-value elimination over BodyNodes.
+    if (NeededGen.size() < SSACount) {
+      NeededGen.resize(SSACount, 0);
+    }
+
+    auto RunBackwardPass = [&](unsigned LiveAtEnd, bool SeedCondJumpArgs, uint32_t& OutLiveFixupCount) -> unsigned {
+      if (++CurrentNeededGen == 0) {
+        std::fill(NeededGen.begin(), NeededGen.end(), 0);
+        CurrentNeededGen = 1;
+      }
+
+      auto MarkArgsNeeded = [&](const IROp_Header* H) {
+        const uint8_t NumArgs = IR::GetArgs(H->Op);
+        for (uint8_t i = 0; i < NumArgs; ++i) {
+          const OrderedNodeWrapper Arg = H->Args[i];
+          if (!Arg.IsImmediate() && Arg.ID().IsValid()) {
+            const uint32_t ArgID = Arg.ID().Value;
+            if (ArgID < SSACount) {
+              NeededGen[ArgID] = CurrentNeededGen;
+            }
+          }
+        }
+      };
+
+      if (SeedCondJumpArgs) {
+        MarkArgsNeeded(CondHeader);
+      }
+
+      unsigned Live = LiveAtEnd;
+      OutLiveFixupCount = 0;
+
+      for (auto RevIt = BodyNodes.rbegin(); RevIt != BodyNodes.rend(); ++RevIt) {
+        Ref Node = *RevIt;
+        const auto* H = CurrentIR.GetOp<IROp_Header>(Node);
+        const FlagRW RW = ClassifyFlags(H, APFLG);
+
+        bool IsLive = true;
+        if (IsPureFlagWriter(H->Op)) {
+          IsLive = (Live & RW.Write) != 0;
+        } else if (IsDeadEliminableFlagValueOp(H->Op)) {
+          const uint32_t NodeIDVal = CurrentIR.GetID(Node).Value;
+          IsLive = (NodeIDVal < SSACount && NeededGen[NodeIDVal] == CurrentNeededGen);
+        }
+
+        if (!IsLive) {
+          continue;
+        }
+
+        if (IsProfitableFlagFixup(H->Op) && Node != SinkableCarryInvert) {
+          ++OutLiveFixupCount;
+        }
+        MarkArgsNeeded(H);
+        Live = (Live & ~RW.Write) | RW.Read;
+      }
+
+      return Live;
+    };
+
+    const FlagRW CondRW = ClassifyFlags(CondHeader, APFLG);
+    const unsigned GuardClobberFlags = APFLG ? FLAG_ALL : FLAG_NZCV;
+
+    auto ComputeLoopFixedPoint = [&](unsigned ExitLive, uint32_t& OutFixupCount) -> unsigned {
+      unsigned LoopLiveIn = 0;
+      for (uint32_t Iter = 0; Iter < 8; ++Iter) {
+        const unsigned LiveAtBackedge = CondRW.Read | ExitLive | LoopLiveIn;
+        const unsigned NextLiveIn = RunBackwardPass(LiveAtBackedge, /*SeedCondJumpArgs=*/true, OutFixupCount);
+        if (NextLiveIn == LoopLiveIn) {
+          return LoopLiveIn;
+        }
+        LoopLiveIn = NextLiveIn;
+      }
+      return FLAG_ALL;
+    };
+
+    // 1. Soundness: require the loop body itself to kill all GuardClobberFlags before any live
+    // read (even assuming all flags are live-out on exit), so Guard and Unrolled range checks
+    // safely use fused NZCV compares without clobbering live incoming flags (e.g. adc carry chains).
+    uint32_t ConservativeFixups = 0;
+    const unsigned LoopLiveInConservative = ComputeLoopFixedPoint(FLAG_ALL, ConservativeFixups);
+    if ((LoopLiveInConservative & GuardClobberFlags) != 0) {
+      return false;
+    }
+
+    // 2. Profitability: unrolling cannot eliminate serial per-iteration IV/accumulator updates
+    // (exact guest state must be preserved across memory ops for SEH/SIGSEGV). On already-fused
+    // cmp/sub/add loops where RFCE leaves no partial-flag preservation in the original loop
+    // (including single-exit `add rcx, 1; jnz` whose trailing CarryInvert is already sunk out
+    // by RFCE::SinkCarryInvert), adding a Guard/Epilogue and duplicating the body adds code size
+    // and fetch/branch overhead with zero per-iteration uop savings. Unroll only when exiting
+    // Unrolled exclusively to Epilogue lets RFCE eliminate live partial-flag / un-sinkable
+    // carry-fixup ops (e.g. dec/inc CF rmif) that remain live in the single-block loop.
+    const unsigned LiveOutOnExit = ComputeExitLiveIn(CurrentIR, ExitBlockNode, APFLG);
+    uint32_t MainFixups = 0;
+    const unsigned LoopLiveIn = ComputeLoopFixedPoint(LiveOutOnExit, MainFixups);
+    if (MainFixups == 0) {
+      return false;
+    }
+
+    const unsigned LiveAtEndOfIter2 = LoopLiveIn & ~GuardClobberFlags;
+    uint32_t Iter2Fixups = 0;
+    const unsigned LiveInIter2 = RunBackwardPass(LiveAtEndOfIter2, /*SeedCondJumpArgs=*/false, Iter2Fixups);
+    uint32_t Iter1Fixups = 0;
+    RunBackwardPass(LiveInIter2, /*SeedCondJumpArgs=*/false, Iter1Fixups);
+    if (Iter1Fixups + Iter2Fixups >= MainFixups * 2U) {
+      return false;
+    }
+
+    // Peel trivial Copy and width-32 zero-extract Bfe wrappers.
+    auto PeelNode = [&](OrderedNodeWrapper W, OpSize TargetWidth) -> Ref {
+      if (W.IsImmediate() || !W.ID().IsValid()) {
+        return nullptr;
+      }
+      Ref Cur = CurrentIR.GetNode(W);
+      for (uint32_t Depth = 0; Depth < 4; ++Depth) {
+        const auto* H = CurrentIR.GetOp<IROp_Header>(Cur);
+        if (H->Op == OP_COPY) {
+          const auto Src = H->C<IROp_Copy>()->Source;
+          if (Src.IsImmediate() || !Src.ID().IsValid()) {
+            return nullptr;
+          }
+          Cur = CurrentIR.GetNode(Src);
+          continue;
+        }
+        if (TargetWidth == OpSize::i32Bit && H->Op == OP_BFE) {
+          const auto* Bfe = H->C<IROp_Bfe>();
+          if (Bfe->Width == 32 && Bfe->lsb == 0 && !Bfe->Src.IsImmediate() && Bfe->Src.ID().IsValid()) {
+            Cur = CurrentIR.GetNode(Bfe->Src);
+            continue;
+          }
+        }
+        break;
+      }
+      return Cur;
+    };
+
+    auto GetOrigin = [&](Ref Node) -> NodeOrigin {
+      if (!Node) {
+        return {};
+      }
+      const uint32_t ID = CurrentIR.GetID(Node).Value;
+      if (ID < SSACount && OriginGen[ID] == CurrentOriginGen) {
+        return Origins[ID];
+      }
+      return {};
+    };
+
+    // Match an induction variable written once as IV = Add/Sub(OldIV, ConstStep).
+    struct IVMatch {
+      uint8_t Reg = 0;
+      Ref UpdateNode = nullptr;
+      OpSize Width = OpSize::iInvalid;
+      bool IsCountUp = false;
+      uint64_t Step = 0;
+    };
+
+    auto TryMatchIVForReg = [&](uint8_t Reg, OpSize ExpectedWidth, IVMatch& Match) -> bool {
+      if (Reg >= NumGuestGPRs || GPRWriteCount[Reg] != 1) {
+        return false;
+      }
+      Ref UpdateNode = PeelNode(GPRStoreVal[Reg], ExpectedWidth);
+      if (!UpdateNode) {
+        return false;
+      }
+      const auto* UpdHdr = CurrentIR.GetOp<IROp_Header>(UpdateNode);
+      const bool IsAdd = (UpdHdr->Op == OP_ADD || UpdHdr->Op == OP_ADDWITHFLAGS);
+      const bool IsSub = (UpdHdr->Op == OP_SUB || UpdHdr->Op == OP_SUBWITHFLAGS);
+      if (!IsAdd && !IsSub) {
+        return false;
+      }
+
+      const OpSize UpdWidth = UpdHdr->Size;
+      if (UpdWidth != OpSize::i32Bit && UpdWidth != OpSize::i64Bit) {
+        return false;
+      }
+      if (ExpectedWidth != OpSize::iInvalid && UpdWidth != ExpectedWidth) {
+        return false;
+      }
+
+      const OrderedNodeWrapper Src1W = UpdHdr->Args[0];
+      const OrderedNodeWrapper Src2W = UpdHdr->Args[1];
+
+      uint64_t ConstRaw = 0;
+      Ref BaseNode = nullptr;
+      if (TryGetConstant(CurrentIR, Src2W, ConstRaw)) {
+        BaseNode = PeelNode(Src1W, UpdWidth);
+      } else if (IsAdd && TryGetConstant(CurrentIR, Src1W, ConstRaw)) {
+        BaseNode = PeelNode(Src2W, UpdWidth);
+      } else {
+        return false;
+      }
+
+      const NodeOrigin BaseOrig = GetOrigin(BaseNode);
+      if (BaseOrig.Kind != NodeOriginKind::PreUpdateGPR || BaseOrig.Reg != Reg) {
+        return false;
+      }
+
+      const int64_t SignedConst = SignExtendToWidth(ConstRaw, UpdWidth);
+      bool IsCountUp = false;
+      uint64_t Step = 0;
+      if (IsAdd) {
+        if (SignedConst >= 1 && static_cast<uint64_t>(SignedConst) <= MaxStep) {
+          IsCountUp = true;
+          Step = static_cast<uint64_t>(SignedConst);
+        } else if (SignedConst <= -1 && static_cast<uint64_t>(-SignedConst) <= MaxStep) {
+          IsCountUp = false;
+          Step = static_cast<uint64_t>(-SignedConst);
+        } else {
+          return false;
+        }
+      } else {
+        if (SignedConst >= 1 && static_cast<uint64_t>(SignedConst) <= MaxStep) {
+          IsCountUp = false;
+          Step = static_cast<uint64_t>(SignedConst);
+        } else if (SignedConst <= -1 && static_cast<uint64_t>(-SignedConst) <= MaxStep) {
+          IsCountUp = true;
+          Step = static_cast<uint64_t>(-SignedConst);
+        } else {
+          return false;
+        }
+      }
+
+      Match = {
+        .Reg = Reg,
+        .UpdateNode = UpdateNode,
+        .Width = UpdWidth,
+        .IsCountUp = IsCountUp,
+        .Step = Step,
+      };
+      return true;
+    };
+
+    // Identify the IV candidate produced by a post-update SSA value.
+    auto TryMatchPostUpdateIV = [&](OrderedNodeWrapper ValW, OpSize ExpectedWidth, IVMatch& Match) -> bool {
+      Ref Val = PeelNode(ValW, ExpectedWidth);
+      if (!Val) {
+        return false;
+      }
+
+      // Case 1: Value came from a LoadRegister(R) issued after StoreRegister(R, ...).
+      const NodeOrigin Orig = GetOrigin(Val);
+      if (Orig.Kind == NodeOriginKind::PostUpdateGPR) {
+        return TryMatchIVForReg(Orig.Reg, ExpectedWidth, Match);
+      }
+
+      // Case 2: Value is directly the SSA update node stored to some GPR R.
+      for (uint8_t Reg = 0; Reg < NumGuestGPRs; ++Reg) {
+        if (GPRWriteCount[Reg] == 1 && PeelNode(GPRStoreVal[Reg], ExpectedWidth) == Val) {
+          return TryMatchIVForReg(Reg, ExpectedWidth, Match);
+        }
+      }
+      return false;
+    };
+
+    auto TryMatchBound = [&](OrderedNodeWrapper BoundW, OpSize Width, uint8_t IVReg, bool& OutIsConst, uint64_t& OutConst, uint8_t& OutReg) -> bool {
+      uint64_t C = 0;
+      if (TryGetConstant(CurrentIR, BoundW, C)) {
+        OutIsConst = true;
+        OutConst = MaskToWidth(C, Width);
+        OutReg = 0;
+        return true;
+      }
+
+      Ref BoundNode = PeelNode(BoundW, Width);
+      const NodeOrigin Orig = GetOrigin(BoundNode);
+      if (Orig.Kind == NodeOriginKind::PreUpdateGPR && Orig.Reg < NumGuestGPRs && Orig.Reg != IVReg && GPRWriteCount[Orig.Reg] == 0) {
+        OutIsConst = false;
+        OutConst = 0;
+        OutReg = Orig.Reg;
+        return true;
+      }
+      return false;
+    };
+
+    IVMatch IV {};
+    CondClass RelCond = CondClass::AL;
+    bool BoundIsConst = false;
+    uint64_t BoundConst = 0;
+    uint8_t BoundReg = 0;
+
+    if (!CondOp->FromNZCV) {
+      // Direct CondJump(NewIV, 0, NEQ) form (e.g. post-folded or synthetic IR).
+      if (BackedgeCond != CondClass::NEQ) {
+        return false;
+      }
+      const OpSize CmpWidth = CondOp->CompareSize;
+      if (CmpWidth != OpSize::i32Bit && CmpWidth != OpSize::i64Bit) {
+        return false;
+      }
+      uint64_t Cmp2Val = 0;
+      if (!TryGetConstant(CurrentIR, CondOp->Cmp2, Cmp2Val) || MaskToWidth(Cmp2Val, CmpWidth) != 0) {
+        return false;
+      }
+      if (!TryMatchPostUpdateIV(CondOp->Cmp1, CmpWidth, IV)) {
+        return false;
+      }
+      RelCond = CondClass::NEQ;
+      BoundIsConst = true;
+      BoundConst = 0;
+    } else {
+      const unsigned RequiredFlags = FlagsForCondClass(BackedgeCond);
+      if (RequiredFlags == 0) {
+        return false;
+      }
+
+      // Walk backward from CondJump to locate the single producer of RequiredFlags.
+      Ref FlagProdNode = nullptr;
+      bool SawCarryInvert = false;
+      for (auto RevIt = BodyNodes.rbegin(); RevIt != BodyNodes.rend(); ++RevIt) {
+        Ref Node = *RevIt;
+        const auto* H = CurrentIR.GetOp<IROp_Header>(Node);
+        if (H->Op == OP_CARRYINVERT) {
+          if (RequiredFlags & FLAG_C) {
+            SawCarryInvert = true;
+          }
+          continue;
+        }
+        if (H->Op == OP_RMIFNZCV) {
+          const auto* Rmif = H->C<IROp_RmifNZCV>();
+          if ((Rmif->Mask & RequiredFlags) != 0) {
+            return false;
+          }
+          continue;
+        }
+        if (H->Op == OP_INVALIDATEFLAGS) {
+          const FlagRW RW = ClassifyFlags(H, APFLG);
+          if ((RW.Write & RequiredFlags) != 0) {
+            return false;
+          }
+          continue;
+        }
+        if (H->Op == OP_STOREPF || H->Op == OP_STOREAF || H->Op == OP_STOREAPFLG || H->Op == OP_APFLGFROMCOMPARE) {
+          continue;
+        }
+
+        const FlagRW RW = ClassifyFlags(H, APFLG);
+        if ((RW.Write & RequiredFlags) != 0 || IR::ImplicitFlagClobber(H->Op)) {
+          FlagProdNode = Node;
+          break;
+        }
+      }
+
+      if (!FlagProdNode) {
+        return false;
+      }
+
+      // An explicit CarryInvert between flag producer and unsigned compare indicates ADD carry
+      // rather than CMP/SUB borrow; reject all C-dependent conditions in that case.
+      if ((RequiredFlags & FLAG_C) && SawCarryInvert) {
+        return false;
+      }
+
+      const auto* ProdHdr = CurrentIR.GetOp<IROp_Header>(FlagProdNode);
+      const OpSize CmpWidth = ProdHdr->Size;
+      if (CmpWidth != OpSize::i32Bit && CmpWidth != OpSize::i64Bit) {
+        return false;
+      }
+
+      // Pattern B1: Flag producer is the IV update itself (dec/sub #1/add #-1/inc/add #1; jnz L).
+      // Only ZF (NEQ 0) reflects NewIV == 0; relational flags on sub/add compare OldIV vs Step.
+      bool MatchedAsIVUpdate = false;
+      if (ProdHdr->Op == OP_SUBWITHFLAGS || ProdHdr->Op == OP_ADDWITHFLAGS) {
+        for (uint8_t Reg = 0; Reg < NumGuestGPRs; ++Reg) {
+          if (GPRWriteCount[Reg] == 1 && PeelNode(GPRStoreVal[Reg], CmpWidth) == FlagProdNode) {
+            MatchedAsIVUpdate = true;
+            if (BackedgeCond != CondClass::NEQ || !TryMatchIVForReg(Reg, CmpWidth, IV)) {
+              return false;
+            }
+            RelCond = CondClass::NEQ;
+            BoundIsConst = true;
+            BoundConst = 0;
+            break;
+          }
+        }
+      }
+
+      if (!MatchedAsIVUpdate) {
+        if (ProdHdr->Op == OP_SUBWITHFLAGS || ProdHdr->Op == OP_SUBNZCV) {
+          // Pattern B2: `cmp iv, Bound` or swapped `cmp Bound, iv`.
+          const OrderedNodeWrapper LHS = ProdHdr->Args[0];
+          const OrderedNodeWrapper RHS = ProdHdr->Args[1];
+          if (TryMatchPostUpdateIV(LHS, CmpWidth, IV) && TryMatchBound(RHS, CmpWidth, IV.Reg, BoundIsConst, BoundConst, BoundReg)) {
+            RelCond = BackedgeCond;
+          } else if (TryMatchPostUpdateIV(RHS, CmpWidth, IV) && TryMatchBound(LHS, CmpWidth, IV.Reg, BoundIsConst, BoundConst, BoundReg)) {
+            RelCond = SwapCompareCond(BackedgeCond);
+          } else {
+            return false;
+          }
+        } else if (ProdHdr->Op == OP_ADDWITHFLAGS || ProdHdr->Op == OP_ADDNZCV) {
+          // Pattern B3: `cmp iv, -K` lowered to `AddWithFlags(iv, +K)` (result unused except by
+          // dead flag-materialization ops like StorePF/StoreAF/StoreAPFLG, and no CarryInvert).
+          if (ProdHdr->Op == OP_ADDWITHFLAGS && FlagProdNode->NumUses != 0) {
+            const NodeID ProdID = CurrentIR.GetID(FlagProdNode);
+            bool OnlyFlagUses = true;
+            for (Ref BodyNode : BodyNodes) {
+              const auto* BH = CurrentIR.GetOp<IROp_Header>(BodyNode);
+              const uint8_t NumArgs = IR::GetArgs(BH->Op);
+              bool UsesProd = false;
+              for (uint8_t a = 0; a < NumArgs; ++a) {
+                if (!BH->Args[a].IsImmediate() && BH->Args[a].ID() == ProdID) {
+                  UsesProd = true;
+                  break;
+                }
+              }
+              if (UsesProd && BH->Op != OP_STOREPF && BH->Op != OP_STOREAF && BH->Op != OP_STOREAPFLG) {
+                OnlyFlagUses = false;
+                break;
+              }
+            }
+            if (!OnlyFlagUses) {
+              return false;
+            }
+          }
+          uint64_t K = 0;
+          const OrderedNodeWrapper LHS = ProdHdr->Args[0];
+          const OrderedNodeWrapper RHS = ProdHdr->Args[1];
+          if (!TryGetConstant(CurrentIR, RHS, K) || !TryMatchPostUpdateIV(LHS, CmpWidth, IV)) {
+            return false;
+          }
+          const uint64_t MaskedK = MaskToWidth(K, CmpWidth);
+          const uint64_t SignBit = (CmpWidth == OpSize::i32Bit) ? (1ULL << 31) : (1ULL << 63);
+          // Negating 0 or INT_MIN does not preserve all compare flags identically.
+          if (MaskedK == 0 || MaskedK == SignBit) {
+            return false;
+          }
+          RelCond = BackedgeCond;
+          BoundIsConst = true;
+          BoundConst = MaskToWidth(0ULL - MaskedK, CmpWidth);
+        } else if (ProdHdr->Op == OP_ANDWITHFLAGS || ProdHdr->Op == OP_TESTNZ) {
+          // Pattern B4: `test iv, iv; jnz/jg/jge/jl/jle L` (CF=0, OF=0 -> only NEQ and signed compares).
+          if (BackedgeCond != CondClass::NEQ && BackedgeCond != CondClass::SGT && BackedgeCond != CondClass::SGE &&
+              BackedgeCond != CondClass::SLT && BackedgeCond != CondClass::SLE) {
+            return false;
+          }
+          const OrderedNodeWrapper LHS = ProdHdr->Args[0];
+          const OrderedNodeWrapper RHS = ProdHdr->Args[1];
+          IVMatch IV2 {};
+          if (!TryMatchPostUpdateIV(LHS, CmpWidth, IV) || !TryMatchPostUpdateIV(RHS, CmpWidth, IV2) || IV.Reg != IV2.Reg) {
+            return false;
+          }
+          RelCond = BackedgeCond;
+          BoundIsConst = true;
+          BoundConst = 0;
+        } else {
+          return false;
+        }
+      }
+    }
+
+    // Validate direction and step constraints.
+    if (RelCond == CondClass::NEQ) {
+      // Require |Step| == 1 so Iteration 1 cannot step over Bound.
+      if (IV.Step != 1) {
+        return false;
+      }
+    } else if (RelCond == CondClass::ULT || RelCond == CondClass::ULE || RelCond == CondClass::SLT || RelCond == CondClass::SLE) {
+      if (!IV.IsCountUp) {
+        return false;
+      }
+    } else if (RelCond == CondClass::UGT || RelCond == CondClass::UGE || RelCond == CondClass::SGT || RelCond == CondClass::SGE) {
+      if (IV.IsCountUp) {
+        return false;
+      }
+    } else {
+      return false;
+    }
+
+    Out = {
+      .LoopBlockNode = LoopBlockNode,
+      .CondJumpNode = CondJumpNode,
+      .GuestEntryOffset = BlockOp->GuestEntryOffset,
+      .Width = IV.Width,
+      .GPRLoadSize = ObservedGPRSize,
+      .IVReg = IV.Reg,
+      .IsCountUp = IV.IsCountUp,
+      .Step = IV.Step,
+      .RelCond = RelCond,
+      .BoundIsConst = BoundIsConst,
+      .BoundConst = BoundConst,
+      .BoundReg = BoundReg,
+    };
+
+    if (Out.BoundIsConst && Out.RelCond != CondClass::NEQ) {
+      if (!ComputeConstantRelationalLimit(Out)) {
+        return false;
+      }
+      if (!Out.UseAddNZCVForNegLimit && !ARMEmitter::IsImmAddSub(MaskToWidth(Out.ConstLimit, Out.Width))) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  void LoopUnrollPass::EmitSubNZCVConst(IREmitter* IREmit, OpSize Width, Ref LHS, uint64_t ConstVal) const {
+    const uint64_t Masked = MaskToWidth(ConstVal, Width);
+    Ref RHS = ARMEmitter::IsImmAddSub(Masked) ? IREmit->_InlineConstant(Masked).Node : IREmit->_Constant(Masked).Node;
+    LHS->AddUse();
+    RHS->AddUse();
+    IREmit->_SubNZCV(Width, IREmit->WrapNode(LHS), IREmit->WrapNode(RHS));
+  }
+
+  void LoopUnrollPass::EmitAddNZCVConst(IREmitter* IREmit, OpSize Width, Ref LHS, uint64_t ConstVal) const {
+    const uint64_t Masked = MaskToWidth(ConstVal, Width);
+    Ref RHS = ARMEmitter::IsImmAddSub(Masked) ? IREmit->_InlineConstant(Masked).Node : IREmit->_Constant(Masked).Node;
+    LHS->AddUse();
+    RHS->AddUse();
+    IREmit->_AddNZCV(Width, IREmit->WrapNode(LHS), IREmit->WrapNode(RHS));
+  }
+
+  void LoopUnrollPass::EmitCondSubNZCVConst(IREmitter* IREmit, OpSize Width, Ref Diff, uint64_t Step2, CondClass Cond) const {
+    // ARM64 `ccmp` immediate encoding only accepts 5-bit [0..31]; keep larger values in a register.
+    Ref RHS = (Step2 <= 31ULL) ? IREmit->_InlineConstant(Step2).Node : IREmit->_Constant(Step2).Node;
+    Diff->AddUse();
+    RHS->AddUse();
+    IREmit->_CondSubNZCV(Width, IREmit->WrapNode(Diff), IREmit->WrapNode(RHS), Cond, 0);
+  }
+
+  Ref LoopUnrollPass::EmitConstMinusVal(IREmitter* IREmit, OpSize Width, uint64_t ConstVal, Ref Val) const {
+    const uint64_t Masked = MaskToWidth(ConstVal, Width);
+    Ref LHS = (Masked == 0) ? IREmit->_InlineConstant(0).Node : IREmit->_Constant(Masked).Node;
+    LHS->AddUse();
+    Val->AddUse();
+    return IREmit->_Sub(Width, IREmit->WrapNode(LHS), IREmit->WrapNode(Val)).Node;
+  }
+
+  Ref LoopUnrollPass::EmitValMinusConst(IREmitter* IREmit, OpSize Width, Ref Val, uint64_t ConstVal) const {
+    const uint64_t Masked = MaskToWidth(ConstVal, Width);
+    if (Masked == 0) {
+      return Val;
+    }
+    Ref RHS = ARMEmitter::IsImmAddSub(Masked) ? IREmit->_InlineConstant(Masked).Node : IREmit->_Constant(Masked).Node;
+    Val->AddUse();
+    RHS->AddUse();
+    return IREmit->_Sub(Width, IREmit->WrapNode(Val), IREmit->WrapNode(RHS)).Node;
+  }
+
+  void LoopUnrollPass::EmitRangeCheck(IREmitter* IREmit, const LoopCandidate& Cand, bool IsGuard, Ref UnrolledNode, Ref EpilogueNode) const {
+    // Guard falls through to Unrolled (FalseBlock) and branches to Epilogue (TrueBlock) only for short trips.
+    // Unrolled backedge branches to Unrolled (TrueBlock) and falls through to Epilogue (FalseBlock).
+    Ref TrueTarget = IsGuard ? EpilogueNode : UnrolledNode;
+    Ref FalseTarget = IsGuard ? UnrolledNode : EpilogueNode;
+
+    auto EmitCondJumpNZCV = [&](CondClass BackedgeCond) {
+      const CondClass FinalCond = IsGuard ? InvertCond(BackedgeCond) : BackedgeCond;
+      IREmit->_CondJump(IREmit->Invalid(), IREmit->Invalid(), TrueTarget, FalseTarget, FinalCond, Cand.Width, true);
+    };
+
+    Ref IV = IREmit->_LoadRegister(Cand.IVReg, RegClass::GPR, Cand.GPRLoadSize).Node;
+
+    if (Cand.RelCond == CondClass::NEQ) {
+      // Guaranteed Cand.Step == 1 and all GuardClobberFlags are killed before live read.
+      if (Cand.BoundIsConst && Cand.BoundConst == 0) {
+        if (!Cand.IsCountUp) {
+          // Countdown to zero: unsigned IV >= 3 guarantees IV-1 != 0 and IV-2 != 0.
+          EmitSubNZCVConst(IREmit, Cand.Width, IV, 3);
+          EmitCondJumpNZCV(CondClass::UGE);
+        } else {
+          // Count-up to zero: unsigned IV + 2 does not carry iff IV != -1 && IV != -2.
+          EmitAddNZCVConst(IREmit, Cand.Width, IV, 2);
+          EmitCondJumpNZCV(CondClass::ULT);
+        }
+        return;
+      }
+
+      // Distance D = (Bound - IV) for +1, or (IV - Bound) for -1.
+      Ref Dist = nullptr;
+      if (Cand.IsCountUp) {
+        if (Cand.BoundIsConst) {
+          Dist = EmitConstMinusVal(IREmit, Cand.Width, Cand.BoundConst, IV);
+        } else {
+          Ref Bound = IREmit->_LoadRegister(Cand.BoundReg, RegClass::GPR, Cand.GPRLoadSize).Node;
+          Bound->AddUse();
+          IV->AddUse();
+          Dist = IREmit->_Sub(Cand.Width, IREmit->WrapNode(Bound), IREmit->WrapNode(IV)).Node;
+        }
+      } else {
+        if (Cand.BoundIsConst) {
+          Dist = EmitValMinusConst(IREmit, Cand.Width, IV, Cand.BoundConst);
+        } else {
+          Ref Bound = IREmit->_LoadRegister(Cand.BoundReg, RegClass::GPR, Cand.GPRLoadSize).Node;
+          IV->AddUse();
+          Bound->AddUse();
+          Dist = IREmit->_Sub(Cand.Width, IREmit->WrapNode(IV), IREmit->WrapNode(Bound)).Node;
+        }
+      }
+
+      EmitSubNZCVConst(IREmit, Cand.Width, Dist, 3);
+      EmitCondJumpNZCV(CondClass::UGE);
+      return;
+    }
+
+    // Relational count-up or count-down check.
+    if (Cand.BoundIsConst) {
+      if (Cand.UseAddNZCVForNegLimit) {
+        EmitAddNZCVConst(IREmit, Cand.Width, IV, Cand.ConstLimitNeg);
+      } else {
+        EmitSubNZCVConst(IREmit, Cand.Width, IV, Cand.ConstLimit);
+      }
+      EmitCondJumpNZCV(Cand.RelCond);
+      return;
+    }
+
+    // Register bound: Diff = (Bound - IV) for count-up, (IV - Bound) for count-down.
+    // If Hi >= Lo (unsigned or signed), u(Diff) is the exact mathematical distance Hi - Lo in [0, 2^W - 1].
+    // `ccmp Diff, #(2*Step), #0, {hs|ge}` followed by `b.{hi|hs}` proves Hi - Lo {>|>=} 2*Step with zero wraparound.
+    Ref Bound = IREmit->_LoadRegister(Cand.BoundReg, RegClass::GPR, Cand.GPRLoadSize).Node;
+    Ref Hi = Cand.IsCountUp ? Bound : IV;
+    Ref Lo = Cand.IsCountUp ? IV : Bound;
+    Hi->AddUse();
+    Lo->AddUse();
+    Ref Diff = IREmit->_SubWithFlags(Cand.Width, IREmit->WrapNode(Hi), IREmit->WrapNode(Lo)).Node;
+
+    const bool IsSigned =
+      (Cand.RelCond == CondClass::SLT || Cand.RelCond == CondClass::SLE || Cand.RelCond == CondClass::SGT || Cand.RelCond == CondClass::SGE);
+    const bool IsStrict =
+      (Cand.RelCond == CondClass::ULT || Cand.RelCond == CondClass::SLT || Cand.RelCond == CondClass::UGT || Cand.RelCond == CondClass::SGT);
+    EmitCondSubNZCVConst(IREmit, Cand.Width, Diff, Cand.Step * 2ULL, IsSigned ? CondClass::SGE : CondClass::UGE);
+    EmitCondJumpNZCV(IsStrict ? CondClass::UGT : CondClass::UGE);
+  }
+
+  void LoopUnrollPass::TransformLoop(IREmitter* IREmit, const LoopCandidate& Cand) {
+    auto CurrentIR = IREmit->ViewIR();
+
+    // Find the block immediately preceding LoopBlockNode in block layout order and all in-fragment
+    // Jump/CondJump predecessors (excluding LoopBlockNode itself).
+    Ref PrevBlockNode = nullptr;
+    ExternalPreds.clear();
+    for (auto [BlockNode, BlockHeader] : CurrentIR.GetBlocks()) {
+      if (BlockNode == Cand.LoopBlockNode) {
+        continue;
+      }
+      const auto* BlockOp = BlockHeader->C<IROp_CodeBlock>();
+      if (BlockNode->Header.Next.ID() == CurrentIR.GetID(Cand.LoopBlockNode)) {
+        PrevBlockNode = BlockNode;
+      }
+      if (BlockOp->Last == BlockOp->Begin) {
+        continue;
+      }
+      auto LastIt = CurrentIR.at(BlockOp->Last);
+      --LastIt;
+      auto [TermNode, TermHeader] = LastIt();
+      if (TermHeader->Op == OP_JUMP) {
+        if (CurrentIR.GetNode(TermHeader->C<IROp_Jump>()->TargetBlock) == Cand.LoopBlockNode) {
+          ExternalPreds.push_back(TermNode);
+        }
+      } else if (TermHeader->Op == OP_CONDJUMP) {
+        const auto* CJ = TermHeader->C<IROp_CondJump>();
+        if (CurrentIR.GetNode(CJ->TrueBlock) == Cand.LoopBlockNode || CurrentIR.GetNode(CJ->FalseBlock) == Cand.LoopBlockNode) {
+          ExternalPreds.push_back(TermNode);
+        }
+      }
+    }
+
+    if (!PrevBlockNode || ExternalPreds.empty()) {
+      return;
+    }
+
+    // Snapshot the body ops of LoopBlockNode before creating new blocks/nodes.
+    const auto* LoopBlockOp = CurrentIR.GetOp<IROp_CodeBlock>(Cand.LoopBlockNode);
+    BodyNodes.clear();
+    {
+      auto It = CurrentIR.at(LoopBlockOp->Begin);
+      ++It; // Skip BeginBlock.
+      const auto EndIt = CurrentIR.at(Cand.CondJumpNode);
+      for (; It != EndIt; ++It) {
+        BodyNodes.push_back(It().Node);
+      }
+    }
+
+    const uint32_t InitialSSACount = CurrentIR.GetSSACount();
+    if (Remap.size() < InitialSSACount) {
+      Remap.resize(InitialSSACount, nullptr);
+      RemapGen.resize(InitialSSACount, 0);
+    }
+
+    // Create Guard and Unrolled with EntryPoint = false and GuestEntryOffset = L->GuestEntryOffset.
+    // Layout: PrevBlock -> Guard -> Unrolled -> L (Epilogue) -> Exit.
+    auto Guard = IREmit->CreateCodeNode(/*EntryPoint=*/false, Cand.GuestEntryOffset);
+    auto Unrolled = IREmit->CreateCodeNode(/*EntryPoint=*/false, Cand.GuestEntryOffset);
+    IREmit->LinkCodeBlocks(PrevBlockNode, Guard.Node);
+    IREmit->LinkCodeBlocks(Guard.Node, Unrolled.Node);
+
+    // Redirect all external in-fragment predecessors of L to Guard.
+    // Keep any ExitFunction CallReturnBlock pointing to L intact.
+    for (Ref TermNode : ExternalPreds) {
+      auto* TermHeader = CurrentIR.GetOp<IROp_Header>(TermNode);
+      if (TermHeader->Op == OP_JUMP) {
+        auto* JumpOp = TermHeader->CW<IROp_Jump>();
+        if (CurrentIR.GetNode(JumpOp->TargetBlock) == Cand.LoopBlockNode) {
+          IREmit->SetJumpTarget(JumpOp, Guard.Node);
+        }
+      } else if (TermHeader->Op == OP_CONDJUMP) {
+        auto* CondOp = TermHeader->CW<IROp_CondJump>();
+        if (CurrentIR.GetNode(CondOp->TrueBlock) == Cand.LoopBlockNode) {
+          IREmit->SetTrueJumpTarget(CondOp, Guard.Node);
+        }
+        if (CurrentIR.GetNode(CondOp->FalseBlock) == Cand.LoopBlockNode) {
+          IREmit->SetFalseJumpTarget(CondOp, Guard.Node);
+        }
+      }
+    }
+
+    // Populate Guard: mark guest RIP at loop header, check range, fall through to Unrolled.
+    IREmit->SetCurrentCodeBlock(Guard.Node);
+    IREmit->SetWriteCursor(CurrentIR.GetNode(Guard.first->Begin));
+    IREmit->_GuestOpcode(Cand.GuestEntryOffset);
+    EmitRangeCheck(IREmit, Cand, /*IsGuard=*/true, Unrolled.Node, Cand.LoopBlockNode);
+
+    // Populate Unrolled: clone loop body verbatim twice (Iter 1, Iter 2) preserving every
+    // GuestOpcode, StoreRegister, and LoadMem/StoreMem in exact guest order, then emit backedge check.
+    IREmit->SetCurrentCodeBlock(Unrolled.Node);
+    IREmit->SetWriteCursor(CurrentIR.GetNode(Unrolled.first->Begin));
+
+    for (uint32_t Iter = 0; Iter < 2; ++Iter) {
+      if (++CurrentRemapGen == 0) {
+        std::fill(RemapGen.begin(), RemapGen.end(), 0);
+        CurrentRemapGen = 1;
+      }
+
+      for (Ref OldNode : BodyNodes) {
+        const auto* OldOp = CurrentIR.GetOp<IROp_Header>(OldNode);
+        const size_t OpBytes = FEXCore::IR::GetSize(OldOp->Op);
+        auto NewPair = IREmit->AllocateRawOp(OpBytes);
+        std::memcpy(NewPair.first, OldOp, OpBytes);
+        NewPair.Node->Reg = OldNode->Reg;
+
+        const uint8_t NumArgs = FEXCore::IR::GetArgs(OldOp->Op);
+        for (uint8_t i = 0; i < NumArgs; ++i) {
+          const OrderedNodeWrapper OldArg = OldOp->Args[i];
+          if (OldArg.IsImmediate()) {
+            NewPair.first->Args[i] = OldArg;
+            continue;
+          }
+          if (!OldArg.ID().IsValid()) {
+            NewPair.first->Args[i] = OldArg;
+            IREmit->Invalid()->AddUse();
+            continue;
+          }
+
+          const uint32_t OldArgID = OldArg.ID().Value;
+          if (OldArgID < RemapGen.size() && RemapGen[OldArgID] == CurrentRemapGen) {
+            Ref Mapped = Remap[OldArgID];
+            Mapped->AddUse();
+            NewPair.first->Args[i] = IREmit->WrapNode(Mapped);
+          } else {
+            // Globally pooled InlineConstant or IRHeader outside L.
+            Ref OrigArg = CurrentIR.GetNode(OldArg);
+            OrigArg->AddUse();
+            NewPair.first->Args[i] = OldArg;
+          }
+        }
+
+        const uint32_t OldID = CurrentIR.GetID(OldNode).Value;
+        Remap[OldID] = NewPair.Node;
+        RemapGen[OldID] = CurrentRemapGen;
+      }
+    }
+
+    EmitRangeCheck(IREmit, Cand, /*IsGuard=*/false, Unrolled.Node, Cand.LoopBlockNode);
+  }
+
+  void LoopUnrollPass::Run(IREmitter* IREmit) {
+    FEXCORE_PROFILE_SCOPED("PassManager::LoopUnroll");
+
+    auto CurrentIR = IREmit->ViewIR();
+    const auto* Header = CurrentIR.GetHeader();
+    if (Header->BlockCount < 2 || Header->BlockCount > MaxFunctionBlocks || CurrentIR.GetSSACount() > MaxFunctionSSANodes) {
+      return;
+    }
+
+    // O(Blocks) fast-exit: collect only single-block self-loop candidates.
+    fextl::vector<LoopCandidate> Candidates;
+    bool IsEntryBlock = true;
+    for (auto [BlockNode, BlockHeader] : CurrentIR.GetBlocks()) {
+      if (IsEntryBlock) {
+        IsEntryBlock = false;
+        continue;
+      }
+
+      const auto* BlockOp = BlockHeader->C<IROp_CodeBlock>();
+      if (BlockOp->GuestEntryOffset == 0 || BlockOp->Last == BlockOp->Begin) {
+        continue;
+      }
+
+      auto LastIt = CurrentIR.at(BlockOp->Last);
+      --LastIt;
+      auto [TermNode, TermHeader] = LastIt();
+      if (TermHeader->Op != OP_CONDJUMP) {
+        continue;
+      }
+
+      const auto* CondOp = TermHeader->C<IROp_CondJump>();
+      const bool TrueIsSelf = (CurrentIR.GetNode(CondOp->TrueBlock) == BlockNode);
+      const bool FalseIsSelf = (CurrentIR.GetNode(CondOp->FalseBlock) == BlockNode);
+      if (TrueIsSelf == FalseIsSelf) {
+        continue;
+      }
+
+      LoopCandidate Cand {};
+      if (AnalyzeLoop(CurrentIR, BlockNode, BlockOp, Cand)) {
+        Candidates.push_back(Cand);
+        if (Candidates.size() >= MaxUnrolledLoopsPerFunction) {
+          break;
+        }
+      }
+    }
+
+    if (Candidates.empty()) {
+      return;
+    }
+
+    for (const auto& Cand : Candidates) {
+      if (Header->BlockCount + 2 > MaxFunctionBlocks + MaxUnrolledLoopsPerFunction * 2 || IREmit->ViewIR().GetSSACount() > MaxFunctionSSANodes) {
+        break;
+      }
+      TransformLoop(IREmit, Cand);
+    }
+  }
+
+} // namespace
+
+fextl::unique_ptr<Pass> CreateLoopUnrollPass(bool APFLG) {
+  return fextl::make_unique<LoopUnrollPass>(APFLG);
+}
+
+} // namespace FEXCore::IR
