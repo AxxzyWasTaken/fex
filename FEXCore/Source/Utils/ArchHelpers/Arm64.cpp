@@ -372,6 +372,7 @@ public:
   SplitAtomic(EmulatedAtomicState& State, uint64_t Addr, Wide Mask)
     : State {State}
     , Addr {Addr}
+    , LowerMask {static_cast<T>(Mask)}
     , UpperMask {static_cast<T>(Mask >> Bits)}
     , Lower {*reinterpret_cast<T*>(Addr)}
     , Upper {*reinterpret_cast<T*>(Addr + sizeof(T))} {
@@ -398,7 +399,7 @@ public:
   }
 
   // Stores the upper half, then the lower one. If one of them isn't the expected one, its value goes to Expected, and the upper half is
-  // taken back.
+  // taken back. Bytes beside the operand may have changed in the lower half.
   SplitResult CompareExchange(Wide& Expected, Wide Desired) {
     T ExpectedLower = Expected;
     T ExpectedUpper = Expected >> Bits;
@@ -413,7 +414,14 @@ public:
     State.Half = {.Address = Addr + sizeof(T), .Old = ExpectedUpper, .New = DesiredUpper, .Mask = UpperMask, .Size = sizeof(T)};
     std::atomic_signal_fence(std::memory_order_seq_cst);
     auto Result = SplitResult::Stored;
-    if (!Lower.compare_exchange_strong(ExpectedLower, DesiredLower)) {
+    const T OldLower = ExpectedLower;
+    bool IsStored = Lower.compare_exchange_strong(ExpectedLower, DesiredLower);
+    while (!IsStored && ((ExpectedLower ^ OldLower) & LowerMask) == 0) {
+      // Only bytes beside the operand have changed, so the upper half can stay. Taking it back fails if another thread has changed it
+      // since, and then the lower half would never be stored.
+      IsStored = Lower.compare_exchange_strong(ExpectedLower, (DesiredLower & LowerMask) | (ExpectedLower & ~LowerMask));
+    }
+    if (!IsStored) {
       uint64_t ActualUpper;
       Result = State.Half.TakeBack(ActualUpper) ? SplitResult::Failed : SplitResult::Torn;
       ExpectedUpper = ActualUpper;
@@ -432,6 +440,7 @@ private:
 
   EmulatedAtomicState& State;
   const uint64_t Addr;
+  const T LowerMask;
   const T UpperMask;
   const std::atomic_ref<T> Lower;
   const std::atomic_ref<T> Upper;
