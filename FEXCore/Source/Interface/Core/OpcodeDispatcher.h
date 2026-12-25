@@ -2233,6 +2233,7 @@ private:
     DropLazyPFAF();
     CachedNZCV = Constant(0);
     NZCVDirty = true;
+    CFInverted = false;
   }
 
   bool APFLG() const {

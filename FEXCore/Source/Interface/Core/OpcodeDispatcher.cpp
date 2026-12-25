@@ -5528,12 +5528,18 @@ void OpDispatchBuilder::CLWBOrTPause(OpcodeArgs) {
       auto RDX = LoadGPRRegister(X86State::REG_RDX);
 
       // Incoming source register is unused.
-      _WFET(RDX, RAX);
+      auto TimedOut = _WFET(RDX, RAX);
 
-      // OF, SF, ZF, AF, PF, CF all zero.
-      // CF is used if the OS deadline is set, which we don't do anything with.
+      // OF, SF, ZF, AF, PF are zero. CF is set iff the OS max-time limit was reached.
+      if (!CTX->HostFeatures.SupportsFlagM) {
+        SetNZCV(_Lshl(OpSize::i32Bit, TimedOut, Constant(29)));
+        CFInverted = false;
+      } else {
+        HandleNZCVWrite();
+        _RmifNZCV(TimedOut, (64 - 1) /* rotate bit 0 into bit 1 = C */, 0xf);
+        CFInverted = false;
+      }
       ZeroPF_AF();
-      ZeroNZCV();
     }
   }
 }

@@ -58,12 +58,16 @@ constexpr LazyAFPAnalysis::Effect ClassifyLazyAFP(IR::IROps Op) {
   case OP_FLOAT_FTOF:
   case OP_FLOAT_FROMGPR_S:
   case OP_FLOAT_TOGPR_ZS:
+  case OP_PUSHROUNDINGMODE:
+  case OP_VBFCVTN:
+  case OP_VBFCVTN2:
   case OP_VECTOR_F64TOI32:
   case OP_VECTOR_FTOF:
   case OP_VECTOR_FTOI:
   case OP_VECTOR_FTOISIZED:
   case OP_VECTOR_FTOZS:
   case OP_VECTOR_STOF:
+  case OP_VFABS:
   case OP_VFADD:
   case OP_VFADDP:
   case OP_VFADDSCALARINSERT:
@@ -94,6 +98,7 @@ constexpr LazyAFPAnalysis::Effect ClassifyLazyAFP(IR::IROps Op) {
   case OP_VFMUL:
   case OP_VFMULELEMENT:
   case OP_VFMULSCALARINSERT:
+  case OP_VFNEG:
   case OP_VFNMLA:
   case OP_VFNMLAELEMENT:
   case OP_VFNMLASCALARINSERT:
@@ -101,8 +106,10 @@ constexpr LazyAFPAnalysis::Effect ClassifyLazyAFP(IR::IROps Op) {
   case OP_VFNMLSELEMENT:
   case OP_VFNMLSSCALARINSERT:
   case OP_VFRECP:
+  case OP_VFRECPPRECISION:
   case OP_VFRECPSCALARINSERT:
   case OP_VFRSQRT:
+  case OP_VFRSQRTPRECISION:
   case OP_VFRSQRTSCALARINSERT:
   case OP_VFSQRT:
   case OP_VFSQRTSCALARINSERT:
@@ -112,7 +119,10 @@ constexpr LazyAFPAnalysis::Effect ClassifyLazyAFP(IR::IROps Op) {
   case OP_VFTOISCALARINSERT:
   case OP_VSTOFGPRINSERT:
   case OP_VSTOFVECTORINSERT: return LazyAFPAnalysis::Effect::Needs;
+  case OP_BREAK:
+  case OP_CALLBACKRETURN:
   case OP_CPUID:
+  case OP_EXITFUNCTION:
   case OP_F64ATAN:
   case OP_F64COS:
   case OP_F64F2XM1:
@@ -124,13 +134,42 @@ constexpr LazyAFPAnalysis::Effect ClassifyLazyAFP(IR::IROps Op) {
   case OP_F64SIN:
   case OP_F64SINCOS:
   case OP_F64TAN:
+  case OP_F80ADD:
+  case OP_F80ATAN:
+  case OP_F80BCDLOAD:
+  case OP_F80BCDSTORE:
+  case OP_F80CMP:
+  case OP_F80COS:
+  case OP_F80CVT:
+  case OP_F80CVTINT:
+  case OP_F80CVTTO:
+  case OP_F80CVTTOINT:
+  case OP_F80DIV:
+  case OP_F80F2XM1:
+  case OP_F80FPREM:
+  case OP_F80FPREM1:
+  case OP_F80FYL2X:
+  case OP_F80FYL2XP1:
+  case OP_F80MUL:
+  case OP_F80ROUND:
+  case OP_F80SCALE:
+  case OP_F80SIN:
+  case OP_F80SINCOS:
+  case OP_F80SQRT:
+  case OP_F80SUB:
+  case OP_F80TAN:
+  case OP_F80XTRACT_EXP:
+  case OP_F80XTRACT_SIG:
   case OP_MONOBACKPATCHERWRITE:
   case OP_POPROUNDINGMODE:
   case OP_PRINT:
   case OP_PRINTMSG:
   case OP_PROCESSORID:
   case OP_RDRAND:
+  case OP_SYSCALL:
   case OP_THUNK:
+  case OP_VPCMPESTRX:
+  case OP_VPCMPISTRX:
   case OP_XGETBV: return LazyAFPAnalysis::Effect::Disables;
   default: return LazyAFPAnalysis::Effect::None;
   }

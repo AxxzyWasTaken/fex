@@ -2392,7 +2392,11 @@ DEF_OP(MemCpy) {
         // Length counts elements, while the distance is in bytes.
         cmp(ARMEmitter::Size::i64Bit, TMP1, Length.X(), ARMEmitter::ShiftType::LSL, FEXCore::ilog2(Size));
         mov(TMP1, Length.X());
-        (void)bc(ARMEmitter::Condition::CC_LT, &OverlapCase);
+        if (CTX->HostFeatures.SupportsHBC) {
+          (void)bc(ARMEmitter::Condition::CC_LT, &OverlapCase);
+        } else {
+          (void)b(ARMEmitter::Condition::CC_LT, &OverlapCase);
+        }
 
         // If doing something larger than a byte copy, then we need to scale
         // the counter value accordingly to convert it to bytes.

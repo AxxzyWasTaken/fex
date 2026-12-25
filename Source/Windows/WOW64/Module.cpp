@@ -909,6 +909,9 @@ void BTCpuThreadInit() {
   if (CPUFeatures) {
     CPUFeatures->EnableAPFLGForCurrentThread();
   }
+  if (CTX && CTX->IsHardwareTSOSupported()) {
+    FEX::Windows::UnixLib::TryEnableHardwareTSO();
+  }
 
   static constexpr size_t DefaultWow64CS {4};
   std::scoped_lock Lock(ThreadCreationMutex);

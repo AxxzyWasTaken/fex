@@ -56,6 +56,9 @@ constexpr NTSTATUS STATUS_INTERNAL_ERROR = 0xC00000E5;
 #ifndef AT_HWCAP3
 #define AT_HWCAP3 29
 #endif
+#ifndef HWCAP_CPUID
+#define HWCAP_CPUID (1UL << 11)
+#endif
 #ifndef HWCAP3_APPLE_APFLG
 #define HWCAP3_APPLE_APFLG (1UL << 63)
 #endif
@@ -251,6 +254,42 @@ static NTSTATUS FEXUnixLib_SetAPFLGControlHandler(void* _Args) {
 #endif
 }
 
+static NTSTATUS FEXUnixLib_GetCPUFeatureRegistersHandler(void* _Args) {
+#ifdef __aarch64__
+  if (!_Args || !(getauxval(AT_HWCAP) & HWCAP_CPUID)) {
+    return STATUS_NOT_SUPPORTED;
+  }
+
+  auto* Args = reinterpret_cast<FEXUnixLib_CPUFeatureRegisters*>(_Args);
+#define READ_SYSREG(dst, reg)                          \
+  do {                                                 \
+    uint64_t Val {};                                   \
+    __asm__ __volatile__("mrs %0, " #reg : "=r"(Val)); \
+    (dst) = Val;                                       \
+  } while (0)
+
+  READ_SYSREG(Args->ISAR0, s3_0_c0_c6_0);
+  READ_SYSREG(Args->ISAR1, s3_0_c0_c6_1);
+  READ_SYSREG(Args->ISAR2, s3_0_c0_c6_2);
+  READ_SYSREG(Args->PFR0, s3_0_c0_c4_0);
+  READ_SYSREG(Args->PFR1, s3_0_c0_c4_1);
+  READ_SYSREG(Args->MMFR0, s3_0_c0_c7_0);
+  READ_SYSREG(Args->MMFR1, s3_0_c0_c7_1);
+  READ_SYSREG(Args->MMFR2, s3_0_c0_c7_2);
+  Args->ZFR0 = 0;
+  if (((Args->PFR0 >> 32) & 0xFULL) != 0) {
+    READ_SYSREG(Args->ZFR0, s3_0_c0_c4_4);
+  }
+  READ_SYSREG(Args->CTR, s3_3_c0_c0_1);
+  READ_SYSREG(Args->MIDR, s3_0_c0_c0_0);
+#undef READ_SYSREG
+  return STATUS_SUCCESS;
+#else
+  (void)_Args;
+  return STATUS_NOT_SUPPORTED;
+#endif
+}
+
 extern "C" const unixlib_entry_t __wine_unix_call_funcs[] = {
   FEXUnixLib_SetHardwareTSOControlHandler,
   FEXUnixLib_SetKernelUnalignedAtomicControlHandler,
@@ -264,6 +303,7 @@ extern "C" const unixlib_entry_t __wine_unix_call_funcs[] = {
   FEXUnixLib_EnableAPFLGHandler,
   FEXUnixLib_SetAPFLGControlHandler,
   FEXUnixLib_UnmapFileHandler,
+  FEXUnixLib_GetCPUFeatureRegistersHandler,
 };
 
 static_assert(sizeof(__wine_unix_call_funcs) / sizeof(__wine_unix_call_funcs[0]) == ToUnderlying(FEXUnixLibFunctions::MAX));

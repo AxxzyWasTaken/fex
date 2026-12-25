@@ -16,6 +16,7 @@ enum class FEXUnixLibFunctions : uint32_t {
   EnableAPFLG,
   SetAPFLGControl,
   UnmapFile,
+  GetCPUFeatureRegisters,
   MAX,
 };
 
@@ -96,3 +97,18 @@ struct FEXUnixLib_CheckSupportsTPIDRRO_CPU {
   uint32_t Result;
 };
 static_assert(sizeof(FEXUnixLib_CheckSupportsTPIDRRO_CPU) == 4);
+
+struct FEXUnixLib_CPUFeatureRegisters {
+  uint64_t ISAR0;
+  uint64_t ISAR1;
+  uint64_t ISAR2;
+  uint64_t PFR0;
+  uint64_t PFR1;
+  uint64_t MMFR0;
+  uint64_t MMFR1;
+  uint64_t MMFR2;
+  uint64_t ZFR0;
+  uint64_t CTR;
+  uint64_t MIDR;
+};
+static_assert(sizeof(FEXUnixLib_CPUFeatureRegisters) == 88);

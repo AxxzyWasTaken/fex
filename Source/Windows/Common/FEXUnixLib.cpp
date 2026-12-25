@@ -358,4 +358,13 @@ size_t DetectHostPageSize() {
   return FEXCore::Utils::FEX_PAGE_SIZE;
 }
 
+bool GetCPUFeatureRegisters(FEXUnixLib_CPUFeatureRegisters* Out) {
+  if (!Out || !SupportsFunction(FEXUnixLibFunctions::GetCPUFeatureRegisters)) {
+    return false;
+  }
+
+  *Out = {};
+  return Call(FEXUnixLibFunctions::GetCPUFeatureRegisters, Out) == STATUS_SUCCESS;
+}
+
 } // namespace FEX::Windows::UnixLib

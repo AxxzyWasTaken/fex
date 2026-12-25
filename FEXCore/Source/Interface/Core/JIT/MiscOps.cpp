@@ -12,6 +12,7 @@ $end_info$
 #include "Interface/Context/Context.h"
 #include "Interface/Core/JIT/DebugData.h"
 #include "Interface/Core/JIT/JITClass.h"
+#include "Interface/Core/JIT/WFETClamp.h"
 
 #include <FEXCore/Core/SignalDelegator.h>
 #include <FEXCore/Debug/InternalThreadState.h>
@@ -21,22 +22,66 @@ namespace FEXCore::CPU {
 
 DEF_OP(WFET) {
   auto Op = IROp->C<IR::IROp_WFET>();
+  const auto Dst = GetReg(Node);
   const auto Lower = GetReg(Op->Lower);
   const auto Upper = GetReg(Op->Upper);
 
-  // Combine registers.
+  // Combine EDX:EAX into the 64-bit unsigned target TSC (upper 32 bits ignored).
   mov(ARMEmitter::Size::i64Bit, TMP1, Lower);
   bfi(ARMEmitter::Size::i64Bit, TMP1, Upper, 32, 32);
   if (CTX->Config.TSCScale) {
-    // Scale back to ARM64 TSC scale if necessary
+    // Scale back to ARM64 CNTVCT_EL0 counter ticks.
     lsr(ARMEmitter::Size::i64Bit, TMP1, TMP1, CTX->Config.TSCScale);
   }
 
+  auto ReadCounter = [this](ARMEmitter::Register Reg) {
+    if (CTX->HostFeatures.SupportsECV) {
+      mrs(Reg, ARMEmitter::SystemRegister::CNTVCTSS_EL0);
+    } else {
+      isb();
+      mrs(Reg, ARMEmitter::SystemRegister::CNTVCT_EL0);
+    }
+  };
+
+  // Clamp wait duration to an IA32_UMWAIT_CONTROL-compatible OS max-time window so
+  // large or UINT64_MAX deadlines never hang WFET indefinitely.
+  const uint64_t MaxCntDelta = GetWFETMaxCounterDelta(CTX->Config.TSCScale);
+
+  ARMEmitter::ForwardLabel Done;
+  ARMEmitter::ForwardLabel Unclamped;
+
+  // Default result: CF = 0 (not terminated by OS max-time limit).
+  movz(ARMEmitter::Size::i32Bit, Dst, 0);
+
+  // Read current virtual counter into TMP2.
+  ReadCounter(TMP2);
+
+  // Delta = TargetCnt - NowCnt. Skip waiting if TargetCnt <= NowCnt (unsigned).
+  subs(ARMEmitter::Size::i64Bit, TMP3, TMP1, TMP2);
+  (void)b(ARMEmitter::Condition::CC_LS, &Done);
+
+  // Compare Delta against MaxCntDelta.
+  LoadConstant(ARMEmitter::Size::i64Bit, TMP4, MaxCntDelta);
+  cmp(ARMEmitter::Size::i64Bit, TMP3, TMP4);
+  (void)b(ARMEmitter::Condition::CC_LS, &Unclamped);
+
+  // Clamped to OS deadline: Delta > MaxCntDelta implies NowCnt + MaxCntDelta < TargetCnt <= UINT64_MAX.
+  add(ARMEmitter::Size::i64Bit, TMP1, TMP2, TMP4);
+  clrex();
+  wfet(TMP1);
+
+  // Intel SDM: CF = 1 iff clamped to OS deadline and counter reached or exceeded it on wake.
+  ReadCounter(TMP2);
+  cmp(ARMEmitter::Size::i64Bit, TMP2, TMP1);
+  cset(ARMEmitter::Size::i32Bit, Dst, ARMEmitter::Condition::CC_HS);
+  (void)b(&Done);
+
+  (void)Bind(&Unclamped);
   // Clear the exclusive monitor so it can't spuriously wake up with that event.
   clrex();
-
-  // Execute wfet to wait until the TSC.
   wfet(TMP1);
+
+  (void)Bind(&Done);
 }
 
 DEF_OP(Fence) {
