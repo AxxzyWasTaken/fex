@@ -1,0 +1,118 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "EnabledHostFeatures": [
+      "FLAGM",
+      "FLAGM2"
+    ],
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "RPRES",
+      "AFP",
+      "CSSC",
+      "APFLG"
+    ]
+  },
+  "Comment": [
+    "Hot/cold block layout and CondJump fallthrough inversion tests"
+  ],
+  "Instructions": {
+    "Hot loop with interleaved cold exit and trap": {
+      "x86InstructionCount": 14,
+      "ExpectedInstructionCount": 15,
+      "Comment": [
+        "Loop blocks pack contiguously after entry, hot CondJumps invert to fallthrough, and cold exit/trap sink after loop"
+      ],
+      "x86Insts": [
+        "test rcx, rcx",
+        "jnz .loop",
+        "mov eax, -1",
+        "ret",
+        ".loop:",
+        "cmp qword [rdi], 0",
+        "jne .body",
+        "ud2",
+        ".body:",
+        "add rax, [rdi]",
+        "add rdi, 8",
+        "dec rcx",
+        "jnz .loop",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "subs x26, x7, #0x0 (0)",
+        "b.eq #+0x4c",
+        "ldr x27, [x11]",
+        "subs x26, x27, #0x0 (0)",
+        "b.eq #+0x5c",
+        "ldr x20, [x11]",
+        "add x4, x4, x20",
+        "adds x11, x11, #0x8 (8)",
+        "cset x20, lo",
+        "subs x26, x7, #0x1 (1)",
+        "rmif x20, #63, #nzCv",
+        "mov x27, x7",
+        "mov x7, x26",
+        "b.ne #-0x2c",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "CondJump tbz fallthrough inversion": {
+      "x86InstructionCount": 12,
+      "ExpectedInstructionCount": 5,
+      "Comment": [
+        "Hot continuation placed immediately after CondJump inverts tbnz+b into a single tbz"
+      ],
+      "x86Insts": [
+        "test edi, 0x10",
+        "jnz .hot",
+        "xor eax, eax",
+        "ret",
+        ".hot:",
+        "add eax, edi",
+        "test rdx, rdx",
+        "jnz .tail",
+        "ret",
+        ".tail:",
+        "add eax, 10",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "tbz w11, #4, #+0x28",
+        "add w4, w4, w11",
+        "subs x26, x5, #0x0 (0)",
+        "b.ne #+0x3c",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "CondJump cbz fallthrough inversion": {
+      "x86InstructionCount": 12,
+      "ExpectedInstructionCount": 5,
+      "Comment": [
+        "Hot continuation placed immediately after CondJump inverts cbnz+b into a single cbz"
+      ],
+      "x86Insts": [
+        "test rdi, rdi",
+        "jnz .hot",
+        "xor eax, eax",
+        "ret",
+        ".hot:",
+        "add eax, 1",
+        "test rdx, rdx",
+        "jnz .tail",
+        "ret",
+        ".tail:",
+        "add eax, 10",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "cbz x11, #+0x28",
+        "add w4, w4, #0x1 (1)",
+        "subs x26, x5, #0x0 (0)",
+        "b.ne #+0x3c",
+        "ldr x20, [x8], #8"
+      ]
+    }
+  }
+}

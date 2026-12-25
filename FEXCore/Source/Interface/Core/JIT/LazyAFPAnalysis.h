@@ -141,8 +141,9 @@ inline constexpr auto LazyAFPOps = [] {
 }();
 
 // CanAssume(ID) is false for blocks that can be entered, or resumed, with AFP disabled.
-template<typename F>
-inline void AnalyzeLazyAFP(const IR::IRListView& IR, F&& CanAssume, LazyAFPAnalysis& Out) {
+// IsCondJumpInverted(BlockID, Jump) is true when CondJump emits FalseBlock as taken and TrueBlock as fallthrough.
+template<typename F, typename InvertPred>
+inline void AnalyzeLazyAFP(const IR::IRListView& IR, F&& CanAssume, InvertPred&& IsCondJumpInverted, LazyAFPAnalysis& Out) {
   using Effect = LazyAFPAnalysis::Effect;
   const uint32_t BlockCount = IR.GetHeader()->BlockCount;
   auto& Blocks = Out.Blocks;
@@ -169,8 +170,9 @@ inline void AnalyzeLazyAFP(const IR::IRListView& IR, F&& CanAssume, LazyAFPAnaly
         Block.NumSuccs = 1;
       } else {
         const auto* Jump = IROp->template C<IR::IROp_CondJump>();
-        Block.Succs[0] = BlockID(Jump->TrueBlock);
-        Block.Succs[1] = BlockID(Jump->FalseBlock);
+        const bool Inverted = IsCondJumpInverted(BlockOp->ID, Jump);
+        Block.Succs[0] = BlockID(Inverted ? Jump->FalseBlock : Jump->TrueBlock);
+        Block.Succs[1] = BlockID(Inverted ? Jump->TrueBlock : Jump->FalseBlock);
         Block.NumSuccs = 2;
       }
     }
@@ -216,6 +218,11 @@ inline void AnalyzeLazyAFP(const IR::IRListView& IR, F&& CanAssume, LazyAFPAnaly
       }
     }
   }
+}
+
+template<typename F>
+inline void AnalyzeLazyAFP(const IR::IRListView& IR, F&& CanAssume, LazyAFPAnalysis& Out) {
+  AnalyzeLazyAFP(IR, std::forward<F>(CanAssume), [](uint32_t, const IR::IROp_CondJump*) { return false; }, Out);
 }
 
 } // namespace FEXCore::CPU

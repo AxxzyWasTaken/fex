@@ -521,22 +521,36 @@ void Arm64JITCore::EmitFloatFlags(IR::CondClass Cond, uint8_t Flags) {
 DEF_OP(CondJump) {
   auto Op = IROp->C<IR::IROp_CondJump>();
 
-  EnsureAFPForTarget(Op->TrueBlock);
+  IR::CondClass TakenCond = Op->Cond;
+  auto TakenBlock = Op->TrueBlock;
+  auto FallthroughBlock = Op->FalseBlock;
+  uint8_t TakenFloatFlags = Op->TrueFloatFlags;
+  uint8_t FallthroughFloatFlags = Op->FalseFloatFlags;
 
-  auto TrueTargetLabel = JumpTarget(Op->TrueBlock);
+  if (ShouldInvertCondJump(CurrentEmittedBlockID, Op)) {
+    if (const auto Inverted = InvertCondClass(Op->Cond); Inverted.has_value()) {
+      TakenCond = *Inverted;
+      std::swap(TakenBlock, FallthroughBlock);
+      std::swap(TakenFloatFlags, FallthroughFloatFlags);
+    }
+  }
 
-  if (Op->TrueFloatFlags) {
+  EnsureAFPForTarget(TakenBlock);
+
+  auto TakenTargetLabel = JumpTarget(TakenBlock);
+
+  if (TakenFloatFlags) {
     LOGMAN_THROW_A_FMT(Op->FromNZCV, "CondJump: Float flags without a compare");
     auto& Stub = PendingFloatFlagsStubs.emplace_back(PendingFloatFlagsStub {
       .Label = {},
-      .Target = TrueTargetLabel,
-      .Cond = Op->Cond,
-      .Flags = Op->TrueFloatFlags,
+      .Target = TakenTargetLabel,
+      .Cond = TakenCond,
+      .Flags = TakenFloatFlags,
       .PinnedFPRSlots = CurrentPinnedSlots,
     });
-    b_OrRestart(MapCC(Op->Cond), &Stub.Label);
+    b_OrRestart(MapCC(TakenCond), &Stub.Label);
   } else if (Op->FromNZCV) {
-    b_OrRestart(MapCC(Op->Cond), TrueTargetLabel);
+    b_OrRestart(MapCC(TakenCond), TakenTargetLabel);
   } else {
     uint64_t Const;
     const bool isConst = IsInlineConstant(Op->Cmp2, &Const);
@@ -547,37 +561,37 @@ DEF_OP(CondJump) {
     LOGMAN_THROW_A_FMT(IsGPR(Op->Cmp1), "CondJump: Expected GPR");
     LOGMAN_THROW_A_FMT(isConst, "CondJump: Expected constant source");
 
-    if (Op->Cond == IR::CondClass::EQ) {
+    if (TakenCond == IR::CondClass::EQ) {
       LOGMAN_THROW_A_FMT(Const == 0, "CondJump: Expected 0 source");
-      cbz_OrRestart(Size, Reg, TrueTargetLabel);
-    } else if (Op->Cond == IR::CondClass::NEQ) {
+      cbz_OrRestart(Size, Reg, TakenTargetLabel);
+    } else if (TakenCond == IR::CondClass::NEQ) {
       LOGMAN_THROW_A_FMT(Const == 0, "CondJump: Expected 0 source");
-      cbnz_OrRestart(Size, Reg, TrueTargetLabel);
-    } else if (Op->Cond == IR::CondClass::TSTZ) {
+      cbnz_OrRestart(Size, Reg, TakenTargetLabel);
+    } else if (TakenCond == IR::CondClass::TSTZ) {
       LOGMAN_THROW_A_FMT(Const < 64, "CondJump: Expected valid bit source");
-      tbz_OrRestart(Reg, Const, TrueTargetLabel);
-    } else if (Op->Cond == IR::CondClass::TSTNZ) {
+      tbz_OrRestart(Reg, Const, TakenTargetLabel);
+    } else if (TakenCond == IR::CondClass::TSTNZ) {
       LOGMAN_THROW_A_FMT(Const < 64, "CondJump: Expected valid bit source");
-      tbnz_OrRestart(Reg, Const, TrueTargetLabel);
+      tbnz_OrRestart(Reg, Const, TakenTargetLabel);
     } else {
       LOGMAN_THROW_A_FMT(false, "CondJump expected simple condition");
     }
   }
 
-  if (Op->FalseFloatFlags) {
+  if (FallthroughFloatFlags) {
     IR::CondClass Inverse {};
-    switch (Op->Cond) {
+    switch (TakenCond) {
     case IR::CondClass::FGT: Inverse = IR::CondClass::FLEU; break;
     case IR::CondClass::FGE: Inverse = IR::CondClass::FLU; break;
     case IR::CondClass::FLU: Inverse = IR::CondClass::FGE; break;
     case IR::CondClass::FLEU: Inverse = IR::CondClass::FGT; break;
     default: LOGMAN_THROW_A_FMT(false, "CondJump: Float flags for another condition"); break;
     }
-    EmitFloatFlags(Inverse, Op->FalseFloatFlags);
+    EmitFloatFlags(Inverse, FallthroughFloatFlags);
   }
 
-  EnsureAFPForTarget(Op->FalseBlock);
-  PendingTargetLabel = JumpTarget(Op->FalseBlock);
+  EnsureAFPForTarget(FallthroughBlock);
+  PendingTargetLabel = JumpTarget(FallthroughBlock);
 }
 
 DEF_OP(Syscall) {
