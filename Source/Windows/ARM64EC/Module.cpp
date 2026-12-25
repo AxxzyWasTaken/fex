@@ -475,10 +475,27 @@ struct FusedTrackedPage {
   uint64_t AllocBase {};
   uint32_t ExpectedProt {};
 };
-constexpr size_t MAX_FUSED_TRACKED_PAGES = 1024;
+constexpr size_t MAX_FUSED_TRACKED_PAGES = 4096;
 std::array<FusedTrackedPage, MAX_FUSED_TRACKED_PAGES> FusedTrackedPages {};
 size_t FusedTrackedPageCount {0}; // Guarded by ThreadCreationMutex
 std::atomic<bool> FusedEntryGloballyRevoked {false};
+
+// Verifies via fault-safe guest reads that `SlotAddr` is the PE32+ CHPE
+// `IMAGE_ARM64EC_METADATA::__os_arm64x_dispatch_ret` slot of the image at `ImageBase`.
+bool IsImageChpeDispatchRetSlot(uint64_t ImageBase, uint64_t SlotAddr) {
+  if (!ImageBase || SlotAddr < ImageBase || (SlotAddr & 7ULL) != 0) {
+    return false;
+  }
+  uint32_t DispatchRetRva {};
+  const auto ReadGuest = [](uint64_t Addr, void* Dst, size_t Len) -> bool {
+    return Addr != 0 && Addr < (1ULL << 47) && Len <= (1ULL << 47) - Addr &&
+           FEXCore::FaultSafeGuestRead::CopyGuestBytes(Dst, reinterpret_cast<const void*>(Addr), Len) == Len;
+  };
+  if (!FEXCore::ParsePeImageChpeDispatchRetRva(ImageBase, ReadGuest, DispatchRetRva)) {
+    return false;
+  }
+  return ImageBase + DispatchRetRva == SlotAddr;
+}
 
 void ApplyFusedEntryPointersToThread(FEXCore::Core::InternalThreadState* Thread) {
   if (!Thread) {
@@ -537,12 +554,18 @@ bool TryTrackFusedEntryPagesLocked(uint64_t AllocBase, uint64_t NativeECAddr, ui
 
   std::array<FusedTrackedPage, 8> ToInsert {};
   size_t InsertCount = 0;
+  std::array<size_t, 8> ToPromote {};
+  size_t PromoteCount = 0;
   for (size_t i = 0; i < NeededCount; ++i) {
     bool Exists = false;
     for (size_t j = 0; j < FusedTrackedPageCount; ++j) {
       if (FusedTrackedPages[j].Page == Needed[i].Page) {
         if (FusedTrackedPages[j].ExpectedProt != Needed[i].ExpectedProt) {
-          return false;
+          if (FusedTrackedPages[j].ExpectedProt == PAGE_WRITECOPY && Needed[i].ExpectedProt == PAGE_READWRITE) {
+            ToPromote[PromoteCount++] = j;
+          } else {
+            return false;
+          }
         }
         Exists = true;
         break;
@@ -555,6 +578,9 @@ bool TryTrackFusedEntryPagesLocked(uint64_t AllocBase, uint64_t NativeECAddr, ui
 
   if (FusedTrackedPageCount + InsertCount > MAX_FUSED_TRACKED_PAGES) {
     return false;
+  }
+  for (size_t i = 0; i < PromoteCount; ++i) {
+    FusedTrackedPages[ToPromote[i]].ExpectedProt = PAGE_READWRITE;
   }
   for (size_t i = 0; i < InsertCount; ++i) {
     FusedTrackedPages[FusedTrackedPageCount++] = ToInsert[i];
@@ -1858,15 +1884,21 @@ public:
     }
 
     // Verify that the `$ientry_thunk`'s GOT/IAT slot points to FEX's RetToEntryThunk and resides
-    // in a read-only (non-writable, non-guard) committed page of the same MEM_IMAGE so any patch
-    // must go through VirtualProtect -> NotifyMemoryProtect -> RevokeFusedEntriesInRangeLocked.
+    // in a committed, non-guard page of the same MEM_IMAGE:
+    //  a) Read-only (`PAGE_READONLY` / `PAGE_EXECUTE_READ`, e.g. MSVC `.rdata`/`.mrdata`), or
+    //  b) Writable (`PAGE_READWRITE` / `PAGE_WRITECOPY`, e.g. Wine/llvm-mingw `.data`) when the
+    //     slot is the image's PE CHPE `IMAGE_ARM64EC_METADATA::__os_arm64x_dispatch_ret`.
     if ((Ver.GotSlotAddress & 7ULL) != 0 || Ver.GotSlotAddress >= (1ULL << 47)) {
       return Result;
     }
     MEMORY_BASIC_INFORMATION GotInfo {};
     if (!::VirtualQuery(reinterpret_cast<LPCVOID>(Ver.GotSlotAddress), &GotInfo, sizeof(GotInfo)) || GotInfo.State != MEM_COMMIT ||
-        GotInfo.Type != MEM_IMAGE || GotInfo.AllocationBase != TargetInfo.AllocationBase ||
-        (GotInfo.Protect != PAGE_READONLY && GotInfo.Protect != PAGE_EXECUTE_READ)) {
+        GotInfo.Type != MEM_IMAGE || GotInfo.AllocationBase != TargetInfo.AllocationBase) {
+      return Result;
+    }
+    const bool GotProtReadOnly = (GotInfo.Protect == PAGE_READONLY || GotInfo.Protect == PAGE_EXECUTE_READ);
+    const bool GotProtWritable = (GotInfo.Protect == PAGE_READWRITE || GotInfo.Protect == PAGE_WRITECOPY);
+    if (!GotProtReadOnly && !GotProtWritable) {
       return Result;
     }
     const uintptr_t GotEnd = reinterpret_cast<uintptr_t>(GotInfo.BaseAddress) + GotInfo.RegionSize;
@@ -1877,6 +1909,9 @@ public:
     if (FEXCore::FaultSafeGuestRead::CopyGuestBytes(&GotTarget, reinterpret_cast<const void*>(Ver.GotSlotAddress), sizeof(GotTarget)) !=
           sizeof(GotTarget) ||
         GotTarget != reinterpret_cast<uint64_t>(&RetToEntryThunk)) {
+      return Result;
+    }
+    if (!GotProtReadOnly && !IsImageChpeDispatchRetSlot(reinterpret_cast<uint64_t>(TargetInfo.AllocationBase), Ver.GotSlotAddress)) {
       return Result;
     }
 

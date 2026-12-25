@@ -23,6 +23,7 @@ namespace {
 using FEXCore::Arm64ECPureLeafSafety;
 using FEXCore::Arm64ECStandardEntryThunkKind;
 using FEXCore::IsUnmodifiedArm64ECFfs;
+using FEXCore::ParsePeImageChpeDispatchRetRva;
 using FEXCore::VerifyArm64ECEntryThunk;
 using FEXCore::VerifyArm64ECPureLeafSafety;
 
@@ -123,6 +124,21 @@ TEST_CASE("Arm64ECEntryThunk - Verify all 10 standard LLVM and direct stack-arg 
     {Arm64ECStandardEntryThunkKind::Int6, {EncodeLdpSImm64(4, 5, 4, 0x20)}, true, 16, 16, PosGotSlot, 0},
     {Arm64ECStandardEntryThunkKind::Int7, {EncodeLdrUImm64(6, 4, 0x30), EncodeLdpSImm64(4, 5, 4, 0x20)}, true, 16, 16, PosGotSlot, 2},
     {Arm64ECStandardEntryThunkKind::Void8, {EncodeLdpSImm64(6, 7, 4, 0x30), EncodeLdpSImm64(4, 5, 4, 0x20)}, false, 16, 16, NegGotSlot, 0},
+    // Exact Wine / llvm-mingw ARM64EC encodings (`adrp x8; ldr x0/x1, [x8, #off]; mov x8, x0; ...; br x0/x1`):
+    {Arm64ECStandardEntryThunkKind::Void4, {}, false, 8, 0, PosGotSlot, 0},
+    {Arm64ECStandardEntryThunkKind::Int4, {}, true, 8, 1, PosGotSlot, 2},
+    {Arm64ECStandardEntryThunkKind::Void5, {EncodeLdrUImm64(4, 4, 0x20)}, false, 8, 0, PosGotSlot, 0},
+    {Arm64ECStandardEntryThunkKind::Int5, {EncodeLdrUImm64(4, 4, 0x20)}, true, 8, 1, PosGotSlot, 2},
+    {Arm64ECStandardEntryThunkKind::Void6, {EncodeLdpSImm64(8, 5, 4, 0x20), EncodeMovReg64(4, 8)}, false, 8, 0, PosGotSlot, 0},
+    {Arm64ECStandardEntryThunkKind::Int6, {EncodeLdpSImm64(8, 5, 4, 0x20), EncodeMovReg64(4, 8)}, true, 8, 1, PosGotSlot, 2},
+    {Arm64ECStandardEntryThunkKind::Void7, {EncodeLdpSImm64(8, 5, 4, 0x20), EncodeLdrUImm64(6, 4, 0x30), EncodeMovReg64(4, 8)}, false, 8, 0, NegGotSlot, 0},
+    {Arm64ECStandardEntryThunkKind::Int7, {EncodeLdpSImm64(8, 5, 4, 0x20), EncodeLdrUImm64(6, 4, 0x30), EncodeMovReg64(4, 8)}, true, 8, 1, NegGotSlot, 2},
+    {Arm64ECStandardEntryThunkKind::Void8, {EncodeLdpSImm64(8, 5, 4, 0x20), EncodeLdpSImm64(6, 7, 4, 0x30), EncodeMovReg64(4, 8)}, false, 8, 0, PosGotSlot, 0},
+    {Arm64ECStandardEntryThunkKind::Int8, {EncodeLdpSImm64(8, 5, 4, 0x20), EncodeLdpSImm64(6, 7, 4, 0x30), EncodeMovReg64(4, 8)}, true, 8, 1, PosGotSlot, 2},
+    // Scratch-base stack-arg shapes (`mov x16, x4; ldp/ldr ..., [x16, #0x20/0x30]`):
+    {Arm64ECStandardEntryThunkKind::Int6, {EncodeMovReg64(16, 4), EncodeLdpSImm64(4, 5, 16, 0x20)}, true, 8, 1, PosGotSlot, 2},
+    {Arm64ECStandardEntryThunkKind::Int7, {EncodeMovReg64(16, 4), EncodeLdpSImm64(4, 5, 16, 0x20), EncodeLdrUImm64(6, 16, 0x30)}, true, 8, 1, PosGotSlot, 2},
+    {Arm64ECStandardEntryThunkKind::Int8, {EncodeMovReg64(16, 4), EncodeLdpSImm64(4, 5, 16, 0x20), EncodeLdpSImm64(6, 7, 16, 0x30)}, true, 8, 1, PosGotSlot, 2},
     // `mov x8, x0` before `adrp x0` is valid because `x0` is copied before clobber:
     {Arm64ECStandardEntryThunkKind::Int4, {}, true, 0, 0, PosGotSlot, 0},
   };
@@ -217,6 +233,205 @@ TEST_CASE("Arm64ECEntryThunk - IsUnmodifiedArm64ECFfs validation") {
   CHECK_FALSE(IsUnmodifiedArm64ECFfs(0x0000'0001'807D'5000ULL, Patched.data(), Target));
   Patched[0] = 0xCC;
   CHECK_FALSE(IsUnmodifiedArm64ECFfs(0x0000'0001'807D'5000ULL, Patched.data(), Target));
+}
+
+TEST_CASE("Arm64ECEntryThunk - ParsePeImageChpeDispatchRetRva") {
+  auto WriteU16 = [](std::vector<uint8_t>& Buf, size_t Off, uint16_t Val) {
+    std::memcpy(Buf.data() + Off, &Val, sizeof(Val));
+  };
+  auto WriteU32 = [](std::vector<uint8_t>& Buf, size_t Off, uint32_t Val) {
+    std::memcpy(Buf.data() + Off, &Val, sizeof(Val));
+  };
+  auto WriteU64 = [](std::vector<uint8_t>& Buf, size_t Off, uint64_t Val) {
+    std::memcpy(Buf.data() + Off, &Val, sizeof(Val));
+  };
+
+  constexpr uint32_t PeOff = 0x80U;
+  constexpr uint32_t OptOff = PeOff + 0x18U;
+  constexpr uint32_t LoadCfgRva = 0x2000U;
+  constexpr uint32_t ChpeRva = 0x2200U;
+  constexpr uint32_t DispatchRetRva = 0x5018U;
+  constexpr uint32_t ImageSize = 0x8000U;
+
+  auto MakePeImage = [&](uint64_t ImageBase, uint32_t LoadCfgSize, uint32_t ChpeVersion) {
+    std::vector<uint8_t> Img(ImageSize, 0);
+    // DOS header
+    WriteU16(Img, 0x00, 0x5A4DU);
+    WriteU32(Img, 0x3C, PeOff);
+    // NT signature + IMAGE_FILE_HEADER
+    WriteU32(Img, PeOff + 0x00, 0x00004550U);
+    WriteU16(Img, PeOff + 0x14, 0x00F0U); // SizeOfOptionalHeader (PE32+ standard 240B)
+    // IMAGE_OPTIONAL_HEADER64
+    WriteU16(Img, OptOff + 0x00, 0x020BU); // PE32+
+    WriteU32(Img, OptOff + 0x38, ImageSize);
+    WriteU32(Img, OptOff + 0x6C, 16U); // NumberOfRvaAndSizes
+    // DataDirectory[10] = IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG
+    WriteU32(Img, OptOff + 0x70 + 10U * 8U, LoadCfgRva);
+    WriteU32(Img, OptOff + 0x70 + 10U * 8U + 4U, LoadCfgSize);
+    // IMAGE_LOAD_CONFIG_DIRECTORY64
+    WriteU32(Img, LoadCfgRva + 0x00, LoadCfgSize);
+    WriteU64(Img, LoadCfgRva + 0xC8, ImageBase + ChpeRva);
+    // IMAGE_ARM64EC_METADATA
+    WriteU32(Img, ChpeRva + 0x00, ChpeVersion);
+    WriteU32(Img, ChpeRva + 0x18, DispatchRetRva);
+    return Img;
+  };
+
+  // 1. Valid Wine ARM64EC DLL (CHPE v2, LoadConfig 0x140, .data __os_arm64x_dispatch_ret slot).
+  {
+    constexpr uint64_t WineBase = 0x0000'6FFF'F000'0000ULL;
+    const auto Img = MakePeImage(WineBase, 0x140U, 2U);
+    uint32_t ParsedRva = 0;
+    CHECK(ParsePeImageChpeDispatchRetRva(Img.data(), Img.size(), WineBase, ParsedRva));
+    CHECK(ParsedRva == DispatchRetRva);
+    CHECK(WineBase + ParsedRva == WineBase + DispatchRetRva);
+    CHECK(WineBase + ParsedRva != WineBase + DispatchRetRva + 8U);
+  }
+
+  // 2. Valid llvm-mingw ARM64EC DLL (CHPE v1, LoadConfig 0x138, relocated non-default base).
+  {
+    constexpr uint64_t RelocBase = 0x0000'7FFE'1234'0000ULL;
+    const auto Img = MakePeImage(RelocBase, 0x138U, 1U);
+    uint32_t ParsedRva = 0;
+    CHECK(ParsePeImageChpeDispatchRetRva(Img.data(), Img.size(), RelocBase, ParsedRva));
+    CHECK(ParsedRva == DispatchRetRva);
+  }
+
+  // 3. Reject invalid DOS header, bad/small/wrapping e_lfanew, and null/zero args.
+  {
+    constexpr uint64_t Base = 0x0000'0001'8000'0000ULL;
+    uint32_t ParsedRva = 0xDEADU;
+    CHECK_FALSE(ParsePeImageChpeDispatchRetRva(nullptr, ImageSize, Base, ParsedRva));
+    CHECK(ParsedRva == 0);
+
+    auto Img = MakePeImage(Base, 0x140U, 2U);
+    CHECK_FALSE(ParsePeImageChpeDispatchRetRva(Img.data(), Img.size(), 0, ParsedRva));
+
+    Img = MakePeImage(Base, 0x140U, 2U);
+    WriteU16(Img, 0x00, 0x4D5AU); // Wrong DOS magic
+    CHECK_FALSE(ParsePeImageChpeDispatchRetRva(Img.data(), Img.size(), Base, ParsedRva));
+
+    Img = MakePeImage(Base, 0x140U, 2U);
+    WriteU32(Img, 0x3C, 0x20U); // e_lfanew overlaps DOS header
+    CHECK_FALSE(ParsePeImageChpeDispatchRetRva(Img.data(), Img.size(), Base, ParsedRva));
+
+    Img = MakePeImage(Base, 0x140U, 2U);
+    WriteU32(Img, 0x3C, 0xFFFF'FF80U); // e_lfanew overflows 32-bit add
+    CHECK_FALSE(ParsePeImageChpeDispatchRetRva(Img.data(), Img.size(), Base, ParsedRva));
+
+    Img = MakePeImage(Base, 0x140U, 2U);
+    WriteU32(Img, 0x3C, ImageSize - 0x40U); // NT header extends past image
+    CHECK_FALSE(ParsePeImageChpeDispatchRetRva(Img.data(), Img.size(), Base, ParsedRva));
+  }
+
+  // 4. Reject invalid NT signature, PE32 (0x010B), small OptionalHeader, too few data directories, and bad LoadConfig directory.
+  {
+    constexpr uint64_t Base = 0x0000'0001'8000'0000ULL;
+    uint32_t ParsedRva = 0;
+
+    auto Img = MakePeImage(Base, 0x140U, 2U);
+    WriteU32(Img, PeOff + 0x00, 0x0000454EU); // Bad NT signature
+    CHECK_FALSE(ParsePeImageChpeDispatchRetRva(Img.data(), Img.size(), Base, ParsedRva));
+
+    Img = MakePeImage(Base, 0x140U, 2U);
+    WriteU16(Img, OptOff + 0x00, 0x010BU); // PE32 instead of PE32+
+    CHECK_FALSE(ParsePeImageChpeDispatchRetRva(Img.data(), Img.size(), Base, ParsedRva));
+
+    Img = MakePeImage(Base, 0x140U, 2U);
+    WriteU16(Img, PeOff + 0x14, 0x00C0U); // SizeOfOptionalHeader < 0xC8
+    CHECK_FALSE(ParsePeImageChpeDispatchRetRva(Img.data(), Img.size(), Base, ParsedRva));
+
+    Img = MakePeImage(Base, 0x140U, 2U);
+    WriteU32(Img, OptOff + 0x6C, 10U); // NumberOfRvaAndSizes <= 10
+    CHECK_FALSE(ParsePeImageChpeDispatchRetRva(Img.data(), Img.size(), Base, ParsedRva));
+
+    Img = MakePeImage(Base, 0x140U, 2U);
+    WriteU32(Img, OptOff + 0x70 + 10U * 8U, 0U); // Zero LoadConfig RVA
+    CHECK_FALSE(ParsePeImageChpeDispatchRetRva(Img.data(), Img.size(), Base, ParsedRva));
+
+    Img = MakePeImage(Base, 0x140U, 2U);
+    WriteU32(Img, OptOff + 0x70 + 10U * 8U + 4U, 0xC8U); // LoadConfigDirSize < 0xD0
+    CHECK_FALSE(ParsePeImageChpeDispatchRetRva(Img.data(), Img.size(), Base, ParsedRva));
+
+    Img = MakePeImage(Base, 0x140U, 2U);
+    WriteU32(Img, OptOff + 0x70 + 10U * 8U, ImageSize - 0x40U); // LoadConfig straddles SizeOfImage
+    CHECK_FALSE(ParsePeImageChpeDispatchRetRva(Img.data(), Img.size(), Base, ParsedRva));
+  }
+
+  // 5. Reject short LoadConfig.Size, invalid CHPEMetadataPointer, CHPE Version == 0, and bad __os_arm64x_dispatch_ret RVA.
+  {
+    constexpr uint64_t Base = 0x0000'0001'8000'0000ULL;
+    uint32_t ParsedRva = 0;
+
+    auto Img = MakePeImage(Base, 0x140U, 2U);
+    WriteU32(Img, LoadCfgRva + 0x00, 0xC8U); // LoadConfig.Size < 0xD0
+    CHECK_FALSE(ParsePeImageChpeDispatchRetRva(Img.data(), Img.size(), Base, ParsedRva));
+
+    Img = MakePeImage(Base, 0x140U, 2U);
+    WriteU64(Img, LoadCfgRva + 0xC8, 0ULL); // Null CHPEMetadataPointer
+    CHECK_FALSE(ParsePeImageChpeDispatchRetRva(Img.data(), Img.size(), Base, ParsedRva));
+
+    Img = MakePeImage(Base, 0x140U, 2U);
+    WriteU64(Img, LoadCfgRva + 0xC8, Base); // CHPEMetadataPointer == ImageBase (RVA 0)
+    CHECK_FALSE(ParsePeImageChpeDispatchRetRva(Img.data(), Img.size(), Base, ParsedRva));
+
+    Img = MakePeImage(Base, 0x140U, 2U);
+    WriteU64(Img, LoadCfgRva + 0xC8, Base - 0x1000ULL); // Below ImageBase
+    CHECK_FALSE(ParsePeImageChpeDispatchRetRva(Img.data(), Img.size(), Base, ParsedRva));
+
+    Img = MakePeImage(Base, 0x140U, 2U);
+    WriteU64(Img, LoadCfgRva + 0xC8, Base + ImageSize - 0x10U); // CHPE metadata straddles SizeOfImage
+    CHECK_FALSE(ParsePeImageChpeDispatchRetRva(Img.data(), Img.size(), Base, ParsedRva));
+
+    Img = MakePeImage(Base, 0x140U, 0U); // Version == 0
+    CHECK_FALSE(ParsePeImageChpeDispatchRetRva(Img.data(), Img.size(), Base, ParsedRva));
+
+    Img = MakePeImage(Base, 0x140U, 2U);
+    WriteU32(Img, ChpeRva + 0x18, 0U); // Zero dispatch_ret RVA
+    CHECK_FALSE(ParsePeImageChpeDispatchRetRva(Img.data(), Img.size(), Base, ParsedRva));
+
+    Img = MakePeImage(Base, 0x140U, 2U);
+    WriteU32(Img, ChpeRva + 0x18, DispatchRetRva + 4U); // Misaligned (non-8B) dispatch_ret RVA
+    CHECK_FALSE(ParsePeImageChpeDispatchRetRva(Img.data(), Img.size(), Base, ParsedRva));
+
+    Img = MakePeImage(Base, 0x140U, 2U);
+    WriteU32(Img, ChpeRva + 0x18, ImageSize - 4U); // dispatch_ret 8B slot extends past SizeOfImage
+    CHECK_FALSE(ParsePeImageChpeDispatchRetRva(Img.data(), Img.size(), Base, ParsedRva));
+  }
+
+  // 6. Truncated buffer and fault-injecting ReadBytes callback failing at each of the 4 reads.
+  {
+    constexpr uint64_t Base = 0x0000'0001'8000'0000ULL;
+    const auto Img = MakePeImage(Base, 0x140U, 2U);
+    uint32_t ParsedRva = 0;
+
+    // Truncated right before CHPE metadata ends.
+    CHECK_FALSE(ParsePeImageChpeDispatchRetRva(Img.data(), ChpeRva + 0x18U, Base, ParsedRva));
+
+    // Inject fault on each of the 4 sequential reads (0=DOS, 1=NT, 2=LoadConfig, 3=CHPE); succeed when FailOnRead == 4.
+    for (int FailOnRead = 0; FailOnRead <= 4; ++FailOnRead) {
+      int ReadIdx = 0;
+      auto FaultingReader = [&](uint64_t Addr, void* Dst, size_t Len) -> bool {
+        if (ReadIdx++ == FailOnRead) {
+          return false;
+        }
+        if (Addr < Base || Addr - Base > Img.size() || Len > Img.size() - (Addr - Base)) {
+          return false;
+        }
+        std::memcpy(Dst, Img.data() + (Addr - Base), Len);
+        return true;
+      };
+      ParsedRva = 0xBADU;
+      const bool Ok = ParsePeImageChpeDispatchRetRva(Base, FaultingReader, ParsedRva);
+      if (FailOnRead < 4) {
+        CHECK_FALSE(Ok);
+        CHECK(ParsedRva == 0);
+      } else {
+        CHECK(Ok);
+        CHECK(ParsedRva == DispatchRetRva);
+      }
+    }
+  }
 }
 
 TEST_CASE("Arm64ECEntryThunk - VerifyArm64ECPureLeafSafety memory provenance") {

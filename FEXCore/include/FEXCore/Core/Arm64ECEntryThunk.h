@@ -53,7 +53,7 @@ namespace Detail {
   }
 
   constexpr bool IsFusedArgLoadReg(uint32_t Reg) {
-    return Reg >= 4U && Reg <= 8U;
+    return (Reg >= 4U && Reg <= 8U) || (Reg >= 10U && Reg <= 17U);
   }
 
 } // namespace Detail
@@ -90,7 +90,8 @@ inline bool IsUnmodifiedArm64ECFfs(uint64_t Address, const uint8_t Bytes[14], ui
 // exact epilogue, and `br xDst`).
 //
 // Rejects float/double/XMM/HVA/sret/vararg/9+-arg/custom thunks. Callers MUST still verify
-// that `*(uint64_t*)Result.GotSlotAddress == &RetToEntryThunk` in a read-only image page.
+// that `*(uint64_t*)Result.GotSlotAddress == &RetToEntryThunk` in either a read-only image page
+// or the image's PE CHPE `IMAGE_ARM64EC_METADATA::__os_arm64x_dispatch_ret` slot.
 inline Arm64ECEntryThunkVerification VerifyArm64ECEntryThunk(const uint32_t* Insns, size_t MaxInsns, uint64_t ThunkAddr) {
   Arm64ECEntryThunkVerification Fail {};
   if (!Insns || (ThunkAddr & 3ULL) != 0 || MaxInsns < 17) {
@@ -302,6 +303,131 @@ inline Arm64ECEntryThunkVerification VerifyArm64ECEntryThunk(const uint32_t* Ins
     .GotSlotAddress = PageBase + LdrOff,
     .VerifiedBytes = static_cast<uint32_t>(Idx * sizeof(uint32_t)),
   };
+}
+
+// Parses a mapped PE32+ image at `ImageBase` via caller-supplied fault-safe reader
+// `ReadBytes(uint64_t Addr, void* Dst, size_t Len) -> bool` and extracts the RVA of
+// `IMAGE_ARM64EC_METADATA::__os_arm64x_dispatch_ret` into `OutDispatchRetRva`.
+//
+// Used to authenticate writable (`.data`) `__os_arm64x_dispatch_ret` slots in Wine /
+// llvm-mingw ARM64EC DLLs while rejecting arbitrary writable pointers in the image.
+template<typename ReadBytesFn>
+inline bool ParsePeImageChpeDispatchRetRva(uint64_t ImageBase, ReadBytesFn&& ReadBytes, uint32_t& OutDispatchRetRva) {
+  OutDispatchRetRva = 0;
+  if (ImageBase == 0) {
+    return false;
+  }
+
+  constexpr uint32_t DosHeaderSize = 0x40U;
+  constexpr uint32_t NtFileHeaderSize = 0x18U;                                           // 4B signature + 20B IMAGE_FILE_HEADER
+  constexpr uint32_t OptDataDirOffset = 0x70U;                                           // offsetof(IMAGE_OPTIONAL_HEADER64, DataDirectory)
+  constexpr uint32_t LoadConfigDirIdx = 10U;                                             // IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG
+  constexpr uint32_t MinOptHeaderSize = OptDataDirOffset + (LoadConfigDirIdx + 1U) * 8U; // 0xC8
+  constexpr uint32_t NtHeadersPrefixSize = NtFileHeaderSize + MinOptHeaderSize;          // 0xE0
+  constexpr uint32_t LoadConfigChpePtrOffset = 0xC8U; // offsetof(IMAGE_LOAD_CONFIG_DIRECTORY64, CHPEMetadataPointer)
+  constexpr uint32_t MinLoadConfigSize = LoadConfigChpePtrOffset + sizeof(uint64_t); // 0xD0
+  constexpr uint32_t ChpeDispatchRetOffset = 0x18U; // offsetof(IMAGE_ARM64EC_METADATA, __os_arm64x_dispatch_ret)
+  constexpr uint32_t MinChpeMetaSize = ChpeDispatchRetOffset + sizeof(uint32_t); // 0x1C
+
+  uint8_t DosHdr[DosHeaderSize];
+  if (!ReadBytes(ImageBase, DosHdr, sizeof(DosHdr))) {
+    return false;
+  }
+
+  uint16_t DosMagic {};
+  uint32_t PeOffset {};
+  std::memcpy(&DosMagic, DosHdr + 0x00, sizeof(DosMagic));
+  std::memcpy(&PeOffset, DosHdr + 0x3C, sizeof(PeOffset));
+  if (DosMagic != 0x5A4DU || PeOffset < DosHeaderSize || PeOffset > (~uint32_t {0} - NtHeadersPrefixSize) ||
+      PeOffset > (~uint64_t {0} - ImageBase)) {
+    return false;
+  }
+
+  uint8_t NtHdr[NtHeadersPrefixSize];
+  if (!ReadBytes(ImageBase + PeOffset, NtHdr, sizeof(NtHdr))) {
+    return false;
+  }
+
+  uint32_t NtSig {};
+  uint16_t SizeOfOptHeader {};
+  std::memcpy(&NtSig, NtHdr + 0x00, sizeof(NtSig));
+  std::memcpy(&SizeOfOptHeader, NtHdr + 0x14, sizeof(SizeOfOptHeader));
+  if (NtSig != 0x00004550U || SizeOfOptHeader < MinOptHeaderSize) {
+    return false;
+  }
+
+  const uint8_t* OptHdr = NtHdr + NtFileHeaderSize;
+  uint16_t OptMagic {};
+  uint32_t SizeOfImage {};
+  uint32_t NumberOfRvaAndSizes {};
+  uint32_t LoadConfigRva {};
+  uint32_t LoadConfigDirSize {};
+  std::memcpy(&OptMagic, OptHdr + 0x00, sizeof(OptMagic));
+  std::memcpy(&SizeOfImage, OptHdr + 0x38, sizeof(SizeOfImage));
+  std::memcpy(&NumberOfRvaAndSizes, OptHdr + 0x6C, sizeof(NumberOfRvaAndSizes));
+  std::memcpy(&LoadConfigRva, OptHdr + OptDataDirOffset + LoadConfigDirIdx * 8U, sizeof(LoadConfigRva));
+  std::memcpy(&LoadConfigDirSize, OptHdr + OptDataDirOffset + LoadConfigDirIdx * 8U + 4U, sizeof(LoadConfigDirSize));
+
+  const uint64_t HeadersEnd = uint64_t {PeOffset} + NtFileHeaderSize + SizeOfOptHeader;
+  if (OptMagic != 0x020BU || SizeOfImage < HeadersEnd || SizeOfImage > (~uint64_t {0} - ImageBase) ||
+      NumberOfRvaAndSizes <= LoadConfigDirIdx || LoadConfigRva == 0 || LoadConfigDirSize < MinLoadConfigSize ||
+      LoadConfigRva >= SizeOfImage || (SizeOfImage - LoadConfigRva) < MinLoadConfigSize) {
+    return false;
+  }
+
+  uint8_t LoadConfig[MinLoadConfigSize];
+  if (!ReadBytes(ImageBase + LoadConfigRva, LoadConfig, sizeof(LoadConfig))) {
+    return false;
+  }
+
+  uint32_t LoadConfigStructSize {};
+  uint64_t ChpeMetadataPtr {};
+  std::memcpy(&LoadConfigStructSize, LoadConfig + 0x00, sizeof(LoadConfigStructSize));
+  std::memcpy(&ChpeMetadataPtr, LoadConfig + LoadConfigChpePtrOffset, sizeof(ChpeMetadataPtr));
+  if (LoadConfigStructSize < MinLoadConfigSize || ChpeMetadataPtr <= ImageBase) {
+    return false;
+  }
+
+  const uint64_t ChpeMetaRva = ChpeMetadataPtr - ImageBase;
+  if (ChpeMetaRva >= SizeOfImage || (SizeOfImage - ChpeMetaRva) < MinChpeMetaSize) {
+    return false;
+  }
+
+  uint8_t ChpeMeta[MinChpeMetaSize];
+  if (!ReadBytes(ChpeMetadataPtr, ChpeMeta, sizeof(ChpeMeta))) {
+    return false;
+  }
+
+  uint32_t ChpeVersion {};
+  uint32_t DispatchRetRva {};
+  std::memcpy(&ChpeVersion, ChpeMeta + 0x00, sizeof(ChpeVersion));
+  std::memcpy(&DispatchRetRva, ChpeMeta + ChpeDispatchRetOffset, sizeof(DispatchRetRva));
+  if (ChpeVersion < 1U || DispatchRetRva == 0 || (DispatchRetRva & 7U) != 0 || DispatchRetRva >= SizeOfImage ||
+      (SizeOfImage - DispatchRetRva) < sizeof(uint64_t)) {
+    return false;
+  }
+
+  OutDispatchRetRva = DispatchRetRva;
+  return true;
+}
+
+inline bool ParsePeImageChpeDispatchRetRva(const uint8_t* ImageBytes, size_t ImageSize, uint64_t ImageBase, uint32_t& OutDispatchRetRva) {
+  OutDispatchRetRva = 0;
+  if (!ImageBytes || ImageSize == 0 || ImageBase == 0) {
+    return false;
+  }
+  const auto ReadFromBuf = [ImageBytes, ImageSize, ImageBase](uint64_t Addr, void* Dst, size_t Len) -> bool {
+    if (Addr < ImageBase) {
+      return false;
+    }
+    const uint64_t Off = Addr - ImageBase;
+    if (Off > ImageSize || Len > ImageSize - Off) {
+      return false;
+    }
+    std::memcpy(Dst, ImageBytes + Off, Len);
+    return true;
+  };
+  return ParsePeImageChpeDispatchRetRva(ImageBase, ReadFromBuf, OutDispatchRetRva);
 }
 
 enum class Arm64ECPureLeafSafety : uint8_t {
