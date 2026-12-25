@@ -4,6 +4,7 @@
 #include "Common/HostFeatures.h"
 #include "Interface/Context/Context.h"
 #include "Interface/Core/CPUBackend.h"
+#include "Interface/Core/Dispatcher/Dispatcher.h"
 #include "Interface/Core/LookupCache.h"
 
 #include <FEXCore/Config/Config.h>
@@ -11,8 +12,10 @@
 #include <FEXCore/Core/CoreState.h>
 #include <FEXCore/Core/HostFeatures.h>
 #include <FEXCore/Core/SignalDelegator.h>
+#include <FEXCore/Core/X86Enums.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SyscallHandler.h>
+#include <FEXCore/Utils/Allocator.h>
 #include <FEXCore/fextl/fmt.h>
 #include <FEXCore/fextl/memory.h>
 
@@ -58,8 +61,10 @@ struct TestEnv {
   FEXCore::Core::InternalThreadState* Thread {};
   FEXCore::Core::CPUState::gdt_segment GDT[32] {};
   uint8_t* Code {};
+  void* OwnedCallRetStack {};
+  static constexpr uint64_t SentinelStopRIP = 0x0000'7FFF'DEAD'0000ULL;
 
-  explicit TestEnv(bool Is64BitMode = true, bool LazyAFP = false) {
+  explicit TestEnv(bool Is64BitMode = true, bool LazyAFP = false, bool EnableExecution = false) {
     FEXCore::Config::Shutdown();
     FEXCore::Config::Initialize();
     FEXCore::Config::AddLayer(fextl::make_unique<EmptyLayer>());
@@ -67,7 +72,11 @@ struct TestEnv {
     FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, Is64BitMode ? "1" : "0");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_MULTIBLOCK, "1");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLETELEMETRY, "1");
+#ifdef VIXL_SIMULATOR
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLE_VIXL_INDIRECT_RUNTIME_CALLS, EnableExecution ? "0" : "1");
+#else
     FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLE_VIXL_INDIRECT_RUNTIME_CALLS, "1");
+#endif
 
     // AVX with 128-bit host vectors.
     auto HostFeatures = FEX::FetchHostFeatures(Is64BitMode);
@@ -97,6 +106,18 @@ struct TestEnv {
     CS->D = Is64BitMode ? 0 : 1;
     State.cs_cached = FEXCore::Core::CPUState::CalculateGDTBase(*CS);
 
+    if (EnableExecution) {
+      if (!Thread->CallRetStackBase) {
+        OwnedCallRetStack = FEXCore::Allocator::mmap(nullptr, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE,
+                                                     PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        REQUIRE(OwnedCallRetStack != MAP_FAILED);
+        Thread->CallRetStackBase = OwnedCallRetStack;
+      }
+      State.callret_sp = reinterpret_cast<uint64_t>(Thread->CallRetStackBase) + FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE / 2;
+      const auto SigCfg = static_cast<FEXCore::Context::ContextImpl*>(CTX.get())->Dispatcher->MakeSignalDelegatorConfig();
+      Thread->LookupCache->AddBlockMapping(Thread, SentinelStopRIP, {}, reinterpret_cast<void*>(SigCfg.ThreadStopHandlerAddressSpillSRA));
+    }
+
     void* MapHint = Is64BitMode ? nullptr : reinterpret_cast<void*>(0x20000000ULL);
     int MapFlags = MAP_PRIVATE | MAP_ANONYMOUS;
 #ifdef MAP_32BIT
@@ -115,6 +136,9 @@ struct TestEnv {
   ~TestEnv() {
     ::munmap(Code, CodeSize);
     CTX->DestroyThread(Thread);
+    if (OwnedCallRetStack && OwnedCallRetStack != MAP_FAILED) {
+      FEXCore::Allocator::munmap(OwnedCallRetStack, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
+    }
     CTX.reset();
     FEXCore::Config::Shutdown();
   }
@@ -394,5 +418,261 @@ TEST_CASE("PinnedVectorState - 32-bit mode pins upper halves into high dynamic F
   CHECK(LoopRegisters[0] != LoopRegisters[1]);
   for (uint32_t i = 2; i < 16; ++i) {
     CHECK(LoopRegisters[i] == -1);
+  }
+}
+
+TEST_CASE("PinnedVectorState - acyclic multi-block diamond tracks pinned upper halves and faulting branch loads") {
+  TestEnv Env;
+  // Acyclic two-diamond AVX2 function with a faulting load (vmovdqu ymm2, [rsi] at offset 8) inside a pinned branch.
+  const auto Host = Env.Compile({
+    0xc5, 0xfd, 0xd4, 0xc1, // 0:  vpaddq ymm0, ymm0, ymm1
+    0x85, 0xff,             // 4:  test edi, edi
+    0x74, 0x0c,             // 6:  jz 20
+    0xc5, 0xfe, 0x6f, 0x16, // 8:  vmovdqu ymm2, [rsi]
+    0xc5, 0xfd, 0xd4, 0xc2, // 12: vpaddq ymm0, ymm0, ymm2
+    0xc5, 0xf5, 0xef, 0xc8, // 16: vpxor ymm1, ymm1, ymm0
+    0xc5, 0xfd, 0xd4, 0xc1, // 20: vpaddq ymm0, ymm0, ymm1
+    0x85, 0xd2,             // 24: test edx, edx
+    0x74, 0x08,             // 26: jz 36
+    0xc5, 0xfd, 0xd4, 0xc1, // 28: vpaddq ymm0, ymm0, ymm1
+    0xc5, 0xf5, 0xef, 0xc8, // 32: vpxor ymm1, ymm1, ymm0
+    0xc5, 0xfe, 0x7f, 0x01, // 36: vmovdqu [rcx], ymm0
+    0xc3,                   // 40: ret
+  });
+
+  std::array<int, 16> None;
+  None.fill(-1);
+
+  std::array<int, 16> RegionRegisters = None;
+  uint32_t EntryUnpinned {}, PinnedCount {}, FaultLoadCovered {}, ExitUnpinned {};
+  for (uint64_t PC = Host.Begin; PC < Host.End; PC += 4) {
+    const auto Registers = Spill(Env, PC);
+    const auto Offset = Env.GuestOffset(PC);
+    CAPTURE(PC - Host.Begin, Offset);
+
+    // FillPinnedVectorState must be the exact inverse of SpillPinnedVectorState at every host PC.
+    HostVectors Vectors;
+    std::memset(Vectors.data(), 0x5A, sizeof(Vectors));
+    HostVectors Expected = Vectors;
+    auto& High = Env.Thread->CurrentFrame->State.avx_high;
+    for (uint32_t i = 0; i < 16; ++i) {
+      const auto Value = GuestValue(i);
+      std::memcpy(&High[i][0], &Value, sizeof(Value));
+      if (Registers[i] != -1) {
+        std::memcpy(&Expected[Registers[i]], &Value, sizeof(Value));
+      }
+    }
+    Env.CTX->FillPinnedVectorState(Env.Thread, PC, Vectors.data());
+    CHECK(std::memcmp(Vectors.data(), Expected.data(), sizeof(Vectors)) == 0);
+
+    if (Registers == None) {
+      if (Offset == 0 && PinnedCount == 0) {
+        ++EntryUnpinned;
+      } else if (Offset >= 36) {
+        ++ExitUnpinned;
+      }
+      continue;
+    }
+
+    if (PinnedCount++ == 0) {
+      RegionRegisters = Registers;
+    }
+    CHECK(Registers == RegionRegisters);
+    // Exit block (offset 36: vmovdqu [rcx], ymm0; ret) must never be inside the pinned range.
+    CHECK(Offset < 36);
+    if (Offset == 8) {
+      ++FaultLoadCovered;
+    }
+  }
+
+  CHECK(EntryUnpinned > 0);
+  CHECK(PinnedCount > 0);
+  CHECK(FaultLoadCovered > 0);
+  CHECK(ExitUnpinned > 0);
+
+  REQUIRE(RegionRegisters != None);
+  CHECK(RegionRegisters[0] != -1);
+  CHECK(RegionRegisters[1] != -1);
+  CHECK(RegionRegisters[0] < 16);
+  CHECK(RegionRegisters[1] < 16);
+  CHECK(RegionRegisters[0] != RegionRegisters[1]);
+  for (uint32_t i = 2; i < 16; ++i) {
+    CHECK(RegionRegisters[i] == -1);
+  }
+}
+
+TEST_CASE("PinnedVectorState - acyclic diamond exiting to vzeroupper keeps pinned ranges before clear") {
+  TestEnv Env;
+  const auto Host = Env.Compile({
+    0xc5, 0xfd, 0xd4, 0xc1, // 0:  vpaddq ymm0, ymm0, ymm1
+    0x85, 0xff,             // 4:  test edi, edi
+    0x74, 0x0a,             // 6:  jz 18
+    0xc5, 0xfd, 0xd4, 0xc2, // 8:  vpaddq ymm0, ymm0, ymm2
+    0xc5, 0xfe, 0x7f, 0x01, // 12: vmovdqu [rcx], ymm0
+    0xeb, 0x08,             // 16: jmp 26
+    0xc5, 0xfd, 0xef, 0xc2, // 18: vpxor ymm0, ymm0, ymm2
+    0xc5, 0xfe, 0x7f, 0x01, // 22: vmovdqu [rcx], ymm0
+    0xc5, 0xf8, 0x77,       // 26: vzeroupper
+    0xc3,                   // 29: ret
+  });
+
+  std::array<int, 16> None;
+  None.fill(-1);
+  std::array<int, 16> RegionRegisters = None;
+  uint32_t PinnedCount {}, AfterVZeroUpper {};
+  for (uint64_t PC = Host.Begin; PC < Host.End; PC += 4) {
+    const auto Registers = Spill(Env, PC);
+    const auto Offset = Env.GuestOffset(PC);
+    if (Registers != None) {
+      if (PinnedCount++ == 0) {
+        RegionRegisters = Registers;
+      }
+      CHECK(Registers == RegionRegisters);
+      CHECK(Offset < 26);
+    } else if (Offset >= 26) {
+      ++AfterVZeroUpper;
+    }
+  }
+  CHECK(PinnedCount > 0);
+  CHECK(AfterVZeroUpper > 0);
+  CHECK(RegionRegisters[0] != -1);
+  CHECK(RegionRegisters[0] < 16);
+}
+
+TEST_CASE("PinnedVectorState - acyclic multi-block diamonds execute identically across all branch paths") {
+  using Ymm = std::array<uint64_t, 4>;
+
+  auto SetYmm = [](FEXCore::Core::CPUState& State, uint32_t Reg, const Ymm& Val) {
+    State.xmm.sse.data[Reg][0] = Val[0];
+    State.xmm.sse.data[Reg][1] = Val[1];
+    State.avx_high[Reg][0] = Val[2];
+    State.avx_high[Reg][1] = Val[3];
+  };
+
+  auto GetYmm = [](const FEXCore::Core::CPUState& State, uint32_t Reg) -> Ymm {
+    return {State.xmm.sse.data[Reg][0], State.xmm.sse.data[Reg][1], State.avx_high[Reg][0], State.avx_high[Reg][1]};
+  };
+
+  auto AddQ = [](const Ymm& A, const Ymm& B) -> Ymm {
+    return {A[0] + B[0], A[1] + B[1], A[2] + B[2], A[3] + B[3]};
+  };
+  auto XorQ = [](const Ymm& A, const Ymm& B) -> Ymm {
+    return {A[0] ^ B[0], A[1] ^ B[1], A[2] ^ B[2], A[3] ^ B[3]};
+  };
+
+  SECTION("Two-diamond AVX2 execution preserves low and high 128-bit lanes across all 4 paths") {
+    TestEnv Env(/*Is64BitMode=*/true, /*LazyAFP=*/false, /*EnableExecution=*/true);
+    const std::array<uint8_t, 41> Bytes = {
+      0xc5, 0xfd, 0xd4, 0xc1, // vpaddq ymm0, ymm0, ymm1
+      0x85, 0xff,             // test edi, edi
+      0x74, 0x0c,             // jz .else
+      0xc5, 0xfe, 0x6f, 0x16, // vmovdqu ymm2, [rsi]
+      0xc5, 0xfd, 0xd4, 0xc2, // vpaddq ymm0, ymm0, ymm2
+      0xc5, 0xf5, 0xef, 0xc8, // vpxor ymm1, ymm1, ymm0
+      0xc5, 0xfd, 0xd4, 0xc1, // .else: vpaddq ymm0, ymm0, ymm1
+      0x85, 0xd2,             // test edx, edx
+      0x74, 0x08,             // jz .done
+      0xc5, 0xfd, 0xd4, 0xc1, // vpaddq ymm0, ymm0, ymm1
+      0xc5, 0xf5, 0xef, 0xc8, // vpxor ymm1, ymm1, ymm0
+      0xc5, 0xfe, 0x7f, 0x01, // .done: vmovdqu [rcx], ymm0
+      0xc3,                   // ret
+    };
+    std::memcpy(Env.Code, Bytes.data(), Bytes.size());
+
+    alignas(32) Ymm MemIn = {0x1111'2222'3333'4444ULL, 0x5555'6666'7777'8888ULL, 0x9999'AAAA'BBBB'CCCCULL, 0xDDDD'EEEE'FFFF'0001ULL};
+    alignas(32) Ymm MemOut {};
+    alignas(16) std::array<uint64_t, 32> GuestStack {};
+
+    for (uint32_t Edi : {0U, 1U}) {
+      for (uint32_t Edx : {0U, 1U}) {
+        CAPTURE(Edi, Edx);
+        const Ymm Init0 = {0x0102'0304'0506'0708ULL, 0x1112'1314'1516'1718ULL, 0x2122'2324'2526'2728ULL, 0x3132'3334'3536'3738ULL};
+        const Ymm Init1 = {0x0010'0020'0030'0040ULL, 0x0050'0060'0070'0080ULL, 0x0090'00A0'00B0'00C0ULL, 0x00D0'00E0'00F0'0100ULL};
+        MemOut = {};
+        GuestStack[16] = TestEnv::SentinelStopRIP;
+
+        auto& State = Env.Thread->CurrentFrame->State;
+        State.gregs[FEXCore::X86State::REG_RSP] = reinterpret_cast<uint64_t>(&GuestStack[16]);
+        State.gregs[FEXCore::X86State::REG_RDI] = Edi;
+        State.gregs[FEXCore::X86State::REG_RDX] = Edx;
+        State.gregs[FEXCore::X86State::REG_RSI] = reinterpret_cast<uint64_t>(MemIn.data());
+        State.gregs[FEXCore::X86State::REG_RCX] = reinterpret_cast<uint64_t>(MemOut.data());
+        SetYmm(State, 0, Init0);
+        SetYmm(State, 1, Init1);
+        State.rip = reinterpret_cast<uint64_t>(Env.Code);
+
+        Env.CTX->ExecuteThread(Env.Thread);
+
+        Ymm Exp0 = AddQ(Init0, Init1);
+        Ymm Exp1 = Init1;
+        if (Edi != 0) {
+          Exp0 = AddQ(Exp0, MemIn);
+          Exp1 = XorQ(Exp1, Exp0);
+        }
+        Exp0 = AddQ(Exp0, Exp1);
+        if (Edx != 0) {
+          Exp0 = AddQ(Exp0, Exp1);
+          Exp1 = XorQ(Exp1, Exp0);
+        }
+
+        CHECK(GetYmm(State, 0) == Exp0);
+        CHECK(GetYmm(State, 1) == Exp1);
+        CHECK(MemOut == Exp0);
+      }
+    }
+  }
+
+  SECTION("Post-vzeroupper acyclic diamond zeroes upper halves via ZeroIn across all 4 paths") {
+    TestEnv Env(/*Is64BitMode=*/true, /*LazyAFP=*/false, /*EnableExecution=*/true);
+    const std::array<uint8_t, 34> Bytes = {
+      0xc5, 0xf8, 0x77,       // vzeroupper
+      0x85, 0xff,             // test edi, edi
+      0x74, 0x06,             // jz .arm_b
+      0xc5, 0xfd, 0xd4, 0x06, // vpaddq ymm0, ymm0, [rsi]
+      0xeb, 0x04,             // jmp .mid
+      0xc5, 0xfd, 0xef, 0x06, // .arm_b: vpxor ymm0, ymm0, [rsi]
+      0xc5, 0xfd, 0xd4, 0x06, // .mid: vpaddq ymm0, ymm0, [rsi]
+      0x85, 0xd2,             // test edx, edx
+      0x74, 0x04,             // jz .done
+      0xc5, 0xfd, 0xef, 0x06, // vpxor ymm0, ymm0, [rsi]
+      0xc5, 0xfe, 0x7f, 0x01, // .done: vmovdqu [rcx], ymm0
+      0xc3,                   // ret
+    };
+    std::memcpy(Env.Code, Bytes.data(), Bytes.size());
+
+    alignas(32) Ymm MemIn = {0x0001'0002'0003'0004ULL, 0x0005'0006'0007'0008ULL, 0x1020'3040'5060'7080ULL, 0x90A0'B0C0'D0E0'F000ULL};
+    alignas(32) Ymm MemOut {};
+    alignas(16) std::array<uint64_t, 32> GuestStack {};
+
+    for (uint32_t Edi : {0U, 1U}) {
+      for (uint32_t Edx : {0U, 1U}) {
+        CAPTURE(Edi, Edx);
+        const Ymm SeedGarbage = {0x1111'0000'0000'0001ULL, 0x2222'0000'0000'0002ULL, 0xDEAD'BEEF'CAFE'BABEULL, 0xFACE'FEED'BAAD'F00DULL};
+        MemOut = {};
+        GuestStack[16] = TestEnv::SentinelStopRIP;
+
+        auto& State = Env.Thread->CurrentFrame->State;
+        State.gregs[FEXCore::X86State::REG_RSP] = reinterpret_cast<uint64_t>(&GuestStack[16]);
+        State.gregs[FEXCore::X86State::REG_RDI] = Edi;
+        State.gregs[FEXCore::X86State::REG_RDX] = Edx;
+        State.gregs[FEXCore::X86State::REG_RSI] = reinterpret_cast<uint64_t>(MemIn.data());
+        State.gregs[FEXCore::X86State::REG_RCX] = reinterpret_cast<uint64_t>(MemOut.data());
+        SetYmm(State, 0, SeedGarbage);
+        State.rip = reinterpret_cast<uint64_t>(Env.Code);
+
+        Env.CTX->ExecuteThread(Env.Thread);
+
+        // vzeroupper cleared upper 128 bits of ymm0 before the diamond started.
+        Ymm Exp0 = {SeedGarbage[0], SeedGarbage[1], 0, 0};
+        Exp0 = Edi != 0 ? AddQ(Exp0, MemIn) : XorQ(Exp0, MemIn);
+        Exp0 = AddQ(Exp0, MemIn);
+        if (Edx != 0) {
+          Exp0 = XorQ(Exp0, MemIn);
+        }
+
+        CHECK(GetYmm(State, 0) == Exp0);
+        CHECK(MemOut == Exp0);
+      }
+    }
   }
 }

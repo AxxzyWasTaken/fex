@@ -108,6 +108,7 @@ namespace {
     // Accessed by something other than a ContextClear.
     SlotMask Direct {};
     bool Barrier {};
+    bool HasContextClear {};
 
     // Dataflow. ZeroIn: the upper half is zero on every path to this block. DeadIn: every path from the start of this block
     // overwrites the upper half before reading it.
@@ -178,6 +179,9 @@ private:
   std::span<uint32_t> SuccsOf(const BlockInfo& Block) {
     return {SuccTargets.data() + Block.SuccBegin, Block.NumSuccs};
   }
+  std::span<const uint32_t> SuccsOf(const BlockInfo& Block) const {
+    return {SuccTargets.data() + Block.SuccBegin, Block.NumSuccs};
+  }
 
   Ref EmitZero() {
     return IREmit->_LoadNamedVectorConstant(OpSize::i128Bit, IR::NamedVectorConstant::NAMED_VECTOR_ZERO);
@@ -191,11 +195,12 @@ private:
   void DropWrites(Record& Rec, SlotMask Drop);
   void RemoveUnusedValues();
 
+  void ComputeZeroIn();
   void RemoveRedundantZeroes();
   void RemoveDeadStores();
 
   void FindLoops(const fextl::vector<uint32_t>& Scope, fextl::vector<fextl::vector<uint32_t>>& Loops);
-  uint32_t MaxPressure(const fextl::vector<uint32_t>& Loop);
+  uint32_t MaxPressure(const fextl::vector<uint32_t>& Loop, SlotMask IgnoredSlots = AllSlots);
 
   struct LoopPins {
     uint32_t Count {};
@@ -204,7 +209,13 @@ private:
   };
   // Returns the blocks to look for inner loops in, if this loop as a whole needs too many registers.
   fextl::vector<uint32_t> PromoteLoop(const fextl::vector<uint32_t>& Loop);
-  void AddLoopEntry(uint32_t Header, SlotMask Clear, const LoopPins& Pins);
+  void PromoteAcyclicRegions(const fextl::vector<uint8_t>& InAnyLoop, uint32_t InitialBlockCount);
+  void PromoteAcyclicComponent(const fextl::vector<uint32_t>& Component);
+  fextl::vector<uint32_t> TrimToConvexHull(const fextl::vector<uint32_t>& Region, SlotMask ActiveMask) const;
+  void RewritePinnedRegion(const fextl::vector<uint32_t>& Region, const LoopPins& Pins, uint64_t PinnedSlots);
+  void AddLoopEntry(uint32_t Header, SlotMask Clear, const LoopPins& Pins, bool UseZeroIn = false);
+  template<typename DirtyForTargetFn>
+  void AddRegionExits(const fextl::vector<uint32_t>& Region, const LoopPins& Pins, uint64_t PinnedSlots, DirtyForTargetFn&& DirtyForTarget);
   void AddLoopExits(const fextl::vector<uint32_t>& Loop, const LoopPins& Pins, uint64_t PinnedSlots, SlotMask Dirty);
   uint32_t CreateBlock(const LoopPins& Pins);
   void RetargetEdge(uint32_t From, uint32_t Edge, uint32_t To);
@@ -346,6 +357,7 @@ void AVXHighPromotion::AddBlock(Ref Node) {
 void AVXHighPromotion::Summarize(BlockInfo& Block) {
   Block.Read = Block.Write = Block.NonZeroWrite = Block.Direct = 0;
   Block.Barrier = false;
+  Block.HasContextClear = false;
   Block.ZeroKeep = Block.DeadKeep = AllSlots;
   Block.ZeroGen = Block.DeadGen = 0;
 
@@ -367,7 +379,9 @@ void AVXHighPromotion::Summarize(BlockInfo& Block) {
     Block.Read |= Acc.Read;
     Block.Write |= Acc.Write;
     Block.NonZeroWrite |= Acc.Write & ~Acc.Zero;
-    if (Rec.IROp->Op != OP_CONTEXTCLEAR) {
+    if (Rec.IROp->Op == OP_CONTEXTCLEAR) {
+      Block.HasContextClear = true;
+    } else {
       Block.Direct |= Acc.Read | Acc.Write;
     }
 
@@ -503,24 +517,47 @@ void AVXHighPromotion::RemoveUnusedValues() {
   }
 }
 
-void AVXHighPromotion::RemoveRedundantZeroes() {
+void AVXHighPromotion::ComputeZeroIn() {
   fextl::vector<uint8_t> HasPred(Blocks.size(), 0);
-  for (const uint32_t ID : Layout) {
+  for (uint32_t ID = 0; ID < Blocks.size(); ++ID) {
+    if (!Blocks[ID].Node) {
+      continue;
+    }
     for (const uint32_t Succ : SuccsOf(Blocks[ID])) {
       HasPred[Succ] = 1;
     }
   }
-  for (const uint32_t ID : Layout) {
-    Blocks[ID].ZeroIn = (Blocks[ID].Op->EntryPoint || !HasPred[ID]) ? 0 : AllSlots;
+  const OrderedNodeWrapper FirstBlockWrap = IR->GetHeader()->Blocks;
+  for (uint32_t ID = 0; ID < Blocks.size(); ++ID) {
+    if (!Blocks[ID].Node) {
+      continue;
+    }
+    const bool IsRoot = Blocks[ID].Op->EntryPoint || !HasPred[ID] || FirstBlockWrap == IREmit->WrapNode(Blocks[ID].Node);
+    Blocks[ID].ZeroIn = IsRoot ? 0 : AllSlots;
   }
-  Blocks[Layout.front()].ZeroIn = 0;
 
   // Greatest fixed point, so a loop doesn't lose what is true before and at the end of it.
   for (bool Changed = true; Changed;) {
     Changed = false;
-    for (const uint32_t ID : Layout) {
+    for (uint32_t ID = 0; ID < Blocks.size(); ++ID) {
       const auto& Block = Blocks[ID];
-      const SlotMask Out = (Block.ZeroIn & Block.ZeroKeep) | Block.ZeroGen;
+      if (!Block.Node) {
+        continue;
+      }
+      SlotMask Out = (Block.ZeroIn & Block.ZeroKeep) | Block.ZeroGen;
+      if (uint64_t Pinned = Block.Op->PinnedFPRSlots; Pinned != 0) {
+        // Rewritten pinned blocks hold their upper-half writes in physical FPRs rather than
+        // StoreContext ops, so conservatively invalidate pinned slots in ZeroOut.
+        SlotMask PinnedMask {};
+        while (Pinned) {
+          const uint32_t Encoded = static_cast<uint32_t>(Pinned & 0xFFU);
+          if (Encoded > 0 && Encoded <= NumSlots) {
+            PinnedMask |= static_cast<SlotMask>(1U << (Encoded - 1));
+          }
+          Pinned >>= 8;
+        }
+        Out &= ~PinnedMask;
+      }
       for (const uint32_t Succ : SuccsOf(Block)) {
         if (Blocks[Succ].ZeroIn & ~Out) {
           Blocks[Succ].ZeroIn &= Out;
@@ -529,6 +566,10 @@ void AVXHighPromotion::RemoveRedundantZeroes() {
       }
     }
   }
+}
+
+void AVXHighPromotion::RemoveRedundantZeroes() {
+  ComputeZeroIn();
 
   for (const uint32_t ID : Layout) {
     SlotMask Zero = Blocks[ID].ZeroIn;
@@ -652,8 +693,8 @@ void AVXHighPromotion::FindLoops(const fextl::vector<uint32_t>& Scope, fextl::ve
   }
 }
 
-// The most dynamic FPRs a loop needs at the same time, not counting values that end up in a static or pinned register.
-uint32_t AVXHighPromotion::MaxPressure(const fextl::vector<uint32_t>& Loop) {
+// The most dynamic FPRs a region needs at the same time, not counting values that end up in a static or pinned register.
+uint32_t AVXHighPromotion::MaxPressure(const fextl::vector<uint32_t>& Loop, SlotMask IgnoredSlots) {
   // Every value dies in the block that made it, so this is all zero again after each block.
   LiveValues.resize(std::max<size_t>(LiveValues.size(), IREmit->ViewIR().GetSSACount()), 0);
 
@@ -662,8 +703,11 @@ uint32_t AVXHighPromotion::MaxPressure(const fextl::vector<uint32_t>& Loop) {
     if (!GetHasDest(IROp->Op) || IROp->Op == OP_LOADREGISTER || IROp->Op == OP_INLINECONSTANT || IROp->Op == OP_INLINEENTRYPOINTOFFSET) {
       return false;
     }
-    if (IROp->Op == OP_LOADCONTEXT && Decode(IROp).Read) {
-      return false;
+    if (IROp->Op == OP_LOADCONTEXT) {
+      const SlotMask Read = Decode(IROp).Read;
+      if (Read && (Read & ~IgnoredSlots) == 0) {
+        return false;
+      }
     }
     return IREmit->WalkFindRegClass(Node) == RegClass::FPR;
   };
@@ -685,7 +729,10 @@ uint32_t AVXHighPromotion::MaxPressure(const fextl::vector<uint32_t>& Loop) {
       }
 
       // The register allocator puts a stored value in its destination from the start.
-      if (IROp->Op == OP_STOREREGISTER || Decode(IROp).Write) {
+      if (IROp->Op == OP_STOREREGISTER) {
+        continue;
+      }
+      if (const SlotMask Write = Decode(IROp).Write; Write && (Write & ~IgnoredSlots) == 0) {
         continue;
       }
 
@@ -713,7 +760,9 @@ uint32_t AVXHighPromotion::CreateBlock(const LoopPins& Pins) {
 
   const uint32_t ID = Block.first->ID;
   LOGMAN_THROW_A_FMT(ID == Blocks.size(), "Block IDs must be dense");
-  Blocks.push_back({.Node = Block, .Op = Block.first});
+  // Conservatively clear ZeroKeep/ZeroGen on synthesized entry/exit blocks so subsequent
+  // ComputeZeroIn() runs never assume unknown context slots stay zero across them.
+  Blocks.push_back({.Node = Block, .Op = Block.first, .ZeroKeep = 0, .ZeroGen = 0});
 
   IREmit->SetWriteCursor(IR->GetNode(Block.first->Begin));
   return ID;
@@ -740,16 +789,25 @@ void AVXHighPromotion::RetargetEdge(uint32_t From, uint32_t Edge, uint32_t To) {
   SuccTargets[Blocks[From].SuccBegin + Edge] = To;
 }
 
-// Routes every edge from outside of the loop to Header through a new block that prepares the upper halves.
-void AVXHighPromotion::AddLoopEntry(uint32_t Header, SlotMask Clear, const LoopPins& Pins) {
+// Routes every edge from outside of the region to Header through a new block that prepares the upper halves.
+void AVXHighPromotion::AddLoopEntry(uint32_t Header, SlotMask Clear, const LoopPins& Pins, bool UseZeroIn) {
   const uint32_t Entry = CreateBlock(Pins);
 
   EmitZeroStores(Clear);
 
-  // The loads are next to each other for the register allocator to merge them in pairs.
+  const SlotMask ZeroAtEntry = UseZeroIn ? static_cast<SlotMask>(Blocks[Header].ZeroIn & Pins.Slots) : 0;
+
+  // Keep context loads adjacent so the register allocator can merge consecutive slots in pairs.
   std::array<Ref, MaxPinnedFPRs> Values {};
   for (uint32_t Pin = 0; Pin < Pins.Count; ++Pin) {
-    Values[Pin] = IREmit->_LoadContextFPR(OpSize::i128Bit, SlotOffset(Pins.Slot[Pin]));
+    if (!(ZeroAtEntry & (1U << Pins.Slot[Pin]))) {
+      Values[Pin] = IREmit->_LoadContextFPR(OpSize::i128Bit, SlotOffset(Pins.Slot[Pin]));
+    }
+  }
+  for (uint32_t Pin = 0; Pin < Pins.Count; ++Pin) {
+    if (ZeroAtEntry & (1U << Pins.Slot[Pin])) {
+      Values[Pin] = EmitZero();
+    }
   }
   for (uint32_t Pin = 0; Pin < Pins.Count; ++Pin) {
     EmitStoreToPin(Pin, Values[Pin]);
@@ -761,7 +819,8 @@ void AVXHighPromotion::AddLoopEntry(uint32_t Header, SlotMask Clear, const LoopP
   SuccTargets.push_back(Header);
   Blocks[Entry].NumSuccs = 1;
   Blocks[Entry].HasFallthrough = true;
-  Blocks[Entry].DeadIn = Blocks[Entry].DeadOut = Blocks[Header].DeadIn;
+  Blocks[Entry].DeadIn = static_cast<SlotMask>((Blocks[Header].DeadIn & ~Pins.Slots) | Clear);
+  Blocks[Entry].DeadOut = Blocks[Header].DeadIn;
 
   auto* HeaderOp = Blocks[Header].Op;
   auto* EntryOp = Blocks[Entry].Op;
@@ -822,8 +881,10 @@ void AVXHighPromotion::AddLoopEntry(uint32_t Header, SlotMask Clear, const LoopP
   }
 }
 
-// Writes the pinned registers in Dirty back to the context on every edge out of the loop where something can still read them.
-void AVXHighPromotion::AddLoopExits(const fextl::vector<uint32_t>& Loop, const LoopPins& Pins, uint64_t PinnedSlots, SlotMask Dirty) {
+// Writes the pinned registers in DirtyForTarget(Target) back to the context on every edge out of Region where something can still read them.
+template<typename DirtyForTargetFn>
+void AVXHighPromotion::AddRegionExits(const fextl::vector<uint32_t>& Region, const LoopPins& Pins, uint64_t PinnedSlots,
+                                      DirtyForTargetFn&& DirtyForTarget) {
   const auto EmitStores = [&](SlotMask Slots) {
     std::array<Ref, MaxPinnedFPRs> Values {};
     for (uint32_t Pin = 0; Pin < Pins.Count; ++Pin) {
@@ -847,7 +908,7 @@ void AVXHighPromotion::AddLoopExits(const fextl::vector<uint32_t>& Loop, const L
       return;
     }
 
-    const SlotMask Live = Dirty & ~Blocks[Target].DeadIn;
+    const SlotMask Live = DirtyForTarget(Target) & ~Blocks[Target].DeadIn;
     if (!Live) {
       return;
     }
@@ -883,16 +944,49 @@ void AVXHighPromotion::AddLoopExits(const fextl::vector<uint32_t>& Loop, const L
   };
 
   // The fallthrough edges go first because a block there doesn't need an extra branch.
-  for (const uint32_t ID : Loop) {
+  for (const uint32_t ID : Region) {
     if (Blocks[ID].HasFallthrough && Blocks[ID].NumSuccs > 0) {
       RewriteExitEdge(ID, 0, true);
     }
   }
-  for (const uint32_t ID : Loop) {
+  for (const uint32_t ID : Region) {
     const uint32_t FirstNonFallthrough = Blocks[ID].HasFallthrough ? 1 : 0;
     const uint32_t NumSuccs = Blocks[ID].NumSuccs;
     for (uint32_t Edge = FirstNonFallthrough; Edge < NumSuccs; ++Edge) {
       RewriteExitEdge(ID, Edge, false);
+    }
+  }
+}
+
+void AVXHighPromotion::AddLoopExits(const fextl::vector<uint32_t>& Loop, const LoopPins& Pins, uint64_t PinnedSlots, SlotMask Dirty) {
+  AddRegionExits(Loop, Pins, PinnedSlots, [Dirty](uint32_t) { return Dirty; });
+}
+
+void AVXHighPromotion::RewritePinnedRegion(const fextl::vector<uint32_t>& Region, const LoopPins& Pins, uint64_t PinnedSlots) {
+  std::array<uint8_t, NumSlots> PinOfSlot {};
+  for (uint32_t Pin = 0; Pin < Pins.Count; ++Pin) {
+    PinOfSlot[Pins.Slot[Pin]] = Pin;
+  }
+
+  for (const uint32_t ID : Region) {
+    auto& Block = Blocks[ID];
+    Block.Op->NumPinnedFPRs = Pins.Count;
+    Block.Op->PinnedFPRSlots = PinnedSlots;
+
+    for (auto& Rec : RecordsOf(Block)) {
+      if (!Rec.Exists()) {
+        continue;
+      }
+      if (Rec.Acc.Read & Pins.Slots) {
+        IREmit->SetWriteCursorBefore(Rec.Node);
+        ReplaceLoad(Rec, IREmit->_LoadRegister(PinnedFPRBase + PinOfSlot[std::countr_zero(Rec.Acc.Read)], RegClass::FPR, OpSize::i128Bit));
+      } else if (Rec.Acc.Write & Pins.Slots) {
+        IREmit->SetWriteCursorBefore(Rec.Node);
+        const bool HasVectorValue = Rec.IROp->Op != OP_CONTEXTCLEAR && Rec.IROp->Size == OpSize::i128Bit;
+        ForEachSlot(Rec.Acc.Write & Pins.Slots,
+                    [&](uint32_t Slot) { EmitStoreToPin(PinOfSlot[Slot], HasVectorValue ? StoredValue(Rec, Slot) : EmitZero()); });
+        DropWrites(Rec, Pins.Slots);
+      }
     }
   }
 }
@@ -1013,35 +1107,13 @@ fextl::vector<uint32_t> AVXHighPromotion::PromoteLoop(const fextl::vector<uint32
     return Inner;
   }
 
-  std::array<uint8_t, NumSlots> PinOfSlot {};
   uint64_t PinnedSlots {};
   for (uint32_t Pin = 0; Pin < Pins.Count; ++Pin) {
-    PinOfSlot[Pins.Slot[Pin]] = Pin;
     PinnedSlots |= static_cast<uint64_t>(Pins.Slot[Pin] + 1) << (Pin * 8);
   }
 
   if (Pins.Count) {
-    for (const uint32_t ID : Loop) {
-      auto& Block = Blocks[ID];
-      Block.Op->NumPinnedFPRs = Pins.Count;
-      Block.Op->PinnedFPRSlots = PinnedSlots;
-
-      for (auto& Rec : RecordsOf(Block)) {
-        if (!Rec.Exists()) {
-          continue;
-        }
-        if (Rec.Acc.Read & Pins.Slots) {
-          IREmit->SetWriteCursorBefore(Rec.Node);
-          ReplaceLoad(Rec, IREmit->_LoadRegister(PinnedFPRBase + PinOfSlot[std::countr_zero(Rec.Acc.Read)], RegClass::FPR, OpSize::i128Bit));
-        } else if (Rec.Acc.Write & Pins.Slots) {
-          IREmit->SetWriteCursorBefore(Rec.Node);
-          const bool HasVectorValue = Rec.IROp->Op != OP_CONTEXTCLEAR && Rec.IROp->Size == OpSize::i128Bit;
-          ForEachSlot(Rec.Acc.Write & Pins.Slots,
-                      [&](uint32_t Slot) { EmitStoreToPin(PinOfSlot[Slot], HasVectorValue ? StoredValue(Rec, Slot) : EmitZero()); });
-          DropWrites(Rec, Pins.Slots);
-        }
-      }
-    }
+    RewritePinnedRegion(Loop, Pins, PinnedSlots);
   }
 
   for (const uint32_t Header : Headers) {
@@ -1056,6 +1128,486 @@ fextl::vector<uint32_t> AVXHighPromotion::PromoteLoop(const fextl::vector<uint32
     Summarize(Blocks[ID]);
   }
   return Inner;
+}
+
+fextl::vector<uint32_t> AVXHighPromotion::TrimToConvexHull(const fextl::vector<uint32_t>& Region, SlotMask ActiveMask) const {
+  const uint32_t NumBlocks = Blocks.size();
+  fextl::vector<uint8_t> InRegion(NumBlocks, 0);
+  fextl::vector<uint8_t> FwdReach(NumBlocks, 0);
+  fextl::vector<uint8_t> BwdReach(NumBlocks, 0);
+  fextl::vector<uint32_t> FwdQueue;
+  fextl::vector<uint32_t> BwdQueue;
+
+  for (const uint32_t ID : Region) {
+    InRegion[ID] = 1;
+    if (Blocks[ID].Direct & ActiveMask) {
+      FwdReach[ID] = 1;
+      BwdReach[ID] = 1;
+      FwdQueue.push_back(ID);
+      BwdQueue.push_back(ID);
+    }
+  }
+  if (FwdQueue.size() < 2) {
+    return {};
+  }
+
+  // Build reverse adjacency inside Region.
+  fextl::vector<uint32_t> PredHead(NumBlocks, NoBlock);
+  fextl::vector<std::pair<uint32_t, uint32_t>> PredEdges;
+  PredEdges.reserve(Region.size() * 2);
+  for (const uint32_t ID : Region) {
+    for (const uint32_t Succ : SuccsOf(Blocks[ID])) {
+      if (Succ < NumBlocks && InRegion[Succ]) {
+        PredEdges.emplace_back(ID, PredHead[Succ]);
+        PredHead[Succ] = static_cast<uint32_t>(PredEdges.size() - 1);
+      }
+    }
+  }
+
+  for (size_t i = 0; i < FwdQueue.size(); ++i) {
+    const uint32_t ID = FwdQueue[i];
+    for (const uint32_t Succ : SuccsOf(Blocks[ID])) {
+      if (Succ < NumBlocks && InRegion[Succ] && !FwdReach[Succ]) {
+        FwdReach[Succ] = 1;
+        FwdQueue.push_back(Succ);
+      }
+    }
+  }
+
+  for (size_t i = 0; i < BwdQueue.size(); ++i) {
+    const uint32_t ID = BwdQueue[i];
+    for (uint32_t Edge = PredHead[ID]; Edge != NoBlock; Edge = PredEdges[Edge].second) {
+      const uint32_t Pred = PredEdges[Edge].first;
+      if (!BwdReach[Pred]) {
+        BwdReach[Pred] = 1;
+        BwdQueue.push_back(Pred);
+      }
+    }
+  }
+
+  fextl::vector<uint32_t> Hull;
+  Hull.reserve(Region.size());
+  for (const uint32_t ID : Region) {
+    if (FwdReach[ID] && BwdReach[ID]) {
+      Hull.push_back(ID);
+    }
+  }
+  return Hull;
+}
+
+void AVXHighPromotion::PromoteAcyclicComponent(const fextl::vector<uint32_t>& Component) {
+  auto Region = TrimToConvexHull(Component, AllSlots);
+  if (Region.size() < 2) {
+    return;
+  }
+
+  struct RegionAnalysis {
+    fextl::vector<uint32_t> Topo;
+    fextl::vector<uint32_t> Headers;
+    fextl::vector<uint32_t> ExitTargets;
+    fextl::vector<SlotMask> ExitDirty;
+    std::array<int32_t, NumSlots> StaticSaved {};
+    std::array<int32_t, NumSlots> MaxPathSaved {};
+    std::array<uint32_t, NumSlots> TouchedBlocks {};
+    SlotMask Direct {};
+  };
+
+  const auto Analyze = [&](const fextl::vector<uint32_t>& BlocksInRegion) -> RegionAnalysis {
+    RegionAnalysis Res {};
+    const uint32_t NumBlocks = Blocks.size();
+
+    ++LastLoop;
+    for (const uint32_t ID : BlocksInRegion) {
+      Blocks[ID].Loop = LastLoop;
+      Res.Direct |= Blocks[ID].Direct;
+    }
+
+    // Topological order inside the DAG region.
+    fextl::vector<uint32_t> InDegree(NumBlocks, 0);
+    for (const uint32_t ID : BlocksInRegion) {
+      for (const uint32_t Succ : SuccsOf(Blocks[ID])) {
+        if (InLoop(Succ)) {
+          ++InDegree[Succ];
+        }
+      }
+    }
+
+    Res.Topo.reserve(BlocksInRegion.size());
+    for (const uint32_t ID : BlocksInRegion) {
+      if (InDegree[ID] == 0) {
+        Res.Topo.push_back(ID);
+      }
+    }
+    for (size_t i = 0; i < Res.Topo.size(); ++i) {
+      const uint32_t ID = Res.Topo[i];
+      for (const uint32_t Succ : SuccsOf(Blocks[ID])) {
+        if (InLoop(Succ) && --InDegree[Succ] == 0) {
+          Res.Topo.push_back(Succ);
+        }
+      }
+    }
+    LOGMAN_THROW_A_FMT(Res.Topo.size() == BlocksInRegion.size(), "Acyclic region must be a DAG");
+
+    // Identify all entries (headers) into the region.
+    fextl::vector<uint8_t> IsHeader(NumBlocks, 0);
+    for (uint32_t ID = 0; ID < NumBlocks; ++ID) {
+      if (!Blocks[ID].Node || InLoop(ID)) {
+        continue;
+      }
+      for (const uint32_t Succ : SuccsOf(Blocks[ID])) {
+        if (InLoop(Succ)) {
+          IsHeader[Succ] = 1;
+        }
+      }
+    }
+    const OrderedNodeWrapper FirstBlockWrap = IR->GetHeader()->Blocks;
+    for (const uint32_t ID : Res.Topo) {
+      if (IsHeader[ID] || Blocks[ID].Op->EntryPoint || FirstBlockWrap == IREmit->WrapNode(Blocks[ID].Node)) {
+        IsHeader[ID] = 1;
+        Res.Headers.push_back(ID);
+      }
+    }
+
+    // Propagate may-be-dirty mask forward through the DAG to each exit target.
+    fextl::vector<SlotMask> DirtyIn(NumBlocks, 0);
+    fextl::vector<SlotMask> DirtyOut(NumBlocks, 0);
+    fextl::vector<uint8_t> SeenExit(NumBlocks, 0);
+    Res.ExitDirty.assign(NumBlocks, 0);
+
+    for (const uint32_t ID : Res.Topo) {
+      const SlotMask Out = DirtyIn[ID] | Blocks[ID].Write;
+      DirtyOut[ID] = Out;
+      for (const uint32_t Succ : SuccsOf(Blocks[ID])) {
+        if (InLoop(Succ)) {
+          DirtyIn[Succ] |= Out;
+        } else {
+          if (!SeenExit[Succ]) {
+            SeenExit[Succ] = 1;
+            Res.ExitTargets.push_back(Succ);
+          }
+          Res.ExitDirty[Succ] |= Out;
+        }
+      }
+    }
+
+    // Per-block exact memory-op count for each slot.
+    fextl::vector<std::array<uint8_t, NumSlots>> OpsPerBlock(Res.Topo.size());
+    fextl::vector<uint32_t> TopoPos(NumBlocks, 0);
+    for (size_t i = 0; i < Res.Topo.size(); ++i) {
+      const uint32_t ID = Res.Topo[i];
+      TopoPos[ID] = static_cast<uint32_t>(i);
+      for (const auto& Rec : RecordsOf(Blocks[ID])) {
+        if (!Rec.Exists()) {
+          continue;
+        }
+        ForEachSlot(Rec.Acc.Read, [&](uint32_t Slot) { ++OpsPerBlock[i][Slot]; });
+        ForEachSlot(Rec.Acc.Write, [&](uint32_t Slot) { ++OpsPerBlock[i][Slot]; });
+      }
+    }
+
+    constexpr int32_t NegInf = -1'000'000;
+    fextl::vector<int32_t> BestTo(Res.Topo.size(), NegInf);
+
+    ForEachSlot(Res.Direct, [&](uint32_t Slot) {
+      const SlotMask Bit = 1U << Slot;
+      uint32_t TotalOps {};
+      uint32_t Touched {};
+      for (size_t i = 0; i < Res.Topo.size(); ++i) {
+        const uint32_t Ops = OpsPerBlock[i][Slot];
+        TotalOps += Ops;
+        if (Ops != 0) {
+          ++Touched;
+        }
+      }
+      Res.TouchedBlocks[Slot] = Touched;
+
+      uint32_t StaticEntryCost {};
+      for (const uint32_t Header : Res.Headers) {
+        StaticEntryCost += (Blocks[Header].ZeroIn & Bit) ? 0U : 1U;
+      }
+
+      uint32_t StaticExitCost {};
+      for (const uint32_t Target : Res.ExitTargets) {
+        if ((Res.ExitDirty[Target] & ~Blocks[Target].DeadIn) & Bit) {
+          ++StaticExitCost;
+        }
+      }
+
+      Res.StaticSaved[Slot] = static_cast<int32_t>(TotalOps) - static_cast<int32_t>(StaticEntryCost) - static_cast<int32_t>(StaticExitCost);
+
+      std::fill(BestTo.begin(), BestTo.end(), NegInf);
+      int32_t MaxPath = NegInf;
+      for (size_t i = 0; i < Res.Topo.size(); ++i) {
+        const uint32_t ID = Res.Topo[i];
+        if (IsHeader[ID]) {
+          const int32_t EntryCost = (Blocks[ID].ZeroIn & Bit) ? 0 : 1;
+          BestTo[i] = std::max(BestTo[i], -EntryCost);
+        }
+        if (BestTo[i] == NegInf) {
+          continue;
+        }
+        const int32_t OutVal = BestTo[i] + static_cast<int32_t>(OpsPerBlock[i][Slot]);
+        for (const uint32_t Succ : SuccsOf(Blocks[ID])) {
+          if (InLoop(Succ)) {
+            const uint32_t SuccPos = TopoPos[Succ];
+            BestTo[SuccPos] = std::max(BestTo[SuccPos], OutVal);
+          } else {
+            const int32_t ExitCost = ((Res.ExitDirty[Succ] & ~Blocks[Succ].DeadIn) & Bit) ? 1 : 0;
+            MaxPath = std::max(MaxPath, OutVal - ExitCost);
+          }
+        }
+      }
+      Res.MaxPathSaved[Slot] = MaxPath;
+    });
+
+    return Res;
+  };
+
+  auto Initial = Analyze(Region);
+  if (Initial.Headers.empty()) {
+    return;
+  }
+
+  struct Candidate {
+    int32_t MaxPathSaved;
+    int32_t StaticSaved;
+    uint8_t Slot;
+  };
+  std::array<Candidate, NumSlots> Candidates {};
+  uint32_t NumCandidates {};
+  SlotMask CandidateMask {};
+
+  ForEachSlot(Initial.Direct, [&](uint32_t Slot) {
+    if (Initial.TouchedBlocks[Slot] >= 2 && Initial.StaticSaved[Slot] >= 2 && Initial.MaxPathSaved[Slot] >= 1) {
+      Candidates[NumCandidates++] = {
+        .MaxPathSaved = Initial.MaxPathSaved[Slot],
+        .StaticSaved = Initial.StaticSaved[Slot],
+        .Slot = static_cast<uint8_t>(Slot),
+      };
+      CandidateMask |= 1U << Slot;
+    }
+  });
+
+  if (NumCandidates == 0) {
+    return;
+  }
+
+  // Drop cold side blocks that only touched non-candidate slots before measuring vector pressure.
+  if (CandidateMask != Initial.Direct) {
+    if (auto Trimmed = TrimToConvexHull(Region, CandidateMask); Trimmed.size() >= 2 && Trimmed.size() < Region.size()) {
+      auto TrimmedAnalysis = Analyze(Trimmed);
+      if (!TrimmedAnalysis.Headers.empty()) {
+        Region = std::move(Trimmed);
+        Initial = std::move(TrimmedAnalysis);
+        NumCandidates = 0;
+        CandidateMask = 0;
+        ForEachSlot(Initial.Direct, [&](uint32_t Slot) {
+          if (Initial.TouchedBlocks[Slot] >= 2 && Initial.StaticSaved[Slot] >= 2 && Initial.MaxPathSaved[Slot] >= 1) {
+            Candidates[NumCandidates++] = {
+              .MaxPathSaved = Initial.MaxPathSaved[Slot],
+              .StaticSaved = Initial.StaticSaved[Slot],
+              .Slot = static_cast<uint8_t>(Slot),
+            };
+            CandidateMask |= 1U << Slot;
+          }
+        });
+        if (NumCandidates == 0) {
+          return;
+        }
+      }
+    }
+  }
+
+  std::stable_sort(Candidates.begin(), Candidates.begin() + NumCandidates, [](const auto& A, const auto& B) {
+    if (A.MaxPathSaved != B.MaxPathSaved) {
+      return A.MaxPathSaved > B.MaxPathSaved;
+    }
+    return A.StaticSaved > B.StaticSaved;
+  });
+
+  // Reserve 2 FPRs of slack (vs 1 in loops) and verify unpinned avx_high accesses against live
+  // vector pressure so acyclic pinning never introduces FPR stack spills.
+  const uint32_t InitialReserved = std::max(MaxPressure(Region, CandidateMask) + 2, MinUnpinnedFPRs);
+  const uint32_t Budget = std::min<uint32_t>(InitialReserved < MinDynamicFPRs ? MinDynamicFPRs - InitialReserved : 0, MaxPinnedFPRs);
+  uint32_t SelectedCount = std::min(NumCandidates, Budget);
+  while (SelectedCount > 0) {
+    SlotMask SelectedMask {};
+    for (uint32_t i = 0; i < SelectedCount; ++i) {
+      SelectedMask |= 1U << Candidates[i].Slot;
+    }
+    const uint32_t ActualReserved = std::max(MaxPressure(Region, SelectedMask) + 2, MinUnpinnedFPRs);
+    if (ActualReserved + SelectedCount <= MinDynamicFPRs) {
+      break;
+    }
+    --SelectedCount;
+  }
+
+  if (SelectedCount == 0) {
+    return;
+  }
+
+  LoopPins Pins {};
+  Pins.Count = SelectedCount;
+  for (uint32_t i = 0; i < Pins.Count; ++i) {
+    Pins.Slot[i] = Candidates[i].Slot;
+    Pins.Slots |= 1U << Candidates[i].Slot;
+  }
+  // Neighbours can be loaded and stored as pairs.
+  std::sort(Pins.Slot.begin(), Pins.Slot.begin() + Pins.Count);
+
+  // Re-trim Region to the convex hull of blocks that actually access the selected pinned slots,
+  // avoiding pinning across cold branches that only touched unpinned registers.
+  auto FinalRegion = std::move(Region);
+  auto FinalAnalysis = std::move(Initial);
+  if (auto Trimmed = TrimToConvexHull(FinalRegion, Pins.Slots); Trimmed.size() >= 2 && Trimmed.size() < FinalRegion.size()) {
+    auto TrimmedAnalysis = Analyze(Trimmed);
+    bool AllStillProfitable = !TrimmedAnalysis.Headers.empty();
+    ForEachSlot(Pins.Slots, [&](uint32_t Slot) {
+      if (TrimmedAnalysis.TouchedBlocks[Slot] < 2 || TrimmedAnalysis.StaticSaved[Slot] < 2 || TrimmedAnalysis.MaxPathSaved[Slot] < 1) {
+        AllStillProfitable = false;
+      }
+    });
+    if (AllStillProfitable) {
+      FinalRegion = std::move(Trimmed);
+      FinalAnalysis = std::move(TrimmedAnalysis);
+    }
+  }
+
+  // Ensure InLoop() matches FinalRegion before rewriting and adding entries/exits.
+  ++LastLoop;
+  for (const uint32_t ID : FinalRegion) {
+    Blocks[ID].Loop = LastLoop;
+  }
+
+  uint64_t PinnedSlots {};
+  for (uint32_t Pin = 0; Pin < Pins.Count; ++Pin) {
+    PinnedSlots |= static_cast<uint64_t>(Pins.Slot[Pin] + 1) << (Pin * 8);
+  }
+
+  RewritePinnedRegion(FinalRegion, Pins, PinnedSlots);
+
+  for (const uint32_t Header : FinalAnalysis.Headers) {
+    AddLoopEntry(Header, /*Clear=*/0, Pins, /*UseZeroIn=*/true);
+  }
+  AddRegionExits(FinalRegion, Pins, PinnedSlots, [&](uint32_t Target) -> SlotMask {
+    return Target < FinalAnalysis.ExitDirty.size() ? static_cast<SlotMask>(FinalAnalysis.ExitDirty[Target] & Pins.Slots) : 0;
+  });
+
+  RemoveUnusedValues();
+  for (const uint32_t ID : FinalRegion) {
+    Summarize(Blocks[ID]);
+  }
+}
+
+void AVXHighPromotion::PromoteAcyclicRegions(const fextl::vector<uint8_t>& InAnyLoop, uint32_t InitialBlockCount) {
+  if (InitialBlockCount < 2) {
+    return;
+  }
+
+  // Restrict to blocks reachable from an entry point so unreachable dead blocks never create bogus headers.
+  const uint32_t TotalBlocks = Blocks.size();
+  fextl::vector<uint8_t> Reachable(TotalBlocks, 0);
+  fextl::vector<uint32_t> Queue;
+  Queue.reserve(TotalBlocks);
+
+  const OrderedNodeWrapper FirstBlockWrap = IR->GetHeader()->Blocks;
+  for (uint32_t ID = 0; ID < TotalBlocks; ++ID) {
+    if (!Blocks[ID].Node) {
+      continue;
+    }
+    if (Blocks[ID].Op->EntryPoint || FirstBlockWrap == IREmit->WrapNode(Blocks[ID].Node)) {
+      if (!Reachable[ID]) {
+        Reachable[ID] = 1;
+        Queue.push_back(ID);
+      }
+    }
+  }
+  for (size_t i = 0; i < Queue.size(); ++i) {
+    const uint32_t ID = Queue[i];
+    for (const uint32_t Succ : SuccsOf(Blocks[ID])) {
+      if (Succ < TotalBlocks && !Reachable[Succ]) {
+        Reachable[Succ] = 1;
+        Queue.push_back(Succ);
+      }
+    }
+  }
+
+  // Eligible acyclic blocks: reachable, outside every loop SCC, barrier-free, ContextClear-free,
+  // tracked internal control flow only (Jump/CondJump/SwitchJump), and not already pinned.
+  fextl::vector<uint8_t> Eligible(InitialBlockCount, 0);
+  uint32_t DirectBlockCount {};
+  for (uint32_t ID = 0; ID < InitialBlockCount; ++ID) {
+    const auto& Block = Blocks[ID];
+    if (!Block.Node || !Reachable[ID] || InAnyLoop[ID] || Block.Barrier || Block.HasContextClear || Block.NumSuccs == 0 ||
+        Block.Op->NumPinnedFPRs != 0 || Block.Op->PinnedFPRSlots != 0) {
+      continue;
+    }
+    Eligible[ID] = 1;
+    if (Block.Direct != 0) {
+      ++DirectBlockCount;
+    }
+  }
+
+  if (DirectBlockCount < 2) {
+    return;
+  }
+
+  // Recompute ZeroIn after dead-store removal and loop promotion so acyclic entry initialization is exact.
+  ComputeZeroIn();
+
+  // Decompose eligible DAG blocks into weakly connected components.
+  fextl::vector<uint32_t> AdjHead(InitialBlockCount, NoBlock);
+  fextl::vector<std::pair<uint32_t, uint32_t>> AdjEdges;
+  AdjEdges.reserve(InitialBlockCount * 4);
+  auto AddUndirectedEdge = [&](uint32_t U, uint32_t V) {
+    AdjEdges.emplace_back(V, AdjHead[U]);
+    AdjHead[U] = static_cast<uint32_t>(AdjEdges.size() - 1);
+    AdjEdges.emplace_back(U, AdjHead[V]);
+    AdjHead[V] = static_cast<uint32_t>(AdjEdges.size() - 1);
+  };
+
+  for (uint32_t ID = 0; ID < InitialBlockCount; ++ID) {
+    if (!Eligible[ID]) {
+      continue;
+    }
+    for (const uint32_t Succ : SuccsOf(Blocks[ID])) {
+      if (Succ < InitialBlockCount && Eligible[Succ]) {
+        AddUndirectedEdge(ID, Succ);
+      }
+    }
+  }
+
+  fextl::vector<uint8_t> Visited(InitialBlockCount, 0);
+  fextl::vector<fextl::vector<uint32_t>> Components;
+  for (const uint32_t Root : Layout) {
+    if (Root >= InitialBlockCount || !Eligible[Root] || Visited[Root]) {
+      continue;
+    }
+    fextl::vector<uint32_t> Comp;
+    Visited[Root] = 1;
+    Comp.push_back(Root);
+    uint32_t CompDirectCount = Blocks[Root].Direct ? 1U : 0U;
+    for (size_t i = 0; i < Comp.size(); ++i) {
+      const uint32_t U = Comp[i];
+      for (uint32_t Edge = AdjHead[U]; Edge != NoBlock; Edge = AdjEdges[Edge].second) {
+        const uint32_t V = AdjEdges[Edge].first;
+        if (!Visited[V]) {
+          Visited[V] = 1;
+          Comp.push_back(V);
+          if (Blocks[V].Direct) {
+            ++CompDirectCount;
+          }
+        }
+      }
+    }
+    if (CompDirectCount >= 2) {
+      Components.emplace_back(std::move(Comp));
+    }
+  }
+
+  for (const auto& Comp : Components) {
+    PromoteAcyclicComponent(Comp);
+  }
 }
 
 void AVXHighPromotion::Run(IREmitter* IREmit_) {
@@ -1097,6 +1649,9 @@ void AVXHighPromotion::Run(IREmitter* IREmit_) {
   RemoveUnusedValues();
   SummarizeAll();
 
+  const uint32_t InitialBlockCount = Blocks.size();
+  fextl::vector<uint8_t> InAnyLoop(InitialBlockCount, 0);
+
   // Loops with a barrier in them don't count as loops, only the parts of them that go around without it do.
   fextl::vector<fextl::vector<uint32_t>> Scopes(1);
   for (const uint32_t ID : Layout) {
@@ -1105,6 +1660,7 @@ void AVXHighPromotion::Run(IREmitter* IREmit_) {
     }
   }
 
+  bool FirstScope = true;
   fextl::vector<fextl::vector<uint32_t>> Loops;
   while (!Scopes.empty()) {
     const auto Scope = std::move(Scopes.back());
@@ -1112,11 +1668,25 @@ void AVXHighPromotion::Run(IREmitter* IREmit_) {
 
     Loops.clear();
     FindLoops(Scope, Loops);
+    if (FirstScope) {
+      FirstScope = false;
+      for (const auto& Loop : Loops) {
+        for (const uint32_t ID : Loop) {
+          if (ID < InitialBlockCount) {
+            InAnyLoop[ID] = 1;
+          }
+        }
+      }
+    }
     for (const auto& Loop : Loops) {
       if (auto Inner = PromoteLoop(Loop); !Inner.empty()) {
         Scopes.emplace_back(std::move(Inner));
       }
     }
+  }
+
+  if (!IsQuick()) {
+    PromoteAcyclicRegions(InAnyLoop, InitialBlockCount);
   }
 }
 
