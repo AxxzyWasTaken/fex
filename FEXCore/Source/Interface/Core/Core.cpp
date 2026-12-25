@@ -662,6 +662,9 @@ void ContextImpl::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThread
     (void)CodeBufferRetirer.release();
     CustomIRMutex.StealAndDropActiveLocks();
     ThreadListLock.StealAndDropActiveLocks();
+    for (auto* Thread : ThreadList) {
+      Thread->CPUBackend->FreePatchedBlockAfterFork();
+    }
     std::erase_if(ThreadList, [LiveThread](const auto* Thread) { return Thread != LiveThread && !Thread->Parked; });
   } else {
     CustomIRMutex.unlock();
