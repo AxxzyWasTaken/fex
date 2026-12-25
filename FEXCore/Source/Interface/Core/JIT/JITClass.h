@@ -151,7 +151,7 @@ private:
   }
 
   ARMEmitter::BiDirectionalLabel* CallReturnTarget(IR::OrderedNodeWrapper Node) {
-    if (CallReturnTargets.empty()) {
+    if (!HasMultipleBlocks) {
       return &OnlyBlockReturnTarget;
     }
     auto Block = IR->GetOp<IR::IROp_CodeBlock>(Node);
@@ -159,6 +159,7 @@ private:
   }
 
   fextl::vector<ARMEmitter::BiDirectionalLabel> CallReturnTargets;
+  bool HasMultipleBlocks {};
   // For a unit of one block, which no call inside of it can return to. Needs no memory.
   ARMEmitter::BiDirectionalLabel OnlyBlockReturnTarget {};
 
