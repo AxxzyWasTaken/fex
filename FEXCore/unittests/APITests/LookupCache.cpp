@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cerrno>
 #include <latch>
+#include <optional>
 #include <sys/mman.h>
 #include <thread>
 #include <vector>
@@ -124,10 +125,10 @@ TEST_CASE("GuestToHostMap - AddBlockLink under shared read lock coexists with co
       CHECK(Map.Erase(0x1000 + i * 16, WLk));
     }
     CHECK(DelinkCount.load() == 64);
-    // Retire hands the links back for the caller to sever
-    for (auto [Record, Delinker] : Map.Retire(WLk, false)) {
-      Delinker(Record, false);
-    }
+    // The links stay until the caller severs them.
+    (void)Map.Retire(WLk);
+    std::optional<FEXCore::GuestToHostMap::BlockLinkTag> Last;
+    while (Map.SeverLinks(Last, [](void*) { })) { }
   }
   CHECK(DelinkCount.load() == 128);
 }
@@ -289,7 +290,7 @@ TEST_CASE("LookupCache - MoveToGuestToHostMap cross-page expansion updates Bloom
   // Seed 64 pages in OldMap, then carry them into NewMap with each block expanded to a new second page
   // (forcing robin_map growth/rehash if cross-page insertion happened mid-iteration).
   {
-    auto Snap = fextl::make_unique<FEXCore::GuestToHostMap::CarriedSnapshot>();
+    NewMap.CarriedStorage = fextl::make_unique<FEXCore::GuestToHostMap::CarriedSnapshot>();
     auto OldWLk = OldMap.AcquireWriteLock();
     auto NewWLk = NewMap.AcquireWriteLock();
     for (uint64_t i = 0; i < 64; ++i) {
@@ -304,9 +305,9 @@ TEST_CASE("LookupCache - MoveToGuestToHostMap cross-page expansion updates Bloom
         {{Addr, 0x4000'0000ULL + (i << 8)}},
         {PageA, PageB},
       };
-      NewMap.AddCarriedBlock(Block, 0x5000'0000ULL + (i << 8), NewWLk, Snap.get());
+      NewMap.AddCarriedBlock(Block, 0x5000'0000ULL + (i << 8), NewWLk, NewMap.CarriedStorage.get());
     }
-    NewMap.PublishCarriedSnapshot(std::move(Snap), NewWLk);
+    NewMap.PublishCarriedSnapshot(NewWLk);
   }
 
   // CarriedSnapshot path
