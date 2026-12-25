@@ -16,8 +16,10 @@ struct MultiblockSuspendAnalysisTestAccess;
 
 struct MultiblockSuspendAnalysis {
   // True iff the multiblock has no intra-block back-edges, has at least one indirect
-  // BranchHint::Return exit, and every exit is strictly an indirect BranchHint::Return,
-  // a native ARM64EC non-Call exit, or a JIT-exiting op (Syscall / Break / CallbackReturn).
+  // BranchHint::Return or native ARM64EC non-Call exit (which checks SuspendDoorbell
+  // inside ExitFunctionEC*/FastLeaf before leaving the JIT), and every exit is strictly
+  // an indirect BranchHint::Return, a native ARM64EC non-Call exit, or a JIT-exiting op
+  // (Syscall / Break / CallbackReturn).
   bool IsPureLeafRetDAG {};
 
   // Indexed by IROp_CodeBlock::ID:
@@ -140,7 +142,13 @@ inline void AnalyzeMultiblockSuspend(const IR::IRListView* IR, uint64_t Entry, b
             }
           }
         } else if (ExitFnOp->Hint == IR::BranchHint::Return) {
-          if (!SingleInst && !CheckTF && !BlockDebugging && !IsInlineRIP(ExitFnOp->NewRIP, nullptr)) {
+          uint64_t InlineRIP {};
+          if (!SingleInst && !CheckTF && !BlockDebugging && (!IsInlineRIP(ExitFnOp->NewRIP, &InlineRIP) || IsNativeECExit(InlineRIP))) {
+            Out.IsPureLeafRetDAG = true;
+          }
+        } else if (ExitFnOp->Hint == IR::BranchHint::None) {
+          uint64_t InlineRIP {};
+          if (!SingleInst && !CheckTF && !BlockDebugging && IsInlineRIP(ExitFnOp->NewRIP, &InlineRIP) && IsNativeECExit(InlineRIP)) {
             Out.IsPureLeafRetDAG = true;
           }
         }
@@ -162,6 +170,7 @@ inline void AnalyzeMultiblockSuspend(const IR::IRListView* IR, uint64_t Entry, b
   bool HasAnyBackEdge = false;
   bool HasAnyCall = false;
   bool HasIndirectReturn = false;
+  bool HasNativeECExit = false;
   bool AllBlocksLeafEligible = !SingleInst && !CheckTF && !BlockDebugging;
 
   Out.Succs.assign(BlockCount, MultiblockSuspendAnalysis::EdgePair {});
@@ -218,13 +227,17 @@ inline void AnalyzeMultiblockSuspend(const IR::IRListView* IR, uint64_t Entry, b
         uint64_t InlineRIP {};
         if (!IsInlineRIP(ExitFnOp->NewRIP, &InlineRIP)) {
           HasIndirectReturn = true;
-        } else if (!IsNativeECExit(InlineRIP)) {
+        } else if (IsNativeECExit(InlineRIP)) {
+          HasNativeECExit = true;
+        } else {
           // A constant-folded direct RET bypasses CallRetStack/RetMissStub; do not treat as leaf-RET DAG.
           AllBlocksLeafEligible = false;
         }
       } else if (ExitFnOp->Hint == IR::BranchHint::None) {
         uint64_t InlineRIP {};
-        if (!IsInlineRIP(ExitFnOp->NewRIP, &InlineRIP) || !IsNativeECExit(InlineRIP)) {
+        if (IsInlineRIP(ExitFnOp->NewRIP, &InlineRIP) && IsNativeECExit(InlineRIP)) {
+          HasNativeECExit = true;
+        } else {
           AllBlocksLeafEligible = false;
         }
       } else {
@@ -238,7 +251,7 @@ inline void AnalyzeMultiblockSuspend(const IR::IRListView* IR, uint64_t Entry, b
     }
   }
 
-  Out.IsPureLeafRetDAG = AllBlocksLeafEligible && !HasAnyBackEdge && HasIndirectReturn;
+  Out.IsPureLeafRetDAG = AllBlocksLeafEligible && !HasAnyBackEdge && (HasIndirectReturn || HasNativeECExit);
 
   if (!CheckTF && !BlockDebugging && HasAnyBackEdge && HasAnyCall) {
     Out.PredHead.assign(BlockCount, ~0U);

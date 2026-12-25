@@ -183,7 +183,7 @@ direct_sp_misaligned:
   br x10
 
   // Direct return to an ARM64EC exit thunk (immediately after `blr x16` / ExitToX64).
-  // Reached via Dispatcher::l_ExitReturnToEC on a CallRetStack hit.
+  // Reached via Dispatcher::l_ExitReturnToEC on a CallRetStack hit (or cold AFP/suspend fallback).
   // Expects x9 = ExitThunkReturnPC.
 .balign 16
 .global ExitFunctionECReturn
@@ -200,6 +200,132 @@ ExitFunctionECReturn:
   ldr w17, [x28, #0x530] // CpuStateFrame::SuspendDoorbell (verified by static_assert in Module.cpp)
   cbnz w17, ExitFunctionSuspendPoint
   ret x9
+
+  // Shared fast-return epilogue tail for ExitFunctionECFused_<Kind>.
+  // Precondition: fused entry stubs are only installed when RetToEntryFastReturnEnabled != 0,
+  // so no global flag load is needed. Reloads STATE from TEB->ChpeV2CpuAreaInfo->EmulatorData[0]
+  // to stay safe across SwitchToFiber, keeps CallRetSP in x17 for CallRetStack::HandleAccessViolation,
+  // and preserves x10 = GuestReturnRIP (= x30) for Dispatcher::l_ExitReturnToEC.
+.balign 16
+ExitFunctionECFusedFastReturn:
+  ldr x15, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
+  cbz x15, fused_ret_slow
+  ldr x16, [x15, #0x30]   // EmulatorData[0] = CpuStateFrame* (STATE)
+  ldr x10, [x15, #0x8]    // ChpeV2CpuAreaInfo->EmulatorStackBase
+  cbz x16, fused_ret_slow
+  ldr x17, [x16, #0xb0]   // CpuStateFrame::State.callret_sp
+  ldp x11, x12, [x17]     // x11 = CallRetStack[0].GuestRIP, x12 = HostRetPC
+  sub x11, x11, x30
+  cbnz x11, fused_ret_slow
+  cbz x12, fused_ret_slow
+
+  mov w11, #1
+  strb w11, [x15, #0x0]   // ChpeV2CpuAreaInfo->InSimulation = 1
+  mov x28, x16            // STATE = CpuStateFrame*
+  mov x23, sp             // StaticRegisters[REG_RSP] = guest RSP
+  mov sp, x10             // sp = EmulatorStackBase
+  mov x10, x30            // TMP1 = GuestReturnRIP (preserved for l_ExitReturnToEC)
+  add x17, x17, #0x10     // Pop REG_CALLRET_SP
+  ret x12                 // HW-RAS-matched return to l_CallReturn / l_ExitReturnToEC
+
+fused_ret_slow:
+  mov x9, x30
+  b check_target_ec
+
+.macro FUSED_LOAD_ARGS_4
+.endm
+.macro FUSED_LOAD_ARGS_5
+  ldr x4, [x4, #0x20]
+.endm
+.macro FUSED_LOAD_ARGS_6
+  ldp x4, x5, [x4, #0x20]
+.endm
+.macro FUSED_LOAD_ARGS_7
+  ldr x6, [x4, #0x30]
+  ldp x4, x5, [x4, #0x20]
+.endm
+.macro FUSED_LOAD_ARGS_8
+  ldp x6, x7, [x4, #0x30]
+  ldp x4, x5, [x4, #0x20]
+.endm
+
+  // Fused ARM64EC entry + call + fast-return bridge for verified standard integer/void `$ientry_thunk`s.
+  // Eliminates the indirect jump into the DLL's `$ientry_thunk`, its GOT load of __os_arm64x_dispatch_ret,
+  // the `x10` entry-thunk delta, and the global RetToEntryFastReturnEnabled load, while emitting exact
+  // ARM64EC `.pdata`/`.xdata` unwind metadata matching LLVM's `$ientry_thunk` frame layout.
+  // Expects x9 = native ARM64EC target address, sp = guest RSP, x28 = STATE, x18 = TEB.
+.macro DEFINE_EXIT_FUNCTION_EC_FUSED Name, Arity, CopyRet
+.balign 16
+.global ExitFunctionECFused_\Name
+ExitFunctionECFused_\Name:
+  ldrb w17, [x28, #0x534] // CpuStateFrame::AFPActive
+  ldr x16, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
+  cbz w17, 1f
+  mrs x17, fpcr
+  and x17, x17, #~6 // NEP + AH (preserve FIZ = MXCSR.DAZ)
+  msr fpcr, x17
+  strb wzr, [x28, #0x534] // CpuStateFrame::AFPActive = 0
+1:
+  strb wzr, [x16, #0x0] // ChpeV2CpuAreaInfo->InSimulation = 0
+  ldr w17, [x28, #0x530] // CpuStateFrame::SuspendDoorbell
+  cbnz w17, ExitFunctionSuspendPoint
+
+  mov x4, sp
+  tbz x4, #3, ExitFunctionSuspendResumePoint
+  ldr lr, [x4], #0x8 // Pop x64 return address into lr (x30)
+  mov sp, x4
+
+.global ExitFunctionECFused_\Name\()_Body
+ExitFunctionECFused_\Name\()_Body:
+.seh_proc ExitFunctionECFused_\Name\()_Body
+  stp q6, q7, [sp, #-176]!
+  .seh_save_any_reg_px q6, 176
+  stp q8, q9, [sp, #32]
+  .seh_save_any_reg_p q8, 32
+  stp q10, q11, [sp, #64]
+  .seh_save_any_reg_p q10, 64
+  stp q12, q13, [sp, #96]
+  .seh_save_any_reg_p q12, 96
+  stp q14, q15, [sp, #128]
+  .seh_save_any_reg_p q14, 128
+  stp x29, x30, [sp, #160]
+  .seh_save_fplr 160
+  add x29, sp, #160
+  .seh_add_fp 160
+  .seh_endprologue
+  FUSED_LOAD_ARGS_\Arity
+  blr x9
+  .if \CopyRet
+  mov x8, x0
+  .endif
+  .seh_startepilogue
+  ldp x29, x30, [sp, #160]
+  .seh_save_fplr 160
+  ldp q14, q15, [sp, #128]
+  .seh_save_any_reg_p q14, 128
+  ldp q12, q13, [sp, #96]
+  .seh_save_any_reg_p q12, 96
+  ldp q10, q11, [sp, #64]
+  .seh_save_any_reg_p q10, 64
+  ldp q8, q9, [sp, #32]
+  .seh_save_any_reg_p q8, 32
+  ldp q6, q7, [sp], #176
+  .seh_save_any_reg_px q6, 176
+  .seh_endepilogue
+  b ExitFunctionECFusedFastReturn
+.seh_endproc
+.endm
+
+DEFINE_EXIT_FUNCTION_EC_FUSED Void4, 4, 0
+DEFINE_EXIT_FUNCTION_EC_FUSED Int4,  4, 1
+DEFINE_EXIT_FUNCTION_EC_FUSED Void5, 5, 0
+DEFINE_EXIT_FUNCTION_EC_FUSED Int5,  5, 1
+DEFINE_EXIT_FUNCTION_EC_FUSED Void6, 6, 0
+DEFINE_EXIT_FUNCTION_EC_FUSED Int6,  6, 1
+DEFINE_EXIT_FUNCTION_EC_FUSED Void7, 7, 0
+DEFINE_EXIT_FUNCTION_EC_FUSED Int7,  7, 1
+DEFINE_EXIT_FUNCTION_EC_FUSED Void8, 8, 0
+DEFINE_EXIT_FUNCTION_EC_FUSED Int8,  8, 1
 
   // This table will contain all of the possible SVC #x instructions that we might need.
   // We index into this table in DIRECT_SYSCALL_WRAPPER based on the syscall number we find

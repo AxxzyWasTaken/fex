@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include <FEXCore/Core/Arm64ECEntryThunk.h>
 #include <FEXCore/Core/CoreState.h>
 #include <FEXCore/Utils/AllocatorHooks.h>
 #include <FEXCore/Utils/TypeDefines.h>
@@ -131,6 +132,9 @@ struct alignas(FEXCore::Utils::FEX_PAGE_SIZE) InternalThreadState : public FEXCo
   // Direct exit-thunk return handler used by Dispatcher::l_ExitReturnToEC (placed after
   // InterruptFaultPage so BaseFrameState -> InterruptFaultPage offset stays 3776 bytes).
   uint64_t ExitFunctionECReturn {};
+  // Fused ARM64EC entry+call+return stubs indexed by (Arm64ECStandardEntryThunkKind - 1).
+  // Overwritten with &ExitFunctionEC if fused-entry assumptions are ever revoked.
+  uint64_t ExitFunctionECFused[FEXCore::ARM64EC_FUSED_ENTRY_COUNT] {};
 #endif
 };
 static_assert(std::is_standard_layout_v<FEXCore::Core::InternalThreadState>);

@@ -448,3 +448,95 @@ TEST_CASE("SuspendAnalysis - persistent scratch reuse across alternating large a
   RunSingleLeaf();
   RunCallLoopGraph(64);
 }
+
+TEST_CASE("SuspendAnalysis - single-block and multi-block native ARM64EC exit DAGs elide duplicate SuspendDoorbell") {
+  FEXCore::Utils::PooledAllocatorMalloc Alloc;
+  MultiblockSuspendAnalysis Out;
+  fextl::vector<uint32_t> BlockOrder;
+  auto IsEC = [](uint64_t RIP) {
+    return RIP == 0x50000 || RIP == 0x50010;
+  };
+  auto NoEC = [](uint64_t) {
+    return false;
+  };
+
+  // 1. Single-block direct tail-JMP to native EC (e.g. elided .hexpthk FFS without multiblock jump block).
+  {
+    IREmitter Emit(Alloc, false);
+    auto Blocks = CreateBlocks(Emit, 0x10000, {{true, 0}});
+    Emit.SetCurrentCodeBlock(Blocks[0]);
+    Emit._ExitFunction(OpSize::i64Bit, Emit._InlineEntrypointOffset(OpSize::i64Bit, 0x40000), BranchHint::None, Emit.Invalid(), Emit.Invalid());
+    auto IR = Emit.ViewIR();
+
+    AnalyzeMultiblockSuspend(&IR, 0x10000, false, false, false, IsEC, BlockOrder, Out);
+    CHECK(Out.IsPureLeafRetDAG);
+
+    // Non-native direct exit must NOT elide SuspendDoorbell.
+    AnalyzeMultiblockSuspend(&IR, 0x10000, false, false, false, NoEC, BlockOrder, Out);
+    CHECK_FALSE(Out.IsPureLeafRetDAG);
+
+    // SingleInst / CheckTF / BlockDebugging still force SuspendDoorbell.
+    AnalyzeMultiblockSuspend(&IR, 0x10000, true, false, false, IsEC, BlockOrder, Out);
+    CHECK_FALSE(Out.IsPureLeafRetDAG);
+    AnalyzeMultiblockSuspend(&IR, 0x10000, false, true, false, IsEC, BlockOrder, Out);
+    CHECK_FALSE(Out.IsPureLeafRetDAG);
+    AnalyzeMultiblockSuspend(&IR, 0x10000, false, false, true, IsEC, BlockOrder, Out);
+    CHECK_FALSE(Out.IsPureLeafRetDAG);
+    Emit.DelayedDisownBuffer();
+  }
+
+  // 2. Two-block multiblock JUMPOp shape (B0 -> OP_JUMP B1 -> OP_EXITFUNCTION native EC, as emitted by JUMPOp).
+  {
+    IREmitter Emit(Alloc, false);
+    auto Blocks = CreateBlocks(Emit, 0x10000, {{true, 0}, {false, 0x0E}});
+    Emit.SetCurrentCodeBlock(Blocks[0]);
+    Emit._Jump(Blocks[1]);
+    Emit.SetCurrentCodeBlock(Blocks[1]);
+    Emit._ExitFunction(OpSize::i64Bit, Emit._InlineConstant(0x50000), BranchHint::None, Emit.Invalid(), Emit.Invalid());
+    auto IR = Emit.ViewIR();
+
+    AnalyzeMultiblockSuspend(&IR, 0x10000, false, false, false, IsEC, BlockOrder, Out);
+    CHECK(Out.IsPureLeafRetDAG);
+
+    AnalyzeMultiblockSuspend(&IR, 0x10000, false, false, false, NoEC, BlockOrder, Out);
+    CHECK_FALSE(Out.IsPureLeafRetDAG);
+    Emit.DelayedDisownBuffer();
+  }
+
+  // 3. Multi-block diamond where EVERY exit is a native ARM64EC tail exit (no indirect RET needed).
+  {
+    IREmitter Emit(Alloc, false);
+    auto Blocks = CreateBlocks(Emit, 0x10000, {{true, 0}, {false, 0x10}, {false, 0x20}});
+    Emit.SetCurrentCodeBlock(Blocks[0]);
+    EmitCondJump(Emit, Blocks[1], Blocks[2]);
+    Emit.SetCurrentCodeBlock(Blocks[1]);
+    Emit._ExitFunction(OpSize::i64Bit, Emit._InlineConstant(0x50000), BranchHint::None, Emit.Invalid(), Emit.Invalid());
+    Emit.SetCurrentCodeBlock(Blocks[2]);
+    Emit._ExitFunction(OpSize::i64Bit, Emit._InlineConstant(0x50010), BranchHint::None, Emit.Invalid(), Emit.Invalid());
+    auto IR = Emit.ViewIR();
+
+    AnalyzeMultiblockSuspend(&IR, 0x10000, false, false, false, IsEC, BlockOrder, Out);
+    CHECK(Out.IsPureLeafRetDAG);
+
+    // If either branch targets non-EC code, must stay false.
+    AnalyzeMultiblockSuspend(&IR, 0x10000, false, false, false, [](uint64_t RIP) { return RIP == 0x50000; }, BlockOrder, Out);
+    CHECK_FALSE(Out.IsPureLeafRetDAG);
+    Emit.DelayedDisownBuffer();
+  }
+
+  // 4. Loop with a native EC exit MUST NOT elide SuspendDoorbell (HasAnyBackEdge == true).
+  {
+    IREmitter Emit(Alloc, false);
+    auto Blocks = CreateBlocks(Emit, 0x10000, {{true, 0}, {false, 0x10}});
+    Emit.SetCurrentCodeBlock(Blocks[0]);
+    EmitCondJump(Emit, Blocks[0], Blocks[1]);
+    Emit.SetCurrentCodeBlock(Blocks[1]);
+    Emit._ExitFunction(OpSize::i64Bit, Emit._InlineConstant(0x50000), BranchHint::None, Emit.Invalid(), Emit.Invalid());
+    auto IR = Emit.ViewIR();
+
+    AnalyzeMultiblockSuspend(&IR, 0x10000, false, false, false, IsEC, BlockOrder, Out);
+    CHECK_FALSE(Out.IsPureLeafRetDAG);
+    CHECK(Out.IsBackEdgeTarget == fextl::vector<uint8_t> {1, 0});
+    Emit.DelayedDisownBuffer();
+  }
+}

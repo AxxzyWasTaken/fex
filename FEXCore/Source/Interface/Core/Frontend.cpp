@@ -17,6 +17,7 @@ $end_info$
 #include <algorithm>
 #include <cstring>
 #include <FEXCore/Config/Config.h>
+#include <FEXCore/Core/Arm64ECEntryThunk.h>
 #include <FEXCore/Core/X86Enums.h>
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/Utils/Allocator.h>
@@ -959,6 +960,51 @@ Decoder::DecodedBlockStatus Decoder::DecodeInstructionImpl(uint64_t PC) {
   DecodeInst = &DecodedBuffer[DecodedSize];
   memset(DecodeInst, 0, sizeof(DecodedInst));
   DecodeInst->PC = PC;
+
+#ifdef ARCHITECTURE_arm64ec
+  // Elide unmodified 16-byte-aligned ARM64EC `.hexpthk` fast-forward prologues
+  // (`mov rax, rsp; mov [rax+0x20], rbx; push rbp; pop rbp; jmp rel32` -> NativeEC)
+  // directly into a single 14-byte relative JMP to NativeEC. Native ARM64EC callers
+  // already bypass the FFS completely via RedirectionMetadata; eliding the dead hotpatch
+  // shim eliminates 6 instructions + 3 memory ops (including a store-to-load forward stall
+  // on push/pop rbp) from every x64 -> native DLL export call while keeping full 14-byte
+  // code-page / SMC / DiskCache validation coverage.
+  if (PCOffset == 0 && BlockInfo.Is64BitMode && (PC & 0xFULL) == 0 && !CTX->Config.SingleStepConfig && MaxInst != 1 &&
+      !Thread->CurrentFrame->State.Dr7 && !CTX->GetCodeCache().IsGeneratingCache && !Relocations && SecondEntry == 0 &&
+      CTX->Config.SMCChecks != FEXCore::Config::CONFIG_SMC_FULL) {
+    constexpr size_t FFSLength = 14;
+    if (EntryBlock || (PC <= ~uint64_t {0} - FFSLength && PC + FFSLength <= NextBlockStartAddress)) {
+      const uint64_t StreamAddress = reinterpret_cast<uint64_t>(InstStream.InstStream);
+      if (CheckRangeExecutable(StreamAddress, FFSLength) == static_cast<int32_t>(FFSLength) && !ExecutableRangeNeedsInlineSMCChecks &&
+          !ExecutableRangeWritable) {
+        uint8_t FFSBytes[FFSLength];
+        if (FEXCore::FaultSafeGuestRead::CopyGuestBytes(FFSBytes, InstStream.AdjustedInstStream, FFSLength) == FFSLength) {
+          uint64_t TargetRIP {};
+          if (FEXCore::IsUnmodifiedArm64ECFfs(PC, FFSBytes, TargetRIP) && TargetRIP < (1ULL << 47) && RtlIsEcCode(TargetRIP)) {
+            std::memcpy(Instruction.data(), FFSBytes, FFSLength);
+            InstructionSize = FFSLength;
+            int32_t Rel32 {};
+            std::memcpy(&Rel32, FFSBytes + 10, sizeof(Rel32));
+
+            DecodeInst->OPRaw = 0xE9;
+            DecodeInst->OP = 0xE9;
+            DecodeInst->TableInfo = &FEXCore::X86Tables::BaseOps[0xE9];
+            DecodeInst->Flags = DecodeFlags::GenSizeDstSize(DecodeFlags::SIZE_64BIT) | DecodeFlags::GenSizeSrcSize(DecodeFlags::SIZE_64BIT);
+            DecodeInst->Src[0].Type = DecodedOperand::OpType::Literal;
+            DecodeInst->Src[0].Data.Literal.Size = 8;
+            DecodeInst->Src[0].Data.Literal.Value = static_cast<uint64_t>(static_cast<int64_t>(Rel32));
+            DecodeInst->InstSize = FFSLength;
+            DecodeInst->ValidateSize = FFSLength;
+            DecodeInst->InstCRC = FEXCore::Utils::crc32(Instruction.data(), FFSLength);
+            LastFieldReadOffset = 10;
+            LastFieldReadSize = 4;
+            return DecodedBlockStatus::SUCCESS;
+          }
+        }
+      }
+    }
+  }
+#endif
 
   for (;;) {
     if (InstructionSize >= MAX_INST_SIZE) {
@@ -2600,8 +2646,21 @@ void Decoder::DetectDataMasks(uint64_t OpAddress, DecodedBlocks& Block) {
   // jmp/call branches that use a literal rip-relative offset
   // some of those may be inlined by multiblock and will be cleaned up at decode end
   if (DecodeInst->TableInfo->Flags & X86Tables::InstFlags::FLAGS_SETS_RIP && DecodeInst->Src[0].IsLiteral() && DecodeInst->Src[0].Literal() != 0) {
-    LiteralToPatch = &DecodeInst->Src[0];
-    Type = DataMaskType::BRANCH;
+    bool SkipNativeECBranchMask = false;
+#ifdef ARCHITECTURE_arm64ec
+    // Intra-DLL relative jumps/calls to native ARM64EC targets (e.g. `.hexpthk` FFS `e9 <rel32>`)
+    // are ASLR-invariant within the PE image. Leaving them unmasked keeps DiskCache lookups valid
+    // on hotpatches while unlocking InlineQPC, ExitFunctionECFused_*, and ExitFunctionECDirect
+    // (which require !Op->PatchSiteAddress) even when DiskCache is active.
+    const uint64_t TargetRIP = OpAddress + DecodeInst->InstSize + DecodeInst->Src[0].Literal();
+    if (TargetRIP < (1ULL << 47) && RtlIsEcCode(TargetRIP)) {
+      SkipNativeECBranchMask = true;
+    }
+#endif
+    if (!SkipNativeECBranchMask) {
+      LiteralToPatch = &DecodeInst->Src[0];
+      Type = DataMaskType::BRANCH;
+    }
   }
 
   // todo add a bunch more
