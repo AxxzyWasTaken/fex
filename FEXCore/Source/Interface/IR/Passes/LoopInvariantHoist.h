@@ -105,8 +105,6 @@ private:
       NamedVectorIndexedConst,
       LoadContext,
       PureOp,
-      LoadMem,
-      LoadMemSigned,
     };
 
     Kind ExprKind {Kind::Constant};
@@ -130,10 +128,6 @@ private:
     bool HasExternalConsumer {};
     bool StandaloneEligible {};
     bool Admitted {};
-    bool CarryInverted {true};
-    bool PendingState {};
-    bool RoundingInFCW {};
-    int64_t GuestEntryOffset {};
     PhysicalRegister AssignedReg {PhysicalRegister::Invalid()};
     OrderedNode* EmittedRef {};
 
@@ -181,7 +175,6 @@ private:
   fextl::vector<ExprEntry> ExprTable;
   fextl::vector<int32_t> NodeToExpr;
   fextl::vector<uint32_t> LastUseIP;
-  fextl::vector<uint8_t> NodeFeedsControlFlow;
   fextl::vector<OrderedNode*> BlockOps;
   fextl::vector<OrderedNode*> DeadWorklist;
   fextl::vector<uint8_t> RemovedMark;
@@ -189,8 +182,6 @@ private:
   fextl::vector<uint32_t> CandidateIndices;
   fextl::vector<uint8_t> SRAWritesGPR;
   fextl::vector<uint8_t> SRAWritesFPR;
-  fextl::vector<uint8_t> ControlFlowTaintGPR;
-  fextl::vector<uint8_t> ControlFlowTaintFPR;
   fextl::vector<uint32_t> TempBlockPinCounts;
 };
 

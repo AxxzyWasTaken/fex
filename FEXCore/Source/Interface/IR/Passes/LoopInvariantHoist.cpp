@@ -134,147 +134,6 @@ namespace {
     }
   }
 
-  // Operations that write memory, enforce ordering/synchronization, spin-wait, or
-  // validate self-modifying code, disqualifying loop-invariant LoadMem hoisting.
-  bool IsMemoryWriteOrSyncOp(IROps Op) {
-    switch (Op) {
-    case OP_STOREMEM:
-    case OP_STOREMEMPAIR:
-    case OP_STOREMEMTSO:
-    case OP_STOREMEMX87SVEOPTPREDICATE:
-    case OP_VSTOREVECTORMASKED:
-    case OP_VSTOREVECTORELEMENT:
-    case OP_VSTORENONTEMPORAL:
-    case OP_VSTORENONTEMPORALPAIR:
-    case OP_PUSH:
-    case OP_PUSHTWO:
-    case OP_MEMSET:
-    case OP_MEMCPY:
-    case OP_CACHELINECLEAR:
-    case OP_CACHELINECLEAN:
-    case OP_CACHELINEZERO:
-    case OP_FENCE:
-    case OP_YIELD:
-    case OP_WFET:
-    case OP_VALIDATECODE:
-    case OP_CYCLECOUNTER:
-    case OP_LOADMEMTSO:
-    case OP_RMWHANDLE:
-    case OP_CAS:
-    case OP_CASPAIR:
-    case OP_ATOMICSWAP:
-    case OP_ATOMICFETCHADD:
-    case OP_ATOMICFETCHSUB:
-    case OP_ATOMICFETCHAND:
-    case OP_ATOMICFETCHCLR:
-    case OP_ATOMICFETCHOR:
-    case OP_ATOMICFETCHXOR:
-    case OP_ATOMICFETCHNEG:
-    case OP_STORESTACKMEM:
-    case OP_F80BCDSTORE:
-    case OP_MONOBACKPATCHERWRITE: return true;
-    default: return false;
-    }
-  }
-
-  // Operations whose operands influence control flow, flags, traps, or context state.
-  // Any LoadMem transitively reaching one of these is treated as a potential spin-wait
-  // or control-dependent load and is never hoisted.
-  bool SeedsControlFlowTaint(IROps Op) {
-    switch (Op) {
-    case OP_CONDJUMP:
-    case OP_EXITFUNCTION:
-    case OP_SYSCALL:
-    case OP_BREAK:
-    case OP_CALLBACKRETURN:
-    case OP_VALIDATECODE:
-    case OP_SELECT:
-    case OP_NZCVSELECT:
-    case OP_NZCVSELECTV:
-    case OP_NZCVSELECTINCREMENT:
-    case OP_DIV:
-    case OP_UDIV:
-    case OP_STOREPF:
-    case OP_STOREAF:
-    case OP_STORENZCV:
-    case OP_STOREAPFLG:
-    case OP_APFLGFROMCOMPARE:
-    case OP_ADDWITHFLAGS:
-    case OP_ADDNZCV:
-    case OP_SETSMALLNZV:
-    case OP_PARITY:
-    case OP_RMIFNZCV:
-    case OP_CONDADDNZCV:
-    case OP_CONDSUBNZCV:
-    case OP_ADCWITHFLAGS:
-    case OP_ADCZEROWITHFLAGS:
-    case OP_SBBWITHFLAGS:
-    case OP_ADCNZCV:
-    case OP_SBBNZCV:
-    case OP_SUBWITHFLAGS:
-    case OP_CMPPAIRZ:
-    case OP_SUBNZCV:
-    case OP_ANDWITHFLAGS:
-    case OP_TESTNZ:
-    case OP_TESTZ:
-    case OP_SHIFTFLAGS:
-    case OP_ROTATEFLAGS:
-    case OP_FCMP:
-    case OP_VFCMPSCALARINSERT:
-    case OP_STORECONTEXT:
-    case OP_STORECONTEXTPAIR:
-    case OP_STORECONTEXTINDEXED: return true;
-    default: return false;
-    }
-  }
-
-  // Operations that mutate guest architectural state (registers, flags, context, or memory).
-  // Used to guarantee signal/SEH state equivalence when hoisting non-RIP LoadMem from Header.
-  bool MutatesGuestState(IROps Op) {
-    if (Op == OP_BEGINBLOCK || Op == OP_ENDBLOCK || Op == OP_GUESTOPCODE || Op == OP_INLINECONSTANT || Op == OP_INLINEENTRYPOINTOFFSET ||
-        Op == OP_LOADREGISTER || Op == OP_LOADPF || Op == OP_LOADAF) {
-      return false;
-    }
-    if (IR::HasSideEffects(Op) || IR::CanFault(Op)) {
-      return true;
-    }
-    switch (Op) {
-    case OP_STOREREGISTER:
-    case OP_STOREPF:
-    case OP_STOREAF:
-    case OP_STORENZCV:
-    case OP_STOREAPFLG:
-    case OP_APFLGFROMCOMPARE:
-    case OP_STORECONTEXT:
-    case OP_STORECONTEXTPAIR:
-    case OP_STORECONTEXTINDEXED:
-    case OP_ADDWITHFLAGS:
-    case OP_ADDNZCV:
-    case OP_SETSMALLNZV:
-    case OP_CARRYINVERT:
-    case OP_AXFLAG:
-    case OP_RMIFNZCV:
-    case OP_CONDADDNZCV:
-    case OP_CONDSUBNZCV:
-    case OP_ADCWITHFLAGS:
-    case OP_ADCZEROWITHFLAGS:
-    case OP_SBBWITHFLAGS:
-    case OP_ADCNZCV:
-    case OP_SBBNZCV:
-    case OP_SUBWITHFLAGS:
-    case OP_CMPPAIRZ:
-    case OP_SUBNZCV:
-    case OP_ANDWITHFLAGS:
-    case OP_TESTNZ:
-    case OP_TESTZ:
-    case OP_SHIFTFLAGS:
-    case OP_ROTATEFLAGS:
-    case OP_FCMP:
-    case OP_VFCMPSCALARINSERT: return true;
-    default: return false;
-    }
-  }
-
   // Strict allowlist of non-volatile guest context fields eligible for read-only LICM.
   // Explicitly excludes CPUState::avx_high (handled by AVXHighPromotion).
   bool IsSafeHoistableContextRange(uint32_t Offset, uint32_t ByteSize) {
@@ -661,10 +520,9 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
     View = IREmit->ViewIR();
     const uint32_t OldSSACount = static_cast<uint32_t>(View.GetSSACount());
 
-    // Step 1: Scan all ops in the loop for disqualifying clobbers, SRA/context/memory writes,
+    // Step 1: Scan all ops in the loop for disqualifying clobbers, SRA/context writes,
     // pair allocations, and already-reserved registers from nested inner loops.
     bool Disqualified = false;
-    bool HasMemoryWriteOrSync = false;
     bool AllContextWritten = false;
     bool HasPairAllocGPR = false;
     uint64_t AlreadyReservedMask = 0ULL;
@@ -682,9 +540,6 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
         if (IsDisqualifyingClobberOp(Op)) {
           Disqualified = true;
           break;
-        }
-        if (IsMemoryWriteOrSyncOp(Op)) {
-          HasMemoryWriteOrSync = true;
         }
         switch (Op) {
         case OP_STOREREGISTER: {
@@ -937,75 +792,10 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
       continue;
     }
 
-    // Step 3: If loop is memory-write/sync-free, run backward control-flow taint propagation
-    // (including across SRA registers) so spinlocks and control-dependent loads are never hoisted.
-    if (!HasMemoryWriteOrSync) {
-      NodeFeedsControlFlow.assign(OldSSACount, 0);
-      ControlFlowTaintGPR.assign(32, 0);
-      ControlFlowTaintFPR.assign(32, 0);
-
-      bool Changed = true;
-      while (Changed) {
-        Changed = false;
-        for (uint32_t B : LoopBlocks) {
-          BlockOps.clear();
-          for (auto [CodeNode, IROp] : View.GetCode(BlockNodes[B])) {
-            BlockOps.push_back(CodeNode);
-          }
-
-          for (size_t idx = BlockOps.size(); idx-- > 0;) {
-            OrderedNode* CodeNode = BlockOps[idx];
-            const auto* IROp = View.GetOp<IROp_Header>(CodeNode);
-            const uint32_t NodeID = View.GetID(CodeNode).Value;
-            const IROps Op = IROp->Op;
-
-            bool Tainted = NodeFeedsControlFlow[NodeID] != 0 || SeedsControlFlowTaint(Op);
-            if (!Tainted && Op == OP_STOREREGISTER) {
-              const PhysicalRegister Reg(CodeNode);
-              if (Reg.AsRegClass() == RegClass::GPRFixed && Reg.Reg < 32 && ControlFlowTaintGPR[Reg.Reg]) {
-                Tainted = true;
-              } else if (Reg.AsRegClass() == RegClass::FPRFixed && Reg.Reg < 32 && ControlFlowTaintFPR[Reg.Reg]) {
-                Tainted = true;
-              }
-            }
-
-            if (!Tainted) {
-              continue;
-            }
-
-            if (!NodeFeedsControlFlow[NodeID]) {
-              NodeFeedsControlFlow[NodeID] = 1;
-              Changed = true;
-            }
-
-            if (Op == OP_LOADREGISTER) {
-              const auto* Load = IROp->C<IROp_LoadRegister>();
-              if (Load->Reg < 32) {
-                auto& Arr = Load->Class == RegClass::FPR ? ControlFlowTaintFPR : ControlFlowTaintGPR;
-                if (!Arr[Load->Reg]) {
-                  Arr[Load->Reg] = 1;
-                  Changed = true;
-                }
-              }
-            } else {
-              const int NumArgs = IR::GetRAArgs(Op);
-              for (int s = 0; s < NumArgs; ++s) {
-                const auto Arg = IROp->Args[s];
-                if (IsValidDynamicArg(View, Arg)) {
-                  const uint32_t ArgID = Arg.ID().Value;
-                  if (ArgID < OldSSACount && !NodeFeedsControlFlow[ArgID]) {
-                    NodeFeedsControlFlow[ArgID] = 1;
-                    Changed = true;
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-
-    // Step 4: Value-number loop-invariant expressions across all blocks in the loop.
+    // Step 3: Value-number loop-invariant expressions across all blocks in the loop.
+    // Guest memory loads (OP_LOADMEM / OP_LOADMEMSIGNED) are never hoisted: on
+    // hardware-TSO hosts normal x86 atomic and volatile loads lower to OP_LOADMEM,
+    // and RIP-relative loads can target writable or guarded pages.
     ExprTable.clear();
     NodeToExpr.assign(OldSSACount, -1);
 
@@ -1056,30 +846,9 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
     };
 
     for (uint32_t B : LoopBlocks) {
-      const bool IsHeader = (B == HeaderID);
-      bool SeenFaultOrGuestMutation = false;
-      int64_t CurGuestEntryOffset = View.GetOp<IROp_CodeBlock>(BlockNodes[B])->GuestEntryOffset;
-      bool CurCarryInverted = true;
-      bool CurPendingState = false;
-      bool CurRoundingInFCW = false;
-
       for (auto [CodeNode, IROp] : View.GetCode(BlockNodes[B])) {
         const uint32_t NodeID = View.GetID(CodeNode).Value;
         const IROps Op = IROp->Op;
-
-        if (Op == OP_GUESTOPCODE) {
-          const auto* GO = IROp->C<IROp_GuestOpcode>();
-          CurGuestEntryOffset = GO->GuestEntryOffset;
-          CurCarryInverted = GO->CarryInverted;
-          CurPendingState = GO->PendingState;
-          CurRoundingInFCW = GO->RoundingInFCW;
-          continue;
-        }
-
-        const bool PriorFaultOrMutation = SeenFaultOrGuestMutation;
-        if (IsHeader && MutatesGuestState(Op)) {
-          SeenFaultOrGuestMutation = true;
-        }
 
         // Skip ops that already have a pre-assigned register or no dest.
         if (!IR::GetHasDest(Op) || !PhysicalRegister(CodeNode).IsInvalid()) {
@@ -1197,74 +966,6 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
             E.StandaloneEligible = true;
             NodeToExpr[NodeID] = InternExpr(E);
           }
-          continue;
-        }
-
-        if ((Op == OP_LOADMEM || Op == OP_LOADMEMSIGNED) && IsHeader && !HasMemoryWriteOrSync && !NodeFeedsControlFlow[NodeID]) {
-          const OrderedNodeWrapper AddrArg = IROp->Args[0];
-          const OrderedNodeWrapper OffArg = IROp->Args[1];
-          const int32_t C0 = InternArg(AddrArg);
-          if (C0 < 0) {
-            continue;
-          }
-          int32_t C1 = -1;
-          if (!OffArg.IsInvalid()) {
-            C1 = InternArg(OffArg);
-            if (C1 < 0) {
-              continue;
-            }
-          }
-          const uint8_t ChildDepth = std::max(ExprTable[C0].Depth, C1 >= 0 ? ExprTable[C1].Depth : uint8_t {0});
-          if (ChildDepth + 1 > MaxExprDepth) {
-            continue;
-          }
-
-          // Fault/signal ordering safety:
-          // - RIP-relative constant loads (base is EntrypointOffset, offset is invalid or InlineConstant)
-          //   reside in the binary's mapped code/rodata and are safe across earlier Header ops.
-          // - Arbitrary-pointer loads require strictly zero prior faulting or guest-state-mutating ops
-          //   in Header so SEH/SIGSEGV register state and fault ordering remain bit-exact.
-          const bool IsRIPRelative = ExprTable[C0].ExprKind == ExprEntry::Kind::EntrypointOffset &&
-                                     (C1 < 0 || ExprTable[C1].ExprKind == ExprEntry::Kind::InlineConst);
-          if (!IsRIPRelative && PriorFaultOrMutation) {
-            continue;
-          }
-
-          ExprEntry E {};
-          E.Op = Op;
-          E.Size = IROp->Size;
-          E.ElementSize = IROp->ElementSize;
-          E.Child0 = C0;
-          E.Child1 = C1;
-          E.Depth = static_cast<uint8_t>(ChildDepth + 1);
-          E.Cost = 3U + ExprTable[C0].Cost + (C1 >= 0 ? ExprTable[C1].Cost : 0U);
-          E.StandaloneEligible = true;
-          E.GuestEntryOffset = CurGuestEntryOffset;
-          E.CarryInverted = CurCarryInverted;
-          E.PendingState = CurPendingState;
-          E.RoundingInFCW = CurRoundingInFCW;
-
-          if (Op == OP_LOADMEM) {
-            const auto* LM = IROp->C<IROp_LoadMem>();
-            if (LM->Class != RegClass::GPR && LM->Class != RegClass::FPR) {
-              continue;
-            }
-            E.ExprKind = ExprEntry::Kind::LoadMem;
-            E.Class = LM->Class;
-            E.Aux0 = static_cast<uint8_t>(LM->Align);
-            E.Aux1 = static_cast<uint8_t>(LM->OffsetType);
-            E.Imm0 = LM->OffsetScale;
-          } else {
-            const auto* LMS = IROp->C<IROp_LoadMemSigned>();
-            E.ExprKind = ExprEntry::Kind::LoadMemSigned;
-            E.Class = RegClass::GPR;
-            E.Aux0 = static_cast<uint8_t>(LMS->Align);
-            E.Aux1 = static_cast<uint8_t>(LMS->OffsetType);
-            E.Imm0 = LMS->OffsetScale;
-            E.Imm1 = static_cast<uint64_t>(LMS->LoadSize);
-          }
-
-          NodeToExpr[NodeID] = InternExpr(E);
           continue;
         }
 
@@ -1679,22 +1380,6 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
       }
       case ExprEntry::Kind::LoadContext: {
         auto Pair = IREmit->_LoadContext(E.Size, E.Class, static_cast<uint32_t>(E.Imm0));
-        Pair.first->Header.ElementSize = E.ElementSize;
-        Result = Pair.Node;
-        break;
-      }
-      case ExprEntry::Kind::LoadMem: {
-        IREmit->_GuestOpcode(E.GuestEntryOffset, E.CarryInverted, E.PendingState, false, E.RoundingInFCW);
-        auto Pair = IREmit->_LoadMem(E.Class, E.Size, C0, C1 ? C1 : IREmit->Invalid(), static_cast<OpSize>(E.Aux0),
-                                     static_cast<MemOffsetType>(E.Aux1), static_cast<uint8_t>(E.Imm0));
-        Pair.first->Header.ElementSize = E.ElementSize;
-        Result = Pair.Node;
-        break;
-      }
-      case ExprEntry::Kind::LoadMemSigned: {
-        IREmit->_GuestOpcode(E.GuestEntryOffset, E.CarryInverted, E.PendingState, false, E.RoundingInFCW);
-        auto Pair = IREmit->_LoadMemSigned(E.Size, static_cast<OpSize>(E.Imm1), C0, C1 ? C1 : IREmit->Invalid(),
-                                           static_cast<OpSize>(E.Aux0), static_cast<MemOffsetType>(E.Aux1), static_cast<uint8_t>(E.Imm0));
         Pair.first->Header.ElementSize = E.ElementSize;
         Result = Pair.Node;
         break;

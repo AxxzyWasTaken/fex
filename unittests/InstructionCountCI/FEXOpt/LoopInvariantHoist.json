@@ -16,8 +16,8 @@
   "Comment": [
     "Verify general loop-invariant code motion (LICM) and cross-block dynamic",
     "register pinning across RIP anchors, multi-instruction constants, named",
-    "vector constants, TLS segment bases, pure ALU chains, and provably-safe",
-    "read-only header loads, while preserving spinlock and 0-trip safety."
+    "vector constants, TLS segment bases, and pure ALU chains, while keeping",
+    "guest memory loads inside loops for TSO and fault-order safety."
   ],
   "Instructions": {
     "Scalar float loop hoists RIP anchor": {
@@ -171,7 +171,7 @@
         "ldr x20, [x8], #8"
       ]
     },
-    "Read-only dot product hoists RIP float load": {
+    "Read-only dot product hoists RIP anchor only": {
       "x86InstructionCount": 11,
       "ExpectedInstructionCount": 12,
       "x86Insts": [
@@ -191,15 +191,15 @@
       "ExpectedArm64ASM": [
         "movi v16.2d, #0x0",
         "mov w7, #0x0",
-        "mov w20, #0x10000",
-        "ldr s15, [x20, #32]",
+        "mov w18, #0x10000",
         "ldr s17, [x10, x7, sxtx #2]",
-        "fmul s17, s17, s15",
+        "ldr s2, [x18, #32]",
+        "fmul s17, s17, s2",
         "fadd s16, s16, s17",
         "add x7, x7, #0x1 (1)",
         "eor x27, x7, x5",
         "subs x26, x7, x5",
-        "b.ne #-0x18",
+        "b.ne #-0x1c",
         "ldr x20, [x8], #8"
       ]
     },
@@ -292,16 +292,16 @@
         "subs x26, x5, #0x0 (0)",
         "b.eq #+0x30",
         "mov w7, #0x0",
-        "mov w20, #0x10000",
-        "ldr s15, [x20, #48]",
+        "mov w18, #0x10000",
         "ldr s17, [x10, x7, sxtx #2]",
-        "fmul s17, s17, s15",
+        "ldr s2, [x18, #48]",
+        "fmul s17, s17, s2",
         "fadd s0, s16, s17",
         "mov v16.s[0], v0.s[0]",
         "add x7, x7, #0x1 (1)",
         "eor x27, x7, x5",
         "subs x26, x7, x5",
-        "b.ne #-0x1c",
+        "b.ne #-0x20",
         "ldr x20, [x8], #8"
       ]
     },
@@ -326,16 +326,16 @@
       "ExpectedArm64ASM": [
         "subs x26, x5, #0x0 (0)",
         "b.eq #+0x2c",
-        "mov w20, #0x10000",
-        "ldr s15, [x20, #32]",
+        "mov w18, #0x10000",
         "ldr s17, [x10, x7, sxtx #2]",
-        "fmul s17, s17, s15",
+        "ldr s2, [x18, #32]",
+        "fmul s17, s17, s2",
         "fadd s0, s16, s17",
         "mov v16.s[0], v0.s[0]",
         "add x7, x7, #0x1 (1)",
         "eor x27, x7, x5",
         "subs x26, x7, x5",
-        "b.ne #-0x1c",
+        "b.ne #-0x20",
         "ldr x20, [x8], #8"
       ]
     },
