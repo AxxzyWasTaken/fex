@@ -7,6 +7,7 @@
 #include "Interface/IR/Passes/RegisterAllocationPass.h"
 #include "Interface/IR/RegisterAllocationData.h"
 
+#include <FEXCore/Core/CoreState.h>
 #include <FEXCore/Core/X86Enums.h>
 #include <FEXCore/IR/IR.h>
 
@@ -1436,4 +1437,283 @@ TEST_CASE("ConstrainedRAPass - destructive tied-source non-aliasing avoids scrat
       }
       REQUIRE(Found);
     });
+}
+
+TEST_CASE("ConstrainedRAPass - rematerializes EntrypointOffset under tight GPR pressure") {
+  for (const uint32_t NumGPR : {6U, 7U}) {
+    CAPTURE(NumGPR);
+    constexpr uint32_t NumFPR = 6;
+    constexpr uint32_t PairRegs = 4;
+
+    auto ReusedOwner = CreateRegisterAllocationPass(nullptr);
+    auto* ReusedPass = static_cast<RegisterAllocationPass*>(ReusedOwner.get());
+    ConfigureRA(ReusedPass, NumGPR, NumFPR, PairRegs);
+
+    const auto Snap = RunAndCompareFresh(ReusedPass, NumGPR, NumFPR, PairRegs, [&](IREmitter& E) {
+      E.ReownOrClaimBuffer();
+      auto Header = E._IRHeader(E.Invalid(), 0x50000, 0, 1, 0, 0);
+      OrderedNode* Block = E.CreateCodeNode(true, 0);
+      Header.first->Blocks = E.WrapNode(Block);
+      E.SetCurrentCodeBlock(Block);
+
+      Ref EP64 = E._EntrypointOffset(OpSize::i64Bit, 0x1234);
+      Ref EP32 = E._EntrypointOffset(OpSize::i32Bit, 0x5678);
+
+      // Force eviction of both EntrypointOffset values with NumGPR live non-remat GPRs.
+      Ref Base = E._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+      std::vector<Ref> Live;
+      Live.reserve(NumGPR);
+      for (uint32_t i = 0; i < NumGPR; ++i) {
+        Live.push_back(E._Add(OpSize::i64Bit, Base, E._InlineConstant(i + 1)));
+      }
+      Ref Acc = Live[0];
+      for (uint32_t i = 1; i < NumGPR; ++i) {
+        Acc = E._Xor(OpSize::i64Bit, Acc, Live[i]);
+      }
+
+      // Consume both rematerialized EntrypointOffset values.
+      Ref Comb64 = E._Add(OpSize::i64Bit, Acc, EP64);
+      Ref Comb32 = E._Add(OpSize::i32Bit, Comb64, EP32);
+      Ref St = E._StoreRegister(Comb32, OpSize::i64Bit);
+      St->Reg = PhysicalRegister(RegClass::GPRFixed, 1).Raw;
+      E._ExitFunction(OpSize::i64Bit, E._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, E.Invalid(), E.Invalid());
+    });
+
+    CHECK(Snap.SpillSlots == 0U);
+    CHECK(Snap.SpillOpCount == 0U);
+    CHECK(Snap.FillOpCount == 0U);
+
+    // Also run IRValidation and verify preserved sizes and offsets on rematerialized ops.
+    FEXCore::Utils::PooledAllocatorMalloc Alloc;
+    IREmitter E(Alloc, false);
+    E.ReownOrClaimBuffer();
+    auto Header = E._IRHeader(E.Invalid(), 0x50000, 0, 1, 0, 0);
+    OrderedNode* Block = E.CreateCodeNode(true, 0);
+    Header.first->Blocks = E.WrapNode(Block);
+    E.SetCurrentCodeBlock(Block);
+
+    Ref EP64 = E._EntrypointOffset(OpSize::i64Bit, 0x1234);
+    Ref EP32 = E._EntrypointOffset(OpSize::i32Bit, 0x5678);
+    Ref Base = E._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+    std::vector<Ref> Live;
+    for (uint32_t i = 0; i < NumGPR; ++i) {
+      Live.push_back(E._Add(OpSize::i64Bit, Base, E._InlineConstant(i + 1)));
+    }
+    Ref Acc = Live[0];
+    for (uint32_t i = 1; i < NumGPR; ++i) {
+      Acc = E._Xor(OpSize::i64Bit, Acc, Live[i]);
+    }
+    Ref Comb64 = E._Add(OpSize::i64Bit, Acc, EP64);
+    Ref Comb32 = E._Add(OpSize::i32Bit, Comb64, EP32);
+    Ref St = E._StoreRegister(Comb32, OpSize::i64Bit);
+    St->Reg = PhysicalRegister(RegClass::GPRFixed, 1).Raw;
+    E._ExitFunction(OpSize::i64Bit, E._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, E.Invalid(), E.Invalid());
+
+    ReusedPass->Run(&E);
+#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+    auto Validator = Validation::CreateIRValidation();
+    Validator->Run(&E);
+#endif
+    uint32_t Found64 {}, Found32 {};
+    auto View = E.ViewIR();
+    for (auto [BlockNode, BlockHeader] : View.GetBlocks()) {
+      for (auto [CodeNode, IROp] : View.GetCode(BlockNode)) {
+        if (IROp->Op == OP_ENTRYPOINTOFFSET) {
+          const auto* Op = IROp->C<IROp_EntrypointOffset>();
+          if (IROp->Size == OpSize::i64Bit && Op->Offset == 0x1234) {
+            ++Found64;
+          } else if (IROp->Size == OpSize::i32Bit && Op->Offset == 0x5678) {
+            ++Found32;
+          }
+        }
+      }
+    }
+    CHECK(Found64 == 2U);
+    CHECK(Found32 == 2U);
+  }
+}
+
+TEST_CASE("ConstrainedRAPass - rematerializes invariant fs_cached and gs_cached LoadContext") {
+  constexpr uint32_t FSOff = offsetof(FEXCore::Core::CPUState, fs_cached);
+  constexpr uint32_t GSOff = offsetof(FEXCore::Core::CPUState, gs_cached);
+  constexpr uint32_t NonSegOff = offsetof(FEXCore::Core::CPUState, rip);
+
+  for (const uint32_t NumGPR : {6U, 7U}) {
+    CAPTURE(NumGPR);
+    auto PassOwner = CreateRegisterAllocationPass(nullptr);
+    auto* Pass = static_cast<RegisterAllocationPass*>(PassOwner.get());
+    ConfigureRA(Pass, NumGPR, 6, 4);
+
+    // 1. Invariant fs_cached and gs_cached rematerialize with zero spills.
+    const auto Snap = RunAndCompareFresh(Pass, NumGPR, 6, 4, [&](IREmitter& E) {
+      E.ReownOrClaimBuffer();
+      auto Header = E._IRHeader(E.Invalid(), 0x51000, 0, 1, 0, 0);
+      OrderedNode* Block = E.CreateCodeNode(true, 0);
+      Header.first->Blocks = E.WrapNode(Block);
+      E.SetCurrentCodeBlock(Block);
+
+      Ref FS = E._LoadContext(OpSize::i64Bit, RegClass::GPR, FSOff);
+      Ref GS = E._LoadContext(OpSize::i32Bit, RegClass::GPR, GSOff);
+      Ref Base = E._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+      std::vector<Ref> Live;
+      for (uint32_t i = 0; i < NumGPR; ++i) {
+        Live.push_back(E._Add(OpSize::i64Bit, Base, E._InlineConstant(i + 3)));
+      }
+      Ref Acc = Live[0];
+      for (uint32_t i = 1; i < NumGPR; ++i) {
+        Acc = E._Xor(OpSize::i64Bit, Acc, Live[i]);
+      }
+      Acc = E._Add(OpSize::i64Bit, Acc, FS);
+      Acc = E._Add(OpSize::i32Bit, Acc, GS);
+      Ref St = E._StoreRegister(Acc, OpSize::i64Bit);
+      St->Reg = PhysicalRegister(RegClass::GPRFixed, 1).Raw;
+      E._ExitFunction(OpSize::i64Bit, E._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, E.Invalid(), E.Invalid());
+    });
+    CHECK(Snap.SpillSlots == 0U);
+    CHECK(Snap.SpillOpCount == 0U);
+    CHECK(Snap.FillOpCount == 0U);
+
+    // 2. Non-segment LoadContext (e.g., rip) must still spill rather than rematerializing.
+    const auto NonSegSnap = RunAndCompareFresh(Pass, NumGPR, 6, 4, [&](IREmitter& E) {
+      E.ReownOrClaimBuffer();
+      auto Header = E._IRHeader(E.Invalid(), 0x52000, 0, 1, 0, 0);
+      OrderedNode* Block = E.CreateCodeNode(true, 0);
+      Header.first->Blocks = E.WrapNode(Block);
+      E.SetCurrentCodeBlock(Block);
+
+      Ref RipVal = E._LoadContext(OpSize::i64Bit, RegClass::GPR, NonSegOff);
+      Ref Base = E._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+      std::vector<Ref> Live;
+      for (uint32_t i = 0; i < NumGPR; ++i) {
+        Live.push_back(E._Add(OpSize::i64Bit, Base, E._InlineConstant(i + 5)));
+      }
+      Ref Acc = Live[0];
+      for (uint32_t i = 1; i < NumGPR; ++i) {
+        Acc = E._Xor(OpSize::i64Bit, Acc, Live[i]);
+      }
+      Acc = E._Add(OpSize::i64Bit, Acc, RipVal);
+      Ref St = E._StoreRegister(Acc, OpSize::i64Bit);
+      St->Reg = PhysicalRegister(RegClass::GPRFixed, 1).Raw;
+      E._ExitFunction(OpSize::i64Bit, E._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, E.Invalid(), E.Invalid());
+    });
+    CHECK(NonSegSnap.SpillSlots >= 1U);
+    CHECK(NonSegSnap.SpillOpCount >= 1U);
+    CHECK(NonSegSnap.FillOpCount >= 1U);
+  }
+}
+
+TEST_CASE("ConstrainedRAPass - clobbered fs_cached or gs_cached spills instead of rematerializing") {
+  constexpr uint32_t FSOff = offsetof(FEXCore::Core::CPUState, fs_cached);
+  constexpr uint32_t GSOff = offsetof(FEXCore::Core::CPUState, gs_cached);
+  constexpr uint32_t NumGPR = 3;
+
+  auto RunWithClobber = [&](auto&& EmitClobber, bool ExpectFSSpill, bool ExpectGSSpill) {
+    FEXCore::Utils::PooledAllocatorMalloc Alloc;
+    IREmitter E(Alloc, false);
+    E.ReownOrClaimBuffer();
+    auto Header = E._IRHeader(E.Invalid(), 0x53000, 0, 1, 0, 0);
+    OrderedNode* Block = E.CreateCodeNode(true, 0);
+    Header.first->Blocks = E.WrapNode(Block);
+    E.SetCurrentCodeBlock(Block);
+
+    Ref FS = E._LoadContext(OpSize::i64Bit, RegClass::GPR, FSOff);
+    Ref GS = E._LoadContext(OpSize::i64Bit, RegClass::GPR, GSOff);
+    Ref Base = E._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+    Ref L0 = E._Add(OpSize::i64Bit, Base, E._InlineConstant(1));
+    Ref L1 = E._Add(OpSize::i64Bit, Base, E._InlineConstant(2));
+    Ref L2 = E._Add(OpSize::i64Bit, Base, E._InlineConstant(3));
+    Ref Acc = E._Xor(OpSize::i64Bit, L0, L1);
+    Acc = E._Xor(OpSize::i64Bit, Acc, L2);
+
+    EmitClobber(E, Acc);
+
+    Acc = E._Add(OpSize::i64Bit, Acc, FS);
+    Acc = E._Add(OpSize::i64Bit, Acc, GS);
+    Ref St = E._StoreRegister(Acc, OpSize::i64Bit);
+    St->Reg = PhysicalRegister(RegClass::GPRFixed, 1).Raw;
+    E._ExitFunction(OpSize::i64Bit, E._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, E.Invalid(), E.Invalid());
+
+    auto PassOwner = CreateRegisterAllocationPass(nullptr);
+    auto* Pass = static_cast<RegisterAllocationPass*>(PassOwner.get());
+    ConfigureRA(Pass, NumGPR, 4, 2);
+    Pass->Run(&E);
+
+#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+    auto Validator = Validation::CreateIRValidation();
+    Validator->Run(&E);
+#endif
+
+    auto View = E.ViewIR();
+    uint32_t FSLoads {}, GSLoads {}, Spills {}, Fills {};
+    for (auto [BlockNode, BlockHeader] : View.GetBlocks()) {
+      for (auto [CodeNode, IROp] : View.GetCode(BlockNode)) {
+        if (IROp->Op == OP_LOADCONTEXT) {
+          const auto* Op = IROp->C<IROp_LoadContext>();
+          if (Op->Offset == FSOff) {
+            ++FSLoads;
+          } else if (Op->Offset == GSOff) {
+            ++GSLoads;
+          }
+        } else if (IROp->Op == OP_SPILLREGISTER) {
+          ++Spills;
+        } else if (IROp->Op == OP_FILLREGISTER) {
+          ++Fills;
+        }
+      }
+    }
+    if (ExpectFSSpill) {
+      CHECK(FSLoads == 1U);
+    } else {
+      CHECK(FSLoads >= 2U);
+    }
+    if (ExpectGSSpill) {
+      CHECK(GSLoads == 1U);
+    } else {
+      CHECK(GSLoads >= 2U);
+    }
+    CHECK((Spills > 0U) == (ExpectFSSpill || ExpectGSSpill));
+    CHECK((Fills > 0U) == (ExpectFSSpill || ExpectGSSpill));
+  };
+
+  SECTION("StoreContext to fs_cached blocks fs remat while gs still rematerializes") {
+    RunWithClobber([&](IREmitter& E, Ref Val) { E._StoreContext(OpSize::i64Bit, RegClass::GPR, Val, FSOff); }, true, false);
+  }
+
+  SECTION("StoreContext to gs_cached blocks gs remat while fs still rematerializes") {
+    RunWithClobber([&](IREmitter& E, Ref Val) { E._StoreContext(OpSize::i64Bit, RegClass::GPR, Val, GSOff); }, false, true);
+  }
+
+  SECTION("StoreContextPair overlapping fs_cached and gs_cached blocks both") {
+    constexpr uint32_t MinOff = std::min(FSOff, GSOff);
+    static_assert(std::max(FSOff, GSOff) - MinOff == sizeof(uint64_t), "fs_cached and gs_cached are adjacent");
+    RunWithClobber([&](IREmitter& E, Ref Val) { E._StoreContextPair(OpSize::i64Bit, RegClass::GPR, Val, Val, MinOff); }, true, true);
+  }
+
+  SECTION("ContextClear overlapping fs_cached and gs_cached blocks both") {
+    // OP_CONTEXTCLEAR requires 64-byte aligned offset and size.
+    constexpr uint32_t AlignedOff = std::min(FSOff, GSOff) & ~63U;
+    static_assert(AlignedOff <= FSOff && FSOff + sizeof(uint64_t) <= AlignedOff + 64);
+    static_assert(AlignedOff <= GSOff && GSOff + sizeof(uint64_t) <= AlignedOff + 64);
+    RunWithClobber([&](IREmitter& E, Ref) { E._ContextClear(AlignedOff, 64); }, true, true);
+  }
+
+  SECTION("StoreMem ToContext blocks both fs and gs remat") {
+    RunWithClobber(
+      [&](IREmitter& E, Ref Val) {
+        E._StoreMem(RegClass::GPR, OpSize::i64Bit, Val, Val, E.Invalid(), OpSize::i8Bit, MemOffsetType::SXTX, 1, /*ToContext=*/true);
+      },
+      true, true);
+  }
+
+  SECTION("Syscall blocks both fs and gs remat") {
+    RunWithClobber([&](IREmitter& E, Ref) { E._Syscall(); }, true, true);
+  }
+
+  SECTION("ValidateCode blocks both fs and gs remat") {
+    RunWithClobber([&](IREmitter& E, Ref Val) { E._ValidateCode(0, 16, 0x1234, Val); }, true, true);
+  }
+
+  SECTION("Thunk blocks both fs and gs remat") {
+    RunWithClobber([&](IREmitter& E, Ref Val) { E._Thunk(Val, FEXCore::IR::SHA256Sum {}); }, true, true);
+  }
 }

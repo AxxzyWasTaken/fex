@@ -13,6 +13,7 @@ $end_info$
 #include "Interface/IR/Passes.h"
 #include "Interface/Core/CPUID.h"
 #include "Interface/Core/JIT/LazyAFPAnalysis.h"
+#include <FEXCore/Core/CoreState.h>
 #include <FEXCore/Core/X86Enums.h>
 #include <FEXCore/IR/IR.h>
 #include <FEXCore/Utils/EnumUtils.h>
@@ -448,14 +449,115 @@ private:
     }
   }
 
-  static bool Rematerializable(const IROp_Header* IROp) {
-    if (IROp->Op == OP_CONSTANT) {
+  static constexpr uint8_t ContextClobberFS = 1U << 0;
+  static constexpr uint8_t ContextClobberGS = 1U << 1;
+
+  // Bitmask of fs_cached/gs_cached clobbers in the active spilling block.
+  // Computed lazily on the first spill in a block so non-spilling blocks pay zero overhead.
+  uint8_t BlockContextClobbers {};
+
+  [[gnu::noinline]] void ScanContextClobbers(IROp_CodeBlock* BlockIROp) {
+    constexpr uint32_t FSBegin = offsetof(Core::CPUState, fs_cached);
+    constexpr uint32_t FSEnd = FSBegin + sizeof(Core::CPUState::fs_cached);
+    constexpr uint32_t GSBegin = offsetof(Core::CPUState, gs_cached);
+    constexpr uint32_t GSEnd = GSBegin + sizeof(Core::CPUState::gs_cached);
+
+    auto MarkRange = [&](uint32_t Offset, uint32_t Size) {
+      if (Size == 0) {
+        return;
+      }
+      const uint64_t End = static_cast<uint64_t>(Offset) + Size;
+      if (Offset < FSEnd && End > FSBegin) {
+        BlockContextClobbers |= ContextClobberFS;
+      }
+      if (Offset < GSEnd && End > GSBegin) {
+        BlockContextClobbers |= ContextClobberGS;
+      }
+    };
+
+    BlockContextClobbers = 0;
+    auto It = IR->at(BlockIROp->Begin);
+    const auto Last = IR->at(BlockIROp->Last);
+    while (true) {
+      const auto [CodeNode, IROp] = It();
+      switch (IROp->Op) {
+      case OP_STORECONTEXT: {
+        const auto* Op = IROp->C<IROp_StoreContext>();
+        MarkRange(Op->Offset, IR::OpSizeToSize(IROp->Size));
+        break;
+      }
+      case OP_STORECONTEXTPAIR: {
+        const auto* Op = IROp->C<IROp_StoreContextPair>();
+        MarkRange(Op->Offset, IR::OpSizeToSize(IROp->Size) * 2);
+        break;
+      }
+      case OP_CONTEXTCLEAR: {
+        const auto* Op = IROp->C<IROp_ContextClear>();
+        MarkRange(Op->Offset, Op->Size);
+        break;
+      }
+      case OP_STOREMEM: {
+        if (IROp->C<IROp_StoreMem>()->ToContext) {
+          BlockContextClobbers = ContextClobberFS | ContextClobberGS;
+          return;
+        }
+        break;
+      }
+      case OP_STORECONTEXTINDEXED:
+      case OP_SYSCALL:
+      case OP_THUNK:
+      case OP_BREAK:
+      case OP_CALLBACKRETURN:
+      case OP_VALIDATECODE:
+      case OP_CPUID:
+      case OP_XGETBV:
+      case OP_RDRAND:
+      case OP_PROCESSORID:
+      case OP_MONOBACKPATCHERWRITE:
+      case OP_PRINT:
+      case OP_PRINTMSG: BlockContextClobbers = ContextClobberFS | ContextClobberGS; return;
+      default: break;
+      }
+      if (BlockContextClobbers == (ContextClobberFS | ContextClobberGS) || It == Last) {
+        return;
+      }
+      ++It;
+    }
+  }
+
+  bool Rematerializable(const IROp_Header* IROp) const {
+    if (IROp->Op == OP_CONSTANT || IROp->Op == OP_ENTRYPOINTOFFSET) {
       return true;
     }
     if (IROp->Op == OP_LOADNAMEDVECTORCONSTANT) {
       // Only rematerialize single-instruction immediate constants (movi #0),
       // never memory-loaded literal pool tables.
       return IROp->C<IR::IROp_LoadNamedVectorConstant>()->Constant == IR::NamedVectorConstant::NAMED_VECTOR_ZERO;
+    }
+    if (IROp->Op == OP_LOADCONTEXT) {
+      const auto* Op = IROp->C<IR::IROp_LoadContext>();
+      if (Op->Class != RegClass::GPR) {
+        return false;
+      }
+      const uint32_t Size = IR::OpSizeToSize(IROp->Size);
+      if (Size == 0) {
+        return false;
+      }
+      const uint32_t Offset = Op->Offset;
+      const uint32_t End = Offset + Size;
+      if (End < Offset) {
+        return false;
+      }
+      constexpr uint32_t FSBegin = offsetof(Core::CPUState, fs_cached);
+      constexpr uint32_t FSEnd = FSBegin + sizeof(Core::CPUState::fs_cached);
+      constexpr uint32_t GSBegin = offsetof(Core::CPUState, gs_cached);
+      constexpr uint32_t GSEnd = GSBegin + sizeof(Core::CPUState::gs_cached);
+      if (Offset >= FSBegin && End <= FSEnd) {
+        return (BlockContextClobbers & ContextClobberFS) == 0;
+      }
+      if (Offset >= GSBegin && End <= GSEnd) {
+        return (BlockContextClobbers & ContextClobberGS) == 0;
+      }
     }
     return false;
   }
@@ -470,9 +572,21 @@ private:
         const uint64_t Const = Op->Constant;
         return IREmit->_Constant(Const, Op->Pad, Op->MaxBytes);
       }
+      if (IROp->Op == OP_ENTRYPOINTOFFSET) {
+        const auto* Op = IROp->C<IR::IROp_EntrypointOffset>();
+        auto Remat = IREmit->_EntrypointOffset(IROp->Size, Op->Offset);
+        Remat.first->Header.ElementSize = IROp->ElementSize;
+        return Remat;
+      }
       if (IROp->Op == OP_LOADNAMEDVECTORCONSTANT) {
         const auto* Op = IROp->C<IR::IROp_LoadNamedVectorConstant>();
         auto Remat = IREmit->_LoadNamedVectorConstant(IROp->Size, Op->Constant);
+        Remat.first->Header.ElementSize = IROp->ElementSize;
+        return Remat;
+      }
+      if (IROp->Op == OP_LOADCONTEXT) {
+        const auto* Op = IROp->C<IR::IROp_LoadContext>();
+        auto Remat = IREmit->_LoadContext(IROp->Size, Op->Class, Op->Offset);
         Remat.first->Header.ElementSize = IROp->ElementSize;
         return Remat;
       }
@@ -694,6 +808,7 @@ private:
     // We're about to use next-use information, so calculate it.
     if (!AnySpilled) {
       CalculateNextUses(Block, Exclude);
+      ScanContextClobbers(Block);
     }
 
     // Find the best node to spill according to the "furthest-first" heuristic.
@@ -1387,6 +1502,7 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
   for (auto [BlockNode, BlockHeader] : View.GetBlocks()) {
     // Spilling is local, so reset this per-block
     AnySpilled = false;
+    BlockContextClobbers = 0;
 
     auto BlockIROp = BlockHeader->CW<IR::IROp_CodeBlock>();
 
