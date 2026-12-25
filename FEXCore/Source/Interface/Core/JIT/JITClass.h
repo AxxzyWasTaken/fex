@@ -10,6 +10,7 @@ $end_info$
 #include "Interface/Core/ArchHelpers/Arm64Emitter.h"
 #include "Interface/Core/CPUBackend.h"
 #include "Interface/Core/Dispatcher/Dispatcher.h"
+#include "Interface/Core/JIT/BlockLayout.h"
 #include "Interface/Core/JIT/DebugData.h"
 #include "Interface/Core/JIT/Relocations.h"
 #include "Interface/Core/JIT/LazyAFPAnalysis.h"
@@ -125,6 +126,8 @@ private:
   CPUBackend::CompiledCode CodeData {};
 
   fextl::vector<ARMEmitter::BiDirectionalLabel> JumpTargets;
+  BlockLayoutState BlockLayout;
+  uint32_t CurrentEmittedBlockID {};
   fextl::vector<uint32_t> BlockOrder;
   fextl::vector<uint8_t> IsBackEdgeTarget;
 
@@ -139,7 +142,6 @@ private:
   }
 
   // Used by ClearPendingStateBeforeStores
-  fextl::vector<const IR::IROp_CodeBlock*> OrderedBlocks;
   fextl::vector<uint8_t> StoresBeforeCheck;
   void ClearPendingStateBeforeStores();
 
@@ -855,6 +857,9 @@ private:
   }
   // Must come before a jump to TargetBlock: enables AFP if that block relies on it. Preserves NZCV and allocated registers.
   void EnsureAFPForTarget(IR::OrderedNodeWrapper TargetBlock);
+
+  [[nodiscard]] bool BlockHasEntryPointPrologue(const IR::IROp_CodeBlock* Block) const;
+  [[nodiscard]] bool ShouldInvertCondJump(uint32_t BlockID, const IR::IROp_CondJump* Op) const;
 
   [[nodiscard]] bool HasLiveCallerSavedDynamicRegsAfter(IR::Ref Node) const;
 

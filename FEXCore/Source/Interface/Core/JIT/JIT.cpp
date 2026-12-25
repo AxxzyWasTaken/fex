@@ -1042,16 +1042,11 @@ CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(s
 // instructions behind it would run. So keep PendingState only where no path to the next check has another store, or anything else after
 // which the thread can see changed code.
 void Arm64JITCore::ClearPendingStateBeforeStores() {
-  OrderedBlocks.clear();
-  for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
-    OrderedBlocks.push_back(BlockHeader->C<IR::IROp_CodeBlock>());
-  }
-
-  // For each block if there is a store between its start and the next check. Go backwards, so that this is known for jump targets. Without
-  // a check only loops inside of an instruction jump backwards. Expect a store in those.
+  // For each block if there is a store between its start and the next check. Go backwards in emission order, so that this is known
+  // for jump targets. Without a check only loops inside of an instruction jump backwards. Expect a store in those.
   StoresBeforeCheck.assign(IR->GetHeader()->BlockCount, 1);
-  for (auto BlockIt = OrderedBlocks.rbegin(); BlockIt != OrderedBlocks.rend(); ++BlockIt) {
-    const auto Block = *BlockIt;
+  for (auto BlockIt = BlockLayout.OrderedBlocks.rbegin(); BlockIt != BlockLayout.OrderedBlocks.rend(); ++BlockIt) {
+    const auto Block = BlockIt->BlockOp;
     if (Block->Last == Block->Begin) {
       continue;
     }
@@ -1112,6 +1107,39 @@ void Arm64JITCore::ClearPendingStateBeforeStores() {
   }
 }
 
+bool Arm64JITCore::BlockHasEntryPointPrologue(const IR::IROp_CodeBlock* Block) const {
+  if (!Block->EntryPoint) {
+    return false;
+  }
+  if (HotCount != 0 || CompilingCheckTF || SpillSlots != 0) {
+    return true;
+  }
+#ifdef _WIN32
+  const bool IsCallLoopHeader = SuspendAnalysis.IsCallLoopBackEdgeTarget[Block->ID] != 0;
+  const bool IsLeafDAG = SuspendAnalysis.IsPureLeafRetDAG;
+  const bool IsCallReturn = SuspendAnalysis.IsCallReturnBlock[Block->ID] != 0;
+  return !(IsCallLoopHeader || IsLeafDAG || IsCallReturn);
+#else
+  return false;
+#endif
+}
+
+bool Arm64JITCore::ShouldInvertCondJump(uint32_t BlockID, const IR::IROp_CondJump* Op) const {
+  if (!CanInvertCondJump(Op)) {
+    return false;
+  }
+  const auto* TrueBlock = IR->GetOp<IR::IROp_CodeBlock>(Op->TrueBlock);
+  const auto* FalseBlock = IR->GetOp<IR::IROp_CodeBlock>(Op->FalseBlock);
+  if (TrueBlock->ID == FalseBlock->ID) {
+    return false;
+  }
+  const uint32_t NextID = BlockLayout.GetNextBlockID(BlockID);
+  if (TrueBlock->ID != NextID || FalseBlock->ID == NextID) {
+    return false;
+  }
+  return !BlockHasEntryPointPrologue(TrueBlock);
+}
+
 Arm64JITCore::PendingOpStub& Arm64JITCore::AddOpStub(OpType Emit, const IR::IROp_Header* IROp, IR::Ref Node) {
   return PendingOpStubs.emplace_back(PendingOpStub {
     .Emit = Emit,
@@ -1155,15 +1183,16 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   RequiresFarARM64Jumps = false;
   SSANodeMultiplier = 24;
 
+  ComputeBlockLayoutOrder(*IR, BlockLayout);
+
   if (CTX->Config.NeedsPendingInterruptFaultCheck) {
     const uint32_t BlockCount = IR->GetHeader()->BlockCount;
     BlockOrder.assign(BlockCount, ~0U);
     IsBackEdgeTarget.assign(BlockCount, 0);
 
     uint32_t Order = 0;
-    for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
-      auto BlockIROp = BlockHeader->CW<FEXCore::IR::IROp_CodeBlock>();
-      BlockOrder[BlockIROp->ID] = Order++;
+    for (const auto& LayoutEntry : BlockLayout.OrderedBlocks) {
+      BlockOrder[LayoutEntry.BlockOp->ID] = Order++;
     }
 
     auto MarkIfBackEdge = [&](IR::OrderedNodeWrapper DstWrapper, uint32_t SrcOrder) {
@@ -1173,8 +1202,8 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
       }
     };
 
-    for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
-      auto BlockIROp = BlockHeader->CW<FEXCore::IR::IROp_CodeBlock>();
+    for (const auto& LayoutEntry : BlockLayout.OrderedBlocks) {
+      auto BlockIROp = LayoutEntry.BlockOp;
       const uint32_t SrcOrder = BlockOrder[BlockIROp->ID];
       if (BlockIROp->Last == BlockIROp->Begin) {
         continue;
@@ -1333,11 +1362,13 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
         return true;
 #endif
       },
-      LazyAFP);
+      [&](uint32_t BlockID, const IR::IROp_CondJump* Op) { return ShouldInvertCondJump(BlockID, Op); }, LazyAFP);
   }
 
-  for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
-    auto BlockIROp = BlockHeader->CW<FEXCore::IR::IROp_CodeBlock>();
+  for (const auto& LayoutEntry : BlockLayout.OrderedBlocks) {
+    const auto BlockNode = LayoutEntry.Node;
+    auto* BlockIROp = LayoutEntry.BlockOp;
+    CurrentEmittedBlockID = BlockIROp->ID;
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
     LOGMAN_THROW_A_FMT(BlockIROp->Header.Op == IR::OP_CODEBLOCK, "IR type failed to be a code block");
 #endif
