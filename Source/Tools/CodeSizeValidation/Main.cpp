@@ -494,6 +494,7 @@ enum TestFeatures : uint64_t {
   FEATURE_SHA3 = (1U << 23),
   FEATURE_LAZYAFP = (1U << 24),
   FEATURE_RDM = (1U << 25),
+  FEATURE_HBC = (1U << 26),
 };
 
 // Describes the machine that the tests compile code for. It must come from the test file alone: whatever is read from the machine that runs
@@ -554,6 +555,7 @@ static FEXCore::HostFeatures GetHostFeatures() {
   Features.SupportsFRINTTS = Enabled(FEATURE_FRINTTS);
   Features.SupportsI8MM = Enabled(FEATURE_I8MM);
   Features.SupportsMOPS = Enabled(FEATURE_MOPS);
+  Features.SupportsHBC = Enabled(FEATURE_HBC);
   Features.SupportsRAND = Enabled(FEATURE_RNG);
   Features.SupportsRCPC = Enabled(FEATURE_LRCPC);
   Features.SupportsRDM = Enabled(FEATURE_RDM);

@@ -543,6 +543,7 @@ void FetchHostFeatures(FEX::CPUFeatures& Features, FEXCore::HostFeatures& HostFe
   HostFeatures.ProcessFeatures.SupportsSVE128 = SVEWidth >= 128;
   HostFeatures.ProcessFeatures.SupportsSVE256 = SVEWidth >= 256;
   HostFeatures.SupportsMOPS = true;
+  HostFeatures.SupportsHBC = true;
 
   // Simulator has a hardcoded ZVA size of 64-bytes.
   HostFeatures.SupportsCLZERO = true;
@@ -561,6 +562,7 @@ void FetchHostFeatures(FEX::CPUFeatures& Features, FEXCore::HostFeatures& HostFe
   HostFeatures.ProcessFeatures.SupportsSVE128 = Features.Supports(CPUFeatures::Feature::SVE2);
   HostFeatures.ProcessFeatures.SupportsSVE256 = HostFeatures.SupportsSVE128() && SVEWidth >= 256;
   HostFeatures.SupportsMOPS = Features.Supports(CPUFeatures::Feature::MOPS);
+  HostFeatures.SupportsHBC = Features.Supports(CPUFeatures::Feature::HBC);
 
   // Check if we can support cacheline clears
   if (Features.GetDCZID().SupportsDCZVA()) {

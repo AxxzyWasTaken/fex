@@ -135,7 +135,8 @@ struct HostFeatures {
   uint32_t SupportsRDM            : 1 {}; // [48]
   // With hardware TSO, loads of more than 16 bytes into vector registers are many times slower than separate LDRs.
   uint32_t HasSlowVectorPairLoads : 1 {};  // [49]
-  uint32_t pad                    : 14 {}; // [63:50]
+  uint32_t SupportsHBC            : 1 {};  // [50]
+  uint32_t pad                    : 13 {}; // [63:51]
 
   // This affects codegen, but it isn't machine state
   ProcessFeaturesHash ProcessFeatures {};

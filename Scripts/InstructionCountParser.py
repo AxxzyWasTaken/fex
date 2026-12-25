@@ -68,6 +68,7 @@ class HostFeatures(Flag) :
     FEATURE_SHA3    = (1 << 23)
     FEATURE_LAZYAFP = (1 << 24)
     FEATURE_RDM     = (1 << 25)
+    FEATURE_HBC     = (1 << 26)
 
 HostFeaturesLookup = {
     "SVE128"  : HostFeatures.FEATURE_SVE128,
@@ -96,6 +97,7 @@ HostFeaturesLookup = {
     "SHA3" : HostFeatures.FEATURE_SHA3,
     "LAZYAFP" : HostFeatures.FEATURE_LAZYAFP,
     "RDM" : HostFeatures.FEATURE_RDM,
+    "HBC" : HostFeatures.FEATURE_HBC,
 }
 
 def GetHostFeatures(data):

@@ -5,7 +5,8 @@
       "FLAGM",
       "FLAGM2",
       "FRINTTS",
-      "MOPS"
+      "MOPS",
+      "HBC"
     ],
     "DisabledHostFeatures": [
       "SVE128",

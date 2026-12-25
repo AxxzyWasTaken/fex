@@ -159,3 +159,106 @@ TEST_CASE("HostFeatures - Slow vector pair loads on M1") {
   // Cached code depends on it.
   CHECK(M1Pro.HashForCaching().HostFeaturesHash != M2.HashForCaching().HostFeaturesHash);
 }
+
+TEST_CASE("HostFeatures - CPUFeatures ID register bitfield decoding") {
+  using F = FEX::CPUFeatures::Feature;
+
+  class RawRegCPUFeatures final : public FEX::CPUFeatures {
+  public:
+    void Decode() {
+      FillFeatureFlags();
+    }
+  };
+
+  // All-zero ID registers must not enable any decoded feature.
+  {
+    RawRegCPUFeatures Empty;
+    Empty.Decode();
+    CHECK_FALSE(Empty.Supports(F::WFxt));
+    CHECK_FALSE(Empty.Supports(F::RPRES));
+    CHECK_FALSE(Empty.Supports(F::MOPS));
+    CHECK_FALSE(Empty.Supports(F::HBC));
+    CHECK_FALSE(Empty.Supports(F::CSSC));
+    CHECK_FALSE(Empty.Supports(F::ECV));
+    CHECK_FALSE(Empty.Supports(F::AFP));
+    CHECK_FALSE(Empty.Supports(F::LSE2));
+    CHECK_FALSE(Empty.Supports(F::FlagM));
+    CHECK_FALSE(Empty.Supports(F::FlagM2));
+  }
+
+  // Below-threshold nibble values: WFxt requires 0b0010, ECV requires 0b0010, FlagM2 requires 0b0010.
+  {
+    RawRegCPUFeatures SubThreshold;
+    SubThreshold.ISAR2.SetReg(0b0001ULL << 0);  // WFxt = 1 (needs >= 2)
+    SubThreshold.MMFR0.SetReg(0b0001ULL << 60); // ECV = 1 (needs >= 2 for CNTVCTSS_EL0)
+    SubThreshold.ISAR0.SetReg(0b0001ULL << 52); // TS = 1 (FlagM only, not FlagM2)
+    SubThreshold.Decode();
+    CHECK_FALSE(SubThreshold.Supports(F::WFxt));
+    CHECK_FALSE(SubThreshold.Supports(F::ECV));
+    CHECK(SubThreshold.Supports(F::FlagM));
+    CHECK_FALSE(SubThreshold.Supports(F::FlagM2));
+  }
+
+  // Exact Apple Silicon / ARMv8.7-v9 feature register nibbles.
+  {
+    RawRegCPUFeatures Full;
+    Full.ISAR0.SetReg((0b0010ULL << 20) | // Atomic = LSE
+                      (0b0001ULL << 28) | // RDM
+                      (0b0001ULL << 32) | // SHA3
+                      (0b0001ULL << 44) | // DP (DotProd)
+                      (0b0010ULL << 52)); // TS = FlagM + FlagM2
+    Full.ISAR1.SetReg((0b0001ULL << 16) | // FCMA
+                      (0b0010ULL << 20) | // LRCPC + LRCPC2
+                      (0b0001ULL << 32) | // FRINTTS
+                      (0b0001ULL << 44) | // BF16
+                      (0b0001ULL << 52)); // I8MM
+    Full.ISAR2.SetReg((0b0010ULL << 0) |  // WFxt
+                      (0b0001ULL << 4) |  // RPRES
+                      (0b0001ULL << 16) | // MOPS
+                      (0b0001ULL << 20) | // BC (HBC)
+                      (0b0001ULL << 52)); // CSSC
+    Full.MMFR0.SetReg(0b0010ULL << 60);   // ECV >= 2
+    Full.MMFR1.SetReg(0b0001ULL << 44);   // AFP
+    Full.MMFR2.SetReg(0b0001ULL << 32);   // AT (LSE2)
+    Full.PFR0.SetReg(0b0001ULL << 32);    // SVE
+    Full.ZFR0.SetReg((0b0001ULL << 0) |   // SVEver = SVE2
+                     (0b0001ULL << 16));  // BitPerm
+    Full.Decode();
+
+    CHECK(Full.Supports(F::LSE));
+    CHECK(Full.Supports(F::RDM));
+    CHECK(Full.Supports(F::SHA3));
+    CHECK(Full.Supports(F::DotProd));
+    CHECK(Full.Supports(F::FlagM));
+    CHECK(Full.Supports(F::FlagM2));
+    CHECK(Full.Supports(F::FCMA));
+    CHECK(Full.Supports(F::LRCPC));
+    CHECK(Full.Supports(F::LRCPC2));
+    CHECK(Full.Supports(F::FRINTTS));
+    CHECK(Full.Supports(F::BF16));
+    CHECK(Full.Supports(F::I8MM));
+    CHECK(Full.Supports(F::WFxt));
+    CHECK(Full.Supports(F::RPRES));
+    CHECK(Full.Supports(F::MOPS));
+    CHECK(Full.Supports(F::HBC));
+    CHECK(Full.Supports(F::CSSC));
+    CHECK(Full.Supports(F::ECV));
+    CHECK(Full.Supports(F::AFP));
+    CHECK(Full.Supports(F::LSE2));
+    CHECK(Full.Supports(F::SVE));
+    CHECK(Full.Supports(F::SVE2));
+    CHECK(Full.Supports(F::SVE_BitPerm));
+  }
+
+  // SupportsHBC must participate in the cached code hash.
+  {
+    FEXCore::HostFeatures WithoutHBC {};
+    WithoutHBC.SupportsMOPS = true;
+    WithoutHBC.SupportsHBC = false;
+
+    FEXCore::HostFeatures WithHBC = WithoutHBC;
+    WithHBC.SupportsHBC = true;
+
+    CHECK(WithoutHBC.HashForCaching().HostFeaturesHash != WithHBC.HashForCaching().HostFeaturesHash);
+  }
+}
