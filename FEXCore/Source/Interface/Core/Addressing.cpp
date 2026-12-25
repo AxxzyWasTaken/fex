@@ -504,5 +504,109 @@ AddressMode SelectAddressMode(IREmitter* IREmit, const AddressMode& A, IR::OpSiz
   };
 }
 
+AddressMode SelectPairAddressMode(IREmitter* IREmit, const AddressMode& A, IR::OpSize GPRSize, IR::OpSize AccessSize,
+                                  const AddrCacheContext* CacheCtx) {
+  LOGMAN_THROW_A_FMT(AccessSize != IR::OpSize::iUnsized, "Invalid size!");
+  const int64_t SizeInt = static_cast<int64_t>(IR::OpSizeToSize(AccessSize));
+  auto FitsPairImm = [&](int64_t Offset) -> bool {
+    if ((Offset % SizeInt) != 0) {
+      return false;
+    }
+    const int64_t OffsetEl = Offset / SizeInt;
+    return OffsetEl >= -64 && OffsetEl < 64;
+  };
+
+  if (FitsPairImm(A.Offset)) {
+    AddressMode B = A;
+    B.Offset = 0;
+    return {
+      .Base = LoadEffectiveAddress(IREmit, B, GPRSize, true, false, CacheCtx),
+      .Offset = A.Offset,
+    };
+  }
+
+  const bool Is32Bit = GPRSize == OpSize::i32Bit;
+  if (!Is32Bit && A.AddrSize == GPRSize && A.Offset != 0 && (A.HasBase() || A.HasIndex()) && !A.Segment && CacheCtx &&
+      CacheCtx->Cache && A.Cacheable && (A.Offset % SizeInt) == 0) {
+    const bool HasValidBase = !A.HasBase() || A.BaseGPR < CacheCtx->Cache->GPRVersion.size();
+    const bool HasValidIndex = !A.HasIndex() || A.IndexGPR < CacheCtx->Cache->GPRVersion.size();
+    if (HasValidBase && HasValidIndex) {
+      const AddrBaseCache::AnchorKey BaseKey {
+        .BaseVer = A.HasBase() ? CacheCtx->Cache->GPRVersion[A.BaseGPR] : 0U,
+        .IndexVer = A.HasIndex() ? CacheCtx->Cache->GPRVersion[A.IndexGPR] : 0U,
+        .SegVer = 0U,
+        .BaseGPR = A.HasBase() ? A.BaseGPR : AddressMode::InvalidGPR,
+        .IndexGPR = A.HasIndex() ? A.IndexGPR : AddressMode::InvalidGPR,
+        .IndexScale = A.HasIndex() ? A.IndexScale : uint8_t {1},
+        .SegmentPrefix = 0U,
+        .GPRSize = GPRSize,
+        .AnchorOffset = 0,
+      };
+
+      int64_t HitResidual = 0;
+      if (Ref HitAnchor = CacheCtx->Cache->LookupAnchorInRange(BaseKey, A.Offset, CacheCtx->InstIndex, FitsPairImm, HitResidual)) {
+        return {
+          .Base = HitAnchor,
+          .Offset = HitResidual,
+        };
+      }
+
+      auto FitsImmAddSub = [](int64_t Offset) {
+        if (Offset == 0 || Offset == std::numeric_limits<int64_t>::min()) {
+          return false;
+        }
+        const uint64_t Abs = Offset < 0 ? -static_cast<uint64_t>(Offset) : static_cast<uint64_t>(Offset);
+        return Abs <= 0xFFFULL || ((Abs & 0xFFFULL) == 0 && (Abs >> 12) <= 0xFFFULL);
+      };
+
+      int64_t AnchorOffset = 0;
+      int64_t Residual = 0;
+      const int64_t WindowAnchor = A.Offset & ~(64LL * SizeInt - 1);
+      if (FitsImmAddSub(WindowAnchor) && FitsPairImm(A.Offset - WindowAnchor)) {
+        AnchorOffset = WindowAnchor;
+        Residual = A.Offset - AnchorOffset;
+      } else if (FitsImmAddSub(A.Offset)) {
+        AnchorOffset = A.Offset;
+        Residual = 0;
+      } else {
+        const int64_t PageAnchor = A.Offset & ~0xFFFLL;
+        if (FitsImmAddSub(PageAnchor) && FitsPairImm(A.Offset - PageAnchor)) {
+          AnchorOffset = PageAnchor;
+          Residual = A.Offset - AnchorOffset;
+        }
+      }
+
+      if (AnchorOffset != 0) {
+        AddrBaseCache::AnchorKey Key = BaseKey;
+        Key.AnchorOffset = AnchorOffset;
+
+        Ref BaseAddr = nullptr;
+        if (!A.HasIndex()) {
+          BaseAddr = A.Base;
+          if (!BaseAddr) {
+            LOGMAN_THROW_A_FMT(CacheCtx->LoadGPR, "Deferred BaseGPR requires CacheCtx->LoadGPR");
+            BaseAddr = CacheCtx->LoadGPR(CacheCtx->Ctx, A.BaseGPR, GPRSize);
+          }
+        } else {
+          AddressMode B = A;
+          B.Offset = 0;
+          BaseAddr = LoadEffectiveAddress(IREmit, B, GPRSize, true, false, CacheCtx);
+        }
+        Ref Anchor = IREmit->Add(GPRSize, BaseAddr, static_cast<uint64_t>(AnchorOffset));
+        CacheCtx->Cache->InsertAnchor(Key, Anchor, CacheCtx->InstIndex);
+        return {
+          .Base = Anchor,
+          .Offset = Residual,
+        };
+      }
+    }
+  }
+
+  return {
+    .Base = LoadEffectiveAddress(IREmit, A, GPRSize, true, false, CacheCtx),
+    .Offset = 0,
+  };
+}
+
 
 }; // namespace FEXCore::IR

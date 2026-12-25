@@ -1,0 +1,209 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "EnabledHostFeatures": [
+      "FLAGM",
+      "FLAGM2",
+      "CSSC"
+    ],
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "RPRES",
+      "AFP",
+      "MOPS",
+      "TSO"
+    ]
+  },
+  "Comment": [
+    "DX12 Codegen Wave 2 regression coverage: RFCE AXFlag/narrow-self-test/RmifNZCV/Bfe/FindMSB,",
+    "zero-immediate VInsGPR/DPPOpImpl, VFAddV zero-above, redundant mask-shift elimination,",
+    "SelectPairAddressMode anchor caching, and out-of-line Push/PopRoundingMode stubs."
+  ],
+  "Instructions": {
+    "ucomiss ja folds AXFlag across GuestOpcode": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "ucomiss xmm0, xmm1",
+        "ja $+6"
+      ],
+      "ExpectedArm64ASM": [
+        "fcmp s16, s17",
+        "cset x26, vc",
+        "mov w27, #0x0",
+        "axflag",
+        "b.hi #+0xc"
+      ]
+    },
+    "vmovmskps and-7 narrow self-test": {
+      "x86InstructionCount": 5,
+      "ExpectedInstructionCount": 13,
+      "x86Insts": [
+        "vmovmskps eax, xmm0",
+        "and al, 7",
+        "test al, al",
+        "setnz dl",
+        "add r8, r9"
+      ],
+      "ExpectedArm64ASM": [
+        "uzp2 v2.8h, v16.8h, v16.8h",
+        "mov x20, v2.d[0]",
+        "and x20, x20, #0x8000800080008000",
+        "orr x20, x20, x20, lsr #15",
+        "orr x20, x20, x20, lsr #30",
+        "ubfx x4, x20, #15, #3",
+        "tst w4, #0xff",
+        "cset x20, ne",
+        "bfxil x5, x20, #0, #8",
+        "eor x27, x12, x13",
+        "adds x26, x12, x13",
+        "cfinv",
+        "mov x12, x26"
+      ]
+    },
+    "bt setc eliminates dead rmif": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 7,
+      "x86Insts": [
+        "bt rax, rcx",
+        "setc dl",
+        "add r8, r9"
+      ],
+      "ExpectedArm64ASM": [
+        "lsr x20, x4, x7",
+        "and x20, x20, #0x1",
+        "bfxil x5, x20, #0, #8",
+        "eor x27, x12, x13",
+        "adds x26, x12, x13",
+        "cfinv",
+        "mov x12, x26"
+      ]
+    },
+    "non-zero bsr xor 63 folds to clz": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "or rcx, 1",
+        "bsr rax, rcx",
+        "xor rax, 63",
+        "add r8, r9"
+      ],
+      "ExpectedArm64ASM": [
+        "orr x7, x7, #0x1",
+        "clz x4, x7",
+        "eor x27, x12, x13",
+        "adds x26, x12, x13",
+        "cfinv",
+        "mov x12, x26"
+      ]
+    },
+    "non-zero bsf folds to ctz": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "or rcx, 1",
+        "bsf rax, rcx",
+        "add r8, r9"
+      ],
+      "ExpectedArm64ASM": [
+        "orr x7, x7, #0x1",
+        "ctz x4, x7",
+        "eor x27, x12, x13",
+        "adds x26, x12, x13",
+        "cfinv",
+        "mov x12, x26"
+      ]
+    },
+    "vcmpgtps vblendvps eliminates redundant sshr": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "vcmpgtps xmm0, xmm1, xmm2",
+        "vblendvps xmm3, xmm4, xmm5, xmm0"
+      ],
+      "ExpectedArm64ASM": [
+        "fcmgt v16.4s, v17.4s, v18.4s",
+        "mov v19.16b, v16.16b",
+        "bsl v19.16b, v21.16b, v20.16b",
+        "stp xzr, xzr, [x28, #240]",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "vdpps 0x71 vaddss uses ins wzr and VFAddV zero-above": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "vdpps xmm0, xmm1, xmm2, 01110001b",
+        "vaddss xmm0, xmm0, xmm3"
+      ],
+      "ExpectedArm64ASM": [
+        "fmul v2.4s, v17.4s, v18.4s",
+        "mov v2.s[3], wzr",
+        "faddp v16.4s, v2.4s, v2.4s",
+        "faddp s16, v16.2s",
+        "fadd s16, s16, s19",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "vdpps 0xF1 uses faddp and ins wzr": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "vdpps xmm0, xmm1, xmm2, 11110001b"
+      ],
+      "ExpectedArm64ASM": [
+        "fmul v2.4s, v17.4s, v18.4s",
+        "faddp v16.4s, v2.4s, v2.4s",
+        "faddp s16, v16.2s",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "vmovdqu store pair caches SIB anchor": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "vmovdqu [rax + rdi + 0x840], ymm0",
+        "vmovdqu [rax + rdi + 0x860], ymm1"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr q2, [x28, #192]",
+        "add x20, x4, x11",
+        "add x20, x20, #0x800 (2048)",
+        "stp q16, q2, [x20, #64]",
+        "ldr q2, [x28, #208]",
+        "stp q17, q2, [x20, #96]"
+      ]
+    },
+    "vmovdqu load pair caches SIB anchor": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "vmovdqu ymm0, [rax + rdi + 0x840]",
+        "vmovdqu ymm1, [rax + rdi + 0x860]"
+      ],
+      "ExpectedArm64ASM": [
+        "add x20, x4, x11",
+        "add x20, x20, #0x800 (2048)",
+        "ldp q16, q2, [x20, #64]",
+        "ldp q17, q3, [x20, #96]",
+        "stp q2, q3, [x28, #192]"
+      ]
+    },
+    "vcvtps2ph imm 0 emits out-of-line rounding stub": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "vcvtps2ph xmm0, xmm1, 0"
+      ],
+      "ExpectedArm64ASM": [
+        "mrs x0, fpcr",
+        "and x20, x0, #0xc00000",
+        "cbnz x20, #+0x18",
+        "fcvtn v16.4h, v17.4s",
+        "cbnz x20, #+0x20",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    }
+  }
+}

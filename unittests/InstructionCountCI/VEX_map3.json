@@ -2536,11 +2536,11 @@
         "Map 3 0b01 0x1D 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "mrs x20, fpcr",
-        "and x0, x20, #0xffffffffff3fffff",
-        "msr fpcr, x0",
+        "mrs x0, fpcr",
+        "and x20, x0, #0xc00000",
+        "cbnz x20, #+0x14",
         "fcvtn v16.4h, v17.4s",
-        "msr fpcr, x20"
+        "cbnz x20, #+0x1c"
       ]
     },
     "vcvtps2ph xmm0, xmm1, 00000001b": {
@@ -2550,12 +2550,12 @@
         "Map 3 0b01 0x1D 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "mrs x20, fpcr",
-        "and x0, x20, #0xffffffffff3fffff",
-        "orr x0, x0, #0x800000",
-        "msr fpcr, x0",
+        "mrs x0, fpcr",
+        "ubfx x20, x0, #22, #2",
+        "sub x20, x20, #0x2 (2)",
+        "cbnz x20, #+0x14",
         "fcvtn v16.4h, v17.4s",
-        "msr fpcr, x20"
+        "cbnz x20, #+0x20"
       ]
     },
     "vcvtps2ph xmm0, xmm1, 00000010b": {
@@ -2565,12 +2565,12 @@
         "Map 3 0b01 0x1D 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "mrs x20, fpcr",
-        "and x0, x20, #0xffffffffff3fffff",
-        "orr x0, x0, #0x400000",
-        "msr fpcr, x0",
+        "mrs x0, fpcr",
+        "ubfx x20, x0, #22, #2",
+        "sub x20, x20, #0x1 (1)",
+        "cbnz x20, #+0x14",
         "fcvtn v16.4h, v17.4s",
-        "msr fpcr, x20"
+        "cbnz x20, #+0x20"
       ]
     },
     "vcvtps2ph xmm0, xmm1, 00000011b": {
@@ -2604,12 +2604,12 @@
         "Map 3 0b01 0x1D 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "mrs x20, fpcr",
-        "and x0, x20, #0xffffffffff3fffff",
-        "msr fpcr, x0",
+        "mrs x0, fpcr",
+        "and x20, x0, #0xc00000",
+        "cbnz x20, #+0x1c",
         "fcvtnt z2.h, p7/m, z17.s",
         "uzp2 z2.h, z2.h, z2.h",
-        "msr fpcr, x20",
+        "cbnz x20, #+0x20",
         "mov v16.16b, v2.16b"
       ]
     },
@@ -2620,13 +2620,13 @@
         "Map 3 0b01 0x1D 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "mrs x20, fpcr",
-        "and x0, x20, #0xffffffffff3fffff",
-        "orr x0, x0, #0x800000",
-        "msr fpcr, x0",
+        "mrs x0, fpcr",
+        "ubfx x20, x0, #22, #2",
+        "sub x20, x20, #0x2 (2)",
+        "cbnz x20, #+0x1c",
         "fcvtnt z2.h, p7/m, z17.s",
         "uzp2 z2.h, z2.h, z2.h",
-        "msr fpcr, x20",
+        "cbnz x20, #+0x24",
         "mov v16.16b, v2.16b"
       ]
     },
@@ -2637,13 +2637,13 @@
         "Map 3 0b01 0x1D 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "mrs x20, fpcr",
-        "and x0, x20, #0xffffffffff3fffff",
-        "orr x0, x0, #0x400000",
-        "msr fpcr, x0",
+        "mrs x0, fpcr",
+        "ubfx x20, x0, #22, #2",
+        "sub x20, x20, #0x1 (1)",
+        "cbnz x20, #+0x1c",
         "fcvtnt z2.h, p7/m, z17.s",
         "uzp2 z2.h, z2.h, z2.h",
-        "msr fpcr, x20",
+        "cbnz x20, #+0x24",
         "mov v16.16b, v2.16b"
       ]
     },
@@ -2881,15 +2881,14 @@
       ]
     },
     "vdpps xmm0, xmm1, xmm2, 01110001b": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "Comment": [
         "Map 3 0b01 0x40 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "movi v2.2d, #0x0",
-        "fmul v3.4s, v17.4s, v18.4s",
-        "mov v3.s[3], v2.s[0]",
-        "faddv s16, p6, z3.s"
+        "fmul v2.4s, v17.4s, v18.4s",
+        "mov v2.s[3], wzr",
+        "faddv s16, p6, z2.s"
       ]
     },
     "vdpps ymm0, ymm1, ymm2, 00000000b": {
@@ -2983,9 +2982,9 @@
         "Map 3 0b01 0x41 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "movi v2.2d, #0x0",
-        "fmul v3.2d, v17.2d, v18.2d",
-        "zip1 v2.2d, v3.2d, v2.2d",
+        "fmul v2.2d, v17.2d, v18.2d",
+        "movi v3.2d, #0x0",
+        "zip1 v2.2d, v2.2d, v3.2d",
         "faddv d16, p6, z2.d"
       ]
     },

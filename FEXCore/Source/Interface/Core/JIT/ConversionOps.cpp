@@ -23,7 +23,7 @@ DEF_OP(VInsGPR) {
 
   const auto Dst = GetVReg(Node);
   const auto DestVector = GetVReg(Op->DestVector);
-  const auto Src = GetReg(Op->Src);
+  const auto Src = GetZeroableReg(Op->Src);
 
   if (HostSupportsSVE256 && Is256Bit) {
     const auto ElementSizeBits = IR::OpSizeAsBits(ElementSize);

@@ -165,6 +165,7 @@ private:
   // True once EnsureAFPActive() has been emitted in the current basic block and no mid-block
   // SpillStaticRegs/FillStaticRegs or PopRoundingMode has intervened.
   bool BlockAFPEnsured {};
+  ARMEmitter::Register RoundingSkipStubReg {ARMEmitter::Reg::zr};
   LazyAFPAnalysis LazyAFP;
   // Set if any exit in the current multiblock targets an ARM64EC fast leaf; prevents DiskCache persistence.
   bool BlockHasArm64ECFastLeaf {};
@@ -220,6 +221,8 @@ private:
   void EmitVMAddUBSStub(const IR::IROp_Header* IROp, IR::Ref Node);
   void EmitVMAddUBSWDStub(const IR::IROp_Header* IROp, IR::Ref Node);
   void EmitSetRoundingModeStub(const IR::IROp_Header* IROp, IR::Ref Node);
+  void EmitPushRoundingModeStub(const IR::IROp_Header* IROp, IR::Ref Node);
+  void EmitPopRoundingModeStub(const IR::IROp_Header* IROp, IR::Ref Node);
 
   // Raises #DE for one division.
   struct PendingDivideErrorStub {
