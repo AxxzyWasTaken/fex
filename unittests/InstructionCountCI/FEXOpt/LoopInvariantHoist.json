@@ -1,0 +1,408 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "EnabledHostFeatures": [
+      "FLAGM",
+      "FLAGM2"
+    ],
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "RPRES",
+      "AFP",
+      "TSO"
+    ]
+  },
+  "Comment": [
+    "Verify general loop-invariant code motion (LICM) and cross-block dynamic",
+    "register pinning across RIP anchors, multi-instruction constants, named",
+    "vector constants, TLS segment bases, pure ALU chains, and provably-safe",
+    "read-only header loads, while preserving spinlock and 0-trip safety."
+  ],
+  "Instructions": {
+    "Scalar float loop hoists RIP anchor": {
+      "x86InstructionCount": 12,
+      "ExpectedInstructionCount": 13,
+      "x86Insts": [
+        "xor ecx, ecx",
+        ".loop:",
+        "movss xmm0, [rsi + rcx*4]",
+        "mulss xmm0, [rel .c_mul]",
+        "addss xmm0, [rel .c_add]",
+        "movss [rdi + rcx*4], xmm0",
+        "inc rcx",
+        "cmp rcx, rdx",
+        "jne .loop",
+        "ret",
+        "align 16",
+        ".c_mul: dd 0x3f000000",
+        ".c_add: dd 0x3f800000"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w7, #0x0",
+        "mov w18, #0x10000",
+        "ldr s16, [x10, x7, sxtx #2]",
+        "ldr s2, [x18, #48]",
+        "fmul s16, s16, s2",
+        "ldr s2, [x18, #52]",
+        "fadd s16, s16, s2",
+        "str s16, [x11, x7, sxtx #2]",
+        "add x7, x7, #0x1 (1)",
+        "eor x27, x7, x5",
+        "subs x26, x7, x5",
+        "b.ne #-0x24",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "TLS fs_cached and RIP anchor hoisted": {
+      "x86InstructionCount": 11,
+      "ExpectedInstructionCount": 14,
+      "x86Insts": [
+        "xor ecx, ecx",
+        ".loop:",
+        "mov rax, [fs:0x28]",
+        "add rax, [rsi + rcx*8]",
+        "xor rax, [rel .c_key]",
+        "mov [rdi + rcx*8], rax",
+        "inc rcx",
+        "cmp rcx, rdx",
+        "jne .loop",
+        "ret",
+        "align 8",
+        ".c_key: dq 0x1122334455667788"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w7, #0x0",
+        "mov w18, #0x10000",
+        "ldr x30, [x28, #1000]",
+        "ldr x4, [x30, #40]",
+        "ldr x20, [x10, x7, sxtx #3]",
+        "add x4, x4, x20",
+        "ldr x20, [x18, #40]",
+        "eor x4, x4, x20",
+        "str x4, [x11, x7, sxtx #3]",
+        "add x7, x7, #0x1 (1)",
+        "eor x27, x7, x5",
+        "subs x26, x7, x5",
+        "b.ne #-0x24",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "64-bit magic constants hoisted in hash loop": {
+      "x86InstructionCount": 11,
+      "ExpectedInstructionCount": 20,
+      "x86Insts": [
+        "xor ecx, ecx",
+        ".loop:",
+        "mov rax, [rsi + rcx*8]",
+        "mov r8, 0x9e3779b97f4a7c15",
+        "xor rax, r8",
+        "mov r9, 0xbf58476d1ce4e5b9",
+        "imul rax, r9",
+        "add r10, rax",
+        "inc rcx",
+        "cmp rcx, rdx",
+        "jne .loop",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w7, #0x0",
+        "mov x18, #0x7c15",
+        "movk x18, #0x7f4a, lsl #16",
+        "movk x18, #0x79b9, lsl #32",
+        "movk x18, #0x9e37, lsl #48",
+        "mov x30, #0xe5b9",
+        "movk x30, #0x1ce4, lsl #16",
+        "movk x30, #0x476d, lsl #32",
+        "movk x30, #0xbf58, lsl #48",
+        "ldr x4, [x10, x7, sxtx #3]",
+        "mov x12, x18",
+        "eor x4, x4, x12",
+        "mov x13, x30",
+        "mul x4, x4, x13",
+        "add x14, x14, x4",
+        "add x7, x7, #0x1 (1)",
+        "eor x27, x7, x5",
+        "subs x26, x7, x5",
+        "b.ne #-0x24",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "Branchy diamond loop deduplicates 64-bit constant": {
+      "x86InstructionCount": 14,
+      "ExpectedInstructionCount": 18,
+      "x86Insts": [
+        "xor ecx, ecx",
+        ".loop:",
+        "mov rax, [rsi + rcx*8]",
+        "test al, 1",
+        "jz .even",
+        "mov r8, 0x9e3779b97f4a7c15",
+        "xor rax, r8",
+        "jmp .store",
+        ".even:",
+        "mov r8, 0x9e3779b97f4a7c15",
+        "add rax, r8",
+        ".store:",
+        "mov [rdi + rcx*8], rax",
+        "inc rcx",
+        "cmp rcx, rdx",
+        "jne .loop",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w7, #0x0",
+        "mov x18, #0x7c15",
+        "movk x18, #0x7f4a, lsl #16",
+        "movk x18, #0x79b9, lsl #32",
+        "movk x18, #0x9e37, lsl #48",
+        "ldr x4, [x10, x7, sxtx #3]",
+        "tbz w4, #0, #+0x10",
+        "mov x12, x18",
+        "eor x4, x4, x12",
+        "b #+0xc",
+        "mov x12, x18",
+        "add x4, x4, x12",
+        "str x4, [x11, x7, sxtx #3]",
+        "add x7, x7, #0x1 (1)",
+        "eor x27, x7, x5",
+        "subs x26, x7, x5",
+        "b.ne #-0x2c",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "Read-only dot product hoists RIP float load": {
+      "x86InstructionCount": 11,
+      "ExpectedInstructionCount": 12,
+      "x86Insts": [
+        "xorps xmm0, xmm0",
+        "xor ecx, ecx",
+        ".loop:",
+        "movss xmm1, [rsi + rcx*4]",
+        "mulss xmm1, [rel .c_scale]",
+        "addss xmm0, xmm1",
+        "inc rcx",
+        "cmp rcx, rdx",
+        "jne .loop",
+        "ret",
+        "align 16",
+        ".c_scale: dd 0x3e800000"
+      ],
+      "ExpectedArm64ASM": [
+        "movi v16.2d, #0x0",
+        "mov w7, #0x0",
+        "mov w20, #0x10000",
+        "ldr s15, [x20, #32]",
+        "ldr s17, [x10, x7, sxtx #2]",
+        "fmul s17, s17, s15",
+        "fadd s16, s16, s17",
+        "add x7, x7, #0x1 (1)",
+        "eor x27, x7, x5",
+        "subs x26, x7, x5",
+        "b.ne #-0x18",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "Indexed named vector constant hoisted in shuffle loop": {
+      "x86InstructionCount": 8,
+      "ExpectedInstructionCount": 11,
+      "x86Insts": [
+        "xor ecx, ecx",
+        ".loop:",
+        "movdqu xmm0, [rsi + rcx]",
+        "pshufd xmm0, xmm0, 0x27",
+        "movdqu [rdi + rcx], xmm0",
+        "add rcx, 16",
+        "cmp rcx, rdx",
+        "jne .loop",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w7, #0x0",
+        "ldr x0, [x28, #2552]",
+        "ldr q15, [x0, #624]",
+        "ldr q16, [x10, x7, sxtx]",
+        "tbl v16.16b, {v16.16b}, v15.16b",
+        "str q16, [x11, x7, sxtx]",
+        "add x7, x7, #0x10 (16)",
+        "eor x27, x7, x5",
+        "subs x26, x7, x5",
+        "b.ne #-0x18",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "Named vector constant hoisted in addsubps and pmovmskb loop": {
+      "x86InstructionCount": 10,
+      "ExpectedInstructionCount": 19,
+      "x86Insts": [
+        "xor ecx, ecx",
+        ".loop:",
+        "movups xmm0, [rsi + rcx]",
+        "addsubps xmm0, xmm1",
+        "pmovmskb eax, xmm0",
+        "add r8d, eax",
+        "movups [rdi + rcx], xmm0",
+        "add rcx, 16",
+        "cmp rcx, rdx",
+        "jne .loop",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w7, #0x0",
+        "ldr q2, [x28, #2992]",
+        "eor v15.16b, v17.16b, v2.16b",
+        "ldr q14, [x28, #3248]",
+        "ldr q16, [x10, x7, sxtx]",
+        "fadd v16.4s, v16.4s, v15.4s",
+        "cmlt v2.16b, v16.16b, #0",
+        "and v2.16b, v2.16b, v14.16b",
+        "addp v2.16b, v2.16b, v2.16b",
+        "addp v2.8b, v2.8b, v2.8b",
+        "addp v2.8b, v2.8b, v2.8b",
+        "umov w4, v2.h[0]",
+        "add w12, w12, w4",
+        "str q16, [x11, x7, sxtx]",
+        "add x7, x7, #0x10 (16)",
+        "eor x27, x7, x5",
+        "subs x26, x7, x5",
+        "b.ne #-0x34",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "Zero-trip CondJump guard synthesizes fallthrough preheader": {
+      "x86InstructionCount": 12,
+      "ExpectedInstructionCount": 14,
+      "x86Insts": [
+        "test rdx, rdx",
+        "jz .done",
+        "xor ecx, ecx",
+        ".loop:",
+        "movss xmm1, [rsi + rcx*4]",
+        "mulss xmm1, [rel .c_scale]",
+        "addss xmm0, xmm1",
+        "inc rcx",
+        "cmp rcx, rdx",
+        "jne .loop",
+        ".done:",
+        "ret",
+        "align 16",
+        ".c_scale: dd 0x3e800000"
+      ],
+      "ExpectedArm64ASM": [
+        "subs x26, x5, #0x0 (0)",
+        "b.eq #+0x30",
+        "mov w7, #0x0",
+        "mov w20, #0x10000",
+        "ldr s15, [x20, #48]",
+        "ldr s17, [x10, x7, sxtx #2]",
+        "fmul s17, s17, s15",
+        "fadd s0, s16, s17",
+        "mov v16.s[0], v0.s[0]",
+        "add x7, x7, #0x1 (1)",
+        "eor x27, x7, x5",
+        "subs x26, x7, x5",
+        "b.ne #-0x1c",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "Direct CondJump zero-trip guard splits edge without extra branch": {
+      "x86InstructionCount": 11,
+      "ExpectedInstructionCount": 13,
+      "x86Insts": [
+        "test rdx, rdx",
+        "jz .done",
+        ".loop:",
+        "movss xmm1, [rsi + rcx*4]",
+        "mulss xmm1, [rel .c_scale]",
+        "addss xmm0, xmm1",
+        "inc rcx",
+        "cmp rcx, rdx",
+        "jne .loop",
+        ".done:",
+        "ret",
+        "align 16",
+        ".c_scale: dd 0x3e800000"
+      ],
+      "ExpectedArm64ASM": [
+        "subs x26, x5, #0x0 (0)",
+        "b.eq #+0x2c",
+        "mov w20, #0x10000",
+        "ldr s15, [x20, #32]",
+        "ldr s17, [x10, x7, sxtx #2]",
+        "fmul s17, s17, s15",
+        "fadd s0, s16, s17",
+        "mov v16.s[0], v0.s[0]",
+        "add x7, x7, #0x1 (1)",
+        "eor x27, x7, x5",
+        "subs x26, x7, x5",
+        "b.ne #-0x1c",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "Pure invariant address arithmetic hoisted": {
+      "x86InstructionCount": 8,
+      "ExpectedInstructionCount": 12,
+      "x86Insts": [
+        "xor ecx, ecx",
+        ".loop:",
+        "mov rax, [rsi + rbx*4 + 0x12340]",
+        "add rax, [rdi + rcx*8]",
+        "mov [r8 + rcx*8], rax",
+        "inc rcx",
+        "cmp rcx, rdx",
+        "jne .loop",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w7, #0x0",
+        "add x20, x10, x6, lsl #2",
+        "add x18, x20, #0x10000 (65536)",
+        "ldr x4, [x18, #9024]",
+        "ldr x20, [x11, x7, sxtx #3]",
+        "add x4, x4, x20",
+        "str x4, [x12, x7, sxtx #3]",
+        "add x7, x7, #0x1 (1)",
+        "eor x27, x7, x5",
+        "subs x26, x7, x5",
+        "b.ne #-0x1c",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "Spinlock load stays inside loop": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        ".spin:",
+        "mov eax, [rdi]",
+        "test eax, eax",
+        "jnz .spin",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr w4, [x11]",
+        "subs w26, w4, #0x0 (0)",
+        "b.ne #-0x8",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "Guarded spinlock load stays inside loop": {
+      "x86InstructionCount": 5,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "xor ecx, ecx",
+        ".spin:",
+        "mov eax, [rdi]",
+        "test eax, eax",
+        "jnz .spin",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w7, #0x0",
+        "ldr w4, [x11]",
+        "subs w26, w4, #0x0 (0)",
+        "b.ne #-0x8",
+        "ldr x20, [x8], #8"
+      ]
+    }
+  }
+}

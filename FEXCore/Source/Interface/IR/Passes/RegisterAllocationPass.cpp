@@ -6,6 +6,7 @@ $end_info$
 */
 
 #include "Interface/IR/Passes/RegisterAllocationPass.h"
+#include "Interface/IR/Passes/LoopInvariantHoist.h"
 #include "Interface/IR/IR.h"
 #include "Interface/IR/IREmitter.h"
 #include "Interface/IR/RegisterAllocationData.h"
@@ -245,9 +246,10 @@ void RegisterAllocationPass::SetNumPairRegs(uint32_t NumRegs) {
 
 class ConstrainedRAPass final : public RegisterAllocationPass {
 public:
-  ConstrainedRAPass(const FEXCore::CPUIDEmu* CPUID, bool SlowVectorPairLoads)
+  ConstrainedRAPass(const FEXCore::CPUIDEmu* CPUID, bool SlowVectorPairLoads, bool EnableLICM = true)
     : CPUID {CPUID}
-    , SlowVectorPairLoads {SlowVectorPairLoads} {}
+    , SlowVectorPairLoads {SlowVectorPairLoads}
+    , EnableLICM {EnableLICM} { }
   void Run(IREmitter* IREmit) override;
   void AddRegisters(IR::RegClass Class, uint32_t RegisterCount) override;
   void UsePinnedFPRs(uint32_t Count);
@@ -275,6 +277,9 @@ private:
   // The registers of each class, and of all classes, see RegisterBits.
   std::array<uint64_t, IR::NumClasses> ClassRegisters {};
   uint64_t AllRegisters {};
+  uint32_t NumDynamicGPRs {};
+  // Dynamic registers pinned across the current block by LoopInvariantHoister.
+  uint64_t CurrentBlockReservedRegs {};
   // PF, followed by AF. These are the last two of the statically allocated GPRs.
   uint8_t FirstFlagReg {};
   // All registers of these classes. In a block with pinned registers, fewer are dynamic, see UsePinnedFPRs.
@@ -295,6 +300,8 @@ private:
   const FEXCore::CPUIDEmu* CPUID {};
   // HostFeatures::HasSlowVectorPairLoads
   const bool SlowVectorPairLoads;
+  const bool EnableLICM;
+  LoopInvariantHoister Hoister;
 
   // Number of nodes before this pass adds any.
   size_t SSACount {};
@@ -624,7 +631,7 @@ private:
     Ref Candidate = nullptr;
     uint32_t BestDistance = UINT32_MAX;
     uint8_t BestReg = ~0;
-    uint32_t Allocated = GetRegsOfClass(~Available, Class);
+    uint32_t Allocated = GetRegsOfClass(~Available & ~CurrentBlockReservedRegs, Class);
 
     foreach_bit(i, Allocated) {
       Ref Node = RegToSSA[PhysicalRegister(Class, i).Raw];
@@ -824,7 +831,9 @@ void ConstrainedRAPass::AddRegisters(IR::RegClass Class, uint32_t RegisterCount)
     Registers |= GetRegBit(PhysicalRegister(Class, Reg));
   }
 
-  if (Class == RegClass::GPRFixed) {
+  if (Class == RegClass::GPR) {
+    NumDynamicGPRs = RegisterCount;
+  } else if (Class == RegClass::GPRFixed) {
     FirstFlagReg = RegisterCount - 2;
   } else if (Class == RegClass::FPR) {
     NumDynamicFPRs = RegisterCount;
@@ -1162,8 +1171,28 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
   FEXCORE_PROFILE_SCOPED("PassManager::RA");
 
   IREmit = IREmit_;
+
   auto IR_ = IREmit->ViewIR();
   IR = &IR_;
+
+  bool HasHoisted = false;
+  if (EnableLICM && !IsQuick() && IR_.GetHeader()->BlockCount >= 2) {
+    if (NumPinnedFPRs != 0) [[unlikely]] {
+      UsePinnedFPRs(0);
+    }
+    const LoopInvariantHoistConfig LICMConfig {
+      .NumDynamicGPRs = NumDynamicGPRs,
+      .NumDynamicFPRs = NumDynamicFPRs,
+      .NumPairGPRs = PairRegs,
+      .FirstFlagReg = FirstFlagReg,
+      .AllRegisters = AllRegisters,
+    };
+    HasHoisted = Hoister.Run(IREmit, LICMConfig);
+    if (HasHoisted) {
+      IR_ = IREmit->ViewIR();
+      IR = &IR_;
+    }
+  }
 
   // The loops below go through every op of the function. Work on copies that nothing else points to, so that the base
   // pointers stay in registers.
@@ -1182,12 +1211,13 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
 
     auto BlockIROp = BlockHeader->CW<IR::IROp_CodeBlock>();
 
-    // At the start of each block, all registers are available.
-    Available = AllRegisters;
     if (BlockIROp->NumPinnedFPRs != NumPinnedFPRs) [[unlikely]] {
       UsePinnedFPRs(BlockIROp->NumPinnedFPRs);
-      Available = AllRegisters;
     }
+
+    // At the start of each block, all unreserved registers are available.
+    CurrentBlockReservedRegs = HasHoisted ? Hoister.GetBlockReservedRegs(BlockIROp->ID) : 0ULL;
+    Available = AllRegisters & ~CurrentBlockReservedRegs;
 
     // Backwards pass: analyze kill bits and SRA affinities
     {
@@ -1367,8 +1397,20 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
       LastNodeSameGuestOpcode = false;
     };
 
+    // Bind loop-invariant registers hoisted into preheaders for this block.
+    if (CurrentBlockReservedRegs) {
+      const auto Span = Hoister.GetBlockPinSpan(BlockIROp->ID);
+      const auto* Entries = Hoister.GetPinnedEntries();
+      for (uint32_t i = 0; i < Span.Count; ++i) {
+        const auto& Entry = Entries[Span.Offset + i];
+        RegToSSA[Entry.Reg.Raw] = Entry.Node;
+      }
+    }
+
     // Every op changes this, so it stays in a register. Only the slower paths that call something else copy it to Available and back.
     uint64_t FreeRegs = Available;
+    const uint64_t BlockPrePinnedOut = HasHoisted ? Hoister.GetBlockPrePinnedOutMask(BlockIROp->ID) : 0ULL;
+    bool InHoistedSuffix = false;
 
     // Forward pass: Assign registers, spilling & optimizing as we go.
     for (auto [CodeNode, IROp] : View.GetCode(BlockNode)) {
@@ -1384,6 +1426,15 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
       if (Traits & (TRAIT_GUEST_OPCODE | TRAIT_INLINE_CONSTANT)) {
         LastNodeSameGuestOpcode &= !(Traits & TRAIT_GUEST_OPCODE);
         continue;
+      }
+
+      if (BlockPrePinnedOut && !InHoistedSuffix && Hoister.IsHoistedNode(View.GetID(CodeNode).Value)) {
+        InHoistedSuffix = true;
+        LOGMAN_THROW_A_FMT((FreeRegs & BlockPrePinnedOut) == BlockPrePinnedOut, "Pre-pinned registers must be free at preheader hoisted "
+                                                                                "suffix");
+        FreeRegs &= ~BlockPrePinnedOut;
+        CurrentBlockReservedRegs |= BlockPrePinnedOut;
+        ForgetLastNode();
       }
 
       PhysicalRegister SRAReg = PhysicalRegister::Invalid();
@@ -1492,21 +1543,31 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
       }
 
       // Assign destinations.
-      if ((Traits & TRAIT_HAS_DEST) && PhysicalRegister(CodeNode).IsInvalid()) {
-        // Prioritize preferred registers. Without one the bit is 0.
-        PhysicalRegister Reg = PreferredReg(CodeNode);
-        if (!(FreeRegs & GetRegBit(Reg))) {
-          Reg = ChooseReg(IROp, FreeRegs);
-        }
+      if (Traits & TRAIT_HAS_DEST) {
+        if (PhysicalRegister(CodeNode).IsInvalid()) {
+          // Prioritize preferred registers. Without one the bit is 0.
+          PhysicalRegister Reg = PreferredReg(CodeNode);
+          if (!(FreeRegs & GetRegBit(Reg))) {
+            Reg = ChooseReg(IROp, FreeRegs);
+          }
 
-        if (!Reg.IsInvalid()) [[likely]] {
-          FreeRegs &= ~GetRegBit(Reg);
-          RecordReg(CodeNode, Reg);
-        } else {
-          Available = FreeRegs;
-          SpillAndAssignReg(IROp, BlockIROp, CodeNode, IROp);
-          FreeRegs = Available;
+          if (!Reg.IsInvalid()) [[likely]] {
+            FreeRegs &= ~GetRegBit(Reg);
+            RecordReg(CodeNode, Reg);
+          } else {
+            Available = FreeRegs;
+            SpillAndAssignReg(IROp, BlockIROp, CodeNode, IROp);
+            FreeRegs = Available;
+            ForgetLastNode();
+          }
+        } else if (HasHoisted && Hoister.IsPrePinnedDef(View.GetID(CodeNode).Value)) {
+          const PhysicalRegister Reg = PhysicalRegister(CodeNode);
+          const uint64_t Bit = GetRegBit(Reg);
+          LOGMAN_THROW_A_FMT(!(FreeRegs & Bit) && (CurrentBlockReservedRegs & Bit), "Pre-pinned register must be reserved at preheader "
+                                                                                    "definition");
+          RemapReg(CodeNode, Reg);
           ForgetLastNode();
+          continue;
         }
       }
 
@@ -1554,7 +1615,7 @@ void SetRegisterAllocationPassGenerationForTest(RegisterAllocationPass* Pass, ui
   static_cast<ConstrainedRAPass*>(Pass)->SetSpillSlotsGenerationForTest(SpillSlotsGenVal);
 }
 
-fextl::unique_ptr<IR::Pass> CreateRegisterAllocationPass(const CPUIDEmu* CPUID, bool SlowVectorPairLoads) {
-  return fextl::make_unique<ConstrainedRAPass>(CPUID, SlowVectorPairLoads);
+fextl::unique_ptr<IR::Pass> CreateRegisterAllocationPass(const CPUIDEmu* CPUID, bool SlowVectorPairLoads, bool EnableLICM) {
+  return fextl::make_unique<ConstrainedRAPass>(CPUID, SlowVectorPairLoads, EnableLICM);
 }
 } // namespace FEXCore::IR

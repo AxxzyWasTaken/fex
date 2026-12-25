@@ -16,7 +16,7 @@ fextl::unique_ptr<Pass> CreateAVXHighPromotionPass(bool Is64BitMode);
 fextl::unique_ptr<Pass> CreateDeadFlagCalculationEliminination(bool APFLG, bool CSSC = false, bool SHA3 = false, bool AFP = false,
                                                                bool SVE256 = false);
 fextl::unique_ptr<Pass> CreatePartialRegisterBfiEliminationPass();
-fextl::unique_ptr<Pass> CreateRegisterAllocationPass(const CPUIDEmu* CPUID, bool SlowVectorPairLoads = false);
+fextl::unique_ptr<Pass> CreateRegisterAllocationPass(const CPUIDEmu* CPUID, bool SlowVectorPairLoads = false, bool EnableLICM = true);
 fextl::unique_ptr<Pass> CreateX87RoundingModeEliminationPass();
 fextl::unique_ptr<Pass> CreateX87StackOptimizationPass(const HostFeatures&, OpSize GPROpSize);
 

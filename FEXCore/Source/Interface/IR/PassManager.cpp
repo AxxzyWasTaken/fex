@@ -91,7 +91,7 @@ void PassManager::AddDefaultPasses(Context::ContextImpl* ctx) {
     }
   }
 
-  InsertPass(IR::CreateRegisterAllocationPass(&ctx->CPUID, ctx->HostFeatures.HasSlowVectorPairLoads), "RA");
+  InsertPass(IR::CreateRegisterAllocationPass(&ctx->CPUID, ctx->HostFeatures.HasSlowVectorPairLoads, !DisablePasses()), "RA");
 
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
   InsertValidationPass(Validation::CreateIRValidation(), "IRValidation");
