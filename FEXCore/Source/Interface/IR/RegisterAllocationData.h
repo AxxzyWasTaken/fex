@@ -51,4 +51,18 @@ union PhysicalRegister {
 
 static_assert(sizeof(PhysicalRegister) == 1);
 
+// Inside a loop, the last dynamic FPRs can be set aside to hold the upper halves of guest YMM registers. IROp_CodeBlock says how
+// many are for each block. Accesses use FPRFixed registers directly after the static ones (16 in 64-bit mode, 8 in 32-bit mode):
+// GetPinnedFPRBase() is the last dynamic FPR, GetPinnedFPRBase() + 1 the one before it, and so on.
+constexpr uint32_t GetPinnedFPRBase(bool Is64BitMode) {
+  return Is64BitMode ? 16 : 8;
+}
+constexpr uint32_t MaxPinnedFPRs = 8;
+
+// The number of dynamic FPRs that every register layout has at least, and how many of them always stay dynamic. The latter has
+// to be enough for all operands of any operation.
+constexpr uint32_t MinDynamicFPRs = 14;
+constexpr uint32_t MinUnpinnedFPRs = 6;
+static_assert(MinUnpinnedFPRs + MaxPinnedFPRs <= MinDynamicFPRs);
+
 } // namespace FEXCore::IR

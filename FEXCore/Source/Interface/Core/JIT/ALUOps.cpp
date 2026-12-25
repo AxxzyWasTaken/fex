@@ -1099,7 +1099,11 @@ void Arm64JITCore::EmitDivllu(ARMEmitter::Register Quotient, ARMEmitter::Registe
 ARMEmitter::ForwardLabel* Arm64JITCore::AddDivideErrorStub() {
   const auto& GuestOpcode = DebugData->GuestOpcodes.back();
   return &PendingDivideErrorStubs
-            .emplace_back(PendingDivideErrorStub {.GuestEntryOffset = GuestOpcode.GuestEntryOffset, .CarryInverted = GuestOpcode.CarryInverted})
+            .emplace_back(PendingDivideErrorStub {
+              .GuestEntryOffset = GuestOpcode.GuestEntryOffset,
+              .CarryInverted = GuestOpcode.CarryInverted,
+              .PinnedFPRSlots = CurrentPinnedSlots,
+            })
             .Label;
 }
 

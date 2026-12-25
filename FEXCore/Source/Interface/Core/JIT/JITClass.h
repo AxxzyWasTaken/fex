@@ -129,12 +129,13 @@ private:
   fextl::vector<uint8_t> IsBackEdgeTarget;
 
   // Blocks the decoder made for a guest address start a guest instruction: they carry its offset, or are the entry block.
+  // StartsInstruction marks a loop that starts at the entry block, but is entered through a separate block.
   // Emit the pending interrupt check at every entry point (covering inter-multiblock edges and call returns) and at every
   // intra-multiblock back-edge target (covering all loops, including self-loops and irreducible loops), while skipping
   // forward-only internal blocks where execution reaches an exit or back-edge in bounded instructions. Blocks inside an
   // instruction, like a REP loop, have neither, so that loop finishes first.
   bool StartsWithInterruptCheck(const IR::IROp_CodeBlock* Block) const {
-    return Block->EntryPoint || (Block->GuestEntryOffset != 0 && IsBackEdgeTarget[Block->ID]);
+    return Block->EntryPoint || ((Block->GuestEntryOffset != 0 || Block->StartsInstruction) && IsBackEdgeTarget[Block->ID]);
   }
 
   // Used by ClearPendingStateBeforeStores
@@ -172,6 +173,7 @@ private:
   struct PendingAFPColdStub {
     ARMEmitter::ForwardLabel ColdLabel;
     ARMEmitter::BackwardLabel ResumeLabel;
+    uint64_t PinnedFPRSlots {};
   };
   fextl::vector<PendingAFPColdStub> PendingAFPColdStubs;
 
@@ -210,6 +212,7 @@ private:
     IR::Ref Node;
     // The guest instruction that the stub belongs to, for signals.
     FEXCore::Core::DebugDataGuestOpcode GuestOpcode;
+    uint64_t PinnedFPRSlots {};
   };
   fextl::vector<PendingOpStub> PendingOpStubs;
   // The reference is valid until the next stub is added.
@@ -223,6 +226,7 @@ private:
     ARMEmitter::ForwardLabel Label;
     uint64_t GuestEntryOffset;
     bool CarryInverted;
+    uint64_t PinnedFPRSlots {};
   };
   fextl::vector<PendingDivideErrorStub> PendingDivideErrorStubs;
   struct PendingCodeChangedStub {
@@ -238,8 +242,13 @@ private:
     ARMEmitter::BiDirectionalLabel* Target;
     IR::CondClass Cond;
     uint8_t Flags;
+    uint64_t PinnedFPRSlots {};
   };
   fextl::vector<PendingFloatFlagsStub> PendingFloatFlagsStubs;
+
+  uint64_t CurrentPinnedSlots {};
+  fextl::vector<JITPinnedVectorRange> PinnedVectorRanges;
+  void UpdatePinnedVectorRange(uint64_t PinnedSlots);
 
 #ifdef _WIN32
   struct PendingExternalEntryStub {
@@ -287,6 +296,9 @@ private:
     LOGMAN_THROW_A_FMT(RegClass == IR::RegClass::FPRFixed || RegClass == IR::RegClass::FPR, "Unexpected Class: {}", Reg.Class);
 
     if (RegClass == IR::RegClass::FPRFixed) {
+      if (Reg.Reg >= StaticFPRegisters.size()) {
+        return GeneralFPRegisters[GeneralFPRegisters.size() - 1 - (Reg.Reg - StaticFPRegisters.size())];
+      }
       return StaticFPRegisters[Reg.Reg];
     } else if (RegClass == IR::RegClass::FPR) {
       return GeneralFPRegisters[Reg.Reg];
