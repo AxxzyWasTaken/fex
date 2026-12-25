@@ -35,6 +35,7 @@ RetToEntryThunk:
 
   // HIT: CallRetStack holds only compiled JIT x86-64 return blocks or Dispatcher::l_ExitReturnToEC.
   // Preserve x10 = GuestReturnRIP (= x9) for l_ExitReturnToEC; no memory accesses follow InSimulation = 1.
+  str x16, [x16, #0xb8] // CpuStateFrame::State.callret_use: in translated code (verified by static_assert)
   mov w11, #1
   strb w11, [x15, #0x0] // ChpeV2CpuAreaInfo->InSimulation = 1
   mov x28, x16 // STATE = CpuStateFrame*
@@ -219,6 +220,7 @@ ExitFunctionECFusedFastReturn:
   cbnz x11, fused_ret_slow
   cbz x12, fused_ret_slow
 
+  str x16, [x16, #0xb8]   // CpuStateFrame::State.callret_use: in translated code (verified by static_assert)
   mov w11, #1
   strb w11, [x15, #0x0]   // ChpeV2CpuAreaInfo->InSimulation = 1
   mov x28, x16            // STATE = CpuStateFrame*
