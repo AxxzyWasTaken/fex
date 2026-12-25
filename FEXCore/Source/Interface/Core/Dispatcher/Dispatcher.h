@@ -133,6 +133,12 @@ private:
   uint64_t F64FPREMHandlerAddress {};
   uint64_t F64FPREM1HandlerAddress {};
 
+  // Shared non-SVE_BitPerm BMI2 PDEP/PEXT helpers
+  uint64_t PDep32HandlerAddress {};
+  uint64_t PDep64HandlerAddress {};
+  uint64_t PExt32HandlerAddress {};
+  uint64_t PExt64HandlerAddress {};
+
   void EmitDispatcher();
   uint64_t GenerateABICall(FallbackABI ABI);
 
@@ -177,6 +183,8 @@ private:
   void EmitF64Log2Constants(F64Log2Constants& C);
   void EmitF64FPREM();
   void EmitF64FPREM1();
+  void EmitPDepHelper(bool Is64);
+  void EmitPExtHelper(bool Is64);
 
   FEX_CONFIG_OPT(DisableL2Cache, DISABLEL2CACHE);
 };

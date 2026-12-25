@@ -1447,6 +1447,10 @@ void Dispatcher::EmitDispatcher() {
   EmitF64Log2Constants(Log2C);
   EmitF64FPREM();
   EmitF64FPREM1();
+  EmitPDepHelper(false);
+  EmitPDepHelper(true);
+  EmitPExtHelper(false);
+  EmitPExtHelper(true);
 
   // Interpreter fallbacks
   {
@@ -3145,6 +3149,229 @@ void Dispatcher::EmitF64FPREM1() {
   ret();
 }
 
+void Dispatcher::EmitPDepHelper(bool Is64) {
+  // Shared non-SVE_BitPerm BMI2 PDEP helper (32-bit and 64-bit).
+  // Inputs: TMP1 = Input, TMP2 = Mask. Output: TMP1 = pdep(Input, Mask).
+  // Preserves all guest GPRs (x4..x28, fp, lr, sp), all non-scratch VRs, and NZCV.
+  if (Is64) {
+    PDep64HandlerAddress = GetCursorAddress<uint64_t>();
+  } else {
+    PDep32HandlerAddress = GetCursorAddress<uint64_t>();
+  }
+
+  const auto Size = Is64 ? ARMEmitter::Size::i64Bit : ARMEmitter::Size::i32Bit;
+  const uint32_t Stages = Is64 ? 6 : 5;
+
+  ARMEmitter::ForwardLabel ReturnZero, NotContiguous, Butterfly;
+  ARMEmitter::BackwardLabel SparseLoop;
+
+  // 1. mask == 0 -> 0.
+  (void)cbz(Size, TMP2.R(), &ReturnZero);
+
+  // 2. Single contiguous bit run (covers popcount == 1, bitfield runs, and mask == ~0):
+  //    ((m + (m & -m)) & m) == 0 iff m is a single contiguous run of 1-bits.
+  neg(Size, TMP3.R(), TMP2.R());
+  and_(Size, TMP3.R(), TMP3.R(), TMP2.R());
+  add(Size, TMP4.R(), TMP2.R(), TMP3.R());
+  and_(Size, TMP4.R(), TMP4.R(), TMP2.R());
+  (void)cbnz(Size, TMP4.R(), &NotContiguous);
+  rbit(Size, TMP3.R(), TMP2.R());
+  clz(Size, TMP3.R(), TMP3.R());
+  lslv(Size, TMP1.R(), TMP1.R(), TMP3.R());
+  and_(Size, TMP1.R(), TMP1.R(), TMP2.R());
+  ret();
+
+  (void)Bind(&ReturnZero);
+  mov(Size, TMP1.R(), ARMEmitter::Reg::zr);
+  ret();
+
+  (void)Bind(&NotContiguous);
+  // 3. Dispatch sparse masks (popcount <= 7) to the branchless-body bit loop and
+  //    dense masks (popcount >= 8) to the branchless parallel-prefix butterfly.
+  if (Is64) {
+    fmov(ARMEmitter::Size::i64Bit, VTMP1.D(), TMP2.R());
+  } else {
+    fmov(ARMEmitter::Size::i32Bit, VTMP1.S(), TMP2.R());
+  }
+  cnt(ARMEmitter::SubRegSize::i8Bit, VTMP1.D(), VTMP1.D());
+  addv(ARMEmitter::SubRegSize::i8Bit, VTMP1.D(), VTMP1.D());
+  umov<ARMEmitter::SubRegSize::i8Bit>(TMP3.R(), VTMP1, 0);
+  lsr(ARMEmitter::Size::i32Bit, TMP3.R(), TMP3.R(), 3);
+  (void)cbnz(ARMEmitter::Size::i32Bit, TMP3.R(), &Butterfly);
+
+  // Sparse loop (popcount in 2..7): iterates only set bits of Mask.
+  constexpr auto DestReg = ARMEmitter::Reg::r4;
+  str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::x4, ARMEmitter::Reg::rsp, -16);
+  mov(Size, DestReg, ARMEmitter::Reg::zr);
+  neg(Size, TMP3.R(), TMP2.R());
+  and_(Size, TMP3.R(), TMP3.R(), TMP2.R());
+  (void)Bind(&SparseLoop);
+  sbfx(Size, TMP4.R(), TMP1.R(), 0, 1);
+  eor(Size, TMP2.R(), TMP2.R(), TMP3.R());
+  and_(Size, TMP3.R(), TMP4.R(), TMP3.R());
+  neg(Size, TMP4.R(), TMP2.R());
+  orr(Size, DestReg, DestReg, TMP3.R());
+  lsr(Size, TMP1.R(), TMP1.R(), 1);
+  and_(Size, TMP3.R(), TMP2.R(), TMP4.R());
+  (void)cbnz(Size, TMP3.R(), &SparseLoop);
+  mov(Size, TMP1.R(), DestReg);
+  ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::x4, ARMEmitter::Reg::rsp, 16);
+  ret();
+
+  // Branchless parallel-prefix butterfly (Hacker's Delight 7-5 expand):
+  // Constant O(log2 W) time with zero data-dependent branches.
+  // Use x4..x9 (disjoint from TMP1..TMP4 on both Linux ARM64 [x0..x3] and ARM64EC [x10..x13],
+  // and disjoint from Windows TEB x18 / STATE x28).
+  (void)Bind(&Butterfly);
+  constexpr auto M0 = ARMEmitter::Reg::r4;
+  constexpr std::array<ARMEmitter::Register, 5> MVRegs = {
+    ARMEmitter::Reg::r5, ARMEmitter::Reg::r6, ARMEmitter::Reg::r7, ARMEmitter::Reg::r8, ARMEmitter::Reg::r9,
+  };
+  stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::x4, ARMEmitter::XReg::x5, ARMEmitter::Reg::rsp, -48);
+  stp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XReg::x6, ARMEmitter::XReg::x7, ARMEmitter::Reg::rsp, 16);
+  stp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XReg::x8, ARMEmitter::XReg::x9, ARMEmitter::Reg::rsp, 32);
+
+  mov(Size, M0, TMP2.R());
+  mvn(Size, TMP3.R(), TMP2.R());
+  lsl(Size, TMP3.R(), TMP3.R(), 1);
+
+  for (uint32_t Stage = 0; Stage < Stages; ++Stage) {
+    const uint32_t Shift = 1U << Stage;
+    eor(Size, TMP4.R(), TMP3.R(), TMP3.R(), ARMEmitter::ShiftType::LSL, 1);
+    eor(Size, TMP4.R(), TMP4.R(), TMP4.R(), ARMEmitter::ShiftType::LSL, 2);
+    eor(Size, TMP4.R(), TMP4.R(), TMP4.R(), ARMEmitter::ShiftType::LSL, 4);
+    eor(Size, TMP4.R(), TMP4.R(), TMP4.R(), ARMEmitter::ShiftType::LSL, 8);
+    eor(Size, TMP4.R(), TMP4.R(), TMP4.R(), ARMEmitter::ShiftType::LSL, 16);
+    if (Is64) {
+      eor(Size, TMP4.R(), TMP4.R(), TMP4.R(), ARMEmitter::ShiftType::LSL, 32);
+    }
+
+    if (Stage + 1 < Stages) {
+      const auto MV = MVRegs[Stage];
+      and_(Size, MV, TMP4.R(), TMP2.R());
+      eor(Size, TMP2.R(), TMP2.R(), MV);
+      orr(Size, TMP2.R(), TMP2.R(), MV, ARMEmitter::ShiftType::LSR, Shift);
+      bic(Size, TMP3.R(), TMP3.R(), TMP4.R());
+    } else {
+      and_(Size, TMP2.R(), TMP4.R(), TMP2.R());
+    }
+  }
+
+  for (int32_t Stage = static_cast<int32_t>(Stages) - 1; Stage >= 0; --Stage) {
+    const uint32_t Shift = 1U << Stage;
+    const auto MV = (Stage == static_cast<int32_t>(Stages) - 1) ? TMP2.R() : MVRegs[Stage];
+    eor(Size, TMP3.R(), TMP1.R(), TMP1.R(), ARMEmitter::ShiftType::LSL, Shift);
+    and_(Size, TMP3.R(), TMP3.R(), MV);
+    eor(Size, TMP1.R(), TMP1.R(), TMP3.R());
+  }
+
+  and_(Size, TMP1.R(), TMP1.R(), M0);
+
+  ldp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XReg::x8, ARMEmitter::XReg::x9, ARMEmitter::Reg::rsp, 32);
+  ldp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XReg::x6, ARMEmitter::XReg::x7, ARMEmitter::Reg::rsp, 16);
+  ldp<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::x4, ARMEmitter::XReg::x5, ARMEmitter::Reg::rsp, 48);
+  ret();
+}
+
+void Dispatcher::EmitPExtHelper(bool Is64) {
+  // Shared non-SVE_BitPerm BMI2 PEXT helper (32-bit and 64-bit).
+  // Inputs: TMP1 = Input, TMP2 = Mask. Output: TMP1 = pext(Input, Mask).
+  // Preserves all guest GPRs (x4..x28, fp, lr, sp), all non-scratch VRs, and NZCV.
+  if (Is64) {
+    PExt64HandlerAddress = GetCursorAddress<uint64_t>();
+  } else {
+    PExt32HandlerAddress = GetCursorAddress<uint64_t>();
+  }
+
+  const auto Size = Is64 ? ARMEmitter::Size::i64Bit : ARMEmitter::Size::i32Bit;
+  const uint32_t Bits = Is64 ? 64 : 32;
+  const uint32_t Stages = Is64 ? 6 : 5;
+
+  ARMEmitter::ForwardLabel ReturnZero, NotContiguous, Butterfly;
+  ARMEmitter::BackwardLabel SparseLoop;
+
+  // 1. mask == 0 -> 0.
+  (void)cbz(Size, TMP2.R(), &ReturnZero);
+
+  // 2. Single contiguous bit run (covers popcount == 1, bitfield runs, and mask == ~0).
+  neg(Size, TMP3.R(), TMP2.R());
+  and_(Size, TMP3.R(), TMP3.R(), TMP2.R());
+  add(Size, TMP4.R(), TMP2.R(), TMP3.R());
+  and_(Size, TMP4.R(), TMP4.R(), TMP2.R());
+  (void)cbnz(Size, TMP4.R(), &NotContiguous);
+  rbit(Size, TMP3.R(), TMP2.R());
+  clz(Size, TMP3.R(), TMP3.R());
+  and_(Size, TMP1.R(), TMP1.R(), TMP2.R());
+  lsrv(Size, TMP1.R(), TMP1.R(), TMP3.R());
+  ret();
+
+  (void)Bind(&ReturnZero);
+  mov(Size, TMP1.R(), ARMEmitter::Reg::zr);
+  ret();
+
+  (void)Bind(&NotContiguous);
+  // 3. Dispatch sparse masks (popcount <= 7) to the clz/extr loop and
+  //    dense masks (popcount >= 8) to the branchless parallel-prefix butterfly.
+  if (Is64) {
+    fmov(ARMEmitter::Size::i64Bit, VTMP1.D(), TMP2.R());
+  } else {
+    fmov(ARMEmitter::Size::i32Bit, VTMP1.S(), TMP2.R());
+  }
+  cnt(ARMEmitter::SubRegSize::i8Bit, VTMP1.D(), VTMP1.D());
+  addv(ARMEmitter::SubRegSize::i8Bit, VTMP1.D(), VTMP1.D());
+  umov<ARMEmitter::SubRegSize::i8Bit>(TMP3.R(), VTMP1, 0);
+  lsr(ARMEmitter::Size::i32Bit, TMP3.R(), TMP3.R(), 3);
+  (void)cbnz(ARMEmitter::Size::i32Bit, TMP3.R(), &Butterfly);
+
+  // Sparse loop (popcount in 2..7): no stack frame needed.
+  mov(Size, TMP3.R(), ARMEmitter::Reg::zr);
+  (void)Bind(&SparseLoop);
+  clz(Size, TMP4.R(), TMP2.R());
+  lslv(Size, TMP1.R(), TMP1.R(), TMP4.R());
+  lslv(Size, TMP2.R(), TMP2.R(), TMP4.R());
+  extr(Size, TMP3.R(), TMP3.R(), TMP1.R(), Bits - 1);
+  bfc(Size, TMP2.R(), Bits - 1, 1);
+  (void)cbnz(Size, TMP2.R(), &SparseLoop);
+  mov(Size, TMP1.R(), TMP3.R());
+  ret();
+
+  // Branchless parallel-prefix butterfly (Hacker's Delight 7-4 compress).
+  (void)Bind(&Butterfly);
+  constexpr auto MV = ARMEmitter::Reg::r4;
+  constexpr auto T = ARMEmitter::Reg::r5;
+  stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::x4, ARMEmitter::XReg::x5, ARMEmitter::Reg::rsp, -16);
+
+  and_(Size, TMP1.R(), TMP1.R(), TMP2.R());
+  mvn(Size, TMP3.R(), TMP2.R());
+  lsl(Size, TMP3.R(), TMP3.R(), 1);
+
+  for (uint32_t Stage = 0; Stage < Stages; ++Stage) {
+    const uint32_t Shift = 1U << Stage;
+    eor(Size, TMP4.R(), TMP3.R(), TMP3.R(), ARMEmitter::ShiftType::LSL, 1);
+    eor(Size, TMP4.R(), TMP4.R(), TMP4.R(), ARMEmitter::ShiftType::LSL, 2);
+    eor(Size, TMP4.R(), TMP4.R(), TMP4.R(), ARMEmitter::ShiftType::LSL, 4);
+    eor(Size, TMP4.R(), TMP4.R(), TMP4.R(), ARMEmitter::ShiftType::LSL, 8);
+    eor(Size, TMP4.R(), TMP4.R(), TMP4.R(), ARMEmitter::ShiftType::LSL, 16);
+    if (Is64) {
+      eor(Size, TMP4.R(), TMP4.R(), TMP4.R(), ARMEmitter::ShiftType::LSL, 32);
+    }
+
+    and_(Size, MV, TMP4.R(), TMP2.R());
+    and_(Size, T, TMP1.R(), MV);
+    eor(Size, TMP1.R(), TMP1.R(), T);
+    orr(Size, TMP1.R(), TMP1.R(), T, ARMEmitter::ShiftType::LSR, Shift);
+
+    if (Stage + 1 < Stages) {
+      eor(Size, T, TMP2.R(), MV);
+      orr(Size, TMP2.R(), T, MV, ARMEmitter::ShiftType::LSR, Shift);
+      bic(Size, TMP3.R(), TMP3.R(), TMP4.R());
+    }
+  }
+
+  ldp<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::x4, ARMEmitter::XReg::x5, ARMEmitter::Reg::rsp, 16);
+  ret();
+}
+
 uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
   auto Address = GetCursorAddress<uint64_t>();
   constexpr static auto FallbackPointerReg = TMP4;
@@ -3610,6 +3837,10 @@ void Dispatcher::InitThreadPointers(FEXCore::Core::InternalThreadState* Thread) 
     Ptrs.F64FYL2XP1Handler = F64FYL2XP1HandlerAddress;
     Ptrs.F64FPREMHandler = F64FPREMHandlerAddress;
     Ptrs.F64FPREM1Handler = F64FPREM1HandlerAddress;
+    Thread->PDep32Handler = PDep32HandlerAddress;
+    Thread->PDep64Handler = PDep64HandlerAddress;
+    Thread->PExt32Handler = PExt32HandlerAddress;
+    Thread->PExt64Handler = PExt64HandlerAddress;
 #ifdef ARCHITECTURE_arm64ec
     Ptrs.DirectCallECLeaf0Arg = Arm64ECFastLeaves.DirectCallECLeaf0Arg;
     Ptrs.DirectCallECLeaf1Arg = Arm64ECFastLeaves.DirectCallECLeaf1Arg;

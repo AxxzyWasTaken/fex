@@ -1752,20 +1752,29 @@ void OpDispatchBuilder::AVX128_VMASKMOVImpl(OpcodeArgs, IR::OpSize ElementSize, 
     auto Address = MakeAddress(Op->Dest);
 
     auto Data = AVX128_LoadSource_WithOpSize(Op, DataOp, Op->Flags, !Is128Bit);
-    _VStoreVectorMasked(OpSize::i128Bit, ElementSize, Mask.Low, Data.Low, Address, Invalid(), MemOffsetType::SXTX, 1);
-    if (!Is128Bit) {
-      _VStoreVectorMasked(OpSize::i128Bit, ElementSize, Mask.High, Data.High, Address, _InlineConstant(16), MemOffsetType::SXTX, 1);
+    if (!Is128Bit && !CTX->HostFeatures.SupportsSVE()) {
+      _VStoreVectorMaskedPair(OpSize::i128Bit, ElementSize, Mask.Low, Mask.High, Data.Low, Data.High, Address);
+    } else {
+      _VStoreVectorMasked(OpSize::i128Bit, ElementSize, Mask.Low, Data.Low, Address, Invalid(), MemOffsetType::SXTX, 1);
+      if (!Is128Bit) {
+        _VStoreVectorMasked(OpSize::i128Bit, ElementSize, Mask.High, Data.High, Address, _InlineConstant(16), MemOffsetType::SXTX, 1);
+      }
     }
   } else {
     auto Address = MakeAddress(DataOp);
 
     RefPair Result {};
-    Result.Low = _VLoadVectorMasked(OpSize::i128Bit, ElementSize, Mask.Low, Address, Invalid(), MemOffsetType::SXTX, 1);
-
-    if (Is128Bit) {
-      Result.High = LoadZeroVector(OpSize::i128Bit);
+    if (!Is128Bit && !CTX->HostFeatures.SupportsSVE()) {
+      Result = AllocatePair(RegClass::FPR, OpSize::i128Bit);
+      _VLoadVectorMaskedPair(OpSize::i128Bit, ElementSize, Mask.Low, Mask.High, Address, Result.Low, Result.High);
     } else {
-      Result.High = _VLoadVectorMasked(OpSize::i128Bit, ElementSize, Mask.High, Address, _InlineConstant(16), MemOffsetType::SXTX, 1);
+      Result.Low = _VLoadVectorMasked(OpSize::i128Bit, ElementSize, Mask.Low, Address, Invalid(), MemOffsetType::SXTX, 1);
+
+      if (Is128Bit) {
+        Result.High = LoadZeroVector(OpSize::i128Bit);
+      } else {
+        Result.High = _VLoadVectorMasked(OpSize::i128Bit, ElementSize, Mask.High, Address, _InlineConstant(16), MemOffsetType::SXTX, 1);
+      }
     }
     AVX128_StoreResult_WithOpSize(Op, Op->Dest, Result);
   }

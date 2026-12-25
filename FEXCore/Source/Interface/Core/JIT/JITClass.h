@@ -242,6 +242,12 @@ private:
   void EmitSetRoundingModeStub(const IR::IROp_Header* IROp, IR::Ref Node);
   void EmitPushRoundingModeStub(const IR::IROp_Header* IROp, IR::Ref Node);
   void EmitPopRoundingModeStub(const IR::IROp_Header* IROp, IR::Ref Node);
+  void EmitVLoadVectorMaskedStub(const IR::IROp_Header* IROp, IR::Ref Node);
+  void EmitVLoadVectorMaskedPairStub(const IR::IROp_Header* IROp, IR::Ref Node);
+  void EmitVStoreVectorMaskedStub(const IR::IROp_Header* IROp, IR::Ref Node);
+  void EmitVStoreVectorMaskedPairStub(const IR::IROp_Header* IROp, IR::Ref Node);
+  void EmitVLoadVectorGatherMaskedStub(const IR::IROp_Header* IROp, IR::Ref Node);
+  void EmitVLoadVectorGatherMaskedQPSStub(const IR::IROp_Header* IROp, IR::Ref Node);
 
   // Raises #DE for one division.
   struct PendingDivideErrorStub {
@@ -854,6 +860,21 @@ private:
   void VFScalarUnaryOperation(IR::OpSize OpSize, IR::OpSize ElementSize, bool ZeroUpperBits, ScalarUnaryOpCaller ScalarEmit,
                               ARMEmitter::VRegister Dst, ARMEmitter::VRegister Vector1,
                               std::variant<ARMEmitter::VRegister, ARMEmitter::Register> Vector2);
+
+  void EmitMaskedLoad128Cold(IR::OpSize ElementSize, ARMEmitter::VRegister TempDst, ARMEmitter::VRegister MaskReg,
+                             ARMEmitter::Register BaseAddr, uint64_t BaseOffset, bool MaskPrepackedInTMP3, bool CheckHalfAllOnes);
+  void EmitMaskedStore128Cold(IR::OpSize ElementSize, ARMEmitter::VRegister DataReg, ARMEmitter::VRegister MaskReg,
+                              ARMEmitter::Register BaseAddr, uint64_t BaseOffset, bool MaskPrepackedInTMP3, bool CheckHalfAllOnes);
+  void EmitGatherLoadScalar(IR::OpSize ElementSize, ARMEmitter::Register DestReg, std::optional<ARMEmitter::Register> BaseAddr,
+                            ARMEmitter::Register IdxReg, IR::OpSize VectorIndexSize, uint8_t OffsetScale, IR::OpSize AddrSize);
+  void EmitGather128Fast(IR::OpSize ElementSize, ARMEmitter::VRegister Dst, std::optional<ARMEmitter::Register> BaseAddr,
+                         ARMEmitter::VRegister VectorIndexLow, std::optional<ARMEmitter::VRegister> VectorIndexHigh, IR::OpSize VectorIndexSize,
+                         size_t IndexElementOffsetStart, uint8_t OffsetScale, IR::OpSize AddrSize, size_t NumDataElements);
+  void EmitGather128Cold(IR::OpSize ElementSize, ARMEmitter::VRegister Dst, bool DstIsFixed, ARMEmitter::VRegister IncomingDst,
+                         std::optional<ARMEmitter::Register> BaseAddr, ARMEmitter::VRegister VectorIndexLow,
+                         std::optional<ARMEmitter::VRegister> VectorIndexHigh, ARMEmitter::VRegister MaskReg, IR::OpSize VectorIndexSize,
+                         size_t IndexElementOffsetStart, uint8_t OffsetScale, IR::OpSize AddrSize, size_t NumDataElements,
+                         bool MaskPrepackedInTMP3);
 
   void Emulate128BitGather(IR::OpSize Size, IR::OpSize ElementSize, ARMEmitter::VRegister Dst, ARMEmitter::VRegister IncomingDst,
                            std::optional<ARMEmitter::Register> BaseAddr, ARMEmitter::VRegister VectorIndexLow,

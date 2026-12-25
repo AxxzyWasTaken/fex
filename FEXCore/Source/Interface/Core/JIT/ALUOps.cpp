@@ -6,12 +6,15 @@ $end_info$
 */
 
 #include "CodeEmitter/Emitter.h"
+#include "FEXCore/Debug/InternalThreadState.h"
 #include "FEXCore/IR/IR.h"
 #include "Interface/Context/Context.h"
 #include "Interface/Core/JIT/DebugData.h"
 #include "Interface/Core/JIT/JITClass.h"
 #include "Interface/Core/JIT/Relocations.h"
 #include "Interface/IR/Passes/RegisterAllocationPass.h"
+
+#include <bit>
 
 namespace FEXCore::CPU {
 
@@ -821,128 +824,308 @@ DEF_OP(Extr) {
 DEF_OP(PDep) {
   auto Op = IROp->C<IR::IROp_PDep>();
   const auto EmitSize = ConvertSize48(IROp);
+  const bool Is64 = EmitSize == ARMEmitter::Size::i64Bit;
+  const uint32_t Bits = Is64 ? 64 : 32;
+  const uint32_t Stages = Is64 ? 6 : 5;
+  const uint64_t MaskAll = Is64 ? ~0ULL : 0xFFFF'FFFFULL;
 
   const auto Dest = GetReg(Node);
-
-  // We can't clobber these
   const auto OrigInput = GetReg(Op->Input);
-  const auto OrigMask = GetReg(Op->Mask);
 
   if (CTX->HostFeatures.SupportsSVEBitPerm) {
+    ARMEmitter::Register MaskReg = TMP1.R();
+    uint64_t ConstMask {};
+    if (IsInlineConstant(Op->Mask, &ConstMask)) {
+      LoadConstant(EmitSize, TMP1, ConstMask & MaskAll);
+    } else {
+      MaskReg = GetReg(Op->Mask);
+    }
+
     // SVE added support for PDEP but it needs to be done in a vector register.
     if (EmitSize == ARMEmitter::Size::i32Bit) {
-      fmov(ARMEmitter::Size::i32Bit, VTMP1.S(), OrigInput.W());
-      fmov(ARMEmitter::Size::i32Bit, VTMP2.S(), OrigMask.W());
+      fmov(ARMEmitter::Size::i32Bit, VTMP1.S(), OrigInput);
+      fmov(ARMEmitter::Size::i32Bit, VTMP2.S(), MaskReg);
       bdep(ARMEmitter::SubRegSize::i32Bit, VTMP1.Z(), VTMP1.Z(), VTMP2.Z());
       umov<ARMEmitter::SubRegSize::i32Bit>(Dest, VTMP1, 0);
     } else {
-      fmov(ARMEmitter::Size::i64Bit, VTMP1.D(), OrigInput.X());
-      fmov(ARMEmitter::Size::i64Bit, VTMP2.D(), OrigMask.X());
+      fmov(ARMEmitter::Size::i64Bit, VTMP1.D(), OrigInput);
+      fmov(ARMEmitter::Size::i64Bit, VTMP2.D(), MaskReg);
       bdep(ARMEmitter::SubRegSize::i64Bit, VTMP1.Z(), VTMP1.Z(), VTMP2.Z());
       umov<ARMEmitter::SubRegSize::i64Bit>(Dest, VTMP1, 0);
     }
-  } else {
-    // PDep implementation follows the ideas from
-    // http://0x80.pl/articles/pdep-soft-emu.html ... Basically, iterate the *set*
-    // bits only, which will be faster than the naive implementation as long as
-    // there are enough holes in the mask.
-    //
-    // The specific arm64 assembly used is based on the sequence that clang
-    // generates for the C code, giving context to the scheduling yielding better
-    // ILP than I would do by hand. The registers are allocated by hand however,
-    // to fit within the tight constraints we have here withot spilling. Also, we
-    // use cbz/cbnz for conditional branching to avoid clobbering NZCV.
-
-    // So we have shadow as temporaries
-    const auto Input = TMP1.R();
-    const auto Mask = TMP2.R();
-
-    // these get used variously as scratch
-    const auto T0 = TMP3.R();
-    const auto T1 = TMP4.R();
-
-    ARMEmitter::BackwardLabel NextBit;
-    ARMEmitter::ForwardLabel Done;
-
-    // First, copy the input/mask, since we'll be clobbering. Copy as 64-bit to
-    // make this 0-uop on Firestorm.
-    mov(ARMEmitter::Size::i64Bit, Input, OrigInput);
-    mov(ARMEmitter::Size::i64Bit, Mask, OrigMask);
-
-    // Now, they're copied, so we can start setting Dest (even if it overlaps with
-    // one of them).  Handle early exit case
-    mov(EmitSize, Dest, 0);
-    (void)cbz(EmitSize, Mask, &Done);
-
-    // Setup for first iteration
-    neg(EmitSize, T0, Mask);
-    and_(EmitSize, T0, T0, Mask);
-
-    // Main loop
-    (void)Bind(&NextBit);
-    sbfx(EmitSize, T1, Input, 0, 1);
-    eor(EmitSize, Mask, Mask, T0);
-    and_(EmitSize, T0, T1, T0);
-    neg(EmitSize, T1, Mask);
-    orr(EmitSize, Dest, Dest, T0);
-    lsr(EmitSize, Input, Input, 1);
-    and_(EmitSize, T0, Mask, T1);
-    (void)cbnz(EmitSize, T0, &NextBit);
-
-    // All done with nothing to do.
-    (void)Bind(&Done);
+    return;
   }
+
+  // Check for compile-time constant mask (inlined by ConstProp via IR.json "Inline": ["", "Any"]).
+  uint64_t ConstMask {};
+  if (IsInlineConstant(Op->Mask, &ConstMask)) {
+    const uint64_t M = ConstMask & MaskAll;
+    if (M == 0) {
+      mov(EmitSize, Dest, ARMEmitter::Reg::zr);
+      return;
+    }
+    if (M == MaskAll) {
+      mov(EmitSize, Dest, OrigInput);
+      return;
+    }
+    // Single contiguous bit run -> single ubfiz instruction.
+    if (((M + (M & (~M + 1ULL))) & M) == 0) {
+      const uint32_t LSB = std::countr_zero(M);
+      const uint32_t Width = static_cast<uint32_t>(std::popcount(M));
+      ubfiz(EmitSize, Dest, OrigInput, LSB, Width);
+      return;
+    }
+    // Two disjoint contiguous bit runs -> 3 branchless bitfield instructions.
+    const uint32_t LSB0 = std::countr_zero(M);
+    const uint32_t W0 = static_cast<uint32_t>(std::countr_one(M >> LSB0));
+    const uint64_t Rem = M ^ (((1ULL << W0) - 1ULL) << LSB0);
+    if (Rem != 0 && ((Rem + (Rem & (~Rem + 1ULL))) & Rem) == 0) {
+      const uint32_t LSB1 = std::countr_zero(Rem);
+      const uint32_t W1 = static_cast<uint32_t>(std::popcount(Rem));
+      ubfx(EmitSize, TMP1.R(), OrigInput, W0, W1);
+      ubfiz(EmitSize, Dest, OrigInput, LSB0, W0);
+      bfi(EmitSize, Dest, TMP1.R(), LSB1, W1);
+      return;
+    }
+
+    // General constant mask: compile-time Hacker's Delight 7-5 parallel-prefix butterfly.
+    // Zero branches, zero NZCV clobbers; skips zero-delta stages and uses 1-insn shifts /
+    // 2-insn (x | (x << s)) & m_out collapses whenever bits outside the active mask are clean.
+    uint64_t StageMask[6] {};
+    uint64_t StageMove[6] {};
+    uint64_t ActiveIn[6] {};
+    uint64_t CurM = M;
+    uint64_t MK = (~M << 1) & MaskAll;
+    for (uint32_t k = 0; k < Stages; ++k) {
+      uint64_t MP = MK;
+      for (uint32_t s = 1; s < Bits; s <<= 1) {
+        MP ^= (MP << s) & MaskAll;
+      }
+      const uint64_t MV = MP & CurM;
+      StageMask[k] = CurM;
+      StageMove[k] = MV;
+      CurM = ((CurM ^ MV) | (MV >> (1U << k))) & MaskAll;
+      ActiveIn[k] = CurM;
+      MK &= ~MP;
+    }
+    const uint64_t FinalMask = CurM;
+
+    auto CanCollapseReverseStage = [&](uint32_t k) -> bool {
+      const uint32_t Shift = 1U << k;
+      const uint64_t MV = StageMove[k];
+      const uint64_t OutM = StageMask[k];
+      const uint64_t Stay = OutM ^ MV;
+      const uint64_t InM = ActiveIn[k];
+      if (Stay == 0) {
+        return true;
+      }
+      return ((((InM << Shift) & MaskAll) & Stay) == 0) && ((InM & MV) == 0) && ARMEmitter::Emitter::IsImmLogical(OutM, Bits);
+    };
+
+    bool UseClean = false;
+    for (int32_t k = static_cast<int32_t>(Stages) - 1; k >= 0; --k) {
+      if (StageMove[k] != 0) {
+        UseClean = CanCollapseReverseStage(static_cast<uint32_t>(k));
+        break;
+      }
+    }
+
+    ARMEmitter::Register Cur = OrigInput;
+    bool Clean = false;
+    if (UseClean) {
+      and_(EmitSize, Dest, OrigInput, FinalMask);
+      Cur = Dest;
+      Clean = true;
+    }
+
+    for (int32_t k = static_cast<int32_t>(Stages) - 1; k >= 0; --k) {
+      const uint64_t MV = StageMove[k];
+      if (MV == 0) {
+        continue;
+      }
+      const uint32_t Shift = 1U << k;
+      const uint64_t OutM = StageMask[k];
+      const uint64_t Stay = OutM ^ MV;
+      const uint64_t InM = ActiveIn[k];
+
+      if (Clean && Stay == 0) {
+        lsl(EmitSize, Dest, Cur, Shift);
+      } else if (Clean && ((((InM << Shift) & MaskAll) & Stay) == 0) && ((InM & MV) == 0) && ARMEmitter::Emitter::IsImmLogical(OutM, Bits)) {
+        orr(EmitSize, Dest, Cur, Cur, ARMEmitter::ShiftType::LSL, Shift);
+        and_(EmitSize, Dest, Dest, OutM);
+      } else {
+        eor(EmitSize, TMP1.R(), Cur, Cur, ARMEmitter::ShiftType::LSL, Shift);
+        if (ARMEmitter::Emitter::IsImmLogical(MV, Bits)) {
+          and_(EmitSize, TMP1.R(), TMP1.R(), MV);
+        } else {
+          LoadConstant(EmitSize, TMP2, MV);
+          and_(EmitSize, TMP1.R(), TMP1.R(), TMP2.R());
+        }
+        eor(EmitSize, Dest, Cur, TMP1.R());
+        Clean = false;
+      }
+      Cur = Dest;
+    }
+
+    if (!Clean) {
+      if (ARMEmitter::Emitter::IsImmLogical(M, Bits)) {
+        and_(EmitSize, Dest, Cur, M);
+      } else {
+        LoadConstant(EmitSize, TMP1, M);
+        and_(EmitSize, Dest, Cur, TMP1.R());
+      }
+    }
+    return;
+  }
+
+  // Variable-mask non-SVE_BitPerm path: call compact shared Dispatcher helper
+  // (fast zero / contiguous / sparse loop / dense branchless parallel-prefix butterfly).
+  constexpr size_t PDep32Offset =
+    offsetof(FEXCore::Core::InternalThreadState, PDep32Handler) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+  constexpr size_t PDep64Offset =
+    offsetof(FEXCore::Core::InternalThreadState, PDep64Handler) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+  static_assert(PDep32Offset % 8 == 0 && PDep32Offset <= 32760, "PDep32Handler offset must fit scaled ldr immediate");
+  static_assert(PDep64Offset % 8 == 0 && PDep64Offset <= 32760, "PDep64Handler offset must fit scaled ldr immediate");
+
+  const auto OrigMask = GetReg(Op->Mask);
+  mov(ARMEmitter::Size::i64Bit, TMP1.R(), OrigInput);
+  mov(ARMEmitter::Size::i64Bit, TMP2.R(), OrigMask);
+  ldr(TMP3, STATE, Is64 ? PDep64Offset : PDep32Offset);
+  str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+  blr(TMP3);
+  ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+  mov(EmitSize, Dest, TMP1.R());
 }
 
 DEF_OP(PExt) {
   auto Op = IROp->C<IR::IROp_PExt>();
-  const auto OpSize = IROp->Size;
-  const auto OpSizeBitsM1 = IR::OpSizeAsBits(OpSize) - 1;
   const auto EmitSize = ConvertSize48(IROp);
+  const bool Is64 = EmitSize == ARMEmitter::Size::i64Bit;
+  const uint32_t Bits = Is64 ? 64 : 32;
+  const uint32_t Stages = Is64 ? 6 : 5;
+  const uint64_t MaskAll = Is64 ? ~0ULL : 0xFFFF'FFFFULL;
 
   const auto Input = GetReg(Op->Input);
-  const auto Mask = GetReg(Op->Mask);
   const auto Dest = GetReg(Node);
 
   if (CTX->HostFeatures.SupportsSVEBitPerm) {
+    ARMEmitter::Register MaskReg = TMP1.R();
+    uint64_t ConstMask {};
+    if (IsInlineConstant(Op->Mask, &ConstMask)) {
+      LoadConstant(EmitSize, TMP1, ConstMask & MaskAll);
+    } else {
+      MaskReg = GetReg(Op->Mask);
+    }
+
     // SVE added support for PEXT but it needs to be done in a vector register.
     if (EmitSize == ARMEmitter::Size::i32Bit) {
-      fmov(ARMEmitter::Size::i32Bit, VTMP1.S(), Input.W());
-      fmov(ARMEmitter::Size::i32Bit, VTMP2.S(), Mask.W());
+      fmov(ARMEmitter::Size::i32Bit, VTMP1.S(), Input);
+      fmov(ARMEmitter::Size::i32Bit, VTMP2.S(), MaskReg);
       bext(ARMEmitter::SubRegSize::i32Bit, VTMP1.Z(), VTMP1.Z(), VTMP2.Z());
       umov<ARMEmitter::SubRegSize::i32Bit>(Dest, VTMP1, 0);
     } else {
-      fmov(ARMEmitter::Size::i64Bit, VTMP1.D(), Input.X());
-      fmov(ARMEmitter::Size::i64Bit, VTMP2.D(), Mask.X());
+      fmov(ARMEmitter::Size::i64Bit, VTMP1.D(), Input);
+      fmov(ARMEmitter::Size::i64Bit, VTMP2.D(), MaskReg);
       bext(ARMEmitter::SubRegSize::i64Bit, VTMP1.Z(), VTMP1.Z(), VTMP2.Z());
       umov<ARMEmitter::SubRegSize::i64Bit>(Dest, VTMP1, 0);
     }
-  } else {
-    const auto MaskReg = TMP1;
-    const auto BitReg = TMP2;
-    const auto ValueReg = TMP3;
-
-    ARMEmitter::BackwardLabel NextBit;
-    ARMEmitter::ForwardLabel Done;
-
-    // Copy inputs first so Dest aliasing Mask or Input is safe.
-    mov(ARMEmitter::Size::i64Bit, MaskReg, Mask);
-    mov(ARMEmitter::Size::i64Bit, ValueReg, Input);
-    mov(EmitSize, Dest, ARMEmitter::Reg::zr);
-    (void)cbz(EmitSize, MaskReg, &Done);
-
-    // Main loop
-    (void)Bind(&NextBit);
-    clz(EmitSize, BitReg, MaskReg);
-    lslv(EmitSize, ValueReg, ValueReg, BitReg);
-    lslv(EmitSize, MaskReg, MaskReg, BitReg);
-    extr(EmitSize, Dest, Dest, ValueReg, OpSizeBitsM1);
-    bfc(EmitSize, MaskReg, OpSizeBitsM1, 1);
-    (void)cbnz(EmitSize, MaskReg, &NextBit);
-
-    // All done with nothing to do.
-    (void)Bind(&Done);
+    return;
   }
+
+  // Check for compile-time constant mask (inlined by ConstProp via IR.json "Inline": ["", "Any"]).
+  uint64_t ConstMask {};
+  if (IsInlineConstant(Op->Mask, &ConstMask)) {
+    const uint64_t M = ConstMask & MaskAll;
+    if (M == 0) {
+      mov(EmitSize, Dest, ARMEmitter::Reg::zr);
+      return;
+    }
+    if (M == MaskAll) {
+      mov(EmitSize, Dest, Input);
+      return;
+    }
+    // Single contiguous bit run -> single ubfx instruction.
+    if (((M + (M & (~M + 1ULL))) & M) == 0) {
+      const uint32_t LSB = std::countr_zero(M);
+      const uint32_t Width = static_cast<uint32_t>(std::popcount(M));
+      ubfx(EmitSize, Dest, Input, LSB, Width);
+      return;
+    }
+    // Two disjoint contiguous bit runs -> 3 branchless bitfield instructions.
+    const uint32_t LSB0 = std::countr_zero(M);
+    const uint32_t W0 = static_cast<uint32_t>(std::countr_one(M >> LSB0));
+    const uint64_t Rem = M ^ (((1ULL << W0) - 1ULL) << LSB0);
+    if (Rem != 0 && ((Rem + (Rem & (~Rem + 1ULL))) & Rem) == 0) {
+      const uint32_t LSB1 = std::countr_zero(Rem);
+      const uint32_t W1 = static_cast<uint32_t>(std::popcount(Rem));
+      ubfx(EmitSize, TMP1.R(), Input, LSB1, W1);
+      ubfx(EmitSize, Dest, Input, LSB0, W0);
+      bfi(EmitSize, Dest, TMP1.R(), W0, W1);
+      return;
+    }
+
+    // General constant mask: compile-time Hacker's Delight 7-4 parallel-prefix compress.
+    // Pre-mask keeps bits outside StageMask[k] provably zero at every stage.
+    if (ARMEmitter::Emitter::IsImmLogical(M, Bits)) {
+      and_(EmitSize, Dest, Input, M);
+    } else {
+      LoadConstant(EmitSize, TMP1, M);
+      and_(EmitSize, Dest, Input, TMP1.R());
+    }
+
+    uint64_t CurM = M;
+    uint64_t MK = (~M << 1) & MaskAll;
+    for (uint32_t k = 0; k < Stages; ++k) {
+      uint64_t MP = MK;
+      for (uint32_t s = 1; s < Bits; s <<= 1) {
+        MP ^= (MP << s) & MaskAll;
+      }
+      const uint64_t MV = MP & CurM;
+      const uint32_t Shift = 1U << k;
+      const uint64_t Stay = CurM ^ MV;
+      const uint64_t NextM = (Stay | (MV >> Shift)) & MaskAll;
+
+      if (MV != 0) {
+        if (Stay == 0) {
+          lsr(EmitSize, Dest, Dest, Shift);
+        } else if ((((CurM >> Shift) & Stay) == 0) && ((CurM & (MV >> Shift)) == 0) && ARMEmitter::Emitter::IsImmLogical(NextM, Bits)) {
+          orr(EmitSize, Dest, Dest, Dest, ARMEmitter::ShiftType::LSR, Shift);
+          and_(EmitSize, Dest, Dest, NextM);
+        } else {
+          if (ARMEmitter::Emitter::IsImmLogical(MV, Bits)) {
+            and_(EmitSize, TMP1.R(), Dest, MV);
+          } else {
+            LoadConstant(EmitSize, TMP2, MV);
+            and_(EmitSize, TMP1.R(), Dest, TMP2.R());
+          }
+          eor(EmitSize, Dest, Dest, TMP1.R());
+          orr(EmitSize, Dest, Dest, TMP1.R(), ARMEmitter::ShiftType::LSR, Shift);
+        }
+      }
+
+      CurM = NextM;
+      MK &= ~MP;
+    }
+    return;
+  }
+
+  // Variable-mask non-SVE_BitPerm path: call compact shared Dispatcher helper
+  // (fast zero / contiguous / sparse loop / dense branchless parallel-prefix butterfly).
+  constexpr size_t PExt32Offset =
+    offsetof(FEXCore::Core::InternalThreadState, PExt32Handler) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+  constexpr size_t PExt64Offset =
+    offsetof(FEXCore::Core::InternalThreadState, PExt64Handler) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+  static_assert(PExt32Offset % 8 == 0 && PExt32Offset <= 32760, "PExt32Handler offset must fit scaled ldr immediate");
+  static_assert(PExt64Offset % 8 == 0 && PExt64Offset <= 32760, "PExt64Handler offset must fit scaled ldr immediate");
+
+  const auto Mask = GetReg(Op->Mask);
+  mov(ARMEmitter::Size::i64Bit, TMP1.R(), Input);
+  mov(ARMEmitter::Size::i64Bit, TMP2.R(), Mask);
+  ldr(TMP3, STATE, Is64 ? PExt64Offset : PExt32Offset);
+  str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+  blr(TMP3);
+  ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+  mov(EmitSize, Dest, TMP1.R());
 }
 
 // Divide a uint128_t by a uint64_t, producing quotient and remainder.

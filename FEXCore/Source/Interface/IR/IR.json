@@ -667,6 +667,15 @@
         "DestSize": "RegisterSize",
         "ElementSize": "ElementSize"
       },
+      "FPR:$Value1, FPR:$Value2 = VLoadVectorMaskedPair OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$Mask1, FPR:$Mask2, GPR:$Addr": {
+        "CanFault": true,
+        "HasSideEffects": true,
+        "Desc": ["Does a 256-bit paired masked load (two adjacent 128-bit halves) for non-SVE hosts",
+                 "similar to 256-bit VPMASKMOV/VMASKMOV where the upper bit of each element",
+                 "determines whether or not that element will be loaded from memory"],
+        "DestSize": "RegisterSize",
+        "ElementSize": "ElementSize"
+      },
       "VStoreVectorMasked OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$Mask, FPR:$Data, GPR:$Addr, GPR:$Offset, MemOffsetType:$OffsetType, u8:$OffsetScale": {
         "CanFault": true,
         "Desc": ["Does a masked store similar to VPMASKMOV/VMASKMOV where the upper bit of each element",
@@ -674,6 +683,16 @@
         "HasSideEffects": true,
         "CodeMayChange": true,
         "ImplicitFlagClobber": true,
+        "DestSize": "RegisterSize",
+        "ElementSize": "ElementSize"
+      },
+      "VStoreVectorMaskedPair OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$Mask1, FPR:$Mask2, FPR:$Data1, FPR:$Data2, GPR:$Addr": {
+        "CanFault": true,
+        "Desc": ["Does a 256-bit paired masked store (two adjacent 128-bit halves) for non-SVE hosts",
+                 "similar to 256-bit VPMASKMOV/VMASKMOV where the upper bit of each element",
+                 "determines whether or not that element will be stored to memory"],
+        "HasSideEffects": true,
+        "CodeMayChange": true,
         "DestSize": "RegisterSize",
         "ElementSize": "ElementSize"
       },
@@ -1749,6 +1768,7 @@
                  "Takes the contiguous low-order bits and deposits them into",
                  "the destination at the locations specified by the Mask."
                 ],
+        "Inline": ["", "Any"],
         "DestSize": "Size",
         "EmitValidation": [
           "Size == FEXCore::IR::OpSize::i32Bit || Size == FEXCore::IR::OpSize::i64Bit"
@@ -1760,6 +1780,7 @@
                  "Each bit set in the mask will select the corresponding bit in the Input",
                  "and transfers them to the lower contiguous bits in the destination."
                 ],
+        "Inline": ["", "Any"],
         "DestSize": "Size",
         "EmitValidation": [
           "Size == FEXCore::IR::OpSize::i32Bit || Size == FEXCore::IR::OpSize::i64Bit"

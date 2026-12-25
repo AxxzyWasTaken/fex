@@ -194,7 +194,8 @@ namespace {
       const uint32_t LazyAFP = FEXCore::ToUnderlying(CPU::ClassifyLazyAFP(IR::IROps(Op)));
       Traits[Op] |= (LazyAFP & TRAIT_LAZY_AFP_MASK) << TRAIT_LAZY_AFP_SHIFT;
     }
-    for (auto Op : {IR::OP_LOADMEMPAIR, IR::OP_POP, IR::OP_POPTWO, IR::OP_MEMCPY, IR::OP_CASPAIR, IR::OP_DIV, IR::OP_UDIV}) {
+    for (auto Op : {IR::OP_LOADMEMPAIR, IR::OP_VLOADVECTORMASKEDPAIR, IR::OP_POP, IR::OP_POPTWO, IR::OP_MEMCPY, IR::OP_CASPAIR, IR::OP_DIV,
+                    IR::OP_UDIV}) {
       Traits[Op] |= TRAIT_WRITES_ARGUMENTS;
     }
     for (auto Op : {IR::OP_GUESTOPCODE, IR::OP_LOADMEM, IR::OP_LOADMEMTSO, IR::OP_STOREMEM, IR::OP_STOREMEMTSO, IR::OP_VBROADCASTFROMMEM,

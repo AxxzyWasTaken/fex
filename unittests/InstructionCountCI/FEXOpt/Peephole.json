@@ -10,6 +10,7 @@
       "FLAGM2",
       "SVE128",
       "SVE256",
+      "SVEBITPERM",
       "I8MM",
       "DOTPROD"
     ]
@@ -22,7 +23,7 @@
   "Instructions": {
     "vpcmpeqd + vpgatherdd": {
       "x86InstructionCount": 2,
-      "ExpectedInstructionCount": 33,
+      "ExpectedInstructionCount": 32,
       "Comment": [
         "Setting the mask to all-ones using vpcmpeqd, and then performing the gather operation.",
         "This is an idiom emitted by Clang for an unmasked gather.",
@@ -37,31 +38,30 @@
         "cmeq v18.4s, v18.4s, v18.4s",
         "cmeq v2.4s, v2.4s, v2.4s",
         "ldp q3, q4, [x28, #192]",
-        "mov v5.16b, v16.16b",
-        "smov x0, v17.s[0]",
-        "add x1, x4, w0, sxtw #2",
-        "ld1 {v5.s}[0], [x1]",
-        "smov x0, v17.s[1]",
-        "add x1, x4, w0, sxtw #2",
-        "ld1 {v5.s}[1], [x1]",
-        "smov x0, v17.s[2]",
-        "add x1, x4, w0, sxtw #2",
-        "ld1 {v5.s}[2], [x1]",
-        "smov x0, v17.s[3]",
-        "add x1, x4, w0, sxtw #2",
-        "ld1 {v5.s}[3], [x1]",
-        "smov x0, v4.s[0]",
-        "add x1, x4, w0, sxtw #2",
-        "ld1 {v3.s}[0], [x1]",
-        "smov x0, v4.s[1]",
-        "add x1, x4, w0, sxtw #2",
-        "ld1 {v3.s}[1], [x1]",
-        "smov x0, v4.s[2]",
-        "add x1, x4, w0, sxtw #2",
-        "ld1 {v3.s}[2], [x1]",
-        "smov x0, v4.s[3]",
-        "add x1, x4, w0, sxtw #2",
-        "ld1 {v3.s}[3], [x1]",
+        "fmov x0, d17",
+        "fmov x2, v17.D[1]",
+        "lsr x1, x0, #32",
+        "lsr x3, x2, #32",
+        "ldr w0, [x4, w0, sxtw #2]",
+        "ldr w1, [x4, w1, sxtw #2]",
+        "ldr w2, [x4, w2, sxtw #2]",
+        "ldr w3, [x4, w3, sxtw #2]",
+        "bfi x0, x1, #32, #32",
+        "bfi x2, x3, #32, #32",
+        "fmov d5, x0",
+        "fmov v5.D[1], x2",
+        "fmov x0, d4",
+        "fmov x2, v4.D[1]",
+        "lsr x1, x0, #32",
+        "lsr x3, x2, #32",
+        "ldr w0, [x4, w0, sxtw #2]",
+        "ldr w1, [x4, w1, sxtw #2]",
+        "ldr w2, [x4, w2, sxtw #2]",
+        "ldr w3, [x4, w3, sxtw #2]",
+        "bfi x0, x1, #32, #32",
+        "bfi x2, x3, #32, #32",
+        "fmov d3, x0",
+        "fmov v3.D[1], x2",
         "movi v18.2d, #0x0",
         "stp xzr, xzr, [x28, #224]",
         "str q3, [x28, #192]",
@@ -122,6 +122,167 @@
         "add v21.4s, v21.4s, v23.4s",
         "zip1 v2.2d, v3.2d, v4.2d",
         "rev64 v17.4s, v2.4s"
+      ]
+    },
+    "mov rcx, 0x5555555555555555 + pdep rax, rbx, rcx": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 12,
+      "Comment": [
+        "64-bit Morton 2D constant-mask PDEP lowered to branchless compile-time parallel-prefix butterfly."
+      ],
+      "x86Insts": [
+        "mov rcx, 0x5555555555555555",
+        "pdep rax, rbx, rcx"
+      ],
+      "ExpectedArm64ASM": [
+        "mov x7, #0x5555555555555555",
+        "and x4, x6, #0xffffffff",
+        "orr x4, x4, x4, lsl #16",
+        "and x4, x4, #0xffff0000ffff",
+        "orr x4, x4, x4, lsl #8",
+        "and x4, x4, #0xff00ff00ff00ff",
+        "orr x4, x4, x4, lsl #4",
+        "and x4, x4, #0xf0f0f0f0f0f0f0f",
+        "orr x4, x4, x4, lsl #2",
+        "and x4, x4, #0x3333333333333333",
+        "orr x4, x4, x4, lsl #1",
+        "and x4, x4, #0x5555555555555555"
+      ]
+    },
+    "mov rcx, 0x5555555555555555 + pext rax, rbx, rcx": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 12,
+      "Comment": [
+        "64-bit Morton 2D constant-mask PEXT lowered to branchless compile-time parallel-prefix butterfly."
+      ],
+      "x86Insts": [
+        "mov rcx, 0x5555555555555555",
+        "pext rax, rbx, rcx"
+      ],
+      "ExpectedArm64ASM": [
+        "mov x7, #0x5555555555555555",
+        "and x4, x6, #0x5555555555555555",
+        "orr x4, x4, x4, lsr #1",
+        "and x4, x4, #0x3333333333333333",
+        "orr x4, x4, x4, lsr #2",
+        "and x4, x4, #0xf0f0f0f0f0f0f0f",
+        "orr x4, x4, x4, lsr #4",
+        "and x4, x4, #0xff00ff00ff00ff",
+        "orr x4, x4, x4, lsr #8",
+        "and x4, x4, #0xffff0000ffff",
+        "orr x4, x4, x4, lsr #16",
+        "and x4, x4, #0xffffffff"
+      ]
+    },
+    "mov rcx, 0x0924924924924924 + pdep rax, rbx, rcx": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 34,
+      "Comment": [
+        "64-bit Morton 3D constant-mask PDEP lowered to branchless compile-time parallel-prefix butterfly."
+      ],
+      "x86Insts": [
+        "mov rcx, 0x0924924924924924",
+        "pdep rax, rbx, rcx"
+      ],
+      "ExpectedArm64ASM": [
+        "mov x7, #0x4924",
+        "movk x7, #0x2492, lsl #16",
+        "movk x7, #0x9249, lsl #32",
+        "movk x7, #0x924, lsl #48",
+        "eor x0, x6, x6, lsl #32",
+        "and x0, x0, #0xf800000000000",
+        "eor x4, x6, x0",
+        "eor x0, x4, x4, lsl #16",
+        "and x0, x0, #0x7f800000",
+        "eor x4, x4, x0",
+        "eor x0, x4, x4, lsl #8",
+        "mov x1, #0x7800",
+        "movk x1, #0x78, lsl #32",
+        "movk x1, #0x800, lsl #48",
+        "and x0, x0, x1",
+        "eor x4, x4, x0",
+        "eor x0, x4, x4, lsl #4",
+        "mov x1, #0x60006000600060",
+        "movk x1, #0x6006, lsl #16",
+        "movk x1, #0x600, lsl #32",
+        "and x0, x0, x1",
+        "eor x4, x4, x0",
+        "eor x0, x4, x4, lsl #2",
+        "mov x1, #0x4104",
+        "movk x1, #0x410, lsl #16",
+        "movk x1, #0x1041, lsl #32",
+        "movk x1, #0x104, lsl #48",
+        "and x0, x0, x1",
+        "eor x4, x4, x0",
+        "mov x0, #0x4924",
+        "movk x0, #0x2492, lsl #16",
+        "movk x0, #0x9249, lsl #32",
+        "movk x0, #0x924, lsl #48",
+        "and x4, x4, x0"
+      ]
+    },
+    "mov ecx, 0x00ff0000 + pext eax, ebx, ecx": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "Comment": [
+        "Single contiguous run constant-mask PEXT lowers to a single ubfx instruction."
+      ],
+      "x86Insts": [
+        "mov ecx, 0x00ff0000",
+        "pext eax, ebx, ecx"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w7, #0xff0000",
+        "ubfx w4, w6, #16, #8"
+      ]
+    },
+    "mov ecx, 0x00ff0000 + pdep eax, ebx, ecx": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "Comment": [
+        "Single contiguous run constant-mask PDEP lowers to a single ubfiz instruction."
+      ],
+      "x86Insts": [
+        "mov ecx, 0x00ff0000",
+        "pdep eax, ebx, ecx"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w7, #0xff0000",
+        "ubfiz w4, w6, #16, #8"
+      ]
+    },
+    "mov ecx, 0xff0000ff + pext eax, ebx, ecx": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 4,
+      "Comment": [
+        "Two disjoint runs constant-mask PEXT lowers to 3 branchless bitfield instructions."
+      ],
+      "x86Insts": [
+        "mov ecx, 0xff0000ff",
+        "pext eax, ebx, ecx"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w7, #0xff0000ff",
+        "lsr w0, w6, #24",
+        "uxtb w4, w6",
+        "bfi w4, w0, #8, #8"
+      ]
+    },
+    "mov ecx, 0xff0000ff + pdep eax, ebx, ecx": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 4,
+      "Comment": [
+        "Two disjoint runs constant-mask PDEP lowers to 3 branchless bitfield instructions."
+      ],
+      "x86Insts": [
+        "mov ecx, 0xff0000ff",
+        "pdep eax, ebx, ecx"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w7, #0xff0000ff",
+        "ubfx w0, w6, #8, #8",
+        "uxtb w4, w6",
+        "bfi w4, w0, #24, #8"
       ]
     }
   }

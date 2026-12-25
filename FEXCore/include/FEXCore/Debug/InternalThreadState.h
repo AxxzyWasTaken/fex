@@ -142,6 +142,13 @@ struct alignas(FEXCore::Utils::FEX_PAGE_SIZE) InternalThreadState : public FEXCo
   // code invalidation so remapped/reprotected targets are re-evaluated.
   uint64_t LastUncacheableNativeEC {};
 #endif
+
+  // Shared BMI2 PDEP/PEXT dispatcher helpers for non-SVE_BitPerm hosts (placed after
+  // InterruptFaultPage so BaseFrameState -> InterruptFaultPage offset stays 3776 bytes).
+  uint64_t PDep32Handler {};
+  uint64_t PDep64Handler {};
+  uint64_t PExt32Handler {};
+  uint64_t PExt64Handler {};
 };
 static_assert(std::is_standard_layout_v<FEXCore::Core::InternalThreadState>);
 // Maximum unsigned-offset store range for fault page.
