@@ -2564,3 +2564,93 @@ TEST_CASE("DiskCache - a cache with a damaged header starts anew") {
   }
   FEXCore::Config::Shutdown();
 }
+
+TEST_CASE("DiskCache - concurrent multi-threaded lookup, store, flush, and LRU eviction across shards") {
+  const uint64_t MemorySize = GENERATE(0ULL, 64ULL * 1024ULL);
+  CAPTURE(MemorySize);
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEMEMORYSIZE, std::to_string(MemorySize).c_str());
+  {
+    Process P;
+    constexpr uint32_t NumThreads = 16;
+    constexpr uint32_t BlocksPerThread = 64;
+    constexpr uint32_t TotalBlocks = NumThreads * BlocksPerThread;
+    REQUIRE(TotalBlocks <= Process::CodeSize / Process::BlockStride);
+
+    std::vector<FEXCore::Core::InternalThreadState*> WorkerThreads;
+    WorkerThreads.reserve(NumThreads);
+    for (uint32_t t = 0; t < NumThreads; ++t) {
+      auto* T = P.CTX->CreateThread();
+      auto* Frame = T->CurrentFrame;
+      Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_GDT] = &P.GDT[0];
+      Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT] = &P.GDT[0];
+      Frame->State.cs_idx = FEXCore::Core::CPUState::DEFAULT_USER_CS << 3;
+      Frame->State.cs_cached = P.Thread->CurrentFrame->State.cs_cached;
+      WorkerThreads.push_back(T);
+    }
+
+    // Phase 1: Cold concurrent compile + store burst across all 64 index shards.
+    std::atomic<uint32_t> ColdFailures {0};
+    {
+      std::atomic<uint32_t> Ready {0};
+      std::vector<std::jthread> Workers;
+      Workers.reserve(NumThreads);
+      for (uint32_t t = 0; t < NumThreads; ++t) {
+        Workers.emplace_back([&, t] {
+          auto* T = WorkerThreads[t];
+          Ready.fetch_add(1, std::memory_order_release);
+          while (Ready.load(std::memory_order_acquire) < NumThreads) {
+            std::this_thread::yield();
+          }
+          // Compile this thread's stripe and overlap neighbors to trigger concurrent misses + hits + publishes.
+          for (uint32_t i = 0; i < BlocksPerThread; ++i) {
+            const uint32_t Idx = t * BlocksPerThread + i;
+            if (P.Impl->CompileBlock(T->CurrentFrame, P.RIP(Idx)) == 0) {
+              ColdFailures.fetch_add(1, std::memory_order_relaxed);
+            }
+          }
+        });
+      }
+    }
+    CHECK(ColdFailures.load() == 0);
+
+    // Flush must wait for all coalesced writer batches to persist completely.
+    P.Impl->DiskCache.Flush();
+    P.Reopen();
+
+    // Phase 2: Warm concurrent disk/LRU lookup across all threads after reopen (lazy per-shard DB index loading).
+    std::atomic<uint32_t> WarmMisses {0};
+    {
+      std::atomic<uint32_t> Ready {0};
+      std::vector<std::jthread> Workers;
+      Workers.reserve(NumThreads);
+      for (uint32_t t = 0; t < NumThreads; ++t) {
+        Workers.emplace_back([&, t] {
+          auto* T = WorkerThreads[t];
+          Ready.fetch_add(1, std::memory_order_release);
+          while (Ready.load(std::memory_order_acquire) < NumThreads) {
+            std::this_thread::yield();
+          }
+          for (uint32_t Pass = 0; Pass < 2; ++Pass) {
+            for (uint32_t i = 0; i < TotalBlocks; ++i) {
+              const uint32_t Idx = (i + t * 37) % TotalBlocks;
+              std::shared_lock CodeLock(P.Impl->GetCodeInvalidationMutex());
+              T->FrontendDecoder->SetupDecodeInstructionsAtEntry(T, P.RIP(Idx), 0, true, false);
+              std::optional<uint64_t> Key;
+              if (!P.Impl->DiskCache.Lookup(T, std::nullopt, P.RIP(Idx), Key).has_value()) {
+                WarmMisses.fetch_add(1, std::memory_order_relaxed);
+              }
+            }
+          }
+        });
+      }
+    }
+    CHECK(WarmMisses.load() == 0);
+
+    for (auto* T : WorkerThreads) {
+      P.CTX->DestroyThread(T);
+    }
+  }
+  FEXCore::Config::Shutdown();
+}

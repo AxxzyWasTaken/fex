@@ -1087,35 +1087,40 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
       return true;
     }
 
-    if (Thread) {
-      std::scoped_lock Lock(ThreadCreationMutex);
-      FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
-      if (InvalidationTracker->HandleRWXAccessViolation(Thread, Context->Pc, FaultAddress)) {
-        const uint64_t SMCPageSize = InvalidationTracker->GetHostPageSize();
-        const uint64_t FaultBase = FaultAddress & ~(SMCPageSize - 1ULL);
-        if (CTX->IsAddressInCodeBuffer(Thread, Context->Pc) && !CTX->IsCurrentBlockSingleInst(Thread, Context->Pc) &&
-            CTX->IsAddressInCurrentBlock(Thread, Context->Pc, FaultBase, SMCPageSize)) {
-          Context::ReconstructThreadState(Context);
-          LogMan::Msg::DFmt("Handled inline self-modifying code: pc: {:X} rip: {:X} fault: {:X}", Context->Pc,
-                            Thread->CurrentFrame->State.rip, FaultAddress);
+    if (Thread && InvalidationTracker) {
+      if (InvalidationTracker->MayBeRWXFault(FaultAddress)) {
+        std::scoped_lock Lock(ThreadCreationMutex);
+        if (InvalidationTracker->HandleRWXAccessViolation(Thread, Context->Pc, FaultAddress)) {
+          FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
+          const uint64_t SMCPageSize = InvalidationTracker->GetHostPageSize();
+          const uint64_t FaultBase = FaultAddress & ~(SMCPageSize - 1ULL);
+          if (CTX->IsAddressInCodeBuffer(Thread, Context->Pc) && !CTX->IsCurrentBlockSingleInst(Thread, Context->Pc) &&
+              CTX->IsAddressInCurrentBlock(Thread, Context->Pc, FaultBase, SMCPageSize)) {
+            Context::ReconstructThreadState(Context);
+            LogMan::Msg::DFmt("Handled inline self-modifying code: pc: {:X} rip: {:X} fault: {:X}", Context->Pc,
+                              Thread->CurrentFrame->State.rip, FaultAddress);
 
-          // Adjust context to return to the dispatcher, reloading SRA from thread state
-          const auto& Config = SignalDelegator->GetConfig();
-          Context->Pc = Config.AbsoluteLoopTopAddressFillSRA;
-          Context->X1 = 1; // Set ENTRY_FILL_SRA_SINGLE_INST_REG to force a single step
-        } else {
-          LogMan::Msg::DFmt("Handled self-modifying code: pc: {:X} fault: {:X}", Context->Pc, FaultAddress);
+            // Adjust context to return to the dispatcher, reloading SRA from thread state
+            const auto& Config = SignalDelegator->GetConfig();
+            Context->Pc = Config.AbsoluteLoopTopAddressFillSRA;
+            Context->X1 = 1; // Set ENTRY_FILL_SRA_SINGLE_INST_REG to force a single step
+          } else {
+            LogMan::Msg::DFmt("Handled self-modifying code: pc: {:X} fault: {:X}", Context->Pc, FaultAddress);
+          }
+          return true;
         }
-        return true;
       }
 
-      if (IsDispatcherAddress(Context->Pc) && InvalidationTracker->HandleStaleExecuteFault(Thread->CurrentFrame)) {
-        LogMan::Msg::DFmt("Dropped an outdated NoExec block: rip: {:X}", Thread->CurrentFrame->State.rip);
+      if (IsDispatcherAddress(Context->Pc)) {
+        std::scoped_lock Lock(ThreadCreationMutex);
+        if (InvalidationTracker->HandleStaleExecuteFault(Thread->CurrentFrame)) {
+          LogMan::Msg::DFmt("Dropped an outdated NoExec block: rip: {:X}", Thread->CurrentFrame->State.rip);
 
-        // The dispatcher has spilled the state before it raised this, so return there and look up the same address again
-        Context->Pc = SignalDelegator->GetConfig().AbsoluteLoopTopAddressFillSRA;
-        Context->X1 = 0; // Set ENTRY_FILL_SRA_SINGLE_INST_REG
-        return true;
+          // The dispatcher has spilled the state before it raised this, so return there and look up the same address again
+          Context->Pc = SignalDelegator->GetConfig().AbsoluteLoopTopAddressFillSRA;
+          Context->X1 = 0; // Set ENTRY_FILL_SRA_SINGLE_INST_REG
+          return true;
+        }
       }
     }
   }

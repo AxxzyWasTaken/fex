@@ -2314,27 +2314,29 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
       }
     }
 
-    std::scoped_lock Lock(ThreadCreationMutex);
-    if (InvalidationTracker && InvalidationTracker->HandleRWXAccessViolation(Thread, NativeContext->Pc, FaultAddress)) {
-      FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
-      const uint64_t SMCPageSize = InvalidationTracker->GetHostPageSize();
-      const uint64_t FaultBase = FaultAddress & ~(SMCPageSize - 1ULL);
-      if (CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc) && !CTX->IsCurrentBlockSingleInst(CPUArea.ThreadState(), NativeContext->Pc) &&
-          CTX->IsAddressInCurrentBlock(Thread, NativeContext->Pc, FaultBase, SMCPageSize)) {
-        // If we are not patching ourself (single inst block case) and potentially patching the current block, this is inline SMC. Reconstruct the current context (before the SMC write) then single step the write to reduce it to regular SMC.
-        Exception::ReconstructThreadState(Thread, *NativeContext);
-        FEX::Windows::ARM64EC::ClearLazyAFPStateOnJITExit(NativeContext->Fpcr, Thread->CurrentFrame->AFPActive);
-        LogMan::Msg::DFmt("Handled inline self-modifying code: pc: {:X} rip: {:X} fault: {:X}", NativeContext->Pc,
-                          Thread->CurrentFrame->State.rip, FaultAddress);
-        NativeContext->Pc = CPUArea.DispatcherLoopTopEnterECFillSRA();
-        NativeContext->Sp = CPUArea.EmulatorStackBase();
-        NativeContext->X11 = 1;                                        // Set ENTRY_FILL_SRA_SINGLE_INST_REG to force a single step
-        NativeContext->X17 = reinterpret_cast<uint64_t>(CPUArea.Area); // Set EC_ENTRY_CPUAREA_REG
-      } else {
-        LogMan::Msg::DFmt("Handled self-modifying code: pc: {:X} fault: {:X}", NativeContext->Pc, FaultAddress);
-      }
+    if (InvalidationTracker && InvalidationTracker->MayBeRWXFault(FaultAddress)) {
+      std::scoped_lock Lock(ThreadCreationMutex);
+      if (InvalidationTracker->HandleRWXAccessViolation(Thread, NativeContext->Pc, FaultAddress)) {
+        FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
+        const uint64_t SMCPageSize = InvalidationTracker->GetHostPageSize();
+        const uint64_t FaultBase = FaultAddress & ~(SMCPageSize - 1ULL);
+        if (CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc) && !CTX->IsCurrentBlockSingleInst(CPUArea.ThreadState(), NativeContext->Pc) &&
+            CTX->IsAddressInCurrentBlock(Thread, NativeContext->Pc, FaultBase, SMCPageSize)) {
+          // If we are not patching ourself (single inst block case) and potentially patching the current block, this is inline SMC. Reconstruct the current context (before the SMC write) then single step the write to reduce it to regular SMC.
+          Exception::ReconstructThreadState(Thread, *NativeContext);
+          FEX::Windows::ARM64EC::ClearLazyAFPStateOnJITExit(NativeContext->Fpcr, Thread->CurrentFrame->AFPActive);
+          LogMan::Msg::DFmt("Handled inline self-modifying code: pc: {:X} rip: {:X} fault: {:X}", NativeContext->Pc,
+                            Thread->CurrentFrame->State.rip, FaultAddress);
+          NativeContext->Pc = CPUArea.DispatcherLoopTopEnterECFillSRA();
+          NativeContext->Sp = CPUArea.EmulatorStackBase();
+          NativeContext->X11 = 1;                                        // Set ENTRY_FILL_SRA_SINGLE_INST_REG to force a single step
+          NativeContext->X17 = reinterpret_cast<uint64_t>(CPUArea.Area); // Set EC_ENTRY_CPUAREA_REG
+        } else {
+          LogMan::Msg::DFmt("Handled self-modifying code: pc: {:X} fault: {:X}", NativeContext->Pc, FaultAddress);
+        }
 
-      return true;
+        return true;
+      }
     }
   }
 

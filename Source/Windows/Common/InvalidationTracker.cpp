@@ -87,12 +87,16 @@ static bool IsInlineSMCCheckSection(const IMAGE_SECTION_HEADER& Section) {
 }
 
 bool InvalidationTracker::IsExecutableProtLocked(ULONG Prot) const {
-  return ProtHasExec(Prot) || (DEPDisabled && ProtIsReadable(Prot));
+  return ProtHasExec(Prot) || (DEPDisabled.load(std::memory_order_relaxed) && ProtIsReadable(Prot));
 }
 
 bool InvalidationTracker::IsExecutableProt(ULONG Prot) {
+  return ProtHasExec(Prot) || (DEPDisabled.load(std::memory_order_acquire) && ProtIsReadable(Prot));
+}
+
+bool InvalidationTracker::MayBeRWXFault(uint64_t FaultAddress) {
   std::shared_lock Lock(IntervalsLock);
-  return IsExecutableProtLocked(Prot);
+  return RWXIntervals.Query(FaultAddress).Enclosed;
 }
 
 bool InvalidationTracker::IntersectsExecutable(uint64_t Address, uint64_t Size) {
@@ -219,11 +223,11 @@ void InvalidationTracker::HandleProcessExecuteFlagsChange(ULONG Flags) {
   std::scoped_lock CodeLock(CTX.GetCodeInvalidationMutex());
   std::unique_lock Lock(IntervalsLock);
 
-  if (DisableDEP == DEPDisabled) {
+  if (DisableDEP == DEPDisabled.load(std::memory_order_relaxed)) {
     return;
   }
 
-  DEPDisabled = DisableDEP;
+  DEPDisabled.store(DisableDEP, std::memory_order_release);
 
   // All code is invalidated below.
   RefusedIntervals.Clear();

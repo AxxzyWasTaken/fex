@@ -4,6 +4,7 @@
 #include <FEXCore/Utils/IntervalList.h>
 #include <FEXCore/Utils/WinRuntimeHelpers.h>
 #include <thread>
+#include "SharedMutex.h"
 #include <shared_mutex>
 
 
@@ -15,7 +16,7 @@ class OvercommitTracker {
 private:
   bool IsWine;
   FEXCore::IntervalList<uint64_t> OvercommitIntervals;
-  std::shared_mutex OvercommitIntervalsMutex;
+  SharedMutex OvercommitIntervalsMutex;
 
 public:
   OvercommitTracker(bool IsWine)

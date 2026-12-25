@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <limits>
 #include <mutex>
-#include <shared_mutex>
+#include "SharedMutex.h"
 
 namespace FEX::Windows {
 // Orders the Wine memory notification hooks against each other and against code invalidation.
@@ -178,7 +178,7 @@ public:
   }
 
 private:
-  std::shared_mutex OrderMutex;
+  SharedMutex OrderMutex;
   ThreadMutexT& ThreadMutex;
 };
 } // namespace FEX::Windows

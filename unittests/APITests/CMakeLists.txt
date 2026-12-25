@@ -43,6 +43,7 @@ set(TESTS
   TwoSteps
   VectorMemPair
   WildcardMatcher
+  WinSyncPrimitives
   Wow64ExceptionDispatch
   WritePriorityMutex
   X87Math)
@@ -143,6 +144,7 @@ target_include_directories(RIPAnchorAndCfinv PRIVATE "${CMAKE_SOURCE_DIR}/FEXCor
 target_include_directories(TinyLeafInline PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(TwoSteps PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(VectorMemPair PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(WinSyncPrimitives PRIVATE "${CMAKE_SOURCE_DIR}/Source/")
 target_include_directories(Wow64ExceptionDispatch PRIVATE "${CMAKE_SOURCE_DIR}/Source/")
 target_include_directories(WritePriorityMutex PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(X87Math PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")

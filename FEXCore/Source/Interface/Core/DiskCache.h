@@ -17,6 +17,7 @@
 #include <FEXCore/fextl/map.h>
 #include <FEXCore/fextl/vector.h>
 #include <stdint.h>
+#include <array>
 #include <atomic>
 #include <mutex>
 #include <optional>
@@ -76,10 +77,17 @@ namespace DiskCache {
     std::optional<fextl::list<MemoryLRUKey>::iterator> LRUEntry;
   };
 
+  static constexpr size_t NUM_INDEX_SHARDS = 64;
+
+  static constexpr size_t ShardForKey(uint64_t LookupKey) {
+    return LookupKey & (NUM_INDEX_SHARDS - 1);
+  }
+
   struct IndexCacheHead {
     struct IndexEntry MainEntry;
     uint64_t MainEntryFootprint;
     fextl::unique_ptr<fextl::multimap<uint64_t, IndexEntry>> MoreEntries; // sorted by guest footprint
+    uint32_t LoadedDBEpoch {};
   };
 
   struct __attribute__((packed)) BlobFixedHeader {
@@ -229,7 +237,11 @@ namespace DiskCache {
       uint64_t Offset; // in IndexData
     };
     static constexpr uint64_t LOADED_RECORD = ~0ULL;
-    fextl::vector<IndexRecord> IndexRecords; // sorted by key, then in the order of the file
+    struct ShardRecords {
+      fextl::vector<IndexRecord> Records; // sorted by key, then in the order of the file
+      size_t UnloadedCount {};
+    };
+    std::array<ShardRecords, NUM_INDEX_SHARDS> ShardedRecords;
     uint64_t IndexedCacheSize {};
     std::span<const uint8_t> IndexData; // the records of the index file, in IndexFileMapping or IndexCopy
     uint8_t* IndexFileMapping = nullptr;
@@ -307,12 +319,34 @@ namespace DiskCache {
       fextl::shared_ptr<fextl::vector<uint8_t>> BlobRef;
       fextl::vector<uint8_t> IndexBlob;
     };
+    struct alignas(128) IndexShard {
+      std::mutex Lock;
+      Index Map;
+    };
+
+    struct AllShardsLock {
+      std::array<IndexShard, NUM_INDEX_SHARDS>& Shards;
+      explicit AllShardsLock(std::array<IndexShard, NUM_INDEX_SHARDS>& Shards)
+        : Shards(Shards) {
+        for (auto& Shard : Shards) {
+          Shard.Lock.lock();
+        }
+      }
+      ~AllShardsLock() {
+        for (size_t i = NUM_INDEX_SHARDS; i > 0; --i) {
+          Shards[i - 1].Lock.unlock();
+        }
+      }
+      AllShardsLock(const AllShardsLock&) = delete;
+      AllShardsLock& operator=(const AllShardsLock&) = delete;
+    };
+
     // These run on the Writer.
     void StoreToRWCacheDB(std::span<PendingStore> Stores);
     void PublishStores(std::span<PendingStore> Stores, std::span<const StoreRequest> Requests);
     uint64_t MakeLookupKey(Core::InternalThreadState* Thread, const uint64_t ModuleOffset, bool Writable, bool MonoBackpatcher);
-    Index::iterator FindLocked(uint64_t LookupKey);
-    IndexEntry* LookupLocked(const uint64_t LookupKey, const XXH128_hash_t& GuestHash, const uint64_t GuestFootprint);
+    Index::iterator FindLocked(IndexShard& Shard, uint64_t LookupKey);
+    IndexEntry* LookupLocked(IndexShard& Shard, const uint64_t LookupKey, const XXH128_hash_t& GuestHash, const uint64_t GuestFootprint);
 
     bool Initialized {};
     std::atomic<bool> ReadingDiskCache {};
@@ -321,26 +355,29 @@ namespace DiskCache {
     FEXCore::Context::ContextImpl* CTX;
     XXH128_hash_t BucketHash;
     fextl::vector<fextl::unique_ptr<IndexedDB>> ROCacheDBs;
-    // After Init, only the Writer changes these, and the pointers only while it holds IndexLock: FindLocked uses them.
+    // After Init, only the Writer changes these, and the pointers only while holding AllShardsLock: FindLocked uses them.
     fextl::unique_ptr<IndexedDB> RWCacheDB;
     fextl::unique_ptr<IndexedDB> PreviousRWCacheDB;
     uint32_t RWGeneration {};
+    uint32_t DBGenerationEpoch {1};
     fextl::string RWDBBasePath;
     fextl::vector<uint8_t> MetadataBlob;
-    Index Index;
-    std::mutex IndexLock;
+    std::array<IndexShard, NUM_INDEX_SHARDS> IndexShards;
 
-    // Each of these has a CacheStoreWorkItem in the Writer's queue. An item takes as many as fit a batch, so that a burst of compiles
-    // doesn't lock and write the files for every block: on Wine, each lock and unlock is a request to the wineserver, which all of
-    // the process' threads share. Later items then find nothing left to do. Bounded, as a fork waits for the item that runs.
+    // Pending stores are coalesced into bounded STORE_BATCH_SIZE work items on the Writer so a burst of compiles
+    // doesn't lock/write files or wake the Writer for every block: on Wine, each lock/unlock is a wineserver request
+    // and each work item contends on the Writer's mutex/CV. Bounded, as a fork waits for the item that runs.
     static constexpr size_t STORE_BATCH_SIZE = 256 * 1024;
     std::mutex PendingStoresLock;
     fextl::deque<PendingStore> PendingStores;
+    size_t PendingWorkBytes {};
+    size_t QueuedStoreItems {};
     std::atomic<uint64_t> StoreBatches {};
     struct CacheStoreWorkItem;
 
     struct PruneMemoryLRUWorkItem;
     std::atomic<uint64_t> MemoryLRUCurrentSize {};
+    std::atomic<bool> PruneLRUQueued {};
     std::mutex MemoryLRULock;
     fextl::list<MemoryLRUKey> MemoryLRU;
 
