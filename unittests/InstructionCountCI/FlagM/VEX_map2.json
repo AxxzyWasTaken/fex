@@ -395,47 +395,33 @@
       ]
     },
     "pdep eax, ebx, ecx": {
-      "ExpectedInstructionCount": 14,
+      "ExpectedInstructionCount": 7,
       "Comment": [
         "Map 2 0b11 0xf5 32-bit"
       ],
       "ExpectedArm64ASM": [
         "mov x0, x6",
         "mov x1, x7",
-        "mov w4, #0x0",
-        "cbz w1, #+0x2c",
-        "neg w2, w1",
-        "and w2, w2, w1",
-        "sbfx w3, w0, #0, #1",
-        "eor w1, w1, w2",
-        "and w2, w3, w2",
-        "neg w3, w1",
-        "orr w4, w4, w2",
-        "lsr w0, w0, #1",
-        "and w2, w1, w3",
-        "cbnz w2, #-0x1c"
+        "ldr x2, [x28, #7936]",
+        "str x30, [sp, #-16]!",
+        "blr x2",
+        "ldr x30, [sp], #16",
+        "mov w4, w0"
       ]
     },
     "pdep rax, rbx, rcx": {
-      "ExpectedInstructionCount": 14,
+      "ExpectedInstructionCount": 7,
       "Comment": [
         "Map 2 0b11 0xf5 64-bit"
       ],
       "ExpectedArm64ASM": [
         "mov x0, x6",
         "mov x1, x7",
-        "mov x4, #0x0",
-        "cbz x1, #+0x2c",
-        "neg x2, x1",
-        "and x2, x2, x1",
-        "sbfx x3, x0, #0, #1",
-        "eor x1, x1, x2",
-        "and x2, x3, x2",
-        "neg x3, x1",
-        "orr x4, x4, x2",
-        "lsr x0, x0, #1",
-        "and x2, x1, x3",
-        "cbnz x2, #-0x1c"
+        "ldr x2, [x28, #7944]",
+        "str x30, [sp, #-16]!",
+        "blr x2",
+        "ldr x30, [sp], #16",
+        "mov x4, x0"
       ]
     },
     "bextr eax, ebx, ecx": {

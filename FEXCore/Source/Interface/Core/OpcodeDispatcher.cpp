@@ -2131,7 +2131,18 @@ void OpDispatchBuilder::MULX(OpcodeArgs) {
 void OpDispatchBuilder::PDEP(OpcodeArgs) {
   LOGMAN_THROW_A_FMT(Op->InstSize >= 4, "No masking needed");
   auto Input = LoadSourceGPR(Op, Op->Src[0], Op->Flags, {.AllowUpperGarbage = true});
-  auto Mask = LoadSourceGPR(Op, Op->Src[1], Op->Flags, {.AllowUpperGarbage = true});
+  Ref Mask = nullptr;
+  // FlushRegisterCache(SRAOnly=true) clears RegCache.Cached between guest instructions,
+  // while RegCache.LastDef remains valid for the current basic block until overwritten.
+  // Forward intra-block constant masks so non-SVEBitPerm JIT lowers PDEP branchlessly.
+  if (!CTX->HostFeatures.SupportsSVEBitPerm && Op->Src[1].IsGPR() && !Op->Src[1].Data.GPR.HighBits && Op->Src[1].Data.GPR.GPR < 16) {
+    if (const Ref LastDef = RegCache.LastDef[GPR0Index + Op->Src[1].Data.GPR.GPR]; LastDef && IsValueConstant(WrapNode(LastDef))) {
+      Mask = LastDef;
+    }
+  }
+  if (!Mask) {
+    Mask = LoadSourceGPR(Op, Op->Src[1], Op->Flags, {.AllowUpperGarbage = true});
+  }
   auto Result = _PDep(OpSizeFromSrc(Op), Input, Mask);
 
   StoreResultGPR(Op, Op->Dest, Result);
@@ -2140,7 +2151,15 @@ void OpDispatchBuilder::PDEP(OpcodeArgs) {
 void OpDispatchBuilder::PEXT(OpcodeArgs) {
   LOGMAN_THROW_A_FMT(Op->InstSize >= 4, "No masking needed");
   auto Input = LoadSourceGPR(Op, Op->Src[0], Op->Flags, {.AllowUpperGarbage = true});
-  auto Mask = LoadSourceGPR(Op, Op->Src[1], Op->Flags, {.AllowUpperGarbage = true});
+  Ref Mask = nullptr;
+  if (!CTX->HostFeatures.SupportsSVEBitPerm && Op->Src[1].IsGPR() && !Op->Src[1].Data.GPR.HighBits && Op->Src[1].Data.GPR.GPR < 16) {
+    if (const Ref LastDef = RegCache.LastDef[GPR0Index + Op->Src[1].Data.GPR.GPR]; LastDef && IsValueConstant(WrapNode(LastDef))) {
+      Mask = LastDef;
+    }
+  }
+  if (!Mask) {
+    Mask = LoadSourceGPR(Op, Op->Src[1], Op->Flags, {.AllowUpperGarbage = true});
+  }
   auto Result = _PExt(OpSizeFromSrc(Op), Input, Mask);
 
   StoreResultGPR(Op, Op->Dest, Result);

@@ -147,6 +147,13 @@ struct alignas(FEXCore::Utils::FEX_PAGE_SIZE) InternalThreadState : public FEXCo
   uint64_t DirectCallECLeaf0ArgDirect {};
   uint64_t DirectCallECLeaf1ArgDirect {};
 #endif
+
+  // Shared BMI2 PDEP/PEXT dispatcher helpers for non-SVE_BitPerm hosts (placed after
+  // InterruptFaultPage so BaseFrameState -> InterruptFaultPage offset stays 3776 bytes).
+  uint64_t PDep32Handler {};
+  uint64_t PDep64Handler {};
+  uint64_t PExt32Handler {};
+  uint64_t PExt64Handler {};
 };
 static_assert(std::is_standard_layout_v<FEXCore::Core::InternalThreadState>);
 // Maximum unsigned-offset store range for fault page.
