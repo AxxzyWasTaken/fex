@@ -224,7 +224,7 @@ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, u
     const bool HasExec = ProtHasExec(Prot);
     const bool EffectiveExec = IsExecutableProtLocked(Prot);
     const bool EffectiveRWX = EffectiveExec && ProtIsWritable(Prot);
-    if (EffectiveExec) {
+    if (EffectiveExec && !(Prot & PAGE_GUARD)) {
       const bool WantDEPPromoted = DEPDisabled && !HasExec;
       const auto DEPMatch = [&]() {
         if (WantDEPPromoted) {

@@ -4,6 +4,7 @@ set(TESTS
   Arm64ECExceptionDispatch
   Arm64ECFastLeaves
   Arm64ECFusedEntry
+  Arm64ECIndirectTrampoline
   BlockLayout
   BlockStartBitmap
   CallReturnNopPadding
@@ -124,6 +125,7 @@ target_include_directories(AddrCacheAnchor PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/
 target_include_directories(RegisterAllocationSpillSlots PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(Arm64ECFastLeaves PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(Arm64ECFusedEntry PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(Arm64ECIndirectTrampoline PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(ELFLoadLayout PRIVATE "${CMAKE_SOURCE_DIR}/Source/Tools/FEXInterpreter")
 target_include_directories(BlockLayout PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(BlockStartBitmap PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
@@ -155,6 +157,7 @@ target_include_directories(X87Math PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/"
 if (ENABLE_VIXL_DISASSEMBLER OR ENABLE_VIXL_SIMULATOR)
   target_link_libraries(Arm64ECFastLeaves PRIVATE vixl::vixl)
   target_link_libraries(Arm64ECFusedEntry PRIVATE vixl::vixl)
+  target_link_libraries(Arm64ECIndirectTrampoline PRIVATE vixl::vixl)
   target_link_libraries(BlockLayout PRIVATE vixl::vixl)
   target_link_libraries(ColdBranchStubs PRIVATE vixl::vixl)
   target_link_libraries(LocalMemoryForwarding PRIVATE vixl::vixl)
@@ -164,6 +167,7 @@ endif()
 if (ENABLE_VIXL_SIMULATOR)
   target_compile_definitions(Arm64ECFastLeaves PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(Arm64ECFusedEntry PRIVATE VIXL_SIMULATOR=1)
+  target_compile_definitions(Arm64ECIndirectTrampoline PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(BlockLayout PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(ColdBranchStubs PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(LocalMemoryForwarding PRIVATE VIXL_SIMULATOR=1)

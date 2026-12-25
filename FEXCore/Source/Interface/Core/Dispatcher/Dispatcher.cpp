@@ -94,6 +94,9 @@ void Dispatcher::EmitDispatcher() {
   ARMEmitter::ForwardLabel l_CompleteNoFPDeferredWakes;
 #endif
 #endif
+#ifdef ARCHITECTURE_arm64ec
+  ARMEmitter::ForwardLabel l_CacheArm64ECNativeTrampoline;
+#endif
   ARMEmitter::ForwardLabel l_CompileSingleStep;
   ARMEmitter::ForwardLabel l_CompileHotBlock;
   ARMEmitter::ForwardLabel l_DirectTable;
@@ -152,7 +155,8 @@ void Dispatcher::EmitDispatcher() {
   // onto CallRetStack and enter the x64 callback via blr (keeping both CallRetStack and HW RAS
   // balanced on callback return). enter_jit (RetToEntryThunk / DispatchJump) passes w12 = 0.
   ARMEmitter::ForwardLabel LoopTopECCheck;
-  ARMEmitter::ForwardLabel l_ExitToNativeEC;
+  ARMEmitter::BiDirectionalLabel l_ExitToNativeEC;
+  ARMEmitter::ForwardLabel l_CacheNativeECTrampoline;
   ARMEmitter::ForwardLabel l_AfterTFCheck;
   ARMEmitter::ForwardLabel l_CallRetMiss;
   ARMEmitter::ForwardLabel l_EnterECFromCall;
@@ -287,6 +291,11 @@ void Dispatcher::EmitDispatcher() {
   lsr(ARMEmitter::Size::i64Bit, TMP2, RipReg, 12);
   lsrv(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP2);
   (void)tbz(TMP1, 0, &l_NotECCode);
+
+  // If single-stepping is disabled, bounce to the out-of-line cold trampoline builder so
+  // LoopTop -> l_NotECCode stays tight in I-cache while populating L1 on first-time misses.
+  ldrb(TMP1, STATE_PTR(CpuStateFrame, State.flags[X86State::RFLAG_TF_RAW_LOC]));
+  (void)cbz(ARMEmitter::Size::i32Bit, TMP1, &l_CacheNativeECTrampoline);
 
   (void)Bind(&l_ExitToNativeEC);
   str(REG_CALLRET_SP, STATE_PTR(CpuStateFrame, State.callret_sp));
@@ -764,6 +773,44 @@ void Dispatcher::EmitDispatcher() {
     // Jump to the compiled block
     br(TMP1);
   }
+
+#ifdef ARCHITECTURE_arm64ec
+  {
+    (void)Bind(&l_CacheNativeECTrampoline);
+    // Out-of-line cold indirect-native-EC trampoline caching:
+    // Reached only when a native ARM64EC target missed L1 with RFLAG_TF == 0.
+    // Skip C++ spill/resolve if this address already failed cacheability on this thread.
+    constexpr size_t LastUncacheableECOffset =
+      offsetof(FEXCore::Core::InternalThreadState, LastUncacheableNativeEC) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+    static_assert(LastUncacheableECOffset % 8 == 0 && LastUncacheableECOffset <= 32760,
+                  "LastUncacheableNativeEC offset must fit scaled ldr immediate");
+    ldr(TMP1, STATE, LastUncacheableECOffset);
+    sub(TMP1, TMP1, RipReg);
+    (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &l_ExitToNativeEC);
+
+    // Create or look up the per-target L1 trampoline and populate this thread's L1 cache.
+    // Always finish this cold miss via ExitFunctionEC so we never invoke a FastLeaf stub from
+    // an arbitrary dispatcher entry (e.g. l_CallRetMiss / ResumeSimulation) or livelock on
+    // uncacheable targets. Subsequent indirect calls/jmps/rets hit L1 directly in JIT code.
+    EmitSignalGuardedRegion([&]() {
+      SpillStaticRegs(TMP1);
+
+      mov(ARMEmitter::XReg::x2, RipReg);
+      ldr(ARMEmitter::XReg::x0, &l_CTX);
+      mov(ARMEmitter::XReg::x1, STATE);
+      ldr(ARMEmitter::XReg::x4, &l_CacheArm64ECNativeTrampoline);
+      if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
+        GenerateIndirectRuntimeCall<uintptr_t, void*, void*, uint64_t>(ARMEmitter::Reg::r4);
+      } else {
+        blr(ARMEmitter::Reg::r4); // { CTX, Frame, NativeECAddr }
+      }
+
+      FillStaticRegs();
+    });
+    ldr(RipReg, STATE_PTR(CpuStateFrame, State.rip));
+    (void)b(&l_ExitToNativeEC);
+  }
+#endif
 
   {
     // Like an exit with a variable target. TMP1 = State.rip = target
@@ -1481,6 +1528,11 @@ void Dispatcher::EmitDispatcher() {
   FEXCore::Utils::MemberFunctionToPointerCast PMFCompleteNoFPDeferredWakes(&FEXCore::Context::ContextImpl::CompleteNoFPDeferredWakes);
   dc64(PMFCompleteNoFPDeferredWakes.GetConvertedPointer());
 #endif
+#endif
+#ifdef ARCHITECTURE_arm64ec
+  (void)Bind(&l_CacheArm64ECNativeTrampoline);
+  FEXCore::Utils::MemberFunctionToPointerCast PMFCacheArm64ECNativeTrampoline(&FEXCore::Context::ContextImpl::CacheArm64ECNativeTrampoline);
+  dc64(PMFCacheArm64ECNativeTrampoline.GetConvertedPointer());
 #endif
   (void)Bind(&l_CompileSingleStep);
 

@@ -41,6 +41,7 @@ namespace Core {
 
 namespace CPU {
   class Dispatcher;
+  struct Arm64ECIndirectTrampolineOffsets;
 } // namespace CPU
 
 namespace HLE {
@@ -505,6 +506,12 @@ public:
 #ifdef ARCHITECTURE_arm64ec
   uintptr_t CompleteNoFPDeferredWakes(FEXCore::Core::CpuStateFrame* Frame, uintptr_t TaggedResult);
 #endif
+#endif
+  uintptr_t CacheArm64ECNativeTrampolineWithOffsets(FEXCore::Core::CpuStateFrame* Frame, uint64_t NativeECAddr,
+                                                    const CPU::Arm64ECIndirectTrampolineOffsets& Offsets,
+                                                    uint64_t* LastUncacheableOut = nullptr);
+#ifdef ARCHITECTURE_arm64ec
+  uintptr_t CacheArm64ECNativeTrampoline(FEXCore::Core::CpuStateFrame* Frame, uint64_t NativeECAddr);
 #endif
   uintptr_t CompileSingleStep(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP);
   // New code gets whole units once the process has made this many counted ones. A counted unit costs about 5,000 cycles, so a program that
