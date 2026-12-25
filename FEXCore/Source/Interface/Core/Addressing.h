@@ -24,6 +24,7 @@ struct AddressMode {
   // Metadata for intra-block SIB/segment base CSE (valid only when Cacheable is true).
   static constexpr uint8_t InvalidGPR = 0xFF;
   static constexpr uint8_t RIPAnchorGPR = 0xFE;
+  static constexpr uint8_t Abs32AnchorGPR = 0xFD;
   uint8_t BaseGPR = InvalidGPR;
   uint8_t IndexGPR = InvalidGPR;
   uint8_t SegmentPrefix = 0;
@@ -175,9 +176,13 @@ struct AddrBaseCache {
       .LastUseInstIndex = CurInstIndex,
     };
   }
+  static constexpr bool IsStaticAnchorGPR(uint8_t GPR) {
+    return GPR == AddressMode::RIPAnchorGPR || GPR == AddressMode::Abs32AnchorGPR;
+  }
+
   [[nodiscard]]
   Ref LookupRIPAnchor(const AnchorKey& Key, uint32_t CurInstIndex) {
-    if (Key.BaseGPR != AddressMode::RIPAnchorGPR) {
+    if (!IsStaticAnchorGPR(Key.BaseGPR)) {
       return nullptr;
     }
     for (size_t i = 0; i < RIPAnchorCount; ++i) {
@@ -200,7 +205,7 @@ struct AddrBaseCache {
   template<typename FitsPred>
   [[nodiscard]] Ref LookupRIPAnchorInRange(const AnchorKey& BaseKey, int64_t TargetOffset, uint32_t CurInstIndex,
                                            FitsPred&& FitsResidual, int64_t& OutResidual) {
-    if (BaseKey.BaseGPR != AddressMode::RIPAnchorGPR) {
+    if (!IsStaticAnchorGPR(BaseKey.BaseGPR)) {
       return nullptr;
     }
     for (size_t i = 0; i < RIPAnchorCount; ++i) {
@@ -230,7 +235,7 @@ struct AddrBaseCache {
   }
 
   void InsertRIPAnchor(const AnchorKey& Key, Ref Value, uint32_t CurInstIndex) {
-    if (Key.BaseGPR != AddressMode::RIPAnchorGPR) {
+    if (!IsStaticAnchorGPR(Key.BaseGPR)) {
       return;
     }
     size_t EvictIdx = RIPAnchorCount < MaxRIPAnchorEntries ? RIPAnchorCount : (MaxRIPAnchorEntries - 1);

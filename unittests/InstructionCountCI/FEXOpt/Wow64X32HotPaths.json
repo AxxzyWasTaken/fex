@@ -1,0 +1,418 @@
+{
+  "Features": {
+    "Bitness": 32,
+    "EnabledHostFeatures": [
+      "FLAGM",
+      "FLAGM2"
+    ],
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "RPRES",
+      "AFP"
+    ]
+  },
+  "Comment": [
+    "32-bit x86 / WOW64 hot-path codegen regressions: constant absolute 32-bit anchors,",
+    "32-bit large/negative base-offset anchors, Win32 SEH prologue FS base preservation",
+    "across push, 32-bit GPR stack ldp/stp pairing, and x87 ReadStackTop + C0-C3 flag caching."
+  ],
+  "Instructions": {
+    "abs32 single global load folds 16-bit low offset": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "mov eax, dword [0x00481010]"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w20, #0x480000",
+        "ldr w4, [x20, #4112]"
+      ]
+    },
+    "abs32 four global loads share 64 KiB anchor": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "mov eax, dword [0x00481010]",
+        "mov ecx, dword [0x00481014]",
+        "mov edx, dword [0x00481018]",
+        "mov ebx, dword [0x0048101c]"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w20, #0x480000",
+        "ldr w4, [x20, #4112]",
+        "ldr w7, [x20, #4116]",
+        "ldr w5, [x20, #4120]",
+        "ldr w6, [x20, #4124]"
+      ]
+    },
+    "abs32 moffs eax store shares anchor with load": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 7,
+      "x86Insts": [
+        "mov eax, dword [0x00481010]",
+        "add eax, 1",
+        "mov dword [0x00481014], eax"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w20, #0x480000",
+        "ldr w4, [x20, #4112]",
+        "adds w26, w4, #0x1 (1)",
+        "mov x27, x4",
+        "mov x4, x26",
+        "str w4, [x20, #4116]",
+        "cfinv"
+      ]
+    },
+    "abs32 high-offset four loads share aligned window": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "mov eax, dword [0x0048e010]",
+        "mov ecx, dword [0x0048e014]",
+        "mov edx, dword [0x0048e018]",
+        "mov ebx, dword [0x0048e01c]"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w20, #0xc000",
+        "movk w20, #0x48, lsl #16",
+        "ldr w4, [x20, #8208]",
+        "ldr w7, [x20, #8212]",
+        "ldr w5, [x20, #8216]",
+        "ldr w6, [x20, #8220]"
+      ]
+    },
+    "32-bit negative large base offset shares anchor": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "mov eax, dword [ebp - 0x200]",
+        "mov ecx, dword [ebp - 0x1fc]",
+        "mov edx, dword [ebp - 0x1f8]"
+      ],
+      "ExpectedArm64ASM": [
+        "sub w20, w9, #0x200 (512)",
+        "ldr w4, [x20]",
+        "ldr w7, [x20, #4]",
+        "ldr w5, [x20, #8]"
+      ]
+    },
+    "32-bit positive large base offset shares anchor": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "mov eax, dword [esi + 0x4100]",
+        "mov ecx, dword [esi + 0x4104]",
+        "mov edx, dword [esi + 0x4108]"
+      ],
+      "ExpectedArm64ASM": [
+        "add w20, w10, #0x4000 (16384)",
+        "ldr w4, [x20, #256]",
+        "ldr w7, [x20, #260]",
+        "ldr w5, [x20, #264]"
+      ]
+    },
+    "Win32 SEH prologue preserves fs base across push": {
+      "x86InstructionCount": 7,
+      "ExpectedInstructionCount": 11,
+      "x86Insts": [
+        "push ebp",
+        "mov ebp, esp",
+        "push -1",
+        "push 0x00401000",
+        "mov eax, dword [fs:0]",
+        "push eax",
+        "mov dword [fs:0], esp"
+      ],
+      "ExpectedArm64ASM": [
+        "str w9, [x8, #-4]!",
+        "mov x9, x8",
+        "mov w20, #0xffffffff",
+        "str w20, [x8, #-4]!",
+        "mov w20, #0x1000",
+        "movk w20, #0x40, lsl #16",
+        "str w20, [x8, #-4]!",
+        "ldr w20, [x28, #1000]",
+        "ldr w4, [x20]",
+        "str w4, [x8, #-4]!",
+        "str w8, [x20]"
+      ]
+    },
+    "32-bit GPR stack ascending load pair": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "mov eax, dword [esp + 16]",
+        "mov ecx, dword [esp + 20]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldp w4, w7, [x8, #16]"
+      ]
+    },
+    "32-bit GPR stack ascending store pair": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "mov dword [esp + 16], eax",
+        "mov dword [esp + 20], ecx"
+      ],
+      "ExpectedArm64ASM": [
+        "stp w4, w7, [x8, #16]"
+      ]
+    },
+    "32-bit x87 live stack fcom fnstsw preserves virtual stack": {
+      "x86InstructionCount": 6,
+      "ExpectedInstructionCount": 67,
+      "x86Insts": [
+        "fld dword [eax]",
+        "fld dword [ecx]",
+        "fcom st1",
+        "fnstsw ax",
+        "faddp st1, st0",
+        "fstp dword [edx]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr s2, [x4]",
+        "str x30, [sp, #-16]!",
+        "fmov s0, s2",
+        "ldr x0, [x28, #1448]",
+        "ldr x3, [x28, #1456]",
+        "blr x0",
+        "ldr x30, [sp], #16",
+        "mov v2.16b, v0.16b",
+        "ldr s3, [x7]",
+        "str x30, [sp, #-16]!",
+        "fmov s0, s3",
+        "ldr x0, [x28, #1448]",
+        "ldr x3, [x28, #1456]",
+        "blr x0",
+        "ldr x30, [sp], #16",
+        "mov v3.16b, v0.16b",
+        "str x30, [sp, #-16]!",
+        "mov v0.16b, v3.16b",
+        "mov v1.16b, v2.16b",
+        "ldr x0, [x28, #1608]",
+        "ldr x3, [x28, #1616]",
+        "blr x0",
+        "ldr x30, [sp], #16",
+        "mov x20, x0",
+        "ubfx x21, x20, #1, #1",
+        "ubfx x22, x20, #0, #1",
+        "ubfx x20, x20, #2, #1",
+        "orr w21, w21, w20",
+        "orr w22, w22, w20",
+        "ldrb w23, [x28, #1040]",
+        "orr w23, w23, w20",
+        "strb w23, [x28, #1040]",
+        "ldrb w23, [x28, #1051]",
+        "add w12, w23, #0x6 (6)",
+        "and w12, w12, #0x7",
+        "lsl x12, x12, #11",
+        "orr x12, x12, x21, lsl #8",
+        "orr x12, x12, x20, lsl #10",
+        "orr x12, x12, x22, lsl #14",
+        "ldrb w13, [x28, #1040]",
+        "orr x12, x12, x13",
+        "bfxil x4, x12, #0, #16",
+        "str x30, [sp, #-16]!",
+        "mov v0.16b, v2.16b",
+        "mov v1.16b, v3.16b",
+        "ldr x0, [x28, #1832]",
+        "ldr x3, [x28, #1840]",
+        "blr x0",
+        "ldr x30, [sp], #16",
+        "mov v2.16b, v0.16b",
+        "str x30, [sp, #-16]!",
+        "mov v0.16b, v2.16b",
+        "ldr x0, [x28, #1480]",
+        "ldr x3, [x28, #1488]",
+        "blr x0",
+        "ldr x30, [sp], #16",
+        "fmov s2, s0",
+        "str s2, [x5]",
+        "strb w21, [x28, #1048]",
+        "strb wzr, [x28, #1049]",
+        "strb w20, [x28, #1050]",
+        "strb w22, [x28, #1054]",
+        "ldrb w20, [x28, #1202]",
+        "mov w21, #0x3f3f",
+        "lsl w21, w21, w23",
+        "and w20, w20, w21, lsr #8",
+        "strb w20, [x28, #1202]"
+      ]
+    },
+    "32-bit x87 fld ftst fnstsw fstp elides C0-C3 memory roundtrip": {
+      "x86InstructionCount": 5,
+      "ExpectedInstructionCount": 47,
+      "x86Insts": [
+        "fld dword [eax]",
+        "ftst",
+        "fnstsw ax",
+        "fstp st0",
+        "test ah, 0x40"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr s2, [x4]",
+        "str x30, [sp, #-16]!",
+        "fmov s0, s2",
+        "ldr x0, [x28, #1448]",
+        "ldr x3, [x28, #1456]",
+        "blr x0",
+        "ldr x30, [sp], #16",
+        "mov v2.16b, v0.16b",
+        "movi v3.2d, #0x0",
+        "str x30, [sp, #-16]!",
+        "mov v0.16b, v2.16b",
+        "mov v1.16b, v3.16b",
+        "ldr x0, [x28, #1608]",
+        "ldr x3, [x28, #1616]",
+        "blr x0",
+        "ldr x30, [sp], #16",
+        "mov x20, x0",
+        "ubfx x21, x20, #1, #1",
+        "ubfx x22, x20, #0, #1",
+        "ubfx x20, x20, #2, #1",
+        "orr w21, w21, w20",
+        "orr w22, w22, w20",
+        "ldrb w23, [x28, #1040]",
+        "orr w23, w23, w20",
+        "strb w23, [x28, #1040]",
+        "ldrb w23, [x28, #1051]",
+        "add w23, w23, #0x7 (7)",
+        "and w23, w23, #0x7",
+        "lsl x12, x23, #11",
+        "orr x12, x12, x21, lsl #8",
+        "orr x12, x12, x20, lsl #10",
+        "orr x12, x12, x22, lsl #14",
+        "ldrb w13, [x28, #1040]",
+        "orr x12, x12, x13",
+        "bfxil x4, x12, #0, #16",
+        "lsr w12, w4, #8",
+        "and w26, w12, #0x40",
+        "cmp w26, #0x0 (0)",
+        "strb w21, [x28, #1048]",
+        "strb wzr, [x28, #1049]",
+        "strb w20, [x28, #1050]",
+        "strb w22, [x28, #1054]",
+        "ldrb w20, [x28, #1202]",
+        "mov w21, #0x1",
+        "lsl w21, w21, w23",
+        "bic w20, w20, w21",
+        "strb w20, [x28, #1202]"
+      ]
+    },
+    "32-bit x87 repeated fxch collapses dead C1 stores": {
+      "x86InstructionCount": 7,
+      "ExpectedInstructionCount": 32,
+      "x86Insts": [
+        "fld dword [eax]",
+        "fld dword [ecx]",
+        "fxch st1",
+        "fadd st0, st1",
+        "fxch st1",
+        "fstp dword [edx]",
+        "fstp st0"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr s2, [x4]",
+        "str x30, [sp, #-16]!",
+        "fmov s0, s2",
+        "ldr x0, [x28, #1448]",
+        "ldr x3, [x28, #1456]",
+        "blr x0",
+        "ldr x30, [sp], #16",
+        "mov v2.16b, v0.16b",
+        "ldr s3, [x7]",
+        "str x30, [sp, #-16]!",
+        "fmov s0, s3",
+        "ldr x0, [x28, #1448]",
+        "ldr x3, [x28, #1456]",
+        "blr x0",
+        "ldr x30, [sp], #16",
+        "mov v4.16b, v0.16b",
+        "str x30, [sp, #-16]!",
+        "mov v0.16b, v2.16b",
+        "mov v1.16b, v4.16b",
+        "ldr x0, [x28, #1832]",
+        "ldr x3, [x28, #1840]",
+        "blr x0",
+        "ldr x30, [sp], #16",
+        "mov v2.16b, v0.16b",
+        "str s3, [x5]",
+        "strb wzr, [x28, #1049]",
+        "ldrb w20, [x28, #1051]",
+        "ldrb w21, [x28, #1202]",
+        "mov w22, #0x3f3f",
+        "lsl w20, w22, w20",
+        "and w20, w21, w20, lsr #8",
+        "strb w20, [x28, #1202]"
+      ]
+    },
+    "32-bit x87 fxam fnstsw reuses cached C0-C3": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 54,
+      "x86Insts": [
+        "fld dword [eax]",
+        "fxam",
+        "fnstsw ax",
+        "fstp st0"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr s2, [x4]",
+        "str x30, [sp, #-16]!",
+        "fmov s0, s2",
+        "ldr x0, [x28, #1448]",
+        "ldr x3, [x28, #1456]",
+        "blr x0",
+        "ldr x30, [sp], #16",
+        "mov v2.16b, v0.16b",
+        "mov x20, v2.d[1]",
+        "ubfx x21, x20, #15, #1",
+        "mov x22, v2.d[0]",
+        "lsr x23, x22, #63",
+        "ubfx x20, x20, #0, #15",
+        "mrs x12, nzcv",
+        "cmp x20, #0x0 (0)",
+        "cset x13, eq",
+        "mov w14, #0x7fff",
+        "cmp x20, x14",
+        "cset x20, eq",
+        "cmp x22, #0x0 (0)",
+        "cset x14, ne",
+        "mov x15, #0x8000000000000000",
+        "cmp x22, x15",
+        "cset x22, hi",
+        "and x15, x20, x23",
+        "and x20, x20, x22",
+        "and x22, x13, x14",
+        "bic x20, x23, x20",
+        "orr x20, x22, x20",
+        "mov w22, #0x1",
+        "eor x23, x22, #0x1",
+        "orr x14, x15, x23",
+        "and x20, x20, x22",
+        "orr x23, x13, x23",
+        "msr nzcv, x12",
+        "ldrb w12, [x28, #1051]",
+        "add w12, w12, #0x7 (7)",
+        "and w12, w12, #0x7",
+        "lsl x13, x12, #11",
+        "orr x13, x13, x14, lsl #8",
+        "orr x13, x13, x21, lsl #9",
+        "orr x13, x13, x20, lsl #10",
+        "orr x13, x13, x23, lsl #14",
+        "ldrb w15, [x28, #1040]",
+        "orr x13, x13, x15",
+        "bfxil x4, x13, #0, #16",
+        "strb w14, [x28, #1048]",
+        "strb w21, [x28, #1049]",
+        "strb w20, [x28, #1050]",
+        "strb w23, [x28, #1054]",
+        "ldrb w20, [x28, #1202]",
+        "lsl w21, w22, w12",
+        "bic w20, w20, w21",
+        "strb w20, [x28, #1202]"
+      ]
+    }
+  }
+}

@@ -1,0 +1,99 @@
+{
+  "Features": {
+    "Bitness": 32,
+    "EnabledHostFeatures": [
+      "TSO",
+      "LRCPC",
+      "LRCPC2",
+      "FLAGM",
+      "FLAGM2"
+    ],
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "RPRES",
+      "AFP"
+    ]
+  },
+  "Comment": [
+    "32-bit x86 TSO + LRCPC2 anchor caching for absolute globals and large/negative base offsets."
+  ],
+  "Instructions": {
+    "32-bit TSO abs32 four global loads share anchor": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 10,
+      "x86Insts": [
+        "mov eax, dword [0x00481010]",
+        "mov ecx, dword [0x00481014]",
+        "mov edx, dword [0x00481018]",
+        "mov ebx, dword [0x0048101c]"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w20, #0x1000",
+        "movk w20, #0x48, lsl #16",
+        "ldapur w4, [x20, #16]",
+        "nop",
+        "ldapur w7, [x20, #20]",
+        "nop",
+        "ldapur w5, [x20, #24]",
+        "nop",
+        "ldapur w6, [x20, #28]",
+        "nop"
+      ]
+    },
+    "32-bit TSO negative large base offset shares anchor": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 7,
+      "x86Insts": [
+        "mov eax, dword [ebp - 0x200]",
+        "mov ecx, dword [ebp - 0x1fc]",
+        "mov edx, dword [ebp - 0x1f8]"
+      ],
+      "ExpectedArm64ASM": [
+        "sub w20, w9, #0x200 (512)",
+        "ldapur w4, [x20]",
+        "nop",
+        "ldapur w7, [x20, #4]",
+        "nop",
+        "ldapur w5, [x20, #8]",
+        "nop"
+      ]
+    },
+    "32-bit TSO positive 4KiB base offset shares anchor": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 7,
+      "x86Insts": [
+        "mov eax, dword [esi + 0x4040]",
+        "mov ecx, dword [esi + 0x4044]",
+        "mov edx, dword [esi + 0x4048]"
+      ],
+      "ExpectedArm64ASM": [
+        "add w20, w10, #0x4000 (16384)",
+        "ldapur w4, [x20, #64]",
+        "nop",
+        "ldapur w7, [x20, #68]",
+        "nop",
+        "ldapur w5, [x20, #72]",
+        "nop"
+      ]
+    },
+    "32-bit TSO page-boundary base offset shares 4KiB anchor": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 7,
+      "x86Insts": [
+        "mov eax, dword [esi + 0x3ff0]",
+        "mov ecx, dword [esi + 0x3ff4]",
+        "mov edx, dword [esi + 0x3ff8]"
+      ],
+      "ExpectedArm64ASM": [
+        "add w20, w10, #0x4000 (16384)",
+        "ldapur w4, [x20, #-16]",
+        "nop",
+        "ldapur w7, [x20, #-12]",
+        "nop",
+        "ldapur w5, [x20, #-8]",
+        "nop"
+      ]
+    }
+  }
+}

@@ -1291,6 +1291,10 @@ public:
       CalculateDeferredFlags(KeepLazyPFAF);
     }
 
+    if (!SRAOnly && !MMXOnly) {
+      FlushX87FlagCache(true);
+    }
+
     uint64_t Bits = RegCache.Written;
 
     // We have an SRA only mode that exists as a hack to make register caching
@@ -1325,6 +1329,7 @@ public:
   void StoreStateForDivideError() {
     CalculateDeferredFlags();
     WriteRegisterCache(RegCache.Written);
+    FlushX87FlagCache(false);
     // In MMX state the x87 stack is in the context already.
     if (CurrentHeader->HasX87 && MMXState == MMXState_X87) {
       _SyncStackToSlow();
@@ -2271,6 +2276,17 @@ private:
       // - Setting TF while already active keeps bit 1 set so the trap is not suppressed (e.g. popfq/iretq TF=1 -> TF=1).
       auto NewPackedTF = _Bfi(OpSize::i32Bit, 1, 0, PackedTF, Value);
       _StoreContextGPR(OpSize::i8Bit, NewPackedTF, ARRAY_OFFSETOF(FEXCore::Core::CPUState, flags, BitOffset));
+    } else if (const int X87Idx = X87FlagCacheIndex(BitOffset); X87Idx >= 0) {
+      const uint8_t Bit = static_cast<uint8_t>(1U << X87Idx);
+      X87FlagCache.Value[X87Idx] = Value;
+      X87FlagCache.CachedMask |= Bit;
+      X87FlagCache.DirtyMask |= Bit;
+      uint64_t ConstVal {};
+      if (IsValueConstant(WrapNode(Value), &ConstVal) && ConstVal == 0) {
+        X87FlagCache.ConstZeroMask |= Bit;
+      } else {
+        X87FlagCache.ConstZeroMask &= ~Bit;
+      }
     } else {
       _StoreContextGPR(OpSize::i8Bit, Value, ARRAY_OFFSETOF(FEXCore::Core::CPUState, flags, BitOffset));
     }
@@ -2818,6 +2834,16 @@ private:
     } else if (BitOffset == FEXCore::X86State::RFLAG_DF_RAW_LOC) {
       // Recover the sign bit, it is the logical DF value
       return _Lshr(OpSize::i64Bit, LoadDF(), Constant(63));
+    } else if (const int X87Idx = X87FlagCacheIndex(BitOffset); X87Idx >= 0) {
+      const uint8_t Bit = static_cast<uint8_t>(1U << X87Idx);
+      if (X87FlagCache.CachedMask & Bit) {
+        return X87FlagCache.Value[X87Idx];
+      }
+      Ref Loaded = _LoadContextGPR(OpSize::i8Bit, ARRAY_OFFSETOF(Core::CPUState, flags, BitOffset));
+      X87FlagCache.Value[X87Idx] = Loaded;
+      X87FlagCache.CachedMask |= Bit;
+      X87FlagCache.ConstZeroMask &= ~Bit;
+      return Loaded;
     } else {
       return _LoadContextGPR(OpSize::i8Bit, ARRAY_OFFSETOF(Core::CPUState, flags, BitOffset));
     }
@@ -3392,7 +3418,69 @@ private:
     auto OldSP = LoadGPRRegister(X86State::REG_RSP);
     auto NewSP = _Push(GetGPROpSize(), Size, Value, OldSP);
     StoreGPRRegister(X86State::REG_RSP, NewSP);
-    FlushRegisterCache();
+    // Flush only REG_RSP (preserving FS/GS base, AddrCache, CFInverted, lazy PF/AF, MMX/AVXHigh,
+    // and x87 C0..C3 cache across pushes such as Win32 SEH prologues and cdecl argument pushes).
+    const uint64_t RspBit = 1ULL << (GPR0Index + X86State::REG_RSP);
+    if (RegCache.Written & RspBit) {
+      WriteRegisterCache(RspBit);
+    }
+    RegCache.Cached &= ~RspBit;
+    RegCache.Partial &= ~RspBit;
+  }
+
+  static constexpr int X87FlagCacheIndex(unsigned BitOffset) {
+    switch (BitOffset) {
+    case FEXCore::X86State::X87FLAG_C0_LOC: return 0;
+    case FEXCore::X86State::X87FLAG_C1_LOC: return 1;
+    case FEXCore::X86State::X87FLAG_C2_LOC: return 2;
+    case FEXCore::X86State::X87FLAG_C3_LOC: return 3;
+    default: return -1;
+    }
+  }
+
+  static constexpr unsigned X87FlagLocFromCacheIndex(unsigned Idx) {
+    constexpr unsigned Locs[4] = {
+      FEXCore::X86State::X87FLAG_C0_LOC,
+      FEXCore::X86State::X87FLAG_C1_LOC,
+      FEXCore::X86State::X87FLAG_C2_LOC,
+      FEXCore::X86State::X87FLAG_C3_LOC,
+    };
+    return Locs[Idx];
+  }
+
+  struct {
+    std::array<Ref, 4> Value {};
+    uint8_t CachedMask {};
+    uint8_t DirtyMask {};
+    uint8_t ConstZeroMask {};
+  } X87FlagCache {};
+
+  void FlushX87FlagCache(bool Invalidate) {
+    uint8_t Dirty = X87FlagCache.DirtyMask;
+    X87FlagCache.DirtyMask = 0;
+    while (Dirty != 0) {
+      const unsigned Idx = std::countr_zero(Dirty);
+      Dirty &= static_cast<uint8_t>(Dirty - 1);
+      _StoreContextGPR(OpSize::i8Bit, X87FlagCache.Value[Idx], ARRAY_OFFSETOF(FEXCore::Core::CPUState, flags, X87FlagLocFromCacheIndex(Idx)));
+    }
+    if (Invalidate) {
+      X87FlagCache.CachedMask = 0;
+      X87FlagCache.ConstZeroMask = 0;
+      X87FlagCache.Value.fill(nullptr);
+    }
+  }
+
+  void ResetX87FlagCache() {
+    X87FlagCache.CachedMask = 0;
+    X87FlagCache.DirtyMask = 0;
+    X87FlagCache.ConstZeroMask = 0;
+    X87FlagCache.Value.fill(nullptr);
+  }
+
+  [[nodiscard]]
+  bool IsX87FlagKnownZero(unsigned BitOffset) const {
+    const int Idx = X87FlagCacheIndex(BitOffset);
+    return Idx >= 0 && ((X87FlagCache.CachedMask & X87FlagCache.ConstZeroMask) & (1U << Idx)) != 0;
   }
 
   struct ArithRef {

@@ -62,11 +62,11 @@
         "cset x23, eq",
         "orr w22, w22, w21",
         "orr w23, w23, w21",
+        "msr nzcv, x20",
         "strb w22, [x28, #1048]",
         "strb wzr, [x28, #1049]",
         "strb w21, [x28, #1050]",
-        "strb w23, [x28, #1054]",
-        "msr nzcv, x20"
+        "strb w23, [x28, #1054]"
       ]
     },
     "fcomp dword [rax]": {
@@ -87,11 +87,11 @@
         "cset x24, eq",
         "orr w23, w23, w22",
         "orr w24, w24, w22",
+        "msr nzcv, x20",
         "strb w23, [x28, #1048]",
         "strb wzr, [x28, #1049]",
         "strb w22, [x28, #1050]",
         "strb w24, [x28, #1054]",
-        "msr nzcv, x20",
         "add w20, w21, #0x1 (1)",
         "and w20, w20, #0x7",
         "strb w20, [x28, #1051]",
@@ -442,11 +442,11 @@
         "cset x23, eq",
         "orr w22, w22, w21",
         "orr w23, w23, w21",
+        "msr nzcv, x20",
         "strb w22, [x28, #1048]",
         "strb wzr, [x28, #1049]",
         "strb w21, [x28, #1050]",
-        "strb w23, [x28, #1054]",
-        "msr nzcv, x20"
+        "strb w23, [x28, #1054]"
       ]
     },
     "fcom st0, st1": {
@@ -469,11 +469,11 @@
         "cset x23, eq",
         "orr w22, w22, w20",
         "orr w23, w23, w20",
+        "msr nzcv, x21",
         "strb w22, [x28, #1048]",
         "strb wzr, [x28, #1049]",
         "strb w20, [x28, #1050]",
-        "strb w23, [x28, #1054]",
-        "msr nzcv, x21"
+        "strb w23, [x28, #1054]"
       ]
     },
     "fcom st0, st2": {
@@ -496,11 +496,11 @@
         "cset x23, eq",
         "orr w22, w22, w20",
         "orr w23, w23, w20",
+        "msr nzcv, x21",
         "strb w22, [x28, #1048]",
         "strb wzr, [x28, #1049]",
         "strb w20, [x28, #1050]",
-        "strb w23, [x28, #1054]",
-        "msr nzcv, x21"
+        "strb w23, [x28, #1054]"
       ]
     },
     "fcom st0, st3": {
@@ -523,11 +523,11 @@
         "cset x23, eq",
         "orr w22, w22, w20",
         "orr w23, w23, w20",
+        "msr nzcv, x21",
         "strb w22, [x28, #1048]",
         "strb wzr, [x28, #1049]",
         "strb w20, [x28, #1050]",
-        "strb w23, [x28, #1054]",
-        "msr nzcv, x21"
+        "strb w23, [x28, #1054]"
       ]
     },
     "fcom st0, st4": {
@@ -550,11 +550,11 @@
         "cset x23, eq",
         "orr w22, w22, w20",
         "orr w23, w23, w20",
+        "msr nzcv, x21",
         "strb w22, [x28, #1048]",
         "strb wzr, [x28, #1049]",
         "strb w20, [x28, #1050]",
-        "strb w23, [x28, #1054]",
-        "msr nzcv, x21"
+        "strb w23, [x28, #1054]"
       ]
     },
     "fcom st0, st5": {
@@ -577,11 +577,11 @@
         "cset x23, eq",
         "orr w22, w22, w20",
         "orr w23, w23, w20",
+        "msr nzcv, x21",
         "strb w22, [x28, #1048]",
         "strb wzr, [x28, #1049]",
         "strb w20, [x28, #1050]",
-        "strb w23, [x28, #1054]",
-        "msr nzcv, x21"
+        "strb w23, [x28, #1054]"
       ]
     },
     "fcom st0, st6": {
@@ -604,11 +604,11 @@
         "cset x23, eq",
         "orr w22, w22, w20",
         "orr w23, w23, w20",
+        "msr nzcv, x21",
         "strb w22, [x28, #1048]",
         "strb wzr, [x28, #1049]",
         "strb w20, [x28, #1050]",
-        "strb w23, [x28, #1054]",
-        "msr nzcv, x21"
+        "strb w23, [x28, #1054]"
       ]
     },
     "fcom st0, st7": {
@@ -631,11 +631,11 @@
         "cset x23, eq",
         "orr w22, w22, w20",
         "orr w23, w23, w20",
+        "msr nzcv, x21",
         "strb w22, [x28, #1048]",
         "strb wzr, [x28, #1049]",
         "strb w20, [x28, #1050]",
-        "strb w23, [x28, #1054]",
-        "msr nzcv, x21"
+        "strb w23, [x28, #1054]"
       ]
     },
     "fcomp st0, st0": {
@@ -654,11 +654,11 @@
         "cset x24, eq",
         "orr w23, w23, w22",
         "orr w24, w24, w22",
+        "msr nzcv, x21",
         "strb w23, [x28, #1048]",
         "strb wzr, [x28, #1049]",
         "strb w22, [x28, #1050]",
         "strb w24, [x28, #1054]",
-        "msr nzcv, x21",
         "add w21, w20, #0x1 (1)",
         "and w21, w21, #0x7",
         "strb w21, [x28, #1051]",
@@ -689,11 +689,11 @@
         "cset x30, eq",
         "orr w24, w24, w23",
         "orr w30, w30, w23",
+        "msr nzcv, x22",
         "strb w24, [x28, #1048]",
         "strb wzr, [x28, #1049]",
         "strb w23, [x28, #1050]",
         "strb w30, [x28, #1054]",
-        "msr nzcv, x22",
         "strb w21, [x28, #1051]",
         "ldrb w21, [x28, #1202]",
         "mov w22, #0x1",
@@ -722,11 +722,11 @@
         "cset x24, eq",
         "orr w23, w23, w22",
         "orr w24, w24, w22",
+        "msr nzcv, x21",
         "strb w23, [x28, #1048]",
         "strb wzr, [x28, #1049]",
         "strb w22, [x28, #1050]",
         "strb w24, [x28, #1054]",
-        "msr nzcv, x21",
         "add w21, w20, #0x1 (1)",
         "and w21, w21, #0x7",
         "strb w21, [x28, #1051]",
@@ -757,11 +757,11 @@
         "cset x24, eq",
         "orr w23, w23, w22",
         "orr w24, w24, w22",
+        "msr nzcv, x21",
         "strb w23, [x28, #1048]",
         "strb wzr, [x28, #1049]",
         "strb w22, [x28, #1050]",
         "strb w24, [x28, #1054]",
-        "msr nzcv, x21",
         "add w21, w20, #0x1 (1)",
         "and w21, w21, #0x7",
         "strb w21, [x28, #1051]",
@@ -792,11 +792,11 @@
         "cset x24, eq",
         "orr w23, w23, w22",
         "orr w24, w24, w22",
+        "msr nzcv, x21",
         "strb w23, [x28, #1048]",
         "strb wzr, [x28, #1049]",
         "strb w22, [x28, #1050]",
         "strb w24, [x28, #1054]",
-        "msr nzcv, x21",
         "add w21, w20, #0x1 (1)",
         "and w21, w21, #0x7",
         "strb w21, [x28, #1051]",
@@ -827,11 +827,11 @@
         "cset x24, eq",
         "orr w23, w23, w22",
         "orr w24, w24, w22",
+        "msr nzcv, x21",
         "strb w23, [x28, #1048]",
         "strb wzr, [x28, #1049]",
         "strb w22, [x28, #1050]",
         "strb w24, [x28, #1054]",
-        "msr nzcv, x21",
         "add w21, w20, #0x1 (1)",
         "and w21, w21, #0x7",
         "strb w21, [x28, #1051]",
@@ -862,11 +862,11 @@
         "cset x24, eq",
         "orr w23, w23, w22",
         "orr w24, w24, w22",
+        "msr nzcv, x21",
         "strb w23, [x28, #1048]",
         "strb wzr, [x28, #1049]",
         "strb w22, [x28, #1050]",
         "strb w24, [x28, #1054]",
-        "msr nzcv, x21",
         "add w21, w20, #0x1 (1)",
         "and w21, w21, #0x7",
         "strb w21, [x28, #1051]",
@@ -897,11 +897,11 @@
         "cset x24, eq",
         "orr w23, w23, w22",
         "orr w24, w24, w22",
+        "msr nzcv, x21",
         "strb w23, [x28, #1048]",
         "strb wzr, [x28, #1049]",
         "strb w22, [x28, #1050]",
         "strb w24, [x28, #1054]",
-        "msr nzcv, x21",
         "add w21, w20, #0x1 (1)",
         "and w21, w21, #0x7",
         "strb w21, [x28, #1051]",
@@ -1519,20 +1519,20 @@
         "ubfx w24, w21, #10, #1",
         "ubfx w30, w21, #14, #1",
         "ubfx w21, w21, #0, #1",
+        "strb w21, [x28, #1040]",
+        "and w21, w22, w22, lsr #1",
+        "mov w22, #0x55555555",
+        "bic w21, w22, w21",
+        "orr w21, w21, w21, lsr #1",
+        "and w21, w21, #0x33333333",
+        "orr w21, w21, w21, lsr #2",
+        "and w21, w21, #0xf0f0f0f",
+        "orr w21, w21, w21, lsr #4",
+        "strb w21, [x28, #1202]",
         "strb w20, [x28, #1048]",
         "strb w23, [x28, #1049]",
         "strb w24, [x28, #1050]",
-        "strb w30, [x28, #1054]",
-        "strb w21, [x28, #1040]",
-        "and w20, w22, w22, lsr #1",
-        "mov w21, #0x55555555",
-        "bic w20, w21, w20",
-        "orr w20, w20, w20, lsr #1",
-        "and w20, w20, #0x33333333",
-        "orr w20, w20, w20, lsr #2",
-        "and w20, w20, #0xf0f0f0f",
-        "orr w20, w20, w20, lsr #4",
-        "strb w20, [x28, #1202]"
+        "strb w30, [x28, #1054]"
       ]
     },
     "fldcw [rax]": {
@@ -1998,11 +1998,11 @@
         "cset x23, eq",
         "orr w22, w22, w21",
         "orr w23, w23, w21",
+        "msr nzcv, x20",
         "strb w22, [x28, #1048]",
         "strb wzr, [x28, #1049]",
         "strb w21, [x28, #1050]",
-        "strb w23, [x28, #1054]",
-        "msr nzcv, x20"
+        "strb w23, [x28, #1054]"
       ]
     },
     "fxam": {
@@ -2016,11 +2016,6 @@
         "ldr d2, [x21, #1056]",
         "mov x21, v2.d[0]",
         "lsr x22, x21, #63",
-        "strb w22, [x28, #1049]",
-        "ldrb w22, [x28, #1202]",
-        "lsr w20, w22, w20",
-        "and w20, w20, #0x1",
-        "eor x22, x20, #0x1",
         "mov x23, #0x7ff0000000000000",
         "ubfx x21, x21, #0, #63",
         "mrs x24, nzcv",
@@ -2031,13 +2026,18 @@
         "sub x21, x21, #0x1 (1)",
         "cmp x21, x23",
         "cset x21, lo",
-        "orr x23, x30, x22",
+        "ldrb w23, [x28, #1202]",
+        "lsr w20, w23, w20",
+        "and w20, w20, #0x1",
+        "eor x23, x20, #0x1",
+        "orr x30, x30, x23",
         "and x20, x21, x20",
-        "orr x21, x18, x22",
-        "strb w23, [x28, #1048]",
+        "orr x21, x18, x23",
+        "msr nzcv, x24",
+        "strb w30, [x28, #1048]",
+        "strb w22, [x28, #1049]",
         "strb w20, [x28, #1050]",
-        "strb w21, [x28, #1054]",
-        "msr nzcv, x24"
+        "strb w21, [x28, #1054]"
       ]
     },
     "fld1": {
@@ -2623,11 +2623,11 @@
         "cset x23, eq",
         "orr w22, w22, w21",
         "orr w23, w23, w21",
+        "msr nzcv, x20",
         "strb w22, [x28, #1048]",
         "strb wzr, [x28, #1049]",
         "strb w21, [x28, #1050]",
-        "strb w23, [x28, #1054]",
-        "msr nzcv, x20"
+        "strb w23, [x28, #1054]"
       ]
     },
     "ficomp dword [rax]": {
@@ -2648,11 +2648,11 @@
         "cset x24, eq",
         "orr w23, w23, w22",
         "orr w24, w24, w22",
+        "msr nzcv, x20",
         "strb w23, [x28, #1048]",
         "strb wzr, [x28, #1049]",
         "strb w22, [x28, #1050]",
         "strb w24, [x28, #1054]",
-        "msr nzcv, x20",
         "add w20, w21, #0x1 (1)",
         "and w20, w20, #0x7",
         "strb w20, [x28, #1051]",
@@ -3311,11 +3311,11 @@
         "cset x24, eq",
         "orr w23, w23, w22",
         "orr w24, w24, w22",
+        "msr nzcv, x21",
         "strb w23, [x28, #1048]",
         "strb wzr, [x28, #1049]",
         "strb w22, [x28, #1050]",
         "strb w24, [x28, #1054]",
-        "msr nzcv, x21",
         "add w20, w20, #0x2 (2)",
         "and w20, w20, #0x7",
         "strb w20, [x28, #1051]",
@@ -4057,12 +4057,12 @@
         "strh w20, [x28, #1200]",
         "strb wzr, [x28, #1051]",
         "strb wzr, [x28, #1202]",
+        "strb wzr, [x28, #1040]",
+        "str xzr, [x28, #1208]",
         "strb wzr, [x28, #1048]",
         "strb wzr, [x28, #1049]",
         "strb wzr, [x28, #1050]",
-        "strb wzr, [x28, #1054]",
-        "strb wzr, [x28, #1040]",
-        "str xzr, [x28, #1208]"
+        "strb wzr, [x28, #1054]"
       ]
     },
     "fucomi st0, st0": {
@@ -4422,11 +4422,11 @@
         "cset x23, eq",
         "orr w22, w22, w21",
         "orr w23, w23, w21",
+        "msr nzcv, x20",
         "strb w22, [x28, #1048]",
         "strb wzr, [x28, #1049]",
         "strb w21, [x28, #1050]",
-        "strb w23, [x28, #1054]",
-        "msr nzcv, x20"
+        "strb w23, [x28, #1054]"
       ]
     },
     "fcomp qword [rax]": {
@@ -4446,11 +4446,11 @@
         "cset x24, eq",
         "orr w23, w23, w22",
         "orr w24, w24, w22",
+        "msr nzcv, x20",
         "strb w23, [x28, #1048]",
         "strb wzr, [x28, #1049]",
         "strb w22, [x28, #1050]",
         "strb w24, [x28, #1054]",
-        "msr nzcv, x20",
         "add w20, w21, #0x1 (1)",
         "and w20, w20, #0x7",
         "strb w20, [x28, #1051]",
@@ -5418,15 +5418,11 @@
         "ubfx w24, w20, #10, #1",
         "ubfx w30, w20, #14, #1",
         "ubfx w20, w20, #0, #1",
-        "strb w22, [x28, #1048]",
-        "strb w23, [x28, #1049]",
-        "strb w24, [x28, #1050]",
-        "strb w30, [x28, #1054]",
         "strb w20, [x28, #1040]",
         "ldr w20, [x4, #8]",
         "and w20, w20, w20, lsr #1",
-        "mov w22, #0x55555555",
-        "bic w20, w22, w20",
+        "mov w18, #0x55555555",
+        "bic w20, w18, w20",
         "orr w20, w20, w20, lsr #1",
         "and w20, w20, #0x33333333",
         "orr w20, w20, w20, lsr #2",
@@ -5436,9 +5432,9 @@
         "ldr w20, [x4, #12]",
         "str x20, [x28, #1208]",
         "mov x20, #0xffffffffffffffff",
-        "mov w22, #0xffff",
+        "mov w18, #0xffff",
         "fmov d2, x20",
-        "fmov v2.D[1], x22",
+        "fmov v2.D[1], x18",
         "ldur q3, [x4, #28]",
         "and v3.16b, v3.16b, v2.16b",
         "str x30, [sp, #-16]!",
@@ -5541,7 +5537,11 @@
         "ldr x30, [sp], #16",
         "fmov d2, d0",
         "add x0, x28, x20, lsl #4",
-        "str d2, [x0, #1056]"
+        "str d2, [x0, #1056]",
+        "strb w22, [x28, #1048]",
+        "strb w23, [x28, #1049]",
+        "strb w24, [x28, #1050]",
+        "strb w30, [x28, #1054]"
       ]
     },
     "fnsave [rax]": {
@@ -5687,12 +5687,12 @@
         "strh w20, [x28, #1200]",
         "strb wzr, [x28, #1051]",
         "strb wzr, [x28, #1202]",
+        "strb wzr, [x28, #1040]",
+        "str xzr, [x28, #1208]",
         "strb wzr, [x28, #1048]",
         "strb wzr, [x28, #1049]",
         "strb wzr, [x28, #1050]",
-        "strb wzr, [x28, #1054]",
-        "strb wzr, [x28, #1040]",
-        "str xzr, [x28, #1208]"
+        "strb wzr, [x28, #1054]"
       ]
     },
     "fnstsw [rax]": {
@@ -6194,11 +6194,11 @@
         "cset x23, eq",
         "orr w22, w22, w21",
         "orr w23, w23, w21",
+        "msr nzcv, x20",
         "strb w22, [x28, #1048]",
         "strb wzr, [x28, #1049]",
         "strb w21, [x28, #1050]",
-        "strb w23, [x28, #1054]",
-        "msr nzcv, x20"
+        "strb w23, [x28, #1054]"
       ]
     },
     "fucom st1": {
@@ -6221,11 +6221,11 @@
         "cset x23, eq",
         "orr w22, w22, w20",
         "orr w23, w23, w20",
+        "msr nzcv, x21",
         "strb w22, [x28, #1048]",
         "strb wzr, [x28, #1049]",
         "strb w20, [x28, #1050]",
-        "strb w23, [x28, #1054]",
-        "msr nzcv, x21"
+        "strb w23, [x28, #1054]"
       ]
     },
     "fucom st2": {
@@ -6248,11 +6248,11 @@
         "cset x23, eq",
         "orr w22, w22, w20",
         "orr w23, w23, w20",
+        "msr nzcv, x21",
         "strb w22, [x28, #1048]",
         "strb wzr, [x28, #1049]",
         "strb w20, [x28, #1050]",
-        "strb w23, [x28, #1054]",
-        "msr nzcv, x21"
+        "strb w23, [x28, #1054]"
       ]
     },
     "fucom st3": {
@@ -6275,11 +6275,11 @@
         "cset x23, eq",
         "orr w22, w22, w20",
         "orr w23, w23, w20",
+        "msr nzcv, x21",
         "strb w22, [x28, #1048]",
         "strb wzr, [x28, #1049]",
         "strb w20, [x28, #1050]",
-        "strb w23, [x28, #1054]",
-        "msr nzcv, x21"
+        "strb w23, [x28, #1054]"
       ]
     },
     "fucom st4": {
@@ -6302,11 +6302,11 @@
         "cset x23, eq",
         "orr w22, w22, w20",
         "orr w23, w23, w20",
+        "msr nzcv, x21",
         "strb w22, [x28, #1048]",
         "strb wzr, [x28, #1049]",
         "strb w20, [x28, #1050]",
-        "strb w23, [x28, #1054]",
-        "msr nzcv, x21"
+        "strb w23, [x28, #1054]"
       ]
     },
     "fucom st5": {
@@ -6329,11 +6329,11 @@
         "cset x23, eq",
         "orr w22, w22, w20",
         "orr w23, w23, w20",
+        "msr nzcv, x21",
         "strb w22, [x28, #1048]",
         "strb wzr, [x28, #1049]",
         "strb w20, [x28, #1050]",
-        "strb w23, [x28, #1054]",
-        "msr nzcv, x21"
+        "strb w23, [x28, #1054]"
       ]
     },
     "fucom st6": {
@@ -6356,11 +6356,11 @@
         "cset x23, eq",
         "orr w22, w22, w20",
         "orr w23, w23, w20",
+        "msr nzcv, x21",
         "strb w22, [x28, #1048]",
         "strb wzr, [x28, #1049]",
         "strb w20, [x28, #1050]",
-        "strb w23, [x28, #1054]",
-        "msr nzcv, x21"
+        "strb w23, [x28, #1054]"
       ]
     },
     "fucom st7": {
@@ -6383,11 +6383,11 @@
         "cset x23, eq",
         "orr w22, w22, w20",
         "orr w23, w23, w20",
+        "msr nzcv, x21",
         "strb w22, [x28, #1048]",
         "strb wzr, [x28, #1049]",
         "strb w20, [x28, #1050]",
-        "strb w23, [x28, #1054]",
-        "msr nzcv, x21"
+        "strb w23, [x28, #1054]"
       ]
     },
     "fucomp st0": {
@@ -6406,11 +6406,11 @@
         "cset x24, eq",
         "orr w23, w23, w22",
         "orr w24, w24, w22",
+        "msr nzcv, x21",
         "strb w23, [x28, #1048]",
         "strb wzr, [x28, #1049]",
         "strb w22, [x28, #1050]",
         "strb w24, [x28, #1054]",
-        "msr nzcv, x21",
         "add w21, w20, #0x1 (1)",
         "and w21, w21, #0x7",
         "strb w21, [x28, #1051]",
@@ -6441,11 +6441,11 @@
         "cset x30, eq",
         "orr w24, w24, w23",
         "orr w30, w30, w23",
+        "msr nzcv, x22",
         "strb w24, [x28, #1048]",
         "strb wzr, [x28, #1049]",
         "strb w23, [x28, #1050]",
         "strb w30, [x28, #1054]",
-        "msr nzcv, x22",
         "strb w21, [x28, #1051]",
         "ldrb w21, [x28, #1202]",
         "mov w22, #0x1",
@@ -6474,11 +6474,11 @@
         "cset x24, eq",
         "orr w23, w23, w22",
         "orr w24, w24, w22",
+        "msr nzcv, x21",
         "strb w23, [x28, #1048]",
         "strb wzr, [x28, #1049]",
         "strb w22, [x28, #1050]",
         "strb w24, [x28, #1054]",
-        "msr nzcv, x21",
         "add w21, w20, #0x1 (1)",
         "and w21, w21, #0x7",
         "strb w21, [x28, #1051]",
@@ -6509,11 +6509,11 @@
         "cset x24, eq",
         "orr w23, w23, w22",
         "orr w24, w24, w22",
+        "msr nzcv, x21",
         "strb w23, [x28, #1048]",
         "strb wzr, [x28, #1049]",
         "strb w22, [x28, #1050]",
         "strb w24, [x28, #1054]",
-        "msr nzcv, x21",
         "add w21, w20, #0x1 (1)",
         "and w21, w21, #0x7",
         "strb w21, [x28, #1051]",
@@ -6544,11 +6544,11 @@
         "cset x24, eq",
         "orr w23, w23, w22",
         "orr w24, w24, w22",
+        "msr nzcv, x21",
         "strb w23, [x28, #1048]",
         "strb wzr, [x28, #1049]",
         "strb w22, [x28, #1050]",
         "strb w24, [x28, #1054]",
-        "msr nzcv, x21",
         "add w21, w20, #0x1 (1)",
         "and w21, w21, #0x7",
         "strb w21, [x28, #1051]",
@@ -6579,11 +6579,11 @@
         "cset x24, eq",
         "orr w23, w23, w22",
         "orr w24, w24, w22",
+        "msr nzcv, x21",
         "strb w23, [x28, #1048]",
         "strb wzr, [x28, #1049]",
         "strb w22, [x28, #1050]",
         "strb w24, [x28, #1054]",
-        "msr nzcv, x21",
         "add w21, w20, #0x1 (1)",
         "and w21, w21, #0x7",
         "strb w21, [x28, #1051]",
@@ -6614,11 +6614,11 @@
         "cset x24, eq",
         "orr w23, w23, w22",
         "orr w24, w24, w22",
+        "msr nzcv, x21",
         "strb w23, [x28, #1048]",
         "strb wzr, [x28, #1049]",
         "strb w22, [x28, #1050]",
         "strb w24, [x28, #1054]",
-        "msr nzcv, x21",
         "add w21, w20, #0x1 (1)",
         "and w21, w21, #0x7",
         "strb w21, [x28, #1051]",
@@ -6649,11 +6649,11 @@
         "cset x24, eq",
         "orr w23, w23, w22",
         "orr w24, w24, w22",
+        "msr nzcv, x21",
         "strb w23, [x28, #1048]",
         "strb wzr, [x28, #1049]",
         "strb w22, [x28, #1050]",
         "strb w24, [x28, #1054]",
-        "msr nzcv, x21",
         "add w21, w20, #0x1 (1)",
         "and w21, w21, #0x7",
         "strb w21, [x28, #1051]",
@@ -6712,11 +6712,11 @@
         "cset x23, eq",
         "orr w22, w22, w21",
         "orr w23, w23, w21",
+        "msr nzcv, x20",
         "strb w22, [x28, #1048]",
         "strb wzr, [x28, #1049]",
         "strb w21, [x28, #1050]",
-        "strb w23, [x28, #1054]",
-        "msr nzcv, x20"
+        "strb w23, [x28, #1054]"
       ]
     },
     "ficomp word [rax]": {
@@ -6737,11 +6737,11 @@
         "cset x24, eq",
         "orr w23, w23, w22",
         "orr w24, w24, w22",
+        "msr nzcv, x20",
         "strb w23, [x28, #1048]",
         "strb wzr, [x28, #1049]",
         "strb w22, [x28, #1050]",
         "strb w24, [x28, #1054]",
-        "msr nzcv, x20",
         "add w20, w21, #0x1 (1)",
         "and w20, w20, #0x7",
         "strb w20, [x28, #1051]",
@@ -7220,11 +7220,11 @@
         "cset x24, eq",
         "orr w23, w23, w22",
         "orr w24, w24, w22",
+        "msr nzcv, x21",
         "strb w23, [x28, #1048]",
         "strb wzr, [x28, #1049]",
         "strb w22, [x28, #1050]",
         "strb w24, [x28, #1054]",
-        "msr nzcv, x21",
         "add w20, w20, #0x2 (2)",
         "and w20, w20, #0x7",
         "strb w20, [x28, #1051]",

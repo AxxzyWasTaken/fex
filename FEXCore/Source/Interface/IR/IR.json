@@ -3304,6 +3304,14 @@
         "HasSideEffects": true,
         "DestSize": "OpSize::i64Bit"
       },
+      "GPR = ReadStackTop": {
+        "Desc": [
+          "Returns the current x87 stack top without forcing virtual stack synchronization."
+        ],
+        "X87": true,
+        "HasSideEffects": true,
+        "DestSize": "OpSize::i64Bit"
+      },
       "StackForceSlow": {
         "Desc": [
           "Forces the slow path."

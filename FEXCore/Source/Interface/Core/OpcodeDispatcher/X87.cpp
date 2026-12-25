@@ -744,6 +744,10 @@ void OpDispatchBuilder::FTST(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::X87OpHelper(OpcodeArgs, FEXCore::IR::IROps IROp, bool ZeroC2) {
+  if (IROp == OP_F80FPREMSTACK || IROp == OP_F80FPREM1STACK) {
+    // FPREM/FPREM1 helpers write C0/C1/C3 directly to CpuState::flags.
+    FlushX87FlagCache(true);
+  }
   DeriveOp(Result, IROp, _F80SCALEStack());
   if (ZeroC2) {
     SetRFLAG<FEXCore::X86State::X87FLAG_C2_LOC>(Constant(0));
@@ -779,18 +783,26 @@ Ref OpDispatchBuilder::ReconstructFSW_Helper(Ref T) {
   auto Top = T ? T : GetX87Top();
   Ref FSW = _Lshl(OpSize::i64Bit, Top, Constant(11));
 
-  // We must construct the FSW from our various bits
-  auto C0 = GetRFLAG(FEXCore::X86State::X87FLAG_C0_LOC);
-  FSW = _Orlshl(OpSize::i64Bit, FSW, C0, 8);
+  // We must construct the FSW from our various bits (skipping C0..C3 known to be zero)
+  if (!IsX87FlagKnownZero(FEXCore::X86State::X87FLAG_C0_LOC)) {
+    auto C0 = GetRFLAG(FEXCore::X86State::X87FLAG_C0_LOC);
+    FSW = _Orlshl(OpSize::i64Bit, FSW, C0, 8);
+  }
 
-  auto C1 = GetRFLAG(FEXCore::X86State::X87FLAG_C1_LOC);
-  FSW = _Orlshl(OpSize::i64Bit, FSW, C1, 9);
+  if (!IsX87FlagKnownZero(FEXCore::X86State::X87FLAG_C1_LOC)) {
+    auto C1 = GetRFLAG(FEXCore::X86State::X87FLAG_C1_LOC);
+    FSW = _Orlshl(OpSize::i64Bit, FSW, C1, 9);
+  }
 
-  auto C2 = GetRFLAG(FEXCore::X86State::X87FLAG_C2_LOC);
-  FSW = _Orlshl(OpSize::i64Bit, FSW, C2, 10);
+  if (!IsX87FlagKnownZero(FEXCore::X86State::X87FLAG_C2_LOC)) {
+    auto C2 = GetRFLAG(FEXCore::X86State::X87FLAG_C2_LOC);
+    FSW = _Orlshl(OpSize::i64Bit, FSW, C2, 10);
+  }
 
-  auto C3 = GetRFLAG(FEXCore::X86State::X87FLAG_C3_LOC);
-  FSW = _Orlshl(OpSize::i64Bit, FSW, C3, 14);
+  if (!IsX87FlagKnownZero(FEXCore::X86State::X87FLAG_C3_LOC)) {
+    auto C3 = GetRFLAG(FEXCore::X86State::X87FLAG_C3_LOC);
+    FSW = _Orlshl(OpSize::i64Bit, FSW, C3, 14);
+  }
 
   auto IE = GetRFLAG(FEXCore::X86State::X87FLAG_IE_LOC);
   FSW = _Or(OpSize::i64Bit, FSW, IE);
@@ -802,7 +814,7 @@ Ref OpDispatchBuilder::ReconstructFSW_Helper(Ref T) {
 // There's no load Status Word instruction but you can load it through frstor
 // or fldenv.
 void OpDispatchBuilder::X87FNSTSW(OpcodeArgs, bool DestRAX) {
-  Ref TopValue = _SyncStackToSlow();
+  Ref TopValue = _ReadStackTop();
   Ref StatusWord = ReconstructFSW_Helper(TopValue);
   if (DestRAX) {
     StoreGPRRegister(X86State::REG_RAX, StatusWord, OpSize::i16Bit);
@@ -906,9 +918,6 @@ void OpDispatchBuilder::X87FXAM(OpcodeArgs) {
   Ref Result = ReducedPrecisionMode ? _Bfe(OpSize::i64Bit, 1, 63, Value) : _Bfe(OpSize::i64Bit, 1, 15, Value);
   SetRFLAG<FEXCore::X86State::X87FLAG_C1_LOC>(Result);
 
-  Ref NotEmpty = _StackValidTag(0);
-  Ref IsEmpty = _Xor(OpSize::i64Bit, NotEmpty, Constant(1));
-
   // Set C3, C2, C0 directly from the SDM FXAM class table:
   // +----------------------+----+----+----+
   // | Class                | C3 | C2 | C0 |
@@ -921,9 +930,9 @@ void OpDispatchBuilder::X87FXAM(OpcodeArgs) {
   // | Empty                | 1  | 0  | 1  |
   // | Denormal number      | 1  | 1  | 0  |
   // +----------------------+----+----+----+
-  Ref C0 {};
-  Ref C2 {};
-  Ref C3 {};
+  Ref C0NoEmpty {};
+  Ref C2IfValid {};
+  Ref C3NoEmpty {};
 
   if (ReducedPrecisionMode) {
     // 64-bit floats cannot represent x87 denormals or unsupported encodings.
@@ -934,14 +943,10 @@ void OpDispatchBuilder::X87FXAM(OpcodeArgs) {
     constexpr uint64_t ExponentMask = 0x7FF0'0000'0000'0000ULL;
     Ref ExpMaskConst = Constant(ExponentMask);
     Ref NoSignBit = _Bfe(OpSize::i64Bit, 63, 0, Value);
-    Ref IsInfOrNaN = Select01(OpSize::i64Bit, CondClass::UGE, NoSignBit, ExpMaskConst);
-    Ref IsZero = Select01(OpSize::i64Bit, CondClass::EQ, NoSignBit, Constant(0));
+    C0NoEmpty = Select01(OpSize::i64Bit, CondClass::UGE, NoSignBit, ExpMaskConst);
+    C3NoEmpty = Select01(OpSize::i64Bit, CondClass::EQ, NoSignBit, Constant(0));
     Ref NoSignMinusOne = Sub(OpSize::i64Bit, NoSignBit, Constant(1));
-    Ref IsNormalOrInf = Select01(OpSize::i64Bit, CondClass::ULT, NoSignMinusOne, ExpMaskConst);
-
-    C0 = _Or(OpSize::i64Bit, IsInfOrNaN, IsEmpty);
-    C2 = _And(OpSize::i64Bit, IsNormalOrInf, NotEmpty);
-    C3 = _Or(OpSize::i64Bit, IsZero, IsEmpty);
+    C2IfValid = Select01(OpSize::i64Bit, CondClass::ULT, NoSignMinusOne, ExpMaskConst);
   } else {
     // 80-bit extended precision:
     //   Zero | Denormal       <=> Exp == 0
@@ -962,10 +967,18 @@ void OpDispatchBuilder::X87FXAM(OpcodeArgs) {
     Ref IsDenormal = _And(OpSize::i64Bit, IsExpZero, MantissaNonZero);
     Ref JBitNotNaN = _Andn(OpSize::i64Bit, JBit, IsNaN);
 
-    C0 = _Or(OpSize::i64Bit, IsInfOrNaN, IsEmpty);
-    C2 = _And(OpSize::i64Bit, _Or(OpSize::i64Bit, IsDenormal, JBitNotNaN), NotEmpty);
-    C3 = _Or(OpSize::i64Bit, IsExpZero, IsEmpty);
+    C0NoEmpty = IsInfOrNaN;
+    C2IfValid = _Or(OpSize::i64Bit, IsDenormal, JBitNotNaN);
+    C3NoEmpty = IsExpZero;
   }
+
+  // Defer reading the stack valid tag until after the flag comparisons above so
+  // NotEmpty/IsEmpty do not stay live across peak GPR pressure.
+  Ref NotEmpty = _StackValidTag(0);
+  Ref IsEmpty = _Xor(OpSize::i64Bit, NotEmpty, Constant(1));
+  Ref C0 = _Or(OpSize::i64Bit, C0NoEmpty, IsEmpty);
+  Ref C2 = _And(OpSize::i64Bit, C2IfValid, NotEmpty);
+  Ref C3 = _Or(OpSize::i64Bit, C3NoEmpty, IsEmpty);
 
   SetRFLAG<FEXCore::X86State::X87FLAG_C0_LOC>(C0);
   SetRFLAG<FEXCore::X86State::X87FLAG_C2_LOC>(C2);

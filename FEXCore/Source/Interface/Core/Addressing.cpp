@@ -6,6 +6,7 @@
 #include "FEXCore/Utils/MathUtils.h"
 #include "Interface/IR/IR.h"
 
+#include <algorithm>
 #include <limits>
 
 namespace FEXCore::IR {
@@ -142,8 +143,7 @@ AddressMode SelectAddressMode(IREmitter* IREmit, const AddressMode& A, IR::OpSiz
                               bool Vector, IR::OpSize AccessSize, const AddrCacheContext* CacheCtx) {
   const auto Is32Bit = GPRSize == OpSize::i32Bit;
   const auto GPRSizeMatchesAddrSize = A.AddrSize == GPRSize;
-  const auto OffsetIndexToLargeFor32Bit = Is32Bit && (A.Offset <= -16384 || A.Offset >= 16384);
-  if (!GPRSizeMatchesAddrSize || OffsetIndexToLargeFor32Bit) {
+  if (!GPRSizeMatchesAddrSize) {
     // If address size doesn't match GPR size then no optimizations can occur.
     return {
       .Base = LoadEffectiveAddress(IREmit, A, GPRSize, true, false, CacheCtx),
@@ -179,7 +179,7 @@ AddressMode SelectAddressMode(IREmitter* IREmit, const AddressMode& A, IR::OpSiz
   //   LDAPUR/STLUR: [Reg + [-256,255]]
 
   const auto AccessSizeAsImm = OpSizeToSize(AccessSize);
-  auto FitsMemImm = [&](int64_t Offset) -> bool {
+  auto FitsRawMemImm = [&](int64_t Offset) -> bool {
     if (Offset == 0) {
       return true;
     }
@@ -190,8 +190,90 @@ AddressMode SelectAddressMode(IREmitter* IREmit, const AddressMode& A, IR::OpSiz
     const bool IsUnsignedScaled = Offset > 0 && (Offset & (AccessSizeAsImm - 1)) == 0 && (Offset / AccessSizeAsImm) <= 4095;
     return IsSIMM9 || IsUnsignedScaled;
   };
+  auto FitsMemImm = [&](int64_t Offset) -> bool {
+    if (Is32Bit && (Offset <= -16384 || Offset >= 16384)) {
+      return false;
+    }
+    return FitsRawMemImm(Offset);
+  };
+  const bool OffsetIn32BitGuardZone = !Is32Bit || (A.Offset > -16384 && A.Offset < 16384);
   const bool OffsetIsSIMM9 = A.Offset && A.Offset >= -256 && A.Offset <= 255;
-  const bool OffsetIsUnsignedScaled = A.Offset > 0 && (A.Offset & (AccessSizeAsImm - 1)) == 0 && (A.Offset / AccessSizeAsImm) <= 4095;
+  const bool OffsetIsUnsignedScaled =
+    A.Offset > 0 && OffsetIn32BitGuardZone && (A.Offset & (AccessSizeAsImm - 1)) == 0 && (A.Offset / AccessSizeAsImm) <= 4095;
+  const bool CanUseAnchor = !AtomicTSO || (!Vector && HostSupportsTSOImm9 && AccessSize <= OpSize::i64Bit);
+
+  // 32-bit constant absolute addressing (e.g. mov eax, [0x00481010]) anchor folding & caching.
+  // Reuses the 2-entry static-anchor cache (unused for RIP-relative in 32-bit mode) so globals
+  // never evict base+offset stack/struct anchors. Because both Anchor and Target are unsigned
+  // 32-bit constants >= 0x10000 with Anchor + Residual == Target <= 0xFFFF'FFFF, the 64-bit
+  // address computation [Anchor, #Residual] cannot wrap around 32-bit bounds.
+  if (Is32Bit && !A.HasBase() && !A.HasIndex() && !A.Segment && A.Offset != 0 && AccessSize <= OpSize::i128Bit) {
+    const uint32_t Addr = static_cast<uint32_t>(A.Offset);
+    if (Addr >= 0x10000U) {
+      const AddrBaseCache::AnchorKey BaseKey {
+        .BaseVer = 0,
+        .BaseGPR = AddressMode::Abs32AnchorGPR,
+        .GPRSize = GPRSize,
+        .AnchorOffset = 0,
+      };
+      const int64_t Target = static_cast<int64_t>(Addr);
+      if (CacheCtx && CacheCtx->Cache && A.Cacheable) {
+        int64_t HitResidual = 0;
+        if (Ref Anchor = CacheCtx->Cache->LookupRIPAnchorInRange(BaseKey, Target, CacheCtx->InstIndex, FitsRawMemImm, HitResidual)) {
+          return {
+            .Base = Anchor,
+            .Index = HitResidual != 0 ? IREmit->Constant(HitResidual) : IREmit->Invalid(),
+            .IndexType = MemOffsetType::SXTX,
+            .IndexScale = 1,
+          };
+        }
+      }
+
+      // Fast 1-instruction 64 KiB aligned anchor (`movz w, #hi, lsl #16`) when the low 16 bits
+      // fold directly into the ARM64 load/store immediate: cuts single global accesses 3 -> 2 insns.
+      const uint32_t HiAnchor = Addr & ~0xFFFFU;
+      const int64_t LoResidual = static_cast<int64_t>(Addr & 0xFFFFU);
+      if (FitsRawMemImm(LoResidual)) {
+        Ref Anchor = IREmit->Constant(HiAnchor);
+        if (CacheCtx && CacheCtx->Cache && A.Cacheable) {
+          AddrBaseCache::AnchorKey Key = BaseKey;
+          Key.AnchorOffset = static_cast<int64_t>(HiAnchor);
+          CacheCtx->Cache->InsertRIPAnchor(Key, Anchor, CacheCtx->InstIndex);
+        }
+        return {
+          .Base = Anchor,
+          .Index = LoResidual != 0 ? IREmit->Constant(LoResidual) : IREmit->Invalid(),
+          .IndexType = MemOffsetType::SXTX,
+          .IndexScale = 1,
+        };
+      }
+
+      // Fallback aligned window anchor (2 insns mov+movk on miss = 0 regression vs baseline,
+      // 1-insn hit for all subsequent accesses within the window).
+      if (CanUseAnchor && CacheCtx && CacheCtx->Cache && A.Cacheable) {
+        uint32_t WindowAnchor = 0;
+        if (!AtomicTSO && (Addr & (AccessSizeAsImm - 1)) == 0) {
+          const uint32_t WindowSize = static_cast<uint32_t>(std::min<uint64_t>(static_cast<uint64_t>(AccessSizeAsImm) * 4096ULL, 0x10000ULL));
+          WindowAnchor = Addr & ~(WindowSize - 1U);
+        } else {
+          WindowAnchor = Addr & ~0xFFU;
+        }
+        const int64_t Residual = static_cast<int64_t>(Addr - WindowAnchor);
+        if (WindowAnchor >= 0x10000U && FitsRawMemImm(Residual)) {
+          Ref Anchor = IREmit->Constant(WindowAnchor);
+          AddrBaseCache::AnchorKey Key = BaseKey;
+          Key.AnchorOffset = static_cast<int64_t>(WindowAnchor);
+          CacheCtx->Cache->InsertRIPAnchor(Key, Anchor, CacheCtx->InstIndex);
+          return {
+            .Base = Anchor,
+            .Index = Residual != 0 ? IREmit->Constant(Residual) : IREmit->Invalid(),
+            .IndexType = MemOffsetType::SXTX,
+            .IndexScale = 1,
+          };
+        }
+      }
+    }
+  }
 
   // 4 KB page-aligned RIP-relative anchor caching for 64-bit IAT/global loads & stores.
   // Because page-aligned relocation shifts Entry by multiples of 4096, PageResidual = (TargetAddr & 0xFFF)
@@ -253,23 +335,23 @@ AddressMode SelectAddressMode(IREmitter* IREmit, const AddressMode& A, IR::OpSiz
   }
 
   // Anchor caching for large/negative offsets on single-base, SIB (base + index*scale),
-  // and segment-prefixed addresses:
+  // and segment-prefixed addresses (both 64-bit and 32-bit; 32-bit strictly enforces the
+  // (-16384, +16384) guard-zone bound on every residual while wrapping the anchor modulo 2^32):
   // 0. Range-based hit: reuse any live cached anchor for the same base/index/segment whose
   //    residual directly folds into the ARM64 load/store immediate.
   // 1. 256-byte aligned anchor + SIMM9 residual [0, 255] when the anchor fits a 1-instruction
   //    ADD/SUB immediate (non-TSO <= 16B and LRCPC2 TSO GPR <= 8B).
-  // 2. Access-size scaled-window anchor (4 KiB..64 KiB, aligned to a 4 KiB multiple so ADD/SUB
-  //    imm12<<12 stays 1 instruction, falling back to 4 KiB at the +-16 MiB boundary) + aligned
-  //    unsigned-scaled residual [0, 4095 * AccessSize] for aligned non-TSO offsets.
+  // 2. Access-size scaled-window anchor (4 KiB..64 KiB, clamped to 16 KiB on 32-bit, aligned to
+  //    a 4 KiB multiple so ADD/SUB imm12<<12 stays 1 instruction, falling back to 4 KiB at the
+  //    +-16 MiB boundary) + aligned unsigned-scaled residual for aligned non-TSO offsets.
   // 3. 4 KiB page-boundary anchor + negative SIMM9 residual [-256, -1] for offsets just below
   //    a 4 KiB multiple (e.g. [rbp - 0x1008] or unaligned [rbx + 0x1FF4]) on both non-TSO and
   //    LRCPC2 TSO, reusing the same 4 KiB anchor across the page boundary.
-  const bool CanUseAnchor = !AtomicTSO || (!Vector && HostSupportsTSOImm9 && AccessSize <= OpSize::i64Bit);
   const bool OffsetAlreadyFolds =
     AtomicTSO ? (!Vector && HostSupportsTSOImm9 && OffsetIsSIMM9) : (OffsetIsSIMM9 || OffsetIsUnsignedScaled);
   const bool HasAnyComponent = A.HasBase() || A.HasIndex() || A.Segment != nullptr;
-  if (CanUseAnchor && !Is32Bit && GPRSizeMatchesAddrSize && !OffsetAlreadyFolds && A.Offset != 0 &&
-      HasAnyComponent && AccessSize <= OpSize::i128Bit && CacheCtx && CacheCtx->Cache && A.Cacheable) {
+  if (CanUseAnchor && GPRSizeMatchesAddrSize && !OffsetAlreadyFolds && A.Offset != 0 && HasAnyComponent && AccessSize <= OpSize::i128Bit &&
+      CacheCtx && CacheCtx->Cache && A.Cacheable) {
     const bool HasValidBase = !A.HasBase() || A.BaseGPR < CacheCtx->Cache->GPRVersion.size();
     const bool HasValidIndex = !A.HasIndex() || A.IndexGPR < CacheCtx->Cache->GPRVersion.size();
     const bool HasValidSeg = !A.Segment || A.SegmentPrefix != 0;
@@ -310,14 +392,19 @@ AddressMode SelectAddressMode(IREmitter* IREmit, const AddressMode& A, IR::OpSiz
 
       // Tier 1: 256-byte aligned anchor with SIMM9 residual in [0, 255].
       const int64_t Anchor256 = A.Offset & ~0xFFLL;
+      const int64_t MaxTier2Residual =
+        Is32Bit ? std::min<int64_t>(static_cast<int64_t>(AccessSizeAsImm) * 4095LL, 16384LL - static_cast<int64_t>(AccessSizeAsImm)) :
+                  static_cast<int64_t>(AccessSizeAsImm) * 4095LL;
       if (FitsImmAddSub(Anchor256)) {
         AnchorOffset = Anchor256;
         Residual = A.Offset - AnchorOffset;
-      } else if (!AtomicTSO && (A.Offset & (AccessSizeAsImm - 1)) == 0 &&
-                 A.Offset >= -MaxPageAnchorOffset && A.Offset <= (MaxPageAnchorOffset + static_cast<int64_t>(AccessSizeAsImm) * 4095)) {
-        // Tier 2: Access-size scaled-window anchor (4 KiB..64 KiB) with aligned unsigned-scaled residual
-        // in [0, 4095 * AccessSize], falling back to 4 KiB page alignment near the +-16 MiB limit.
-        const int64_t WindowMask = static_cast<int64_t>(AccessSizeAsImm) * 4096LL - 1;
+      } else if (!AtomicTSO && (A.Offset & (AccessSizeAsImm - 1)) == 0 && A.Offset >= -MaxPageAnchorOffset &&
+                 A.Offset <= (MaxPageAnchorOffset + MaxTier2Residual)) {
+        // Tier 2: Access-size scaled-window anchor (4 KiB..64 KiB, clamped to 16 KiB on 32-bit)
+        // with aligned unsigned-scaled residual, falling back to 4 KiB page alignment near +-16 MiB.
+        const int64_t WindowSize = Is32Bit ? std::min<int64_t>(static_cast<int64_t>(AccessSizeAsImm) * 4096LL, 16384LL) :
+                                             static_cast<int64_t>(AccessSizeAsImm) * 4096LL;
+        const int64_t WindowMask = WindowSize - 1;
         const int64_t WindowAnchor = A.Offset & ~WindowMask;
         if (FitsImmAddSub(WindowAnchor) && FitsMemImm(A.Offset - WindowAnchor)) {
           AnchorOffset = WindowAnchor;
@@ -329,8 +416,7 @@ AddressMode SelectAddressMode(IREmitter* IREmit, const AddressMode& A, IR::OpSiz
             Residual = A.Offset - AnchorOffset;
           }
         }
-      } else if (A.Offset >= -(MaxPageAnchorOffset + 256) && A.Offset <= (MaxPageAnchorOffset - 1) &&
-                 (A.Offset & 0xFFFLL) >= 0xF00LL) {
+      } else if (A.Offset >= -(MaxPageAnchorOffset + 256) && A.Offset <= (MaxPageAnchorOffset - 1) && (A.Offset & 0xFFFLL) >= 0xF00LL) {
         // Tier 3: 4 KiB page-boundary anchor with negative SIMM9 residual in [-256, -1].
         const int64_t BoundaryAnchor = (A.Offset & ~0xFFFLL) + 0x1000LL;
         if (FitsImmAddSub(BoundaryAnchor)) {

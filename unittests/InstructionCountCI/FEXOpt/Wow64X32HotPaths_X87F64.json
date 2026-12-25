@@ -1,0 +1,232 @@
+{
+  "Features": {
+    "Env": {
+      "FEX_X87REDUCEDPRECISION": "1"
+    },
+    "Bitness": 32,
+    "EnabledHostFeatures": [
+      "FLAGM",
+      "FLAGM2"
+    ],
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "RPRES",
+      "AFP"
+    ]
+  },
+  "Comment": [
+    "32-bit x87 reduced-precision (F64) hot paths verifying ReadStackTop and C0-C3 flag caching."
+  ],
+  "Instructions": {
+    "32-bit x87 f64 live stack fcom fnstsw preserves virtual stack": {
+      "x86InstructionCount": 6,
+      "ExpectedInstructionCount": 33,
+      "x86Insts": [
+        "fld dword [eax]",
+        "fld dword [ecx]",
+        "fcom st1",
+        "fnstsw ax",
+        "faddp st1, st0",
+        "fstp dword [edx]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr s2, [x4]",
+        "fcvt d2, s2",
+        "ldr s3, [x7]",
+        "fcvt d3, s3",
+        "mrs x20, nzcv",
+        "fcmp d3, d2",
+        "cset x21, vs",
+        "axflag",
+        "cset x22, lo",
+        "cset x23, eq",
+        "msr nzcv, x20",
+        "ldrb w20, [x28, #1051]",
+        "add w12, w20, #0x6 (6)",
+        "and w12, w12, #0x7",
+        "lsl x12, x12, #11",
+        "orr x12, x12, x22, lsl #8",
+        "orr x12, x12, x21, lsl #10",
+        "orr x12, x12, x23, lsl #14",
+        "ldrb w13, [x28, #1040]",
+        "orr x12, x12, x13",
+        "bfxil x4, x12, #0, #16",
+        "fadd d2, d2, d3",
+        "fcvt s2, d2",
+        "str s2, [x5]",
+        "strb w22, [x28, #1048]",
+        "strb wzr, [x28, #1049]",
+        "strb w21, [x28, #1050]",
+        "strb w23, [x28, #1054]",
+        "ldrb w21, [x28, #1202]",
+        "mov w22, #0x3f3f",
+        "lsl w20, w22, w20",
+        "and w20, w21, w20, lsr #8",
+        "strb w20, [x28, #1202]"
+      ]
+    },
+    "32-bit x87 f64 fld fcomp fnstsw test": {
+      "x86InstructionCount": 6,
+      "ExpectedInstructionCount": 29,
+      "x86Insts": [
+        "fld dword [eax]",
+        "fld dword [ecx]",
+        "fcompp",
+        "fnstsw ax",
+        "test ah, 0x41",
+        "nop"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr s2, [x4]",
+        "fcvt d2, s2",
+        "ldr s3, [x7]",
+        "fcvt d3, s3",
+        "fcmp d3, d2",
+        "cset x20, vs",
+        "axflag",
+        "cset x21, lo",
+        "cset x22, eq",
+        "ldrb w23, [x28, #1051]",
+        "lsl x12, x23, #11",
+        "orr x12, x12, x21, lsl #8",
+        "orr x12, x12, x20, lsl #10",
+        "orr x12, x12, x22, lsl #14",
+        "ldrb w13, [x28, #1040]",
+        "orr x12, x12, x13",
+        "bfxil x4, x12, #0, #16",
+        "mov w12, #0x41",
+        "and w26, w12, w4, lsr #8",
+        "cmp w26, #0x0 (0)",
+        "strb w21, [x28, #1048]",
+        "strb wzr, [x28, #1049]",
+        "strb w20, [x28, #1050]",
+        "strb w22, [x28, #1054]",
+        "ldrb w20, [x28, #1202]",
+        "mov w21, #0x3f3f",
+        "lsl w21, w21, w23",
+        "and w20, w20, w21, lsr #8",
+        "strb w20, [x28, #1202]"
+      ]
+    },
+    "32-bit x87 f64 fld ftst fnstsw fstp": {
+      "x86InstructionCount": 5,
+      "ExpectedInstructionCount": 30,
+      "x86Insts": [
+        "fld dword [eax]",
+        "ftst",
+        "fnstsw ax",
+        "fstp st0",
+        "test ah, 0x40"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr s2, [x4]",
+        "fcvt d2, s2",
+        "movi v3.2d, #0x0",
+        "fcmp d2, d3",
+        "cset x20, vs",
+        "axflag",
+        "cset x21, lo",
+        "cset x22, eq",
+        "ldrb w23, [x28, #1051]",
+        "add w23, w23, #0x7 (7)",
+        "and w23, w23, #0x7",
+        "lsl x12, x23, #11",
+        "orr x12, x12, x21, lsl #8",
+        "orr x12, x12, x20, lsl #10",
+        "orr x12, x12, x22, lsl #14",
+        "ldrb w13, [x28, #1040]",
+        "orr x12, x12, x13",
+        "bfxil x4, x12, #0, #16",
+        "lsr w12, w4, #8",
+        "and w26, w12, #0x40",
+        "cmp w26, #0x0 (0)",
+        "strb w21, [x28, #1048]",
+        "strb wzr, [x28, #1049]",
+        "strb w20, [x28, #1050]",
+        "strb w22, [x28, #1054]",
+        "ldrb w20, [x28, #1202]",
+        "mov w21, #0x1",
+        "lsl w21, w21, w23",
+        "bic w20, w20, w21",
+        "strb w20, [x28, #1202]"
+      ]
+    },
+    "32-bit x87 f64 repeated fxch collapses dead C1 stores": {
+      "x86InstructionCount": 7,
+      "ExpectedInstructionCount": 10,
+      "x86Insts": [
+        "fld dword [eax]",
+        "fld dword [ecx]",
+        "fxch st1",
+        "fadd st0, st1",
+        "fxch st1",
+        "fstp dword [edx]",
+        "fstp st0"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr s2, [x4]",
+        "ldr s3, [x7]",
+        "str s3, [x5]",
+        "strb wzr, [x28, #1049]",
+        "ldrb w20, [x28, #1051]",
+        "ldrb w21, [x28, #1202]",
+        "mov w22, #0x3f3f",
+        "lsl w20, w22, w20",
+        "and w20, w21, w20, lsr #8",
+        "strb w20, [x28, #1202]"
+      ]
+    },
+    "32-bit x87 f64 fxam fnstsw reuses cached C0-C3": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 39,
+      "x86Insts": [
+        "fld dword [eax]",
+        "fxam",
+        "fnstsw ax",
+        "fstp st0"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr s2, [x4]",
+        "fcvt d2, s2",
+        "mov x20, v2.d[0]",
+        "lsr x21, x20, #63",
+        "mov x22, #0x7ff0000000000000",
+        "ubfx x20, x20, #0, #63",
+        "mrs x23, nzcv",
+        "cmp x20, x22",
+        "cset x12, hs",
+        "cmp x20, #0x0 (0)",
+        "cset x13, eq",
+        "sub x20, x20, #0x1 (1)",
+        "cmp x20, x22",
+        "cset x20, lo",
+        "mov w22, #0x1",
+        "eor x14, x22, #0x1",
+        "orr x12, x12, x14",
+        "and x20, x20, x22",
+        "orr x13, x13, x14",
+        "msr nzcv, x23",
+        "ldrb w23, [x28, #1051]",
+        "add w23, w23, #0x7 (7)",
+        "and w23, w23, #0x7",
+        "lsl x14, x23, #11",
+        "orr x14, x14, x12, lsl #8",
+        "orr x14, x14, x21, lsl #9",
+        "orr x14, x14, x20, lsl #10",
+        "orr x14, x14, x13, lsl #14",
+        "ldrb w15, [x28, #1040]",
+        "orr x14, x14, x15",
+        "bfxil x4, x14, #0, #16",
+        "strb w12, [x28, #1048]",
+        "strb w21, [x28, #1049]",
+        "strb w20, [x28, #1050]",
+        "strb w13, [x28, #1054]",
+        "ldrb w20, [x28, #1202]",
+        "lsl w21, w22, w23",
+        "bic w20, w20, w21",
+        "strb w20, [x28, #1202]"
+      ]
+    }
+  }
+}

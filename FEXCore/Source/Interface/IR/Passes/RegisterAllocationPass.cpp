@@ -957,9 +957,11 @@ bool ConstrainedRAPass::TryPostRAMerge(Ref LastNode, Ref CodeNode, IROp_Header* 
 
     // Allow intra-instruction pairing for all supported sizes, and ascending-only
     // cross-instruction pairing (Offset1 then Offset2 = Offset1 + Size) for 32/64/128-bit
-    // FPR and 64-bit GPR loads using the RSP stack base (e.g. Windows x64 xmm6-xmm15,
-    // scalar float/double spills, and callee-saved GPR epilogues / stack reloads).
-    // ARM64 ldp s/d zero-extends upper vector lanes identically to ldr s/d. Keeping
+    // FPR and 32/64-bit GPR loads using the RSP stack base (e.g. Windows x64 xmm6-xmm15,
+    // scalar float/double spills, and 32-bit/64-bit callee-saved GPR epilogues / stack reloads).
+    // ARM64 ldp s/d zero-extends upper vector lanes identically to ldr s/d, and ldp w1, w2
+    // zero-extends 32-bit GPRs identically to ldr w while staying within the 7-bit scaled
+    // offset range [-256, +252] (well inside the 16 KiB 32-bit guard zone). Keeping
     // pairing strictly ascending guarantees Rt1 always corresponds to the earlier x86
     // access and Rt2 to the later one, preserving x86-TSO / C++11 release-acquire order on
     // Apple Silicon Hardware TSO hosts even for escaped stack synchronization structs.
@@ -967,7 +969,7 @@ bool ConstrainedRAPass::TryPostRAMerge(Ref LastNode, Ref CodeNode, IROp_Header* 
     // SEH fault attribution issues. LoadMemTSO is never paired.
     const auto* Load = IROp->C<IROp_LoadMem>();
     const auto* LastLoad = LastOp->C<IROp_LoadMem>();
-    const bool IsStackPairable = Load->Class == RegClass::FPR || (Load->Class == RegClass::GPR && IROp->Size == OpSize::i64Bit);
+    const bool IsStackPairable = IsSupportedMemPairOp(Load->Class, IROp->Size);
 
     if (LastOp->Size == IROp->Size && LastLoad->Class == Load->Class && IsSupportedMemPairOp(Load->Class, IROp->Size) &&
         LastLoad->Addr.IsImmediate() && Load->Addr.IsImmediate()) {
@@ -999,16 +1001,16 @@ bool ConstrainedRAPass::TryPostRAMerge(Ref LastNode, Ref CodeNode, IROp_Header* 
   } else if (IROp->Op == OP_STOREMEM && LastOp->Op == OP_STOREMEM) {
     // Allow intra-instruction pairing for all supported sizes, and ascending-only
     // cross-instruction pairing (Offset1 then Offset2 = Offset1 + Size) for 32/64/128-bit
-    // FPR and 64-bit GPR stores using the RSP stack base (e.g. Windows x64 xmm6-xmm15,
-    // scalar float/double spills, and callee-saved GPR prologues / stack spills). Keeping
-    // pairing strictly ascending guarantees Rt1 always corresponds to the earlier x86 access
+    // FPR and 32/64-bit GPR stores using the RSP stack base (e.g. Windows x64 xmm6-xmm15,
+    // scalar float/double spills, and 32-bit/64-bit callee-saved GPR prologues / stack spills).
+    // Keeping pairing strictly ascending guarantees Rt1 always corresponds to the earlier x86 access
     // and Rt2 to the later one, preserving x86-TSO / C++11 release-acquire order on
     // Apple Silicon Hardware TSO hosts even for escaped stack synchronization structs.
     // Restricting cross-instruction pairing to RSP (never RBP) also avoids non-stack
     // SEH fault attribution issues. StoreMemTSO is never paired.
     const auto* Store = IROp->C<IROp_StoreMem>();
     const auto* LastStore = LastOp->C<IROp_StoreMem>();
-    const bool IsStackPairable = Store->Class == RegClass::FPR || (Store->Class == RegClass::GPR && IROp->Size == OpSize::i64Bit);
+    const bool IsStackPairable = IsSupportedMemPairOp(Store->Class, IROp->Size);
 
     if (LastOp->Size == IROp->Size && LastStore->Class == Store->Class && IsSupportedMemPairOp(Store->Class, IROp->Size) &&
         LastStore->Addr.IsImmediate() && Store->Addr.IsImmediate()) {
