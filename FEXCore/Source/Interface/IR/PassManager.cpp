@@ -82,6 +82,7 @@ void PassManager::AddDefaultPasses(Context::ContextImpl* ctx) {
     InsertPass(CreateDeadFlagCalculationEliminination(ctx->HostFeatures.SupportsAPFLG, ctx->HostFeatures.SupportsCSSC,
                                                       ctx->HostFeatures.SupportsSHA3, ctx->HostFeatures.SupportsAFP,
                                                       ctx->HostFeatures.SupportsSVE256()));
+    InsertPass(CreateLocalMemoryForwardingPass(ctx->HostFeatures.SupportsSVE256(), ctx->HostFeatures.SupportsAFP))->SkipIfQuick = true;
     InsertPass(CreatePartialRegisterBfiEliminationPass())->SkipIfQuick = true;
     if (ctx->HostFeatures.SupportsAtomics) {
       InsertPass(CreateAtomicConstantFoldPass())->SkipIfQuick = true;

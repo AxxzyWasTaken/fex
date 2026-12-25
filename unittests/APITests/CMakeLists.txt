@@ -27,6 +27,7 @@ set(TESTS
   InlineSMCChecks
   InterruptableConditionVariable
   LazyAFP
+  LocalMemoryForwarding
   LookupCacheL1
   MemoryNotifyLock
   MissingBlocks
@@ -137,6 +138,7 @@ target_include_directories(DiskCache PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source
 target_include_directories(HardwareTSO PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(InlineSMCChecks PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(LazyAFP PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(LocalMemoryForwarding PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(LookupCacheL1 PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(MissingBlocks PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(PatchableDataMasks PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
@@ -155,6 +157,7 @@ if (ENABLE_VIXL_DISASSEMBLER OR ENABLE_VIXL_SIMULATOR)
   target_link_libraries(Arm64ECFusedEntry PRIVATE vixl::vixl)
   target_link_libraries(BlockLayout PRIVATE vixl::vixl)
   target_link_libraries(ColdBranchStubs PRIVATE vixl::vixl)
+  target_link_libraries(LocalMemoryForwarding PRIVATE vixl::vixl)
   target_link_libraries(PatchableDataMasks PRIVATE vixl::vixl)
   target_link_libraries(VectorMemPair PRIVATE vixl::vixl)
 endif()
@@ -163,6 +166,7 @@ if (ENABLE_VIXL_SIMULATOR)
   target_compile_definitions(Arm64ECFusedEntry PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(BlockLayout PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(ColdBranchStubs PRIVATE VIXL_SIMULATOR=1)
+  target_compile_definitions(LocalMemoryForwarding PRIVATE VIXL_SIMULATOR=1)
 endif()
 
 add_custom_target(api_tests

@@ -251,7 +251,7 @@
         "mov x27, x8",
         "mov x8, x26",
         "stur w7, [x9, #-68]",
-        "ldur w4, [x9, #-68]",
+        "mov w4, w7",
         "ldr s2, [x4]",
         "stur s2, [x9, #-64]",
         "ldur w7, [x9, #-68]",

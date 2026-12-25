@@ -1,0 +1,64 @@
+{
+  "Features": {
+    "Bitness": 32,
+    "EnabledHostFeatures": [
+      "FLAGM",
+      "FLAGM2"
+    ],
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "RPRES",
+      "AFP",
+      "MOPS"
+    ]
+  },
+  "Comment": [
+    "Verify 32-bit intra-block store-to-load forwarding and redundant load",
+    "elimination on EBP-relative frames and 32-bit pointers."
+  ],
+  "Instructions": {
+    "32-bit EBP frame disjoint stores and reloads": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "mov [ebp - 0x10], eax",
+        "mov [ebp - 0x0c], edx",
+        "mov ebx, [ebp - 0x10]",
+        "mov ecx, [ebp - 0x0c]"
+      ],
+      "ExpectedArm64ASM": [
+        "stur w4, [x9, #-16]",
+        "stur w5, [x9, #-12]",
+        "mov w6, w4",
+        "mov w7, w5"
+      ]
+    },
+    "32-bit redundant load elimination": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "mov eax, [edi + 0x10]",
+        "mov ecx, [edi + 0x10]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr w4, [x11, #16]",
+        "mov x7, x4"
+      ]
+    },
+    "32-bit seqlock intervening load preserves second load": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "mov eax, [edi]",
+        "mov ecx, [edi + 4]",
+        "mov edx, [edi]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr w4, [x11]",
+        "ldr w7, [x11, #4]",
+        "ldr w5, [x11]"
+      ]
+    }
+  }
+}
