@@ -1437,9 +1437,10 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
   if (!HasBoundedExecRange && (TargetRIP & FEXCore::Utils::FEX_PAGE_MASK) != CallPage) {
     return false;
   }
-  if (TotalInstructions + MAX_INLINED_LEAF_BODY_INSNS > MaxInst || DecodedSize >= DefaultDecodedBufferSize) {
+  if (TotalInstructions >= MaxInst || DecodedSize >= DefaultDecodedBufferSize) {
     return false;
   }
+  const size_t MaxBodyInsns = std::min<size_t>(MAX_INLINED_LEAF_BODY_INSNS, MaxInst - TotalInstructions);
 
   auto IsMemOperand = [](const X86Tables::DecodedOperand& Op) -> bool {
     return Op.IsGPRDirect() || Op.IsGPRIndirect() || Op.IsGPRIndirectRelocation() || Op.IsRIPRelative() || Op.IsRIPRelativeRelocation() ||
@@ -1470,15 +1471,20 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
     }
     constexpr auto ForbiddenFlags = X86Tables::InstFlags::FLAGS_BLOCK_END | X86Tables::InstFlags::FLAGS_SETS_RIP |
                                     X86Tables::InstFlags::FLAGS_CALL | X86Tables::InstFlags::FLAGS_MEM_OFFSET |
-                                    X86Tables::InstFlags::FLAGS_POP;
+                                    X86Tables::InstFlags::FLAGS_POP | X86Tables::InstFlags::FLAGS_VEX_VSIB;
     if ((Info->Flags & ForbiddenFlags) != 0) {
+      return false;
+    }
+    // Reject all MMX instructions so x87/MMX mode state is never touched.
+    if (HAS_XMM_SUBFLAG(Info->Flags, X86Tables::InstFlags::FLAGS_SF_MMX_DST) ||
+        HAS_XMM_SUBFLAG(Info->Flags, X86Tables::InstFlags::FLAGS_SF_MMX_SRC)) {
       return false;
     }
     if ((Info->Flags & X86Tables::InstFlags::FLAGS_DEBUG_MEM_ACCESS) != 0 && Info != &X86Tables::SecondBaseOps[0xA3]) {
       return false;
     }
     constexpr auto ForbiddenDecodeFlags = X86Tables::DecodeFlags::FLAG_LOCK | X86Tables::DecodeFlags::FLAG_REP_PREFIX |
-                                          X86Tables::DecodeFlags::FLAG_REPNE_PREFIX;
+                                          X86Tables::DecodeFlags::FLAG_REPNE_PREFIX | X86Tables::DecodeFlags::FLAG_VSIB_BYTE;
     if ((Inst.Flags & ForbiddenDecodeFlags) != 0) {
       return false;
     }
@@ -1491,8 +1497,9 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
     }
     const bool InPrimaryGroup = InTable(Info, X86Tables::PrimaryInstGroupOps);
     const bool InSecondGroup = InTable(Info, X86Tables::SecondInstGroupOps);
-    // Group instructions encode the opcode extension in ModRM.reg, which NormalOp places in
-    // Src[0] even though it is not a GPR operand (e.g. ModRM.reg == 4 for SHL/AND/BT is not REG_RSP).
+    // Legacy group instructions encode the opcode extension in ModRM.reg, which NormalOp places in
+    // Src[0] even though it is not a GPR operand (e.g. ModRM.reg == 4 for SHL/AND/BT/PSRAW is not REG_RSP).
+    // VEX group instructions place VEX.vvvv in Dest and ModRM.rm in Src[0], so Src[0] must be checked.
     const bool Src0IsGroupExt = (InPrimaryGroup || InSecondGroup) && (Info->Flags & X86Tables::InstFlags::FLAGS_SF_MOD_DST) != 0;
     for (size_t s = 0; s < std::size(Inst.Src); ++s) {
       if (s == 0 && Src0IsGroupExt) {
@@ -1505,12 +1512,17 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
       }
     }
 
-    // Strict allow-list of pure non-faulting / read-only ALU, LEA, GPR/scalar-FP MOV, bit/shift,
-    // CMOVcc/SETcc, non-div IMUL/MUL, and NOP instructions. Rejects segment-reg moves (0x8C/0x8E),
-    // CLI/STI (0xFA/0xFB), INS/OUTS (0x6C-0x6F), MASKMOVQ/MASKMOVDQU/VMASKMOVDQU (0F F7 / VEX),
-    // DIV/IDIV, string ops, traps, system ops, x87, and any instruction with implicit memory writes.
+    // Strict allow-list of pure non-faulting / read-only GPR ALU, LEA, MOV, bit/shift, CMOVcc/SETcc,
+    // non-div IMUL/MUL, NOP, SSE/SSE2/SSE3/SSSE3/SSE4.1, AVX/AVX2/FMA3/F16C, and BMI1/BMI2 instructions.
+    // Explicitly rejects segment-reg moves (0x8C/0x8E), CLI/STI, INS/OUTS, MASKMOV*/VMASKMOV*/VPMASKMOV*,
+    // VPGATHER*/VGATHER*, LDMXCSR/STMXCSR/VLDMXCSR/VSTMXCSR, crypto/host-feature-gated ops (AES/SHA/PCLMUL/CRC32),
+    // MMX/x87, DIV/IDIV, string ops, traps, system ops, and any instruction with implicit memory writes.
     if (Info == &X86Tables::BaseOps[0x63].OpcodeDispatcher.Indirect[1]) {
       return true; // 64-bit MOVSXD
+    }
+    if (Info == &X86Tables::H0F3ATableOps[0x316].OpcodeDispatcher.Indirect[1] ||
+        Info == &X86Tables::H0F3ATableOps[0x322].OpcodeDispatcher.Indirect[1]) {
+      return true; // 64-bit PEXTRQ / PINSRQ (memory Dest already rejected above)
     }
 
     if (InTable(Info, X86Tables::BaseOps)) {
@@ -1573,10 +1585,25 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
 
     if (InTable(Info, X86Tables::SecondBaseOps)) {
       switch (Inst.OPRaw) {
+      case 0x10:          // MOVUPS xmm, xmm/m128
+      case 0x11:          // MOVUPS xmm, xmm (memory Dest rejected above)
+      case 0x12:          // MOVLPS xmm, m64 / MOVHLPS xmm, xmm
+      case 0x14:          // UNPCKLPS
+      case 0x15:          // UNPCKHPS
+      case 0x16:          // MOVHPS xmm, m64 / MOVLHPS xmm, xmm
       case 0x1F:          // Multi-byte NOP
+      case 0x28:          // MOVAPS xmm, xmm/m128
+      case 0x29:          // MOVAPS xmm, xmm (memory Dest rejected above)
+      case 0x2E:          // UCOMISS
+      case 0x2F:          // COMISS
       case 0x40 ... 0x4F: // CMOVcc
+      case 0x50 ... 0x5F: // MOVMSKPS/SQRTPS/RSQRTPS/RCPPS/ANDPS/ANDNPS/ORPS/XORPS/ADDPS/MULPS/CVTPS2PD/CVTDQ2PS/SUBPS/MINPS/DIVPS/MAXPS
       case 0x90 ... 0x9F: // SETcc
-      case 0xA3:          // BT reg, reg (memory Dest already rejected above)
+      case 0xA3:          // BT reg, reg (memory Dest rejected above)
+      case 0xA4:          // SHLD imm8
+      case 0xA5:          // SHLD cl
+      case 0xAC:          // SHRD imm8
+      case 0xAD:          // SHRD cl
       case 0xAF:          // IMUL r, r/m
       case 0xB6:          // MOVZX r, r/m8
       case 0xB7:          // MOVZX r, r/m16
@@ -1584,6 +1611,8 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
       case 0xBD:          // BSR
       case 0xBE:          // MOVSX r, r/m8
       case 0xBF:          // MOVSX r, r/m16
+      case 0xC2:          // CMPPS
+      case 0xC6:          // SHUFPS
       case 0xC8 ... 0xCF: // BSWAP
         return true;
       default:
@@ -1594,17 +1623,50 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
     if (InSecondGroup) {
       X86Tables::ModRMDecoded ModRM {};
       ModRM.Hex = Inst.ModRM;
-      return Inst.OPRaw == 0xBA && ModRM.reg == 4; // BT reg, imm8
+      if (Inst.OPRaw == 0xBA && ModRM.reg == 4) {
+        return true; // BT reg, imm8
+      }
+      constexpr auto SecGroupOp = [](uint16_t Group, uint16_t Prefix, uint16_t Reg) constexpr -> uint16_t {
+        return static_cast<uint16_t>(((Group - X86Tables::TYPE_GROUP_6) << 5) | (Prefix << 3) | Reg);
+      };
+      constexpr uint16_t PF_66 = 2;
+      switch (Inst.OP) {
+      case SecGroupOp(X86Tables::TYPE_GROUP_12, PF_66, 2): // PSRLW imm8
+      case SecGroupOp(X86Tables::TYPE_GROUP_12, PF_66, 4): // PSRAW imm8
+      case SecGroupOp(X86Tables::TYPE_GROUP_12, PF_66, 6): // PSLLW imm8
+      case SecGroupOp(X86Tables::TYPE_GROUP_13, PF_66, 2): // PSRLD imm8
+      case SecGroupOp(X86Tables::TYPE_GROUP_13, PF_66, 4): // PSRAD imm8
+      case SecGroupOp(X86Tables::TYPE_GROUP_13, PF_66, 6): // PSLLD imm8
+      case SecGroupOp(X86Tables::TYPE_GROUP_14, PF_66, 2): // PSRLQ imm8
+      case SecGroupOp(X86Tables::TYPE_GROUP_14, PF_66, 3): // PSRLDQ imm8
+      case SecGroupOp(X86Tables::TYPE_GROUP_14, PF_66, 6): // PSLLQ imm8
+      case SecGroupOp(X86Tables::TYPE_GROUP_14, PF_66, 7): // PSLLDQ imm8
+        return true;
+      default:
+        return false;
+      }
     }
 
     if (InTable(Info, X86Tables::RepModOps)) {
       switch (Inst.OPRaw) {
-      case 0x10: // MOVSS xmm, xmm/m32
-      case 0x11: // MOVSS xmm, xmm (memory Dest already rejected above)
-      case 0x7E: // MOVQ xmm, xmm/m64
-      case 0xB8: // POPCNT
-      case 0xBC: // TZCNT
-      case 0xBD: // LZCNT
+      case 0x10:          // MOVSS xmm, xmm/m32
+      case 0x11:          // MOVSS xmm, xmm (memory Dest rejected above)
+      case 0x12:          // MOVSLDUP
+      case 0x16:          // MOVSHDUP
+      case 0x2A:          // CVTSI2SS
+      case 0x2C:          // CVTTSS2SI
+      case 0x2D:          // CVTSS2SI
+      case 0x51 ... 0x53: // SQRTSS/RSQRTSS/RCPSS
+      case 0x58 ... 0x5F: // ADDSS/MULSS/CVTSS2SD/CVTTPS2DQ/SUBSS/MINSS/DIVSS/MAXSS
+      case 0x6F:          // MOVDQU xmm, xmm/m128
+      case 0x70:          // PSHUFHW
+      case 0x7E:          // MOVQ xmm, xmm/m64
+      case 0x7F:          // MOVDQU xmm, xmm (memory Dest rejected above)
+      case 0xB8:          // POPCNT
+      case 0xBC:          // TZCNT
+      case 0xBD:          // LZCNT
+      case 0xC2:          // CMPSS
+      case 0xE6:          // CVTDQ2PD
         return true;
       default:
         return false;
@@ -1613,10 +1675,24 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
 
     if (InTable(Info, X86Tables::RepNEModOps)) {
       switch (Inst.OPRaw) {
-      case 0x10: // MOVSD xmm, xmm/m64
-      case 0x11: // MOVSD xmm, xmm (memory Dest already rejected above)
-      case 0xBC: // BSF
-      case 0xBD: // BSR
+      case 0x10:          // MOVSD xmm, xmm/m64
+      case 0x11:          // MOVSD xmm, xmm (memory Dest rejected above)
+      case 0x12:          // MOVDDUP
+      case 0x2A:          // CVTSI2SD
+      case 0x2C:          // CVTTSD2SI
+      case 0x2D:          // CVTSD2SI
+      case 0x51:          // SQRTSD
+      case 0x58 ... 0x5A: // ADDSD/MULSD/CVTSD2SS
+      case 0x5C ... 0x5F: // SUBSD/MINSD/DIVSD/MAXSD
+      case 0x70:          // PSHUFLW
+      case 0x7C:          // HADDPS
+      case 0x7D:          // HSUBPS
+      case 0xBC:          // BSF
+      case 0xBD:          // BSR
+      case 0xC2:          // CMPSD
+      case 0xD0:          // ADDSUBPS
+      case 0xE6:          // CVTPD2DQ
+      case 0xF0:          // LDDQU
         return true;
       default:
         return false;
@@ -1625,8 +1701,229 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
 
     if (InTable(Info, X86Tables::OpSizeModOps)) {
       switch (Inst.OPRaw) {
-      case 0x6E: // MOVD/MOVQ xmm, r/m32|64
-      case 0x7E: // MOVD/MOVQ r32|64, xmm (memory Dest already rejected above)
+      case 0x10:          // MOVUPD xmm, xmm/m128
+      case 0x11:          // MOVUPD xmm, xmm (memory Dest rejected above)
+      case 0x12:          // MOVLPD xmm, m64
+      case 0x14:          // UNPCKLPD
+      case 0x15:          // UNPCKHPD
+      case 0x16:          // MOVHPD xmm, m64
+      case 0x28:          // MOVAPD xmm, xmm/m128
+      case 0x29:          // MOVAPD xmm, xmm (memory Dest rejected above)
+      case 0x2E:          // UCOMISD
+      case 0x2F:          // COMISD
+      case 0x50:          // MOVMSKPD
+      case 0x51:          // SQRTPD
+      case 0x54 ... 0x5F: // ANDPD/ANDNPD/ORPD/XORPD/ADDPD/MULPD/CVTPD2PS/CVTPS2DQ/SUBPD/MINPD/DIVPD/MAXPD
+      case 0x60 ... 0x70: // PUNPCK*/PACK*/PCMPGT*/MOVD/MOVQ/MOVDQA/PSHUFD
+      case 0x74 ... 0x76: // PCMPEQB/W/D
+      case 0x7C:          // HADDPD
+      case 0x7D:          // HSUBPD
+      case 0x7E:          // MOVD/MOVQ r32|64, xmm (memory Dest rejected above)
+      case 0x7F:          // MOVDQA xmm, xmm (memory Dest rejected above)
+      case 0xC2:          // CMPPD
+      case 0xC4:          // PINSRW
+      case 0xC5:          // PEXTRW
+      case 0xC6:          // SHUFPD
+      case 0xD0 ... 0xE6: // ADDSUBPD/PSRL*/PADDQ/PMULLW/MOVQ/PMOVMSKB/PSUBUS*/PMINUB/PAND/PADDUS*/PMAXUB/PANDN/PAVG*/PSRA*/PMULH*/CVTTPD2DQ
+      case 0xE8 ... 0xEF: // PSUBS*/PMINSW/POR/PADDS*/PMAXSW/PXOR (excludes 0xE7 MOVNTDQ)
+      case 0xF1 ... 0xF6: // PSLL*/PMULUDQ/PMADDWD/PSADBW (excludes 0xF7 MASKMOVDQU)
+      case 0xF8 ... 0xFE: // PSUBB/W/D/Q/PADDB/W/D
+        return true;
+      default:
+        return false;
+      }
+    }
+
+    if (InTable(Info, X86Tables::H0F38TableOps)) {
+      // Inst.OP encodes (Prefix << 8) | opcode where PF_38_66 = 1 (excludes PF_38_NONE MMX,
+      // SHA, AES, and CRC32).
+      switch (Inst.OP) {
+      case 0x100 ... 0x10B: // PSHUFB/PHADD*/PMADDUBSW/PHSUB*/PSIGN*/PMULHRSW
+      case 0x110:           // PBLENDVB
+      case 0x114:           // BLENDVPS
+      case 0x115:           // BLENDVPD
+      case 0x117:           // PTEST
+      case 0x11C ... 0x11E: // PABSB/W/D
+      case 0x120 ... 0x125: // PMOVSX*
+      case 0x128:           // PMULDQ
+      case 0x129:           // PCMPEQQ
+      case 0x12A:           // MOVNTDQA (load)
+      case 0x12B:           // PACKUSDW
+      case 0x130 ... 0x135: // PMOVZX*
+      case 0x137 ... 0x13F: // PCMPGTQ/PMIN*/PMAX*
+      case 0x140:           // PMULLD
+      case 0x141:           // PHMINPOSUW
+      case 0x0F0:           // MOVBE load (no 66)
+      case 0x1F0:           // MOVBE load (66)
+      case 0x1F6:           // ADCX
+        return true;
+      default:
+        return false;
+      }
+    }
+
+    if (InTable(Info, X86Tables::H0F3ATableOps)) {
+      // Mask out REX.W bit (bit 9) while requiring PF_3A_66 (bit 8) to exclude MMX PALIGNR,
+      // PCLMULQDQ (0x144), PCMP*STR* (0x160-0x163), SHA1RNDS4, and AESKEYGENASSIST.
+      switch (Inst.OP & 0x1FFU) {
+      case 0x108 ... 0x10F: // ROUNDPS/PD/SS/SD, BLENDPS/PD, PBLENDW, PALIGNR (XMM)
+      case 0x114 ... 0x117: // PEXTRB/W/D, EXTRACTPS (memory Dest rejected above)
+      case 0x120 ... 0x122: // PINSRB, INSERTPS, PINSRD
+      case 0x140 ... 0x142: // DPPS, DPPD, MPSADBW
+        return true;
+      default:
+        return false;
+      }
+    }
+
+    if (VEXTable && InTable(Info, *VEXTable)) {
+      constexpr auto VexOp = [](uint16_t MapSelect, uint16_t PP, uint16_t Op) constexpr -> uint16_t {
+        return static_cast<uint16_t>(((MapSelect - 1) << 10) | (PP << 8) | Op);
+      };
+      switch (Inst.OP) {
+      // VEX Map 1: AVX/AVX2 FP & integer vector ops + VZEROUPPER/VZEROALL
+      // Excludes store-only ops (0x13/0x17/0x2B/0xE7) and VMASKMOVDQU (0xF7).
+      case VexOp(1, 0b00, 0x10): // VMOVUPS
+      case VexOp(1, 0b01, 0x10): // VMOVUPD
+      case VexOp(1, 0b10, 0x10): // VMOVSS
+      case VexOp(1, 0b11, 0x10): // VMOVSD
+      case VexOp(1, 0b00, 0x11): // VMOVUPS reg-reg (memory Dest rejected above)
+      case VexOp(1, 0b01, 0x11): // VMOVUPD reg-reg
+      case VexOp(1, 0b10, 0x11): // VMOVSS reg-reg
+      case VexOp(1, 0b11, 0x11): // VMOVSD reg-reg
+      case VexOp(1, 0b00, 0x12): // VMOVLPS/VMOVHLPS
+      case VexOp(1, 0b01, 0x12): // VMOVLPD
+      case VexOp(1, 0b10, 0x12): // VMOVSLDUP
+      case VexOp(1, 0b11, 0x12): // VMOVDDUP
+      case VexOp(1, 0b00, 0x14): // VUNPCKLPS
+      case VexOp(1, 0b01, 0x14): // VUNPCKLPD
+      case VexOp(1, 0b00, 0x15): // VUNPCKHPS
+      case VexOp(1, 0b01, 0x15): // VUNPCKHPD
+      case VexOp(1, 0b00, 0x16): // VMOVHPS/VMOVLHPS
+      case VexOp(1, 0b01, 0x16): // VMOVHPD
+      case VexOp(1, 0b10, 0x16): // VMOVSHDUP
+      case VexOp(1, 0b00, 0x28): // VMOVAPS
+      case VexOp(1, 0b01, 0x28): // VMOVAPD
+      case VexOp(1, 0b00, 0x29): // VMOVAPS reg-reg
+      case VexOp(1, 0b01, 0x29): // VMOVAPD reg-reg
+      case VexOp(1, 0b10, 0x2A): // VCVTSI2SS
+      case VexOp(1, 0b11, 0x2A): // VCVTSI2SD
+      case VexOp(1, 0b10, 0x2C): // VCVTTSS2SI
+      case VexOp(1, 0b11, 0x2C): // VCVTTSD2SI
+      case VexOp(1, 0b10, 0x2D): // VCVTSS2SI
+      case VexOp(1, 0b11, 0x2D): // VCVTSD2SI
+      case VexOp(1, 0b00, 0x2E): // VUCOMISS
+      case VexOp(1, 0b01, 0x2E): // VUCOMISD
+      case VexOp(1, 0b00, 0x2F): // VCOMISS
+      case VexOp(1, 0b01, 0x2F): // VCOMISD
+      case VexOp(1, 0b00, 0x50) ... VexOp(1, 0b00, 0x5F): // VMOVMSKPS..VMAXPS
+      case VexOp(1, 0b01, 0x50):                          // VMOVMSKPD
+      case VexOp(1, 0b01, 0x51):                          // VSQRTPD
+      case VexOp(1, 0b01, 0x54) ... VexOp(1, 0b01, 0x5F): // VANDPD..VMAXPD
+      case VexOp(1, 0b10, 0x51) ... VexOp(1, 0b10, 0x53): // VSQRTSS/VRSQRTSS/VRCPSS
+      case VexOp(1, 0b10, 0x58) ... VexOp(1, 0b10, 0x5F): // VADDSS..VMAXSS
+      case VexOp(1, 0b11, 0x51):                          // VSQRTSD
+      case VexOp(1, 0b11, 0x58) ... VexOp(1, 0b11, 0x5A): // VADDSD/VMULSD/VCVTSD2SS
+      case VexOp(1, 0b11, 0x5C) ... VexOp(1, 0b11, 0x5F): // VSUBSD..VMAXSD
+      case VexOp(1, 0b01, 0x60) ... VexOp(1, 0b01, 0x70): // VPUNPCK*..VPSHUFD
+      case VexOp(1, 0b10, 0x6F):                          // VMOVDQU
+      case VexOp(1, 0b10, 0x70):                          // VPSHUFHW
+      case VexOp(1, 0b11, 0x70):                          // VPSHUFLW
+      case VexOp(1, 0b01, 0x74) ... VexOp(1, 0b01, 0x76): // VPCMPEQB/W/D
+      case VexOp(1, 0b00, 0x77):                          // VZEROUPPER/VZEROALL
+      case VexOp(1, 0b01, 0x7C):                          // VHADDPD
+      case VexOp(1, 0b11, 0x7C):                          // VHADDPS
+      case VexOp(1, 0b01, 0x7D):                          // VHSUBPD
+      case VexOp(1, 0b11, 0x7D):                          // VHSUBPS
+      case VexOp(1, 0b01, 0x7E):                          // VMOVD/VMOVQ r, xmm
+      case VexOp(1, 0b10, 0x7E):                          // VMOVQ xmm, xmm/m64
+      case VexOp(1, 0b01, 0x7F):                          // VMOVDQA reg-reg
+      case VexOp(1, 0b10, 0x7F):                          // VMOVDQU reg-reg
+      case VexOp(1, 0b00, 0xC2):                          // VCMPPS
+      case VexOp(1, 0b01, 0xC2):                          // VCMPPD
+      case VexOp(1, 0b10, 0xC2):                          // VCMPSS
+      case VexOp(1, 0b11, 0xC2):                          // VCMPSD
+      case VexOp(1, 0b01, 0xC4):                          // VPINSRW
+      case VexOp(1, 0b01, 0xC5):                          // VPEXTRW
+      case VexOp(1, 0b00, 0xC6):                          // VSHUFPS
+      case VexOp(1, 0b01, 0xC6):                          // VSHUFPD
+      case VexOp(1, 0b01, 0xD0):                          // VADDSUBPD
+      case VexOp(1, 0b11, 0xD0):                          // VADDSUBPS
+      case VexOp(1, 0b01, 0xD1) ... VexOp(1, 0b01, 0xE6): // VPSRL*..VCVTTPD2DQ
+      case VexOp(1, 0b10, 0xE6):                          // VCVTDQ2PD
+      case VexOp(1, 0b11, 0xE6):                          // VCVTPD2DQ
+      case VexOp(1, 0b01, 0xE8) ... VexOp(1, 0b01, 0xEF): // VPSUBS*..VPXOR
+      case VexOp(1, 0b11, 0xF0):                          // VLDDQU
+      case VexOp(1, 0b01, 0xF1) ... VexOp(1, 0b01, 0xF6): // VPSLL*..VPSADBW
+      case VexOp(1, 0b01, 0xF8) ... VexOp(1, 0b01, 0xFE): // VPSUBB..VPADDD
+      // VEX Map 2: AVX/AVX2/FMA3/F16C + BMI1/BMI2
+      // Excludes VMASKMOV* (0x2C..0x2F), VPMASKMOV* (0x8C/0x8E), VPGATHER*/VGATHER* (0x90..0x93), VAES* (0xDB..0xDF).
+      case VexOp(2, 0b01, 0x00) ... VexOp(2, 0b01, 0x0F): // VPSHUFB..VTESTPD
+      case VexOp(2, 0b01, 0x13):                          // VCVTPH2PS
+      case VexOp(2, 0b01, 0x16):                          // VPERMPS
+      case VexOp(2, 0b01, 0x17):                          // VPTEST
+      case VexOp(2, 0b01, 0x18) ... VexOp(2, 0b01, 0x1A): // VBROADCASTSS/SD/F128
+      case VexOp(2, 0b01, 0x1C) ... VexOp(2, 0b01, 0x1E): // VPABSB/W/D
+      case VexOp(2, 0b01, 0x20) ... VexOp(2, 0b01, 0x25): // VPMOVSX*
+      case VexOp(2, 0b01, 0x28) ... VexOp(2, 0b01, 0x2B): // VPMULDQ/VPCMPEQQ/VMOVNTDQA/VPACKUSDW
+      case VexOp(2, 0b01, 0x30) ... VexOp(2, 0b01, 0x3F): // VPMOVZX*/VPERMD/VPCMPGTQ/VPMIN*/VPMAX*
+      case VexOp(2, 0b01, 0x40):                          // VPMULLD
+      case VexOp(2, 0b01, 0x41):                          // VPHMINPOSUW
+      case VexOp(2, 0b01, 0x45) ... VexOp(2, 0b01, 0x47): // VPSRLV/VPSRAVD/VPSLLV
+      case VexOp(2, 0b01, 0x58) ... VexOp(2, 0b01, 0x5A): // VPBROADCASTD/Q/VBROADCASTI128
+      case VexOp(2, 0b01, 0x78):                          // VPBROADCASTB
+      case VexOp(2, 0b01, 0x79):                          // VPBROADCASTW
+      case VexOp(2, 0b01, 0x96) ... VexOp(2, 0b01, 0x9F): // FMA3 132
+      case VexOp(2, 0b01, 0xA6) ... VexOp(2, 0b01, 0xAF): // FMA3 213
+      case VexOp(2, 0b01, 0xB6) ... VexOp(2, 0b01, 0xBF): // FMA3 231
+      case VexOp(2, 0b00, 0xF2):                          // ANDN (BMI1)
+      case VexOp(2, 0b00, 0xF5):                          // BZHI (BMI2)
+      case VexOp(2, 0b10, 0xF5):                          // PEXT (BMI2)
+      case VexOp(2, 0b11, 0xF5):                          // PDEP (BMI2)
+      case VexOp(2, 0b11, 0xF6):                          // MULX (BMI2)
+      case VexOp(2, 0b00, 0xF7):                          // BEXTR (BMI1)
+      case VexOp(2, 0b01, 0xF7):                          // SHLX (BMI2)
+      case VexOp(2, 0b10, 0xF7):                          // SARX (BMI2)
+      case VexOp(2, 0b11, 0xF7):                          // SHRX (BMI2)
+      // VEX Map 3: AVX/AVX2/F16C + BMI2 RORX
+      // Excludes VPCLMULQDQ (0x44), VPCMP*STR* (0x60..0x63), VAESKEYGENASSIST (0xDF), and FMA4.
+      case VexOp(3, 0b01, 0x00) ... VexOp(3, 0b01, 0x02): // VPERMQ/VPERMPD/VPBLENDD
+      case VexOp(3, 0b01, 0x04) ... VexOp(3, 0b01, 0x06): // VPERMILPS/PD/VPERM2F128
+      case VexOp(3, 0b01, 0x08) ... VexOp(3, 0b01, 0x0F): // VROUND*/VBLEND*/VPBLENDW/VPALIGNR
+      case VexOp(3, 0b01, 0x14) ... VexOp(3, 0b01, 0x19): // VPEXTR*/VEXTRACTPS/VINSERTF128/VEXTRACTF128
+      case VexOp(3, 0b01, 0x1D):                          // VCVTPS2PH (memory Dest rejected above)
+      case VexOp(3, 0b01, 0x20) ... VexOp(3, 0b01, 0x22): // VPINSRB/VINSERTPS/VPINSRD/Q
+      case VexOp(3, 0b01, 0x38):                          // VINSERTI128
+      case VexOp(3, 0b01, 0x39):                          // VEXTRACTI128
+      case VexOp(3, 0b01, 0x40) ... VexOp(3, 0b01, 0x42): // VDPPS/VDPPD/VMPSADBW
+      case VexOp(3, 0b01, 0x46):                          // VPERM2I128
+      case VexOp(3, 0b01, 0x4A) ... VexOp(3, 0b01, 0x4C): // VBLENDVPS/VBLENDVPD/VPBLENDVB
+      case VexOp(3, 0b11, 0xF0):                          // RORX (BMI2)
+        return true;
+      default:
+        return false;
+      }
+    }
+
+    if (VEXTableGroup && InTable(Info, *VEXTableGroup)) {
+      constexpr auto VexGroupOp = [](uint16_t Group, uint16_t PP, uint16_t Ext) constexpr -> uint16_t {
+        return static_cast<uint16_t>(((Group - X86Tables::TYPE_VEX_GROUP_12) << 4) | (PP << 3) | Ext);
+      };
+      // Excludes VEX_GROUP_15 (VLDMXCSR / VSTMXCSR).
+      switch (Inst.OP) {
+      case VexGroupOp(X86Tables::TYPE_VEX_GROUP_12, 1, 0b010): // VPSRLW imm8
+      case VexGroupOp(X86Tables::TYPE_VEX_GROUP_12, 1, 0b100): // VPSRAW imm8
+      case VexGroupOp(X86Tables::TYPE_VEX_GROUP_12, 1, 0b110): // VPSLLW imm8
+      case VexGroupOp(X86Tables::TYPE_VEX_GROUP_13, 1, 0b010): // VPSRLD imm8
+      case VexGroupOp(X86Tables::TYPE_VEX_GROUP_13, 1, 0b100): // VPSRAD imm8
+      case VexGroupOp(X86Tables::TYPE_VEX_GROUP_13, 1, 0b110): // VPSLLD imm8
+      case VexGroupOp(X86Tables::TYPE_VEX_GROUP_14, 1, 0b010): // VPSRLQ imm8
+      case VexGroupOp(X86Tables::TYPE_VEX_GROUP_14, 1, 0b011): // VPSRLDQ imm8
+      case VexGroupOp(X86Tables::TYPE_VEX_GROUP_14, 1, 0b110): // VPSLLQ imm8
+      case VexGroupOp(X86Tables::TYPE_VEX_GROUP_14, 1, 0b111): // VPSLLDQ imm8
+      case VexGroupOp(X86Tables::TYPE_VEX_GROUP_17, 0, 0b001): // BLSR (BMI1)
+      case VexGroupOp(X86Tables::TYPE_VEX_GROUP_17, 0, 0b010): // BLSMSK (BMI1)
+      case VexGroupOp(X86Tables::TYPE_VEX_GROUP_17, 0, 0b011): // BLSI (BMI1)
         return true;
       default:
         return false;
@@ -1657,7 +1954,7 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
 
   InlinedLeafCall Leaf {};
   Leaf.TargetRIP = TargetRIP;
-  std::array<uint64_t, (MAX_INLINED_LEAF_BODY_INSNS + 1) * 2> LeafPages {};
+  std::array<uint64_t, (MAX_INLINED_LEAF_BODY_INSNS + 2) * 2> LeafPages {};
   size_t LeafPageCount = 0;
   auto PushLeafPage = [&](uint64_t Page) {
     for (size_t i = 0; i < LeafPageCount; ++i) {
@@ -1671,10 +1968,12 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
   };
 
   bool Matched = false;
+  bool FollowedTailJump = false;
   uint64_t LeafPC = TargetRIP;
   uint8_t BodyCount = 0;
+  const size_t SavedLeafInstSize = BlockInfo.InlinedLeafInstructions.size();
 
-  for (size_t Step = 0; Step <= MAX_INLINED_LEAF_BODY_INSNS; ++Step) {
+  for (size_t Step = 0; Step < MaxBodyInsns + 2; ++Step) {
     if (LeafPC < SavedExecRangeBase || LeafPC >= SavedExecRangeEnd || LeafPC < SectionMinAddress || LeafPC >= SectionMaxAddress) {
       break;
     }
@@ -1713,15 +2012,54 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
                             (X86Tables::DecodeFlags::FLAG_OPERAND_SIZE | X86Tables::DecodeFlags::FLAG_LOCK |
                              X86Tables::DecodeFlags::FLAG_REP_PREFIX | X86Tables::DecodeFlags::FLAG_REPNE_PREFIX)) == 0;
     if (IsNearRet) {
-      if (BodyCount >= 1 && BodyCount <= MAX_INLINED_LEAF_BODY_INSNS) {
-        Leaf.Size = LeafEnd - TargetRIP;
+      if (BodyCount >= 1 && BodyCount <= MaxBodyInsns) {
+        if (FollowedTailJump) {
+          Leaf.TailSize = LeafEnd - Leaf.TailTargetRIP;
+        } else {
+          Leaf.Size = LeafEnd - TargetRIP;
+        }
+        Leaf.BodyStartIndex = static_cast<uint32_t>(SavedLeafInstSize);
         Leaf.NumBodyInstructions = BodyCount;
         Matched = true;
       }
       break;
     }
 
-    if (BodyCount >= MAX_INLINED_LEAF_BODY_INSNS) {
+    // Allow following at most one direct unconditional JMP (rel8/rel32) to inline 1-hop
+    // compiler thunks and tail-called leaf helpers while keeping total body <= MaxBodyInsns.
+    const bool IsDirectTailJump =
+      !FollowedTailJump &&
+      (DecodeInst->TableInfo == &X86Tables::BaseOps[0xE9] || DecodeInst->TableInfo == &X86Tables::BaseOps[0xEB]) &&
+      DecodeInst->Src[0].IsLiteral() &&
+      (DecodeInst->Flags &
+       (X86Tables::DecodeFlags::FLAG_OPERAND_SIZE | X86Tables::DecodeFlags::FLAG_LOCK |
+        X86Tables::DecodeFlags::FLAG_REP_PREFIX | X86Tables::DecodeFlags::FLAG_REPNE_PREFIX)) == 0;
+    if (IsDirectTailJump) {
+      const uint64_t TailTargetRIP = LeafEnd + DecodeInst->Src[0].Literal();
+      if (TailTargetRIP == CallPC || TailTargetRIP == NextRIP || TailTargetRIP == LeafPC ||
+          (TailTargetRIP >= TargetRIP && TailTargetRIP < LeafEnd)) {
+        break;
+      }
+#ifdef ARCHITECTURE_arm64ec
+      if (TailTargetRIP < (1ULL << 47) && RtlIsEcCode(TailTargetRIP)) {
+        break;
+      }
+#endif
+      if (TailTargetRIP < SavedExecRangeBase || TailTargetRIP >= SavedExecRangeEnd || TailTargetRIP < SectionMinAddress ||
+          TailTargetRIP >= SectionMaxAddress) {
+        break;
+      }
+      if (!HasBoundedExecRange && (TailTargetRIP & FEXCore::Utils::FEX_PAGE_MASK) != CallPage) {
+        break;
+      }
+      Leaf.Size = LeafEnd - TargetRIP;
+      Leaf.TailTargetRIP = TailTargetRIP;
+      FollowedTailJump = true;
+      LeafPC = TailTargetRIP;
+      continue;
+    }
+
+    if (BodyCount >= MaxBodyInsns) {
       break;
     }
 
@@ -1740,7 +2078,8 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
       }
     }
 
-    Leaf.BodyInstructions[BodyCount++] = *DecodeInst;
+    BlockInfo.InlinedLeafInstructions.push_back(*DecodeInst);
+    ++BodyCount;
     LeafPC = LeafEnd;
   }
 
@@ -1763,6 +2102,7 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
   ExecutableRangeNeedsInlineSMCChecks = SavedExecRangeInlineSMC;
 
   if (!Matched) {
+    BlockInfo.InlinedLeafInstructions.resize(SavedLeafInstSize);
     return false;
   }
 
@@ -1772,13 +2112,19 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
     RecordCodePage(LeafPages[i]);
   }
 
-  Leaf.IsDiskCacheWindowed = (TargetRIP >= EntryPoint && TargetRIP + Leaf.Size <= EntryPoint + MAX_FORWARD_BRANCH_DIST);
+  const bool PrimaryWindowed = TargetRIP >= EntryPoint && TargetRIP + Leaf.Size <= EntryPoint + MAX_FORWARD_BRANCH_DIST;
+  const bool TailWindowed =
+    Leaf.TailSize == 0 || (Leaf.TailTargetRIP >= EntryPoint && Leaf.TailTargetRIP + Leaf.TailSize <= EntryPoint + MAX_FORWARD_BRANCH_DIST);
+  Leaf.IsDiskCacheWindowed = PrimaryWindowed && TailWindowed;
   if (Leaf.IsDiskCacheWindowed) {
     DecodedMaxAddress = std::max(DecodedMaxAddress, TargetRIP + Leaf.Size);
+    if (Leaf.TailSize != 0) {
+      DecodedMaxAddress = std::max(DecodedMaxAddress, Leaf.TailTargetRIP + Leaf.TailSize);
+    }
   } else {
     BlockInfo.HasNonDiskCacheableInline = true;
   }
-  if (TargetRIP < CallPC || !Leaf.IsDiskCacheWindowed) {
+  if (TargetRIP < CallPC || (Leaf.TailSize != 0 && Leaf.TailTargetRIP < CallPC) || !Leaf.IsDiskCacheWindowed) {
     BlockInfo.LastFoldedBranch = std::max(BlockInfo.LastFoldedBranch, CallPC);
   }
 
@@ -2582,6 +2928,7 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
   BlockInfo.HasNonDiskCacheableInline = false;
   BlockInfo.Blocks.clear();
   BlockInfo.InlinedLeaves.clear();
+  BlockInfo.InlinedLeafInstructions.clear();
   BlockInfo.LastFoldedBranch = 0;
   VisitedBlocks.clear();
   CurrentBlockTargets.clear();

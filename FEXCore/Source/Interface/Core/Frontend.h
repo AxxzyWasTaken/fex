@@ -185,7 +185,7 @@ private:
 class Decoder final {
 public:
   static constexpr size_t MAX_INST_SIZE = 15;
-  static constexpr size_t MAX_INLINED_LEAF_BODY_INSNS = 4;
+  static constexpr size_t MAX_INLINED_LEAF_BODY_INSNS = 16;
 
   // CRC of the bytes an SMC check validates for Inst, which starts at GuestCode: the decoder's CRC of its own copy, or for an
   // instruction too long for that copy (a FEX thunk), whose InstCRC is 0, the CRC of the guest bytes.
@@ -242,10 +242,12 @@ public:
   struct InlinedLeafCall final {
     uint64_t TargetRIP {};
     uint64_t Size {};
+    uint64_t TailTargetRIP {};
+    uint64_t TailSize {};
+    uint32_t BodyStartIndex {};
     uint8_t NumBodyInstructions {};
     bool HasMemoryAccess {};
     bool IsDiskCacheWindowed {};
-    std::array<FEXCore::X86Tables::DecodedInst, MAX_INLINED_LEAF_BODY_INSNS> BodyInstructions {};
   };
 
   struct DecodedBlockInformation final {
@@ -256,6 +258,7 @@ public:
     fextl::set<uint64_t> EntryPoints;
     FlatOrderedSet CodePages; // Start addresses of all pages touching the block
     fextl::robin_map<uint64_t, InlinedLeafCall> InlinedLeaves;
+    fextl::vector<FEXCore::X86Tables::DecodedInst> InlinedLeafInstructions;
     // The last call or jump that is translated together with code that isn't between it and the end of the block's address range: a small
     // function or a retpoline. 0 if there is none. If an instruction changes such code, its address doesn't show that this code runs next,
     // so all instructions up to here have to leave the block at once if they change code.

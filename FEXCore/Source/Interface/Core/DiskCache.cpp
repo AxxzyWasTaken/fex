@@ -1873,7 +1873,7 @@ namespace DiskCache {
 
     if (!DecodedBlockInfo->InlinedLeaves.empty()) {
       fextl::vector<std::pair<uint32_t, uint32_t>> Intervals;
-      Intervals.reserve(ExactGuestCodeExtents.size() / 2 + DecodedBlockInfo->InlinedLeaves.size());
+      Intervals.reserve(ExactGuestCodeExtents.size() / 2 + DecodedBlockInfo->InlinedLeaves.size() * 2);
       for (uint32_t i = 0; i < ExactGuestCodeExtents.size(); i += 2) {
         if (ExactGuestCodeExtents[i + 1] != 0) {
           Intervals.emplace_back(ExactGuestCodeExtents[i], ExactGuestCodeExtents[i] + ExactGuestCodeExtents[i + 1]);
@@ -1885,6 +1885,13 @@ namespace DiskCache {
         }
         Intervals.emplace_back(static_cast<uint32_t>(Leaf.TargetRIP - GuestRIP),
                                static_cast<uint32_t>(Leaf.TargetRIP + Leaf.Size - GuestRIP));
+        if (Leaf.TailSize != 0) {
+          if (Leaf.TailTargetRIP < GuestRIP || Leaf.TailTargetRIP + Leaf.TailSize > GuestRIP + GuestCode.size()) {
+            return false;
+          }
+          Intervals.emplace_back(static_cast<uint32_t>(Leaf.TailTargetRIP - GuestRIP),
+                                 static_cast<uint32_t>(Leaf.TailTargetRIP + Leaf.TailSize - GuestRIP));
+        }
       }
       std::sort(Intervals.begin(), Intervals.end());
       ExactGuestCodeExtents.clear();
