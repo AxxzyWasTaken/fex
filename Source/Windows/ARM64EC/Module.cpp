@@ -1470,9 +1470,11 @@ static void RaiseException(FEXCore::Core::InternalThreadState* Thread, const EXC
   // X64 Windows always clears TF, DF and AF when handling an exception, restoring after.
   // Current ARM64EC windows can only restore NZCV+SS when returning from an exception and other flags are left untouched from the handler context.
   // TODO: Can extend wine to support this by mapping the remaining EFlags into reserved cpsr members.
-  uint32_t EFlags = CTX->ReconstructCompactedEFLAGS(Thread, 0, nullptr, 0);
-  EFlags &= ~(1 << FEXCore::X86State::RFLAG_TF_RAW_LOC);
-  CTX->SetFlagsFromCompactedEFLAGS(Thread, EFlags);
+  if (Thread->CurrentFrame->State.flags[FEXCore::X86State::RFLAG_TF_RAW_LOC]) {
+    uint32_t EFlags = CTX->ReconstructCompactedEFLAGS(Thread, 0, nullptr, 0);
+    EFlags &= ~(1 << FEXCore::X86State::RFLAG_TF_RAW_LOC);
+    CTX->SetFlagsFromCompactedEFLAGS(Thread, EFlags);
+  }
 
   BOOL FirstChance = TRUE;
   EXCEPTION_RECORD GuestRec = FEX::Windows::HandleGuestException(Fault, Rec, GuestContext.Pc, GuestContext.X8, GuestContext.X0, FirstChance);
@@ -1810,6 +1812,11 @@ public:
 
 namespace Exception {
 static bool DropStaleNoExecBlock(FEXCore::Core::CpuStateFrame* Frame) {
+  const auto& Fault = Frame->SynchronousFaultData;
+  if (!Fault.FaultToTopAndGeneratedException || Fault.Signal != FEXCore::Core::FAULT_SIGSEGV ||
+      Fault.TrapNo != FEXCore::X86State::X86_TRAPNO_PF) {
+    return false;
+  }
   ScopedCallbackDisable guard;
   std::scoped_lock Lock(ThreadCreationMutex);
   return InvalidationTracker && InvalidationTracker->HandleStaleExecuteFault(Frame);
