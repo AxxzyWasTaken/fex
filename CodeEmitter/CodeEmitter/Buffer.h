@@ -98,11 +98,18 @@ public:
     return reinterpret_cast<T>(CurrentOffset);
   }
 
+  static constexpr bool UsesInlineArm64ClearICache =
+#if (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__arm64ec__)) && (defined(__GNUC__) || defined(__clang__))
+    true;
+#else
+    false;
+#endif
+
   static void ClearICache(void* Begin, std::size_t Length) {
     if (Length == 0) {
       return;
     }
-#if (defined(__aarch64__) || defined(_M_ARM64)) && (defined(__GNUC__) || defined(__clang__))
+#if (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__arm64ec__)) && (defined(__GNUC__) || defined(__clang__))
     // Perform ARM64 EL0 cache maintenance inline using CTR_EL0 rather than
     // __builtin___clear_cache(). On Windows/Wine ARM64(EC), compiler-rt's
     // __clear_cache routes through FlushInstructionCache -> NtFlushInstructionCache
@@ -159,4 +166,8 @@ protected:
   uint8_t* CurrentOffset;
   uint64_t Size;
 };
+
+#if (defined(_M_ARM64EC) || defined(__arm64ec__)) && (defined(__GNUC__) || defined(__clang__))
+static_assert(Buffer::UsesInlineArm64ClearICache, "ARM64EC builds must use inline CTR_EL0 ClearICache");
+#endif
 } // namespace ARMEmitter
