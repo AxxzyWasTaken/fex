@@ -691,6 +691,17 @@ Decoder::DecodedBlockStatus Decoder::NormalOp(const FEXCore::X86Tables::X86InstI
     DecodeInst->Src[CurrentSrc].Data.GPR.HighBits = false;
     DecodeInst->Src[CurrentSrc].Data.GPR.GPR = MapVEXToReg(Options.vvvv, HasXMMSrc);
     ++CurrentSrc;
+
+    if (Info->Flags & FEXCore::X86Tables::InstFlags::FLAGS_VEX_VSIB) {
+      // A gather needs a SIB byte, which registers and 16-bit addresses don't have. Its destination, index and mask have to be three
+      // different registers. The CPU raises #UD for everything else.
+      const auto Dest = DecodeInst->Dest.Data.GPR.GPR;
+      const auto Index = DecodeInst->Src[0].Data.SIB.Index;
+      const auto Mask = DecodeInst->Src[1].Data.GPR.GPR;
+      if (!(DecodeInst->Flags & DecodeFlags::FLAG_VSIB_BYTE) || Dest == Index || Dest == Mask || Index == Mask) {
+        return DecodedBlockStatus::INVALID_INST;
+      }
+    }
   }
 
   if (VEXOperand == FEXCore::X86Tables::InstFlags::FLAGS_VEX_DST) {
@@ -841,6 +852,14 @@ Decoder::DecodedBlockStatus Decoder::NormalOpHeader(const FEXCore::X86Tables::X8
   } else if (Info->Type == FEXCore::X86Tables::TYPE_VEX_TABLE_PREFIX) {
     if (!VEXTable) {
       // AVX not enabled.
+      return DecodedBlockStatus::INVALID_INST;
+    }
+
+    // VEX has its own bits for what 66, F2, F3 and REX mean, and none of its instructions support LOCK. The CPU raises #UD with one of them
+    // in front of it. Like for other instructions, a REX prefix that isn't the last one is ignored, and doesn't set the flag.
+    constexpr auto ForbiddenPrefixes = DecodeFlags::FLAG_LOCK | DecodeFlags::FLAG_OPERAND_SIZE | DecodeFlags::FLAG_REPNE_PREFIX |
+                                       DecodeFlags::FLAG_REP_PREFIX | DecodeFlags::FLAG_REX_PREFIX;
+    if (DecodeInst->Flags & ForbiddenPrefixes) {
       return DecodedBlockStatus::INVALID_INST;
     }
 

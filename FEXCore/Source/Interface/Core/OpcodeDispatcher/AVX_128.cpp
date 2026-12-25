@@ -49,8 +49,8 @@ OpDispatchBuilder::RefPair OpDispatchBuilder::AVX128_LoadSource_WithOpSize(
   }
 }
 
-OpDispatchBuilder::RefVSIB
-OpDispatchBuilder::AVX128_LoadVSIB(const X86Tables::DecodedOp& Op, const X86Tables::DecodedOperand& Operand, uint32_t Flags, bool NeedsHigh) {
+OpDispatchBuilder::RefVSIB OpDispatchBuilder::AVX128_LoadVSIB(const X86Tables::DecodedOp& Op, const X86Tables::DecodedOperand& Operand,
+                                                              uint32_t Flags, OpSize AddrElementSize, bool NeedsHigh) {
   const bool IsVSIB = (Op->Flags & X86Tables::DecodeFlags::FLAG_VSIB_BYTE) != 0;
   LOGMAN_THROW_A_FMT((Operand.IsSIB() || Operand.IsSIBRelocation()) && IsVSIB, "Trying to load VSIB for something that isn't the correct "
                                                                                "type!");
@@ -83,12 +83,7 @@ OpDispatchBuilder::AVX128_LoadVSIB(const X86Tables::DecodedOp& Op, const X86Tabl
     A.Displacement = static_cast<int32_t>(Operand.Data.SIB.Offset);
   }
 
-  // The segment base can be a part of the base address, because the order of the additions doesn't matter.
-  // TODO: It does with the address size prefix, because the gather operations truncate the whole sum, and not only what comes before the segment.
-  if (Ref Segment = GetSegment(Op->Flags)) {
-    A.BaseAddr = A.BaseAddr ? Add(OpSize::i64Bit, A.BaseAddr, Segment) : Segment;
-  }
-
+  AddSegmentToVSIB(Op, &A, AddrElementSize);
   return A;
 }
 
@@ -2321,8 +2316,7 @@ OpDispatchBuilder::RefPair OpDispatchBuilder::AVX128_VPGatherImpl(OpcodeArgs, Op
     }
   }
 
-  const auto GPRSize = GetGPROpSize();
-  auto AddrSize = (Op->Flags & X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE) != 0 ? (GPRSize >> 1) : GPRSize;
+  const auto AddrSize = GetGatherAddressSize(Op);
 
   RefPair Result {};
   ///< Calculate the low-half.
@@ -2408,8 +2402,7 @@ OpDispatchBuilder::RefPair OpDispatchBuilder::AVX128_VPGatherQPSImpl(OpcodeArgs,
 
   RefPair Result {};
 
-  const auto GPRSize = GetGPROpSize();
-  auto AddrSize = (Op->Flags & X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE) != 0 ? (GPRSize >> 1) : GPRSize;
+  const auto AddrSize = GetGatherAddressSize(Op);
 
   ///< Calculate the low-half.
   Result.Low =
@@ -2439,7 +2432,7 @@ void OpDispatchBuilder::AVX128_VPGATHER(OpcodeArgs, OpSize AddrElementSize) {
   const bool NeedsHighAddrBytes = NumAddrElementBytes > IR::OpSizeToSize(OpSize::i128Bit);
 
   auto Dest = AVX128_LoadSource_WithOpSize(Op, Op->Dest, Op->Flags, !Is128Bit);
-  auto VSIB = AVX128_LoadVSIB(Op, Op->Src[0], Op->Flags, NeedsHighAddrBytes);
+  auto VSIB = AVX128_LoadVSIB(Op, Op->Src[0], Op->Flags, AddrElementSize, NeedsHighAddrBytes);
   auto Mask = AVX128_LoadSource_WithOpSize(Op, Op->Src[1], Op->Flags, !Is128Bit);
 
   // Check if the mask was computed from a self comparison, which indicates an all-ones mask.
