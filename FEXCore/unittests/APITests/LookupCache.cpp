@@ -554,7 +554,8 @@ TEST_CASE("LookupCache - single-block invalidation preserves sibling blocks on t
     Map.AddBlockMapping(Page1 + 0x480, ExtraPages, reinterpret_cast<void*>(0x7400'0000ULL), WLk, 0x7400'0000ULL);
     Map.AddBlockRecord(0x7400'0000ULL, 0x40, ExtraEntries, WLk);
     (void)Map.Retire(WLk);
-    Map.LinksSevered(WLk);
+    auto Severed = Map.LinksSevered(WLk);
+    (void)Severed;
   }
 
   DroppedEntries.clear();
@@ -761,4 +762,60 @@ TEST_CASE("LookupCache - DropStaleCacheEntry preserves live replacement and evic
   Cache.reset();
   CTX.reset();
   FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("LookupCache - InlineSMC blocks skip SurvivorSearch carry and preserve InlineSMC origin on reuse") {
+  FEXCore::GuestToHostMap Map;
+
+  constexpr uint64_t StaticPage = 0x5000'0000ULL;
+  constexpr uint64_t InlinePage = 0x5001'0000ULL;
+  constexpr uint64_t StaticRIP = StaticPage + 0x10;
+  constexpr uint64_t InlineRIP = InlinePage + 0x20;
+  constexpr uint64_t StaticBegin = 0x7000'1000ULL;
+  constexpr uint64_t InlineBegin = 0x7000'2000ULL;
+
+  const std::array<uint64_t, 1> StaticPages {StaticPage};
+  const std::array<uint64_t, 1> InlinePages {InlinePage};
+  const std::array<uint64_t, 1> StaticEntries {StaticRIP};
+  const std::array<uint64_t, 1> InlineEntries {InlineRIP};
+
+  {
+    auto WLk = Map.AcquireWriteLock();
+    Map.AddBlockExecutableRange(StaticEntries, StaticPage, 0x1000, WLk);
+    const auto& StaticEntry = Map.AddBlockMapping(StaticRIP, StaticPages, reinterpret_cast<void*>(StaticBegin), WLk, StaticBegin);
+    StaticEntry.MarkUsed();
+    Map.AddBlockRecord(StaticBegin, 0x40, StaticEntries, WLk, FEXCore::GuestToHostMap::BlockOrigin::New);
+
+    Map.AddBlockExecutableRange(InlineEntries, InlinePage, 0x1000, WLk);
+    const auto& InlineEntry = Map.AddBlockMapping(InlineRIP, InlinePages, reinterpret_cast<void*>(InlineBegin), WLk, InlineBegin);
+    InlineEntry.MarkUsed();
+    Map.AddBlockRecord(InlineBegin, 0x40, InlineEntries, WLk, FEXCore::GuestToHostMap::BlockOrigin::InlineSMC);
+
+    // Even when linked from a carried static block, an InlineSMC target must not be eagerly carried.
+    Map.AddBlockLink(InlineRIP, reinterpret_cast<FEXCore::Context::ExitFunctionLinkData*>(StaticBegin + 0x10),
+                     [](FEXCore::Context::ExitFunctionLinkData*, bool) -> void* { return nullptr; }, WLk);
+  }
+
+  FEXCore::GuestToHostMap::SurvivorSearch Search {Map, 0x10000};
+  Search.Run([](auto&& Step) { return Step(); });
+  REQUIRE(Search.NumFound() == 1);
+  const auto Survivors = Search.Take(8, 0x10000);
+  REQUIRE(Survivors.Blocks.size() == 1);
+  CHECK(Survivors.Blocks[0].Begin == StaticBegin);
+
+  // After retirement, InlineSMC blocks remain lazily reusable and preserve BlockOrigin::InlineSMC
+  // so ReuseRetiredBlock does not promote them to BlockOrigin::Reused.
+  auto Retired = Map.Retire(Map.AcquireWriteLock());
+  (void)Retired;
+  {
+    auto WLk = Map.AcquireWriteLock();
+    auto Reused = Map.TakeReusableBlock(InlineRIP, WLk);
+    REQUIRE(Reused.has_value());
+    CHECK(Reused->Begin == InlineBegin);
+    CHECK(Reused->Origin == FEXCore::GuestToHostMap::BlockOrigin::InlineSMC);
+
+    auto StaticReused = Map.TakeReusableBlock(StaticRIP, WLk);
+    REQUIRE(StaticReused.has_value());
+    CHECK(StaticReused->Origin == FEXCore::GuestToHostMap::BlockOrigin::New);
+  }
 }

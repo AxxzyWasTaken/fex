@@ -1504,14 +1504,17 @@ ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t Gu
       const auto Start = Shared->FunctionStartOf(GuestRIP);
       Thread->FrontendDecoder->ForEachSuccessor(Start, [&](uint64_t Next) { Shared->FunctionStarts.try_emplace(Next, Start); });
     } else {
+      const bool HasInlineSMC =
+        BlockInfo && std::ranges::any_of(BlockInfo->Blocks, [](const auto& Block) { return Block.ForceFullSMCDetection; });
+      const auto Origin = HasInlineSMC ? GuestToHostMap::BlockOrigin::InlineSMC : GuestToHostMap::BlockOrigin::New;
       for (auto [GuestAddr, HostAddr] : CompiledCode.EntryPoints) {
         const auto& Entry = Shared->AddBlockMapping(GuestAddr, CodePages, HostAddr, WriteLock, BlockBegin);
-        if (Reason == CompileReason::Hot) {
+        if (Reason == CompileReason::Hot && !HasInlineSMC) {
           // It has run often, so it's worth carrying into the next code buffer.
           Entry.MarkUsed();
         }
       }
-      Thread->LookupCache->AddBlockRecord(BlockBegin, CompiledCode.Size, std::move(EntryRIPs), WriteLock);
+      Thread->LookupCache->AddBlockRecord(BlockBegin, CompiledCode.Size, std::move(EntryRIPs), WriteLock, Origin);
     }
   }
   if (!Counted) {
@@ -1590,7 +1593,9 @@ uintptr_t ContextImpl::ReuseRetiredBlock(FEXCore::Core::InternalThreadState* Thr
         HostCode = reinterpret_cast<uintptr_t>(NewHost);
       }
     }
-    Thread->LookupCache->AddBlockRecord(Begin, Block->Size, std::move(EntryRIPs), WriteLock, GuestToHostMap::BlockOrigin::Reused);
+    const auto ReusedOrigin = Block->Origin == GuestToHostMap::BlockOrigin::InlineSMC ? GuestToHostMap::BlockOrigin::InlineSMC :
+                                                                                        GuestToHostMap::BlockOrigin::Reused;
+    Thread->LookupCache->AddBlockRecord(Begin, Block->Size, std::move(EntryRIPs), WriteLock, ReusedOrigin);
   }
   for (auto [Entry, OldHost] : Block->Entries) {
     const auto NewHost = Begin + (OldHost - Block->Begin);

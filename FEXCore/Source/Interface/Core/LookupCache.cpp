@@ -408,7 +408,7 @@ bool GuestToHostMap::SurvivorSearch::ListExits() {
 
 void GuestToHostMap::SurvivorSearch::Select(uint64_t Begin) {
   auto Record = Map.Blocks.find(Begin);
-  if (Record == Map.Blocks.end()) {
+  if (Record == Map.Blocks.end() || Record->second.Origin == BlockOrigin::InlineSMC) {
     return;
   }
   const auto Size = FEXCore::AlignUp(Record->second.Size, 16);

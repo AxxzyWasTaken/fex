@@ -193,6 +193,10 @@ struct GuestToHostMap {
     Reused,
     // Copied from the previous generation by ContextImpl::CarrySurvivingBlocks, before anything asked for it.
     Carried,
+    // Compiled from an inline-SMC checked range. Preserved across single-block invalidations within a generation
+    // and lazily reusable after retirement, but excluded from eager CarrySurvivingBlocks so surviving sibling
+    // blocks on inline-SMC pages cannot fill the next generation's carry budget and accelerate turnovers.
+    InlineSMC,
   };
 
   // A compiled block: its host code [Begin, Begin + Size) and every guest entry point into it.
@@ -254,6 +258,7 @@ struct GuestToHostMap {
     fextl::vector<uint64_t> CodePages;
     // From TakeReusableBlock: the links to undo in the copy
     fextl::vector<LinkedExit> Links {};
+    BlockOrigin Origin {};
   };
 
   GuestToHostMap();
@@ -617,7 +622,7 @@ struct GuestToHostMap {
     }
 
     const auto Pages = It->second.CodePages();
-    ReusableBlock Block {It->second.BlockBegin, Record->second.Size, {}, {Pages.begin(), Pages.end()}};
+    ReusableBlock Block {It->second.BlockBegin, Record->second.Size, {}, {Pages.begin(), Pages.end()}, {}, Record->second.Origin};
     // Invalidation removes every entry of a block at once, as each of its pages lists all of them.
     for (auto Entry : Record->second.Entries) {
       auto EntryIt = ReuseBlockList.find(Entry);
