@@ -67,4 +67,9 @@ bool TryEnableAPFLG();
 // companion Unix library.
 bool DisableAPFLG();
 
+// Detects the underlying Linux host page size (e.g. 4096, 16384, or 65536) without changing
+// the FEXUnixLibFunctions ABI: probes page alignment via existing Madvise(MADV_NORMAL), with
+// fallback to Wine's \??\unix\proc\self\auxv AT_PAGESZ and finally FEX_PAGE_SIZE (4096).
+size_t DetectHostPageSize();
+
 } // namespace FEX::Windows::UnixLib

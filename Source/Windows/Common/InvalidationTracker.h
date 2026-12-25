@@ -61,7 +61,13 @@ public:
   // a NoExec block or a decoder cache entry.
   bool IntersectsExecutable(uint64_t Address, uint64_t Size);
 
+  uint64_t GetHostPageSize() const {
+    return HostPageSize;
+  }
+
 private:
+  // NOTE: Must be called with IntervalsLock held.
+  void ClearSMCFaultTrackerRangeLocked(uint64_t Base, uint64_t End);
   // NOTE: Must be called with IntervalsLock held.
   bool IsExecutableProtLocked(ULONG Prot) const;
 
@@ -116,5 +122,6 @@ private:
   bool MonoBackpatcherDetectionPending {false};
   uint64_t MonoBase {0};
   uint64_t MonoEnd {0};
+  uint64_t HostPageSize {FEXCore::Utils::FEX_PAGE_SIZE};
 };
 } // namespace FEX::Windows

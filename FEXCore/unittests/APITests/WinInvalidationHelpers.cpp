@@ -5,7 +5,9 @@
 #include <FEXCore/Utils/TypeDefines.h>
 #include <FEXCore/Utils/WinInvalidationHelpers.h>
 
+#include <array>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -21,11 +23,11 @@ struct ProtCall {
   bool IsDEPPromoted;
 };
 
-std::vector<ProtCall> CollectSubranges(uint64_t Start, uint64_t End, bool SkipInlineSMC, bool DEPDisabled,
-                                       const IntervalList<uint64_t>& InlineSMC, const IntervalList<uint64_t>& DEPPromoted) {
+std::vector<ProtCall> CollectSubranges(uint64_t Start, uint64_t End, bool SkipInlineSMC, bool DEPDisabled, const IntervalList<uint64_t>& InlineSMC,
+                                       const IntervalList<uint64_t>& DEPPromoted, uint64_t HostPageSize = FEX_PAGE_SIZE) {
   std::vector<ProtCall> Calls;
   for (uint64_t Addr = Start; Addr < End;) {
-    const auto Sub = NextRWXProtectSubrange(Addr, End, SkipInlineSMC, DEPDisabled, InlineSMC, DEPPromoted);
+    const auto Sub = NextRWXProtectSubrange(Addr, End, SkipInlineSMC, DEPDisabled, InlineSMC, DEPPromoted, HostPageSize);
     REQUIRE(Sub.Start == Addr);
     REQUIRE(Sub.End > Sub.Start);
     REQUIRE(Sub.End <= End);
@@ -33,6 +35,27 @@ std::vector<ProtCall> CollectSubranges(uint64_t Start, uint64_t End, bool SkipIn
       Calls.push_back({Sub.Start, Sub.End, Sub.IsDEPPromoted});
     }
     Addr = Sub.End;
+  }
+  return Calls;
+}
+
+std::vector<ProtCall> CollectTrapCalls(uint64_t Address, uint64_t Size, uint64_t HostPageSize, bool DEPDisabled,
+                                       const IntervalList<uint64_t>& RWXIntervals, const IntervalList<uint64_t>& InlineSMC,
+                                       const IntervalList<uint64_t>& DEPPromoted) {
+  std::vector<ProtCall> Calls;
+  if (Size == 0) {
+    return Calls;
+  }
+  const uint64_t PageSize = NormalizeHostPageSize(HostPageSize);
+  const auto Range = PageSize > FEX_PAGE_SIZE ? AlignPageRange(Address, Size, PageSize) : Interval {Address, SaturatingRangeEnd(Address, Size)};
+  for (uint64_t Cur = Range.Offset; Cur < Range.End;) {
+    const auto TrapRange = NextTrappableRWXRange(Cur, Range.End, PageSize, RWXIntervals);
+    if (TrapRange.Offset >= TrapRange.End) {
+      break;
+    }
+    auto SubCalls = CollectSubranges(TrapRange.Offset, TrapRange.End, true, DEPDisabled, InlineSMC, DEPPromoted, PageSize);
+    Calls.insert(Calls.end(), SubCalls.begin(), SubCalls.end());
+    Cur = TrapRange.End;
   }
   return Calls;
 }
@@ -259,4 +282,357 @@ TEST_CASE("WinInvalidation: Negative control demonstrates legacy formula failure
   IntervalList<uint64_t> FixedRWX;
   FixedRWX.Insert(FixedSec.Range);
   CHECK(FixedRWX.Query(SecBase + 0x1500).Enclosed);
+}
+
+TEST_CASE("WinInvalidation: Host page size normalization, madvise probe, and auxv parsing", "[WinInvalidation]") {
+  CHECK(NormalizeHostPageSize(0) == FEX_PAGE_SIZE);
+  CHECK(NormalizeHostPageSize(1024) == FEX_PAGE_SIZE);
+  CHECK(NormalizeHostPageSize(4096) == 4096);
+  CHECK(NormalizeHostPageSize(12288) == FEX_PAGE_SIZE);
+  CHECK(NormalizeHostPageSize(16384) == 16384);
+  CHECK(NormalizeHostPageSize(65536) == 65536);
+
+  constexpr uint64_t Base64K = 0x7FFF'0000'0000ULL;
+  for (uint64_t KernelPageSize : {4096ULL, 16384ULL, 65536ULL}) {
+    const uint64_t Detected =
+      ProbeHostPageSize(Base64K, [KernelPageSize](uint64_t Addr, uint64_t) { return (Addr & (KernelPageSize - 1ULL)) == 0; });
+    CHECK(Detected == KernelPageSize);
+  }
+
+  // Reject unaligned base, stubbed always-true madvise, and always-failing madvise.
+  CHECK(ProbeHostPageSize(0, [](uint64_t, uint64_t) { return true; }) == 0);
+  CHECK(ProbeHostPageSize(Base64K + 0x1000, [](uint64_t, uint64_t) { return true; }) == 0);
+  CHECK(ProbeHostPageSize(Base64K, [](uint64_t, uint64_t) { return true; }) == 0);
+  CHECK(ProbeHostPageSize(Base64K, [](uint64_t, uint64_t) { return false; }) == 0);
+
+  // Linux /proc/self/auxv parsing.
+  auto MakeAuxv = [](std::initializer_list<std::pair<uint64_t, uint64_t>> Entries) {
+    std::vector<uint8_t> Buf(Entries.size() * 16);
+    size_t Off = 0;
+    for (auto [Tag, Val] : Entries) {
+      std::memcpy(Buf.data() + Off, &Tag, sizeof(Tag));
+      std::memcpy(Buf.data() + Off + 8, &Val, sizeof(Val));
+      Off += 16;
+    }
+    return Buf;
+  };
+
+  for (uint64_t KernelPageSize : {4096ULL, 16384ULL, 65536ULL}) {
+    const auto Buf = MakeAuxv({{3, 0x400040}, {16, 0x1234}, {6, KernelPageSize}, {0, 0}});
+    CHECK(ParseLinuxAuxvPageSize(Buf.data(), Buf.size()) == KernelPageSize);
+  }
+
+  // AT_NULL stops scanning before a trailing AT_PAGESZ.
+  const auto Terminated = MakeAuxv({{3, 0x1000}, {0, 0}, {6, 16384}});
+  CHECK(ParseLinuxAuxvPageSize(Terminated.data(), Terminated.size()) == 0);
+
+  // Reject non-power-of-two, too-small, too-large, empty, and truncated buffers.
+  const auto BadPow2 = MakeAuxv({{6, 12288}, {0, 0}});
+  const auto TooSmall = MakeAuxv({{6, 2048}, {0, 0}});
+  const auto TooLarge = MakeAuxv({{6, 131072}, {0, 0}});
+  CHECK(ParseLinuxAuxvPageSize(BadPow2.data(), BadPow2.size()) == 0);
+  CHECK(ParseLinuxAuxvPageSize(TooSmall.data(), TooSmall.size()) == 0);
+  CHECK(ParseLinuxAuxvPageSize(TooLarge.data(), TooLarge.size()) == 0);
+  CHECK(ParseLinuxAuxvPageSize(nullptr, 32) == 0);
+  CHECK(ParseLinuxAuxvPageSize(BadPow2.data(), 8) == 0);
+}
+
+TEST_CASE("WinInvalidation: HostPageSize == 4096 preserves exact 4 KiB SMC behavior", "[WinInvalidation]") {
+  constexpr uint64_t PoolBase = 0x1000'0000ULL;
+  IntervalList<uint64_t> RWX;
+  RWX.Insert({PoolBase + 0x1000, PoolBase + 0x2000}); // Single 4 KiB RWX page adjacent to RW data.
+
+  IntervalList<uint64_t> InlineSMC;
+  IntervalList<uint64_t> DEPPromoted;
+
+  // On 4 KiB hosts, a single 4 KiB RWX page is trappable directly without inline SMC.
+  const auto Calls = CollectTrapCalls(PoolBase + 0x1000, FEX_PAGE_SIZE, FEX_PAGE_SIZE, false, RWX, InlineSMC, DEPPromoted);
+  REQUIRE(Calls.size() == 1);
+  CHECK(Calls[0].Start == PoolBase + 0x1000);
+  CHECK(Calls[0].End == PoolBase + 0x2000);
+
+  const auto Clip = ClipExecutableRangeForSMC(PoolBase + 0x1000, PoolBase + 0x1000, PoolBase + 0x2000, true, false, FEX_PAGE_SIZE, RWX, InlineSMC);
+  CHECK(Clip.Base == PoolBase + 0x1000);
+  CHECK(Clip.Size == FEX_PAGE_SIZE);
+  CHECK(Clip.Writable);
+  CHECK_FALSE(Clip.NeedsInlineSMCChecks);
+
+  // Promoting one 4 KiB page on a 4 KiB host does NOT promote sibling 4 KiB pages.
+  RWX.Insert({PoolBase, PoolBase + 0x4000});
+  InlineSMC.Insert({PoolBase, PoolBase + 0x1000});
+  const auto FaultRange = ComputeHostAlignedFaultRange(PoolBase + 0x234, FEX_PAGE_SIZE);
+  CHECK(FaultRange.Offset == PoolBase);
+  CHECK(FaultRange.End == PoolBase + 0x1000);
+
+  const auto SiblingCalls = CollectTrapCalls(PoolBase + 0x1000, 0x3000, FEX_PAGE_SIZE, false, RWX, InlineSMC, DEPPromoted);
+  REQUIRE(SiblingCalls.size() == 1);
+  CHECK(SiblingCalls[0].Start == PoolBase + 0x1000);
+  CHECK(SiblingCalls[0].End == PoolBase + 0x4000);
+
+  const auto SiblingClip = ClipExecutableRangeForSMC(PoolBase + 0x1000, PoolBase, PoolBase + 0x4000, true, false, FEX_PAGE_SIZE, RWX, InlineSMC);
+  CHECK(SiblingClip.Base == PoolBase + 0x1000);
+  CHECK(SiblingClip.Size == 0x3000);
+  CHECK_FALSE(SiblingClip.NeedsInlineSMCChecks);
+}
+
+TEST_CASE("WinInvalidation: 16 KiB host page expands traps to full RWX host pages and skips promoted host pages", "[WinInvalidation]") {
+  constexpr uint64_t HostPageSize = 16384;
+  constexpr uint64_t PoolBase = 0x2000'0000ULL;
+  constexpr uint64_t PoolSize = 32 * FEX_PAGE_SIZE; // 128 KiB = eight 16 KiB host pages
+
+  IntervalList<uint64_t> RWX;
+  RWX.Insert({PoolBase, PoolBase + PoolSize});
+  IntervalList<uint64_t> InlineSMC;
+  IntervalList<uint64_t> DEPPromoted;
+
+  // 1. Executing a single 4 KiB sub-page (pool + 0x1000) traps all 4 sibling sub-pages [pool, pool + 0x4000)
+  // so Wine actually drops Linux PROT_WRITE on the 16 KiB host page.
+  const auto TrapPage0 = CollectTrapCalls(PoolBase + 0x1000, FEX_PAGE_SIZE, HostPageSize, false, RWX, InlineSMC, DEPPromoted);
+  REQUIRE(TrapPage0.size() == 1);
+  CHECK(TrapPage0[0].Start == PoolBase);
+  CHECK(TrapPage0[0].End == PoolBase + HostPageSize);
+
+  // Executing pool + 0x14000 while 0x15000..0x17000 are unexecuted traps [pool + 0x14000, pool + 0x18000).
+  const auto TrapPage5 = CollectTrapCalls(PoolBase + 0x14000, FEX_PAGE_SIZE, HostPageSize, false, RWX, InlineSMC, DEPPromoted);
+  REQUIRE(TrapPage5.size() == 1);
+  CHECK(TrapPage5[0].Start == PoolBase + 0x14000);
+  CHECK(TrapPage5[0].End == PoolBase + 0x18000);
+
+  // 2. Four separate adjacent uncoalesced 4 KiB RWX intervals still form one complete 16 KiB host page.
+  IntervalList<uint64_t> UncoalescedRWX;
+  for (uint64_t Off = 0; Off < HostPageSize; Off += FEX_PAGE_SIZE) {
+    UncoalescedRWX.Insert({PoolBase + Off, PoolBase + Off + FEX_PAGE_SIZE});
+  }
+  CHECK(IsRangeFullyCovered(UncoalescedRWX, PoolBase, PoolBase + HostPageSize));
+  const auto UncoalescedCalls = CollectTrapCalls(PoolBase + 0x2000, FEX_PAGE_SIZE, HostPageSize, false, UncoalescedRWX, InlineSMC, DEPPromoted);
+  REQUIRE(UncoalescedCalls.size() == 1);
+  CHECK(UncoalescedCalls[0].Start == PoolBase);
+  CHECK(UncoalescedCalls[0].End == PoolBase + HostPageSize);
+
+  // 3. Fault alignment covers the full 16 KiB host page (all 4 sibling 4 KiB sub-pages).
+  const auto FaultRange = ComputeHostAlignedFaultRange(PoolBase + 0x5234, HostPageSize);
+  CHECK(FaultRange.Offset == PoolBase + 0x4000);
+  CHECK(FaultRange.End == PoolBase + 0x8000);
+
+  // 4. Even if InlineSMCIntervals contains only ONE 4 KiB sub-page inside [pool + 0x4000, pool + 0x8000)
+  // (e.g. .themida or after a sibling sub-page was toggled RX -> RWX), NextRWXProtectSubrange NEVER re-traps
+  // any part of that 16 KiB host page, and ClipExecutableRangeForSMC marks ALL 4 sibling sub-pages inline-SMC.
+  InlineSMC.Insert({PoolBase + 0x5000, PoolBase + 0x6000});
+  const auto SpanCalls = CollectTrapCalls(PoolBase, 3 * HostPageSize, HostPageSize, false, RWX, InlineSMC, DEPPromoted);
+  REQUIRE(SpanCalls.size() == 2);
+  CHECK(SpanCalls[0].Start == PoolBase);
+  CHECK(SpanCalls[0].End == PoolBase + 0x4000);
+  CHECK(SpanCalls[1].Start == PoolBase + 0x8000);
+  CHECK(SpanCalls[1].End == PoolBase + 0xC000);
+
+  // Reprotecting a sibling 4 KiB sub-page (pool + 0x4000 or pool + 0x7000) produces ZERO trap calls.
+  CHECK(CollectTrapCalls(PoolBase + 0x4000, FEX_PAGE_SIZE, HostPageSize, false, RWX, InlineSMC, DEPPromoted).empty());
+  CHECK(CollectTrapCalls(PoolBase + 0x7000, FEX_PAGE_SIZE, HostPageSize, false, RWX, InlineSMC, DEPPromoted).empty());
+
+  // All 4 sub-pages in [pool + 0x4000, pool + 0x8000) get NeedsInlineSMCChecks == true.
+  for (uint64_t Off = 0x4000; Off < 0x8000; Off += FEX_PAGE_SIZE) {
+    const auto Clip = ClipExecutableRangeForSMC(PoolBase + Off, PoolBase, PoolBase + PoolSize, true, false, HostPageSize, RWX, InlineSMC);
+    CHECK(Clip.NeedsInlineSMCChecks);
+    CHECK(Clip.Base == PoolBase + 0x4000);
+    CHECK(Clip.Size == HostPageSize);
+  }
+
+  // Non-inline host pages on both sides of [0x4000, 0x8000) stay non-inline and never bleed into [0x4000, 0x8000).
+  const auto BeforeClip = ClipExecutableRangeForSMC(PoolBase + 0x1000, PoolBase, PoolBase + PoolSize, true, false, HostPageSize, RWX, InlineSMC);
+  CHECK_FALSE(BeforeClip.NeedsInlineSMCChecks);
+  CHECK(BeforeClip.Base == PoolBase);
+  CHECK(BeforeClip.Base + BeforeClip.Size == PoolBase + 0x4000);
+
+  const auto AfterClip = ClipExecutableRangeForSMC(PoolBase + 0x8000, PoolBase, PoolBase + PoolSize, true, false, HostPageSize, RWX, InlineSMC);
+  CHECK_FALSE(AfterClip.NeedsInlineSMCChecks);
+  CHECK(AfterClip.Base == PoolBase + 0x8000);
+  CHECK(AfterClip.Base + AfterClip.Size == PoolBase + PoolSize);
+}
+
+TEST_CASE("WinInvalidation: 16 KiB mixed RWX + RW data host pages never trap writable data and use inline SMC", "[WinInvalidation]") {
+  constexpr uint64_t HostPageSize = 16384;
+  constexpr uint64_t Base = 0x3000'0000ULL;
+
+  // Unaligned RWX region [Base + 0x1000, Base + 0x15000):
+  // - [Base + 0x0000, Base + 0x4000): partial (Base + 0x0000 is non-RWX RW data / RO header)
+  // - [Base + 0x4000, Base + 0x14000): 4 full 16 KiB RWX host pages
+  // - [Base + 0x14000, Base + 0x18000): partial (Base + 0x15000..0x18000 is RW data)
+  IntervalList<uint64_t> RWX;
+  RWX.Insert({Base + 0x1000, Base + 0x15000});
+  IntervalList<uint64_t> InlineSMC;
+  IntervalList<uint64_t> DEPPromoted;
+
+  // Partial leading host page: NEVER trapped, MUST use inline SMC.
+  CHECK(CollectTrapCalls(Base + 0x1000, FEX_PAGE_SIZE, HostPageSize, false, RWX, InlineSMC, DEPPromoted).empty());
+  const auto LeadClip = ClipExecutableRangeForSMC(Base + 0x1000, Base + 0x1000, Base + 0x15000, true, false, HostPageSize, RWX, InlineSMC);
+  CHECK(LeadClip.NeedsInlineSMCChecks);
+  CHECK(LeadClip.Base == Base + 0x1000);
+  CHECK(LeadClip.Size == 0x3000);
+
+  // Full middle host pages: trapped as complete 16 KiB host pages, non-inline, clipped strictly to [0x4000, 0x14000).
+  const auto FullCalls = CollectTrapCalls(Base + 0x1000, 0x14000, HostPageSize, false, RWX, InlineSMC, DEPPromoted);
+  REQUIRE(FullCalls.size() == 1);
+  CHECK(FullCalls[0].Start == Base + 0x4000);
+  CHECK(FullCalls[0].End == Base + 0x14000);
+
+  const auto MidClip = ClipExecutableRangeForSMC(Base + 0x8000, Base + 0x1000, Base + 0x15000, true, false, HostPageSize, RWX, InlineSMC);
+  CHECK_FALSE(MidClip.NeedsInlineSMCChecks);
+  CHECK(MidClip.Base == Base + 0x4000);
+  CHECK(MidClip.Base + MidClip.Size == Base + 0x14000);
+
+  // Partial trailing host page: NEVER trapped, MUST use inline SMC.
+  CHECK(CollectTrapCalls(Base + 0x14000, FEX_PAGE_SIZE, HostPageSize, false, RWX, InlineSMC, DEPPromoted).empty());
+  const auto TrailClip = ClipExecutableRangeForSMC(Base + 0x14000, Base + 0x1000, Base + 0x15000, true, false, HostPageSize, RWX, InlineSMC);
+  CHECK(TrailClip.NeedsInlineSMCChecks);
+  CHECK(TrailClip.Base == Base + 0x14000);
+  CHECK(TrailClip.Size == 0x1000);
+
+  // Mixed genuine RWX + DEP-promoted RW filling one complete 16 KiB host page splits DEP protections properly.
+  IntervalList<uint64_t> DEPRWX;
+  DEPRWX.Insert({Base, Base + HostPageSize});
+  DEPPromoted.Insert({Base + 0x2000, Base + 0x4000});
+  const auto DEPCalls = CollectTrapCalls(Base, FEX_PAGE_SIZE, HostPageSize, true, DEPRWX, InlineSMC, DEPPromoted);
+  REQUIRE(DEPCalls.size() == 2);
+  CHECK(DEPCalls[0].Start == Base);
+  CHECK(DEPCalls[0].End == Base + 0x2000);
+  CHECK_FALSE(DEPCalls[0].IsDEPPromoted);
+  CHECK(DEPCalls[1].Start == Base + 0x2000);
+  CHECK(DEPCalls[1].End == Base + 0x4000);
+  CHECK(DEPCalls[1].IsDEPPromoted);
+}
+
+TEST_CASE("WinInvalidation: Simulated 16 KiB Wine mprotect OR-model eliminates silent stale code", "[WinInvalidation]") {
+  constexpr uint64_t HostPageSize = 16384;
+  constexpr uint64_t PoolBase = 0x4000'0000ULL;
+  constexpr size_t NumSubPages = 32; // 32 * 4 KiB = 8 * 16 KiB host pages
+  constexpr size_t SubPerHost = HostPageSize / FEX_PAGE_SIZE;
+
+  struct Wine16KSim {
+    uint64_t TrackerHostPageSize;
+    std::array<bool, NumSubPages> VProtWritable {};
+    std::array<uint32_t, NumSubPages> LiveVersion {};
+    std::array<bool, NumSubPages> HasCompiled {};
+    std::array<uint32_t, NumSubPages> CompiledVersion {};
+    std::array<bool, NumSubPages> CompiledInlineSMC {};
+    std::array<uint32_t, NumSubPages> FaultCounts {};
+    IntervalList<uint64_t> RWX;
+    IntervalList<uint64_t> InlineSMC;
+    IntervalList<uint64_t> EmptyDEP;
+    uint32_t RetrappedPromotedPages {0};
+
+    explicit Wine16KSim(uint64_t PageSize)
+      : TrackerHostPageSize {PageSize} {
+      VProtWritable.fill(true);
+      RWX.Insert({PoolBase, PoolBase + NumSubPages * FEX_PAGE_SIZE});
+    }
+
+    // Wine virtual.c:get_unix_prot ORs all 4 KiB sub-pages in the 16 KiB host page.
+    bool HostPageIsWritable(size_t SubIdx) const {
+      const size_t HostFirst = (SubIdx / SubPerHost) * SubPerHost;
+      for (size_t i = 0; i < SubPerHost; ++i) {
+        if (VProtWritable[HostFirst + i]) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    void CompileAndExecute(size_t SubIdx, uint32_t& StaleExecutions) {
+      const uint64_t Addr = PoolBase + SubIdx * FEX_PAGE_SIZE;
+      if (!HasCompiled[SubIdx]) {
+        const auto TrapCalls = CollectTrapCalls(Addr, FEX_PAGE_SIZE, TrackerHostPageSize, false, RWX, InlineSMC, EmptyDEP);
+        for (const auto& Call : TrapCalls) {
+          for (uint64_t P = Call.Start; P < Call.End; P += FEX_PAGE_SIZE) {
+            const size_t Idx = static_cast<size_t>((P - PoolBase) / FEX_PAGE_SIZE);
+            if (InlineSMC.Query(P).Enclosed) {
+              ++RetrappedPromotedPages;
+            }
+            VProtWritable[Idx] = false;
+          }
+        }
+        const auto Clip =
+          ClipExecutableRangeForSMC(Addr, PoolBase, PoolBase + NumSubPages * FEX_PAGE_SIZE, true, false, TrackerHostPageSize, RWX, InlineSMC);
+        HasCompiled[SubIdx] = true;
+        CompiledVersion[SubIdx] = LiveVersion[SubIdx];
+        CompiledInlineSMC[SubIdx] = Clip.NeedsInlineSMCChecks;
+      }
+
+      if (CompiledVersion[SubIdx] != LiveVersion[SubIdx]) {
+        if (CompiledInlineSMC[SubIdx]) {
+          // Inline SMC CRC check detects the stale bytes and recompiles.
+          CompiledVersion[SubIdx] = LiveVersion[SubIdx];
+        } else {
+          ++StaleExecutions;
+        }
+      }
+    }
+
+    void SelfModify(size_t SubIdx) {
+      const uint64_t Addr = PoolBase + SubIdx * FEX_PAGE_SIZE;
+      // If the 16 KiB Linux host page still has PROT_WRITE, the write NEVER faults!
+      if (!HostPageIsWritable(SubIdx)) {
+        const auto FaultRange = ComputeHostAlignedFaultRange(Addr, TrackerHostPageSize);
+        bool Invalidated = false;
+        for (uint64_t P = FaultRange.Offset; P < FaultRange.End; P += FEX_PAGE_SIZE) {
+          const size_t Idx = static_cast<size_t>((P - PoolBase) / FEX_PAGE_SIZE);
+          if (HasCompiled[Idx]) {
+            HasCompiled[Idx] = false;
+            Invalidated = true;
+          }
+        }
+        const size_t TrackIdx = static_cast<size_t>((FaultRange.Offset - PoolBase) / FEX_PAGE_SIZE);
+        if (Invalidated && !InlineSMC.Intersect(FaultRange)) {
+          if (++FaultCounts[TrackIdx] >= 4) {
+            InlineSMC.Insert(FaultRange);
+          }
+        }
+        for (uint64_t P = FaultRange.Offset; P < FaultRange.End; P += FEX_PAGE_SIZE) {
+          const size_t Idx = static_cast<size_t>((P - PoolBase) / FEX_PAGE_SIZE);
+          VProtWritable[Idx] = true;
+        }
+      }
+      ++LiveVersion[SubIdx];
+    }
+  };
+
+  auto RunReproWorkload = [](uint64_t TrackerPageSize) {
+    Wine16KSim Sim(TrackerPageSize);
+    uint32_t StaleExecutions = 0;
+
+    // 1. Partial-16K-page execution: execute sub-pages 1, 2, 3 (leaving sub-page 0 unexecuted),
+    // and sub-page 20 (leaving 21, 22, 23 unexecuted), then modify and re-execute.
+    for (int Round = 0; Round < 20; ++Round) {
+      for (size_t Pg : {size_t {1}, size_t {2}, size_t {3}, size_t {20}}) {
+        Sim.CompileAndExecute(Pg, StaleExecutions);
+        Sim.SelfModify(Pg);
+        Sim.CompileAndExecute(Pg, StaleExecutions);
+      }
+    }
+
+    // 2. Full-16K-page execution followed by promotion of sub-page 4 (host page [0x4000, 0x8000)):
+    // modify sub-page 4 past promotion threshold while sibling sub-pages 5, 6, 7 are compiled,
+    // then modify and execute sibling sub-pages 5, 6, 7.
+    for (int Round = 0; Round < 10; ++Round) {
+      for (size_t Pg = 4; Pg < 8; ++Pg) {
+        Sim.CompileAndExecute(Pg, StaleExecutions);
+      }
+      Sim.SelfModify(4);
+      Sim.CompileAndExecute(4, StaleExecutions);
+      for (size_t Pg = 5; Pg < 8; ++Pg) {
+        Sim.SelfModify(Pg);
+        Sim.CompileAndExecute(Pg, StaleExecutions);
+      }
+    }
+
+    return std::pair {StaleExecutions, Sim.RetrappedPromotedPages};
+  };
+
+  // Negative control: 4 KiB tracking on a 16 KiB Wine host reproduces massive silent stale-code execution.
+  const auto [LegacyStale, LegacyRetrapped] = RunReproWorkload(FEX_PAGE_SIZE);
+  CHECK(LegacyStale > 100);
+
+  // Fix: 16 KiB host-page tracking achieves ZERO silent stale executions and ZERO re-trapped promoted pages.
+  const auto [FixedStale, FixedRetrapped] = RunReproWorkload(HostPageSize);
+  CHECK(FixedStale == 0);
+  CHECK(FixedRetrapped == 0);
 }

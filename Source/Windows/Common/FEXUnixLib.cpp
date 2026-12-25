@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 #include <FEXCore/fextl/fmt.h>
 #include <FEXCore/Utils/LogManager.h>
+#include <FEXCore/Utils/TypeDefines.h>
+#include <FEXCore/Utils/WinInvalidationHelpers.h>
 
+#include <array>
 #include <cstdint>
 #include <windef.h>
 #include <winbase.h>
@@ -14,6 +17,7 @@
 #define PR_SET_VMA 0x53564d41
 #define PR_SET_VMA_ANON_NAME 0
 
+#define MADV_NORMAL 0
 #define MADV_DONTNEED 4
 #define MADV_HUGEPAGE 14
 #define MADV_NOHUGEPAGE 15
@@ -297,6 +301,61 @@ bool DisableAPFLG() {
     .Enable = false,
   };
   return Call(FEXUnixLibFunctions::SetAPFLGControl, &Args) == STATUS_SUCCESS;
+}
+
+size_t DetectHostPageSize() {
+  if (Available()) {
+    static constexpr size_t ProbeAllocSize = 256ULL * 1024;
+    if (void* Ptr = ::VirtualAlloc(nullptr, ProbeAllocSize, MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN, PAGE_READONLY)) {
+      const uint64_t RawAddr = reinterpret_cast<uintptr_t>(Ptr);
+      const uint64_t AlignedBase = (RawAddr + 0xFFFFULL) & ~0xFFFFULL;
+      const uint64_t Probed = FEXCore::WinInvalidation::ProbeHostPageSize(AlignedBase, [](uint64_t Addr, uint64_t Size) {
+        FEXUnixLib_Madvise Args {
+          .Addr = reinterpret_cast<const void*>(Addr),
+          .Size = static_cast<size_t>(Size),
+          .Advise = MADV_NORMAL,
+        };
+        return Call(FEXUnixLibFunctions::Madvise, &Args) == STATUS_SUCCESS;
+      });
+      ::VirtualFree(Ptr, 0, MEM_RELEASE);
+      if (Probed != 0) {
+        return static_cast<size_t>(Probed);
+      }
+    }
+  }
+
+  // Fallback when FEXUnixLib is unavailable (e.g. Wine without companion .so):
+  // read AT_PAGESZ from Linux /proc/self/auxv via Wine's \??\unix namespace.
+  UNICODE_STRING Path = InitUnicodeString(L"\\??\\unix\\proc\\self\\auxv");
+  OBJECT_ATTRIBUTES Attr;
+  InitializeObjectAttributes(&Attr, &Path, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
+  IO_STATUS_BLOCK IOSB {};
+  HANDLE RawHandle = nullptr;
+  if (NT_SUCCESS(NtOpenFile(&RawHandle, FILE_READ_DATA | SYNCHRONIZE, &Attr, &IOSB, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE))) {
+    std::array<uint8_t, 4096> Buffer {};
+    size_t TotalRead = 0;
+    uint64_t Found = 0;
+    while (TotalRead < Buffer.size()) {
+      IO_STATUS_BLOCK ReadIOSB {};
+      const NTSTATUS Status = NtReadFile(RawHandle, nullptr, nullptr, nullptr, &ReadIOSB, Buffer.data() + TotalRead,
+                                         static_cast<ULONG>(Buffer.size() - TotalRead), nullptr, nullptr);
+      if (!NT_SUCCESS(Status) || ReadIOSB.Information == 0) {
+        break;
+      }
+      TotalRead += ReadIOSB.Information;
+      Found = FEXCore::WinInvalidation::ParseLinuxAuxvPageSize(Buffer.data(), TotalRead);
+      if (Found != 0) {
+        break;
+      }
+    }
+    NtClose(RawHandle);
+    if (Found != 0) {
+      return static_cast<size_t>(Found);
+    }
+  }
+
+  return FEXCore::Utils::FEX_PAGE_SIZE;
 }
 
 } // namespace FEX::Windows::UnixLib
