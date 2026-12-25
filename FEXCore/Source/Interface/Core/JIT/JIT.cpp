@@ -597,7 +597,7 @@ static PatchedLink PatchBlockLink(FEXCore::Context::ExitFunctionLinkData* Record
   }
 
   // A copied direct B/BL still has its old displacement. Redirect it to the local thunk
-  // before linking the far target. CarrySurvivingBlocks flushes the whole copy before publication.
+  // before linking the far target. CarrySurvivingBlocks flushes the whole copy.
   if (Copied) {
     DirectBlockDelinker(Record, KnownCallMarkerInst == ExpectedKnownCallMarkerInst, false);
   }
@@ -678,16 +678,13 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
           Entry->MarkUsed();
           HostCode = Entry->HostCode;
 
-          if (!Entry->Counted) {
+          if (!Entry->Counted && !SharedMap->LinksFrozen.load(std::memory_order_relaxed)) {
+            // The blocks of this generation are not being copied yet; links can't be frozen while ReadLk is held.
             std::lock_guard LinksLk(SharedMap->BlockLinksLock);
-            // The blocks of this generation are being copied into the next one (see ContextImpl::CarrySurvivingBlocks), which needs to know
-            // every link they have. Run the target unlinked; this thread leaves the generation soon.
-            if (!SharedMap->LinksFrozen) {
-              // Patched and recorded under one hold of BlockLinksLock, so that whoever freezes the links knows of every patched exit.
-              const auto Patch = PatchBlockLink(Record, HostCode);
-              SharedMap->AddBlockLinkLocked(GuestRip, Record, Patch.Delinker);
-              ClearICacheAddr = Patch.Address;
-            }
+            // Patched and recorded under one hold of BlockLinksLock, so that whoever severs links knows of every patched exit.
+            const auto Patch = PatchBlockLink(Record, HostCode);
+            SharedMap->AddBlockLinkLocked(GuestRip, Record, Patch.Delinker);
+            ClearICacheAddr = Patch.Address;
           }
 
           if (Thread->LookupCache->LookupL1(GuestRip) != HostCode) {
@@ -728,6 +725,12 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
     }
   }
 
+  // No links are made while the blocks of this generation are being copied, see below. This exit gets here again and again until that is
+  // done, so don't have it take the locks each time.
+  if (HostCode && Thread->LookupCache->Shared->LinksFrozen.load(std::memory_order_relaxed)) {
+    return HostCode;
+  }
+
   // Only record links for callsites that live in the generation currently being written to or in a mapped code
   // cache file. A block of an older generation may still execute (e.g. after returning from a signal handler);
   // linking it would store a delinker for a callsite that outlives the generation's lookup data and its memory.
@@ -759,13 +762,14 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
       return HostCode;
     }
 
-    std::lock_guard LinksLk(SharedMap->BlockLinksLock);
     // The blocks of this generation are being copied into the next one (see ContextImpl::CarrySurvivingBlocks), which needs to know
-    // every link they have. Run the target unlinked; this thread leaves the generation soon.
-    if (SharedMap->LinksFrozen) {
+    // every link they have. Run the target unlinked; this thread leaves the generation soon. The links can't be frozen while ReadLk is
+    // held.
+    if (SharedMap->LinksFrozen.load(std::memory_order_relaxed)) {
       return HostCode;
     }
-    // Patched and recorded under one hold of BlockLinksLock, so that whoever freezes the links knows of every patched exit.
+    std::lock_guard LinksLk(SharedMap->BlockLinksLock);
+    // Patched and recorded under one hold of BlockLinksLock, so that whoever severs links knows of every patched exit.
     const auto Patch = PatchBlockLink(Record, HostCode);
     SharedMap->AddBlockLinkLocked(GuestRip, Record, Patch.Delinker);
     ClearICacheAddr = Patch.Address;
@@ -1020,6 +1024,10 @@ CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(s
       CTX->ClearCodeCache(ThreadState);
       continue;
     }
+  }
+
+  if (!CTX->CodeCache.IsGeneratingCache && CTX->CanCarryBlocks()) {
+    SharedCodeBuffers.RequestNextIfNearlyFull(*CurrentCodeBuffer);
   }
 
   return AllocatedInfo;

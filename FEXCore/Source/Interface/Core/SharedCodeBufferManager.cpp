@@ -200,7 +200,7 @@ SharedCodeBufferManager::SharedCodeBufferManager() {
   MaxCodeSize = Limits.MaxSize;
 }
 
-fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNewLocked(size_t Size, std::unique_lock<FEXCore::ForkableUniqueMutex>& lk) {
+fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::CreateCodeBuffer(size_t Size) {
 #ifndef _WIN32
   // MDWE (Memory-Deny-Write-Execute) is a new Linux 6.3 feature.
   // It's equivalent to systemd's `MemoryDenyWriteExecute` but implemented entirely in the kernel.
@@ -223,7 +223,11 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNewLocked(size_t 
   }
 #endif
 
-  auto Buffer = fextl::make_shared<CodeBuffer>(Size, NameJITBuffers);
+  return fextl::make_shared<CodeBuffer>(Size, NameJITBuffers);
+}
+
+fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNewLocked(size_t Size, std::unique_lock<FEXCore::ForkableUniqueMutex>& lk) {
+  auto Buffer = CreateCodeBuffer(Size);
 
   // Replacing an existing generation: ask for the older generations to be retired at the next safe point.
   const bool Replacing = !!Latest;
@@ -262,9 +266,36 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartLargerCodeBuffer(con
     return Latest;
   }
 
-  auto NewCodeBufferSize = Latest->UsableSize();
-  NewCodeBufferSize = std::min<size_t>(NewCodeBufferSize * 2, MaxCodeSize);
-  return AllocateNewLocked(NewCodeBufferSize, lk);
+  if (Next) {
+    // RetireOldCodeBuffers is still copying blocks into it. It goes on with that, and then retires the current one.
+    Replaced.push_back(std::exchange(Latest, std::exchange(Next, nullptr)));
+    return Latest;
+  }
+
+  return AllocateNewLocked(SizeOfNext(), lk);
+}
+
+fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::PrepareNextCodeBuffer(const fextl::shared_ptr<CodeBuffer>& ExpectedCurrent) {
+  fextl::shared_ptr<CodeBuffer> Buffer;
+  {
+    std::scoped_lock lk {LatestMutex};
+    if (Latest != ExpectedCurrent) {
+      return Latest;
+    }
+
+    Buffer = CreateCodeBuffer(SizeOfNext());
+    Buffer->LookupCache->CarryPending.store(true, std::memory_order_relaxed);
+    Next = Buffer;
+  }
+  OnCodeBufferAllocated(Buffer);
+  return Buffer;
+}
+
+void SharedCodeBufferManager::SwitchToNextCodeBuffer() {
+  std::scoped_lock lk {LatestMutex};
+  if (Next) {
+    Replaced.push_back(std::exchange(Latest, std::exchange(Next, nullptr)));
+  }
 }
 
 fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartMaximalCodeBuffer() {
@@ -291,6 +322,19 @@ void SharedCodeBufferManager::UnlockAfterFork(bool Child) {
   }
 
   LatestMutex.StealAndDropActiveLocks();
+  // The thread that was about to fill the next one, or was at it, only exists in the parent. The child starts again when it compiles
+  // something.
+  if (Next) {
+    // That thread's own reference keeps it alive in the child. Don't take it for one that has blocks to carry.
+    Next->Retired = true;
+    Next.reset();
+    Latest->LookupCache->LinksFrozen.store(false, std::memory_order_relaxed);
+    // It wouldn't have the links that the child adds now.
+    Latest->LookupCache->LinkedExits.reset();
+  }
+  if (Latest) {
+    Latest->NearlyFull.store(false, std::memory_order_relaxed);
+  }
   if (!Replaced.empty()) {
     // The thread that was about to retire these only exists in the parent
     RetirePending.store(true, std::memory_order_relaxed);

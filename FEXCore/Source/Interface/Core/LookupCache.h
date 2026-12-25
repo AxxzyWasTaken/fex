@@ -37,10 +37,10 @@ protected:
 
 struct LookupCacheWriteLockToken : public LookupCacheBaseLockToken {
 private:
-  // Only constructible by GuestToHostMap
+  // Only constructible by GuestToHostMap, which has locked Mutex already
   friend struct GuestToHostMap;
   LookupCacheWriteLockToken(FEXCore::Utils::WritePriorityMutex::Mutex& Mutex)
-    : Lock {Mutex} {}
+    : Lock {Mutex, std::adopt_lock} {}
   std::lock_guard<FEXCore::Utils::WritePriorityMutex::Mutex> Lock;
 };
 
@@ -58,6 +58,10 @@ struct GuestToHostMap {
   // false sharing with BlockLinks_mbr and lookup tables.
   alignas(128) FEXCore::Utils::WritePriorityMutex::Mutex Lock {};
 
+  // How many threads are waiting to change the tables. Lock itself doesn't tell as long as they only spin. On a cache line of its own, as
+  // SurvivorSearch reads this after each block.
+  alignas(128) uint32_t WaitingWriters {};
+
   // Dedicated mutex for BlockLinks so ExitFunctionLink only needs a shared read lock
   // on Lock (never blocking concurrent L3 lookup readers).
   // Lock ordering: always acquire Lock before BlockLinksLock when both are held.
@@ -65,12 +69,32 @@ struct GuestToHostMap {
 
   [[nodiscard]]
   LookupCacheWriteLockToken AcquireWriteLock() {
+    if (!Lock.try_lock()) {
+      std::atomic_ref Waiting(WaitingWriters);
+      Waiting.fetch_add(1, std::memory_order_relaxed);
+      Lock.lock();
+      Waiting.fetch_sub(1, std::memory_order_relaxed);
+    }
     return LookupCacheWriteLockToken {Lock};
   }
 
   [[nodiscard]]
   LookupCacheReadLockToken AcquireReadLock() {
     return LookupCacheReadLockToken {Lock};
+  }
+
+  // For reading the tables for longer than it takes to look something up. While a thread waits to change them, others can't look up blocks
+  // either. After some microseconds it goes to sleep, and then the others also have to wait until it runs again. If that happens in each
+  // step of a long search, threads that look up blocks hardly get on until the search is over. So such a step should end as soon as
+  // HasWaitingWriters says so, and the next one lets these threads go first. That is only for a short time, as there may always be one.
+  bool HasWaitingWriters() {
+    return std::atomic_ref(WaitingWriters).load(std::memory_order_relaxed) != 0;
+  }
+
+  [[nodiscard]]
+  LookupCacheReadLockToken AcquireReadLockAfterWriters() {
+    FEXCore::Utils::SpinWaitLock::Wait(&WaitingWriters, 0U, std::chrono::microseconds {20});
+    return AcquireReadLock();
   }
 
   struct BlockLinkTag {
@@ -94,29 +118,21 @@ struct GuestToHostMap {
   // walking each block member and destructing objects.
   //
   // This makes `BlockLinks` look like a raw pointer that could memory leak, but since it is backed by the MBR, it won't.
-  alignas(128) fextl::pmr::named_monotonic_page_buffer_resource BlockLinks_mbr;
+  alignas(128) fextl::unique_ptr<fextl::pmr::named_monotonic_page_buffer_resource> BlockLinks_mbr;
   using BlockLinksMapType = std::pmr::map<BlockLinkTag, FEXCore::Context::BlockDelinkerFunc>;
   fextl::unique_ptr<std::pmr::polymorphic_allocator<std::byte>> BlockLinks_pma;
   BlockLinksMapType* BlockLinks;
 
-  // Linked exits in address order: the exits of a block are the ones within its host code. Requires BlockLinksLock.
-  struct LinkedExit {
-    uint64_t Address;
-    uint64_t Target;
-    FEXCore::Context::BlockDelinkerFunc Delinker;
-  };
-  fextl::vector<LinkedExit> SortedExits() const {
-    fextl::vector<LinkedExit> Exits;
-    Exits.reserve(BlockLinks->size());
-    for (const auto& [Tag, Delinker] : *BlockLinks) {
-      Exits.push_back({reinterpret_cast<uint64_t>(Tag.HostLink), Tag.GuestDestination, Delinker});
+  // Calls Work for the next links, Count at most, and returns whether there are more. Last is the last one so far. BlockLinks can change
+  // from one call to the next, so its place is looked up again.
+  bool ForNextLinks(std::optional<BlockLinkTag>& Last, size_t Count, auto&& Work) {
+    std::lock_guard lk(BlockLinksLock);
+    auto It = Last ? BlockLinks->upper_bound(*Last) : BlockLinks->begin();
+    for (; Count && It != BlockLinks->end(); --Count, ++It) {
+      Last = It->first;
+      Work(It->first, It->second);
     }
-    std::ranges::sort(Exits, {}, &LinkedExit::Address);
-    return Exits;
-  }
-  static auto ExitsWithin(const fextl::vector<LinkedExit>& Exits, uint64_t Begin, uint64_t Size) {
-    return std::ranges::subrange(std::ranges::lower_bound(Exits, Begin, {}, &LinkedExit::Address),
-                                 std::ranges::lower_bound(Exits, Begin + Size, {}, &LinkedExit::Address));
+    return It != BlockLinks->end();
   }
 
   struct BlockEntry {
@@ -205,14 +221,29 @@ struct GuestToHostMap {
   // The blocks of a retired generation that can be copied into the current one instead of being compiled again
   // (see ContextImpl::ReuseRetiredBlock). Lookups never see them; invalidation removes them like live blocks.
   fextl::robin_map<uint64_t, BlockEntry> ReuseBlockList;
-  fextl::map<uint64_t, fextl::vector<uint64_t>> ReuseCodePages;
   fextl::robin_map<uint64_t, BlockRecord> ReuseBlocks;
-  // Set while the exits of the reuse blocks are still linked (see Retire): a copy would branch to a stale relative target.
+  // Set while the exits of the reuse blocks can still be linked (see Retire). These branches are relative, so they would lead a copy to the
+  // wrong place. LinkedExits tells which ones to undo in it. Without that, no block can be reused yet.
   bool ReuseBlocksLinked {};
 
-  // The pages of all code that this generation had when it was retired, in ascending order. A thread can be in a loop in that code for as
-  // long as this generation exists, and nothing else here knows it any more.
-  fextl::vector<uint64_t> RetiredCodePages;
+  struct LinkedExit {
+    uint64_t Address;
+    uint64_t Target;
+    FEXCore::Context::BlockDelinkerFunc Delinker;
+  };
+  // The linked exits in address order: the exits of a block are the ones within its host code. SurvivorSearch lists them, and with the
+  // links frozen, no other exit of this generation is linked after that. Some may be severed already, but doing that twice is harmless.
+  // It stays until LinksSevered. Protected by Lock.
+  std::optional<fextl::vector<LinkedExit>> LinkedExits;
+
+  auto LinkedExitsWithin(uint64_t Begin, uint64_t Size) const {
+    return std::ranges::subrange(std::ranges::lower_bound(*LinkedExits, Begin, {}, &LinkedExit::Address),
+                                 std::ranges::lower_bound(*LinkedExits, Begin + Size, {}, &LinkedExit::Address));
+  }
+
+  // CodePages of when this generation was retired. A thread can be in a loop in that code for as long as this generation exists, and its
+  // links stay until they are severed. Nothing else here knows that code any more.
+  fextl::map<uint64_t, fextl::vector<uint64_t>> RetiredCodePages;
 
   struct ReusableBlock {
     uint64_t Begin;
@@ -220,6 +251,8 @@ struct GuestToHostMap {
     // Guest entry point and its host code in the retired generation
     fextl::vector<std::pair<uint64_t, uint64_t>> Entries;
     fextl::vector<uint64_t> CodePages;
+    // From TakeReusableBlock: the links to undo in the copy
+    fextl::vector<LinkedExit> Links {};
   };
 
   GuestToHostMap();
@@ -253,18 +286,20 @@ struct GuestToHostMap {
     return &HostCode->second;
   }
 
-  bool Erase(uint64_t Address, const LookupCacheWriteLockToken&) {
-    // Sever any links to this block
-    {
-      std::lock_guard LinksLk(BlockLinksLock);
-      if (!BlockLinks->empty()) {
-        for (auto it = BlockLinks->lower_bound({Address, nullptr});
-             it != BlockLinks->end() && it->first.GuestDestination == Address;
-             it = BlockLinks->erase(it)) {
-          it->second(it->first.HostLink, true);
-        }
+  void SeverLinksTo(uint64_t Address) {
+    std::lock_guard LinksLk(BlockLinksLock);
+    if (!BlockLinks->empty()) {
+      for (auto it = BlockLinks->lower_bound({Address, nullptr});
+           it != BlockLinks->end() && it->first.GuestDestination == Address;
+           it = BlockLinks->erase(it)) {
+        it->second(it->first.HostLink, true);
       }
     }
+  }
+
+  bool Erase(uint64_t Address, const LookupCacheWriteLockToken&) {
+    // Sever any links to this block
+    SeverLinksTo(Address);
 
     // Remove from CarriedSnapshot if present (under exclusive CodeInvalidationMutex / write lock).
     if (CarriedStorage) {
@@ -307,20 +342,14 @@ struct GuestToHostMap {
         CodePages.erase(it);
       }
 
-      if (!ReuseCodePages.empty()) {
-        if (auto it = ReuseCodePages.find(StartPage); it != ReuseCodePages.end()) {
+      if (!RetiredCodePages.empty()) {
+        if (auto it = RetiredCodePages.find(StartPage); it != RetiredCodePages.end()) {
+          HadEntries = true;
           for (const auto& Entry : it->second) {
+            SeverLinksTo(Entry);
             ReuseBlockList.erase(Entry);
           }
-          ReuseCodePages.erase(it);
-        }
-      }
-
-      if (!RetiredCodePages.empty()) {
-        const auto RetiredIt = std::ranges::lower_bound(RetiredCodePages, StartPage);
-        if (RetiredIt != RetiredCodePages.end() && *RetiredIt == StartPage) {
-          HadEntries = true;
-          RetiredCodePages.erase(RetiredIt);
+          RetiredCodePages.erase(it);
         }
       }
       return HadEntries;
@@ -340,23 +369,18 @@ struct GuestToHostMap {
     }
     CodePages.erase(lower, upper);
 
-    // Retired blocks of these pages must not be reused either.
-    if (!ReuseCodePages.empty()) {
-      lower = ReuseCodePages.lower_bound(StartPage);
-      upper = ReuseCodePages.upper_bound(EndPage);
+    // Retired blocks of these pages must not be reused or linked to either.
+    if (!RetiredCodePages.empty()) {
+      lower = RetiredCodePages.lower_bound(StartPage);
+      upper = RetiredCodePages.upper_bound(EndPage);
+      HadEntries |= lower != upper;
       for (auto it = lower; it != upper; it++) {
         for (const auto& Entry : it->second) {
+          SeverLinksTo(Entry);
           ReuseBlockList.erase(Entry);
         }
       }
-      ReuseCodePages.erase(lower, upper);
-    }
-
-    if (!RetiredCodePages.empty()) {
-      const auto RetiredBegin = std::ranges::lower_bound(RetiredCodePages, StartPage);
-      const auto RetiredEnd = std::ranges::upper_bound(RetiredBegin, RetiredCodePages.end(), EndPage);
-      HadEntries |= RetiredBegin != RetiredEnd;
-      RetiredCodePages.erase(RetiredBegin, RetiredEnd);
+      RetiredCodePages.erase(lower, upper);
     }
     return HadEntries;
   }
@@ -373,7 +397,7 @@ struct GuestToHostMap {
 
   // Removes the retired block containing the entry point Address from the reuse tables and returns it, if it is still valid.
   std::optional<ReusableBlock> TakeReusableBlock(uint64_t Address, const LookupCacheWriteLockToken&) {
-    if (ReuseBlocksLinked) {
+    if (ReuseBlocksLinked && !LinkedExits) {
       return std::nullopt;
     }
     auto It = ReuseBlockList.find(Address);
@@ -395,25 +419,28 @@ struct GuestToHostMap {
         ReuseBlockList.erase(EntryIt);
       }
     }
+    if (ReuseBlocksLinked) {
+      const auto Links = LinkedExitsWithin(Block.Begin, Block.Size);
+      Block.Links.assign(Links.begin(), Links.end());
+    }
     ReuseBlocks.erase(Record);
     return Block;
   }
 
   void DropReusableBlocks(const LookupCacheWriteLockToken&) {
     ReuseBlockList.clear();
-    ReuseCodePages.clear();
     ReuseBlocks.clear();
   }
 
   struct ReuseTables {
     fextl::robin_map<uint64_t, BlockEntry> BlockList;
-    fextl::map<uint64_t, fextl::vector<uint64_t>> CodePages;
     fextl::robin_map<uint64_t, BlockRecord> Blocks;
   };
 
   // Like DropReusableBlocks, but hands the tables to the caller, which frees them without holding any lock
+  [[nodiscard]]
   ReuseTables TakeReuseTables(const LookupCacheWriteLockToken& lk) {
-    ReuseTables Tables {std::move(ReuseBlockList), std::move(ReuseCodePages), std::move(ReuseBlocks)};
+    ReuseTables Tables {std::move(ReuseBlockList), std::move(ReuseBlocks)};
     DropReusableBlocks(lk);
     return Tables;
   }
@@ -429,97 +456,104 @@ struct GuestToHostMap {
     fextl::vector<Link> Links;
   };
 
-  // Finds the blocks of this generation that are likely to run again, up to MaxBytes of host code in total, in address order. Those
-  // are the blocks that ran more than once (copied into this generation on demand after a code buffer turnover, or found by a lookup
-  // here), and the blocks their exits are linked to, recursively: linked code never gets looked up. Blocks that ran only once are left
-  // to be copied on demand. With the links frozen, the links found are all the links these blocks will have.
-  SurvivingBlocks FindSurvivingBlocks(size_t MaxBytes, const LookupCacheReadLockToken&, const std::lock_guard<std::mutex>&) const {
-    const auto Exits = SortedExits();
+  // Finds the blocks of a generation that are likely to run again, up to MaxBytes of host code in total. Those are the blocks that ran
+  // more than once (copied into this generation on demand after a code buffer turnover, or found by a lookup here), and the blocks their
+  // exits are linked to, recursively: linked code never gets looked up. Blocks that ran only once are left to be copied on demand. With
+  // the links frozen, the links found are all the links these blocks will have.
+  //
+  // This goes through all blocks and links of the generation. No thread should have to wait for that long, so it is done in steps, and
+  // nothing has to be locked between them. A step ends early if a thread waits to change the tables. Blocks that are added meanwhile can be
+  // missed. Take leaves out what was dropped.
+  class SurvivorSearch final {
+  public:
+    SurvivorSearch(GuestToHostMap& Map, size_t MaxBytes)
+      : Map {Map}
+      , MaxBytes {MaxBytes} { }
 
-    // Block start -> size
+    // Finds the blocks. RunStep(Step) must return what Step returns, and hold CodeInvalidationMutex during the call. That keeps other
+    // threads from dropping code meanwhile.
+    void Run(auto&& RunStep) {
+      while (RunStep([this] { return ListExits(); })) { }
+      std::ranges::sort(Exits, {}, &LinkedExit::Address);
+      size_t NumBlocks = 0;
+      RunStep([&] {
+        auto lk = Map.AcquireWriteLock();
+        Map.LinkedExits = std::move(Exits);
+        NumBlocks = Map.Blocks.size();
+        return false;
+      });
+      // Growing these takes a while, so don't do it during a step.
+      Selected.reserve(NumBlocks);
+      Pending.reserve(NumBlocks);
+      while (RunStep([this] { return FindUsedBlocks(); })) { }
+      while (RunStep([this] { return FollowExits(); })) { }
+      // In address order, which keeps the copies in the order the code was compiled in
+      Found.assign(Selected.begin(), Selected.end());
+      std::ranges::sort(Found);
+    }
+
+    // How many blocks Run has found, and how much host code that is
+    size_t NumFound() const {
+      return Found.size();
+    }
+    size_t FoundBytes() const {
+      return Bytes;
+    }
+
+    // Returns the next of the found blocks that are still there, out of Count at most. If they have more than MaxSize bytes of host code
+    // together, or if a thread waits to change the tables, it returns fewer of them, but at least one. Requires CodeInvalidationMutex to be
+    // held until they are copied. HasMore tells whether there are any left.
+    SurvivingBlocks Take(size_t Count, size_t MaxSize);
+    bool HasMore() const {
+      return NumTaken < Found.size();
+    }
+
+  private:
+    // Small enough to take well below a millisecond, also if nothing of it is in the CPU's caches
+    static constexpr size_t ExitsPerStep = 1024;
+    static constexpr size_t EntriesPerStep = 2048;
+    static constexpr size_t BlocksPerStep = 64;
+    // How many entries to look at before checking for waiting threads again
+    static constexpr size_t EntriesPerCheck = 16;
+
+    // These return whether there is more to do.
+    bool ListExits();
+    bool FindUsedBlocks();
+    bool FollowExits();
+
+    void Select(uint64_t Begin);
+
+    GuestToHostMap& Map;
+    const size_t MaxBytes;
+
+    // Becomes LinkedExits once it's complete
+    fextl::vector<LinkedExit> Exits;
+    std::optional<BlockLinkTag> LastExit;
+
+    // How many entries of Blocks, BlockList and the carried blocks FindUsedBlocks has seen
+    size_t NumBlocksSeen {}, NumEntriesSeen {}, NumCarriedSeen {};
+
+    // Block start -> size, and the ones whose exits weren't followed yet
     fextl::robin_map<uint64_t, uint64_t> Selected;
     fextl::vector<uint64_t> Pending;
-    size_t Bytes = 0;
-    const auto Select = [&](uint64_t Begin) {
-      auto Record = Blocks.find(Begin);
-      if (Record == Blocks.end()) {
-        return;
-      }
-      const auto Size = FEXCore::AlignUp(Record->second.Size, 16);
-      if (Bytes + Size <= MaxBytes && Selected.try_emplace(Begin, Record->second.Size).second) {
-        Bytes += Size;
-        Pending.push_back(Begin);
-      }
-    };
-    for (const auto& [Begin, Record] : Blocks) {
-      if (Record.Origin == BlockOrigin::Reused) {
-        Select(Begin);
-      }
-    }
-    for (const auto& [Entry, Block] : BlockList) {
-      if (std::atomic_ref(Block.Used).load(std::memory_order_relaxed) && Block.BlockBegin) {
-        Select(Block.BlockBegin);
-      }
-    }
-    if (const auto* Snap = Carried.load(std::memory_order_acquire)) {
-      for (const auto& [Entry, CE] : Snap->Entries) {
-        if (std::atomic_ref(CE.Used).load(std::memory_order_relaxed)) {
-          if (auto It = BlockList.find(Entry); It != BlockList.end() && It->second.BlockBegin) {
-            Select(It->second.BlockBegin);
-          }
-        }
-      }
-    }
-    while (!Pending.empty()) {
-      const auto From = Pending.back();
-      Pending.pop_back();
-      for (const auto& Exit : ExitsWithin(Exits, From, Selected.at(From))) {
-        if (auto Target = BlockList.find(Exit.Target); Target != BlockList.end() && Target->second.BlockBegin) {
-          Select(Target->second.BlockBegin);
-        }
-      }
-    }
+    size_t Bytes {};
 
-    // In address order, which keeps the copies in the order the code was compiled in
-    fextl::vector<std::pair<uint64_t, uint64_t>> Ordered(Selected.begin(), Selected.end());
-    std::ranges::sort(Ordered);
-    SurvivingBlocks Survivors;
-    Survivors.Blocks.reserve(Ordered.size());
-    for (auto [Begin, Size] : Ordered) {
-      ReusableBlock Block {Begin, Size, {}, {}};
-      for (auto Entry : Blocks.find(Begin)->second.Entries) {
-        auto It = BlockList.find(Entry);
-        if (It != BlockList.end() && It->second.BlockBegin == Begin) {
-          if (Block.Entries.empty()) {
-            const auto Pages = It->second.CodePages();
-            Block.CodePages.assign(Pages.begin(), Pages.end());
-          }
-          Block.Entries.emplace_back(Entry, It->second.HostCode);
-        }
-      }
-      if (Block.Entries.empty()) {
-        continue;
-      }
-      for (const auto& Exit : ExitsWithin(Exits, Begin, Size)) {
-        Survivors.Links.push_back(
-          {reinterpret_cast<FEXCore::Context::ExitFunctionLinkData*>(Exit.Address), Survivors.Blocks.size(), Exit.Delinker});
-      }
-      Survivors.Blocks.emplace_back(std::move(Block));
-    }
-    return Survivors;
-  }
+    fextl::vector<std::pair<uint64_t, uint64_t>> Found;
+    size_t NumTaken {};
+  };
 
   // Set once the blocks of this generation are about to be copied into the next one: no link is recorded after that, so that the
-  // copies can be linked as the originals are (see ContextImpl::CarrySurvivingBlocks). Guarded by BlockLinksLock.
-  bool LinksFrozen {};
+  // copies can be linked as the originals are (see ContextImpl::CarrySurvivingBlocks). Set with Lock held exclusively. Whoever wants to
+  // record a link holds it shared from before checking this until the link is recorded.
+  std::atomic<bool> LinksFrozen {};
 
   // Set from when this generation replaces another one until the blocks carried over from that one are in place: a thread that moves
   // here meanwhile doesn't find its working set yet (see LookupCache::MoveToGuestToHostMap).
   std::atomic<bool> CarryPending {};
 
-  // Immutable snapshot of blocks carried into this generation by ContextImpl::CarrySurvivingBlocks.
+  // Snapshot of the blocks carried into this generation by ContextImpl::CarrySurvivingBlocks, which adds to it until it publishes it.
   // Published once before CarryPending is cleared and only mutated or destroyed under exclusive
-  // CodeInvalidationMutex (InvalidateRange, ClearCache, Retire, or destruction).
+  // CodeInvalidationMutex after that (InvalidateRange, ClearCache, Retire, or destruction).
   // Allows threads moving into this generation to repopulate their thread-local L1/L2 caches in
   // parallel without acquiring GuestToHostMap::Lock.
   struct CarriedEntry {
@@ -527,7 +561,7 @@ struct GuestToHostMap {
     uint32_t CodePagesOffset;
     uint32_t CodePagesCount;
     // Set concurrently by threads whose CachedCodePages hit this carried entry, so the next
-    // turnover's FindSurvivingBlocks carries it forward.
+    // turnover's SurvivorSearch carries it forward.
     mutable uint8_t Used {};
 
     void MarkUsed() const {
@@ -547,6 +581,7 @@ struct GuestToHostMap {
     }
   };
 
+  // Invalidation drops blocks from this also before it is published.
   fextl::unique_ptr<CarriedSnapshot> CarriedStorage;
   std::atomic<const CarriedSnapshot*> Carried {};
 
@@ -554,14 +589,13 @@ struct GuestToHostMap {
     return Carried.load(std::memory_order_acquire);
   }
 
-  void PublishCarriedSnapshot(fextl::unique_ptr<CarriedSnapshot> Snapshot, const LookupCacheWriteLockToken&) {
-    if (!CarriedStorage && Snapshot && !Snapshot->Entries.empty()) {
-      CarriedStorage = std::move(Snapshot);
+  void PublishCarriedSnapshot(const LookupCacheWriteLockToken&) {
+    if (CarriedStorage && !CarriedStorage->Entries.empty()) {
       Carried.store(CarriedStorage.get(), std::memory_order_release);
     }
   }
 
-  // Adds a block copied to NewBegin, see FindSurvivingBlocks. Entry points this generation already has keep their code, unless that
+  // Adds a block copied to NewBegin, see SurvivorSearch. Entry points this generation already has keep their code, unless that
   // counts its entries: the copy is what the second step would make once more. They are
   // still recorded and listed on all pages of the copy, as carried exits are linked to it: whatever drops the copy has to sever those
   // links too, also if the other block doesn't have code from the same pages.
@@ -629,19 +663,44 @@ struct GuestToHostMap {
 
   void ClearCache(const LookupCacheWriteLockToken&);
 
-  // A recorded block link: the exit and how to undo its link
-  using RecordedLink = std::pair<FEXCore::Context::ExitFunctionLinkData*, FEXCore::Context::BlockDelinkerFunc>;
+  // What a retired generation doesn't need any more. The caller frees it without holding any lock.
+  struct RetiredTables {
+    fextl::robin_map<uint64_t, uint64_t> FunctionStarts;
+    fextl::unique_ptr<CarriedSnapshot> Carried;
+  };
 
-  // Drops every block mapping, code-page record and block link of this (superseded) generation, and returns the links. The caller
-  // severs them, so that no block of this generation can reach another one without going through the dispatcher, and then calls
-  // LinksSevered. Requires the CodeInvalidationMutex to be held exclusively, and the generation to be retired already: no link of
-  // it is recorded anymore. KeepForReuse moves the generation's blocks to the reuse tables instead of dropping them; none of them
-  // can be taken before LinksSevered.
-  fextl::vector<RecordedLink> Retire(const LookupCacheWriteLockToken&, bool KeepForReuse);
+  // Drops every block mapping and code-page record of this (superseded) generation, so that no lookup finds its blocks any more. They
+  // stay in the reuse tables. The caller then severs the links with SeverLinks, so that no block of this generation can reach another
+  // one without going through the dispatcher, and calls LinksSevered. Before that, blocks can only be reused if LinkedExits is there.
+  // Requires the CodeInvalidationMutex to be held exclusively, and the generation to be retired already: no link of it is recorded
+  // anymore.
+  [[nodiscard]]
+  RetiredTables Retire(const LookupCacheWriteLockToken&);
 
-  void LinksSevered(const LookupCacheWriteLockToken&) {
-    ReuseBlocksLinked = false;
+  // Severs the next few links of a retired generation, and returns whether there are more. The caller clears the instruction cache, with
+  // the address that Patched gets for each of them. Requires CodeInvalidationMutex to be held.
+  bool SeverLinks(std::optional<BlockLinkTag>& Last, auto&& Patched) {
+    constexpr size_t LinksPerStep = 1024;
+    return ForNextLinks(Last, LinksPerStep, [&](const BlockLinkTag& Tag, const FEXCore::Context::BlockDelinkerFunc& Delinker) {
+      if (void* Address = Delinker(Tag.HostLink, false)) {
+        Patched(Address);
+      }
+    });
   }
+
+  // The memory that BlockLinks and LinkedExits are in
+  struct LinkStorage {
+    fextl::unique_ptr<fextl::pmr::named_monotonic_page_buffer_resource> Resource;
+    fextl::unique_ptr<std::pmr::polymorphic_allocator<std::byte>> Allocator;
+    std::optional<fextl::vector<LinkedExit>> Exits;
+  };
+
+  // Returns the memory of the links, for the caller to free it without holding any lock. Requires CodeInvalidationMutex to be held.
+  [[nodiscard]]
+  LinkStorage LinksSevered(const LookupCacheWriteLockToken&);
+
+private:
+  void CreateBlockLinks();
 };
 
 class LookupCache {
