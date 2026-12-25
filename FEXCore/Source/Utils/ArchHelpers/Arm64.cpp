@@ -2,6 +2,7 @@
 
 #include "Interface/Core/CPUBackend.h"
 #include "Interface/Context/Context.h"
+#include <CodeEmitter/Buffer.h>
 #include <FEXCore/Utils/SpinWaitLock.h>
 
 #include <FEXCore/Debug/InternalThreadState.h>
@@ -120,7 +121,7 @@ static constexpr uint32_t GetRmReg(uint32_t Instr) {
 }
 
 static void ClearICache(void* Begin, std::size_t Length) {
-  __builtin___clear_cache(static_cast<char*>(Begin), static_cast<char*>(Begin) + Length);
+  ARMEmitter::Buffer::ClearICache(Begin, Length);
 }
 
 static __uint128_t LoadAcquire128(uint64_t Addr) {

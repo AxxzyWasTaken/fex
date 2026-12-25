@@ -6,6 +6,42 @@
 #include <type_traits>
 
 namespace ARMEmitter {
+namespace Detail {
+  struct ICacheMaintenancePlan {
+    uintptr_t DStart {};
+    uintptr_t IStart {};
+    uintptr_t End {};
+    uintptr_t DLineSize {};
+    uintptr_t ILineSize {};
+    bool NeedsDClean {false};
+    bool NeedsIInval {false};
+  };
+
+  // Decodes CTR_EL0 per ARMv8-A (IminLine [3:0], DminLine [19:16], IDC [28], DIC [29])
+  // into the cache-line ranges required to synchronize [Start, Start + Length).
+  constexpr ICacheMaintenancePlan ComputeICacheMaintenancePlan(uint64_t CTR, uintptr_t Start, std::size_t Length) {
+    if (Length == 0) {
+      return {};
+    }
+
+    constexpr uint64_t CTR_IDC_BIT = 1ULL << 28;
+    constexpr uint64_t CTR_DIC_BIT = 1ULL << 29;
+    const uintptr_t DLineSize = uintptr_t {4} << ((CTR >> 16) & 0xFU);
+    const uintptr_t ILineSize = uintptr_t {4} << (CTR & 0xFU);
+    const uintptr_t End = Start + Length;
+
+    return {
+      .DStart = Start & ~(DLineSize - 1),
+      .IStart = Start & ~(ILineSize - 1),
+      .End = End,
+      .DLineSize = DLineSize,
+      .ILineSize = ILineSize,
+      .NeedsDClean = (CTR & CTR_IDC_BIT) == 0,
+      .NeedsIInval = (CTR & CTR_DIC_BIT) == 0,
+    };
+  }
+} // namespace Detail
+
 class Buffer {
 public:
   Buffer() {
@@ -63,7 +99,33 @@ public:
   }
 
   static void ClearICache(void* Begin, std::size_t Length) {
+    if (Length == 0) {
+      return;
+    }
+#if (defined(__aarch64__) || defined(_M_ARM64)) && (defined(__GNUC__) || defined(__clang__))
+    // Perform ARM64 EL0 cache maintenance inline using CTR_EL0 rather than
+    // __builtin___clear_cache(). On Windows/Wine ARM64(EC), compiler-rt's
+    // __clear_cache routes through FlushInstructionCache -> NtFlushInstructionCache
+    // (a Wine Unix call on every block compile, link, and delink).
+    uint64_t CTR {};
+    __asm__ volatile("mrs %[ctr], ctr_el0" : [ctr] "=r"(CTR));
+    const auto Plan = Detail::ComputeICacheMaintenancePlan(CTR, reinterpret_cast<uintptr_t>(Begin), Length);
+
+    if (Plan.NeedsDClean) {
+      for (uintptr_t Addr = Plan.DStart; Addr < Plan.End; Addr += Plan.DLineSize) {
+        __asm__ volatile("dc cvau, %[addr]" :: [addr] "r"(Addr) : "memory");
+      }
+    }
+    if (Plan.NeedsIInval) {
+      __asm__ volatile("dsb ish" ::: "memory");
+      for (uintptr_t Addr = Plan.IStart; Addr < Plan.End; Addr += Plan.ILineSize) {
+        __asm__ volatile("ic ivau, %[addr]" :: [addr] "r"(Addr) : "memory");
+      }
+    }
+    __asm__ volatile("dsb ish\n\tisb" ::: "memory");
+#else
     __builtin___clear_cache(static_cast<char*>(Begin), static_cast<char*>(Begin) + Length);
+#endif
   }
 
   size_t GetCursorOffset() const {
