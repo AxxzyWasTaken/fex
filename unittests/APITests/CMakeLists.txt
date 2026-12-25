@@ -30,6 +30,7 @@ set(TESTS
   MissingBlocks
   PageSizeExec
   PatchableDataMasks
+  PinnedVectorState
   RegisterAllocationSpillSlots
   RetpolineLowering
   RIPAnchorAndCfinv
@@ -133,6 +134,7 @@ target_include_directories(LazyAFP PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/"
 target_include_directories(LookupCacheL1 PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(MissingBlocks PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(PatchableDataMasks PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(PinnedVectorState PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(RetpolineLowering PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(RIPAnchorAndCfinv PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(TinyLeafInline PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")

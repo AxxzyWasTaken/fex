@@ -387,10 +387,12 @@ void OpDispatchBuilder::AVX128_VZERO(OpcodeArgs) {
     }
 
     InvalidateHighAVXRegisters();
+    CurrentHeader->HasAVXHigh = true;
     _ContextClear(offsetof(FEXCore::Core::CPUState, avx_high), sizeof(FEXCore::Core::CPUState::avx_high[0]) * NumRegs);
   } else {
     // Likewise, VZEROUPPER will only ever zero only up to the first 16 registers
     InvalidateHighAVXRegisters();
+    CurrentHeader->HasAVXHigh = true;
     _ContextClear(offsetof(FEXCore::Core::CPUState, avx_high), sizeof(FEXCore::Core::CPUState::avx_high[0]) * NumRegs);
   }
 }

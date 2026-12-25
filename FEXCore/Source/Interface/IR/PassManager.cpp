@@ -86,6 +86,9 @@ void PassManager::AddDefaultPasses(Context::ContextImpl* ctx) {
     if (ctx->HostFeatures.SupportsAtomics) {
       InsertPass(CreateAtomicConstantFoldPass())->SkipIfQuick = true;
     }
+    if (ctx->HostFeatures.SupportsAVX() && !ctx->HostFeatures.SupportsSVE256()) {
+      InsertPass(CreateAVXHighPromotionPass(ctx->Config.Is64BitMode));
+    }
   }
 
   InsertPass(IR::CreateRegisterAllocationPass(&ctx->CPUID, ctx->HostFeatures.HasSlowVectorPairLoads), "RA");

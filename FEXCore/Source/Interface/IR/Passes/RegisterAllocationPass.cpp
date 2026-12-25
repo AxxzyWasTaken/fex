@@ -250,6 +250,7 @@ public:
     , SlowVectorPairLoads {SlowVectorPairLoads} {}
   void Run(IREmitter* IREmit) override;
   void AddRegisters(IR::RegClass Class, uint32_t RegisterCount) override;
+  void UsePinnedFPRs(uint32_t Count);
   bool TryPostRAMerge(Ref LastNode, Ref CodeNode, IROp_Header* IROp, bool SameGuestOpcode);
 
   // If this is false then TryPostRAMerge would not do anything. That is so for nearly every op. LastTraits is 0 without a LastNode.
@@ -276,6 +277,10 @@ private:
   uint64_t AllRegisters {};
   // PF, followed by AF. These are the last two of the statically allocated GPRs.
   uint8_t FirstFlagReg {};
+  // All registers of these classes. In a block with pinned registers, fewer are dynamic, see UsePinnedFPRs.
+  uint32_t NumDynamicFPRs {};
+  uint32_t NumStaticFPRs {};
+  uint32_t NumPinnedFPRs {};
 
   // Registers that are free. The forward pass has its own copy, because the CPU would have to wait for the memory several times per op.
   // This one is for the functions that it calls in rarer cases.
@@ -791,6 +796,25 @@ private:
   }
 };
 
+// Pinned registers are the last dynamic ones, but their accesses use registers after the static ones, see RegisterAllocationData.h
+void ConstrainedRAPass::UsePinnedFPRs(uint32_t Count) {
+  LOGMAN_THROW_A_FMT(Count <= MaxPinnedFPRs && Count <= NumDynamicFPRs, "Too many pinned registers");
+  NumPinnedFPRs = Count;
+
+  auto& Dynamic = ClassRegisters[FEXCore::ToUnderlying(RegClass::FPR)];
+  auto& Fixed = ClassRegisters[FEXCore::ToUnderlying(RegClass::FPRFixed)];
+  AllRegisters &= ~(Dynamic | Fixed);
+  Dynamic = Fixed = 0;
+  for (uint32_t Reg = 0; Reg < NumDynamicFPRs - Count; ++Reg) {
+    Dynamic |= GetRegBit(PhysicalRegister(RegClass::FPR, Reg));
+  }
+  for (uint32_t Reg = 0; Reg < NumStaticFPRs + Count; ++Reg) {
+    Fixed |= GetRegBit(PhysicalRegister(RegClass::FPRFixed, Reg));
+  }
+  LOGMAN_THROW_A_FMT(!(Dynamic & Fixed), "Each register needs its own bit");
+  AllRegisters |= Dynamic | Fixed;
+}
+
 void ConstrainedRAPass::AddRegisters(IR::RegClass Class, uint32_t RegisterCount) {
   LOGMAN_THROW_A_FMT(RegisterCount <= 31, "Up to 31 regs supported");
 
@@ -802,6 +826,10 @@ void ConstrainedRAPass::AddRegisters(IR::RegClass Class, uint32_t RegisterCount)
 
   if (Class == RegClass::GPRFixed) {
     FirstFlagReg = RegisterCount - 2;
+  } else if (Class == RegClass::FPR) {
+    NumDynamicFPRs = RegisterCount;
+  } else if (Class == RegClass::FPRFixed) {
+    NumStaticFPRs = RegisterCount;
   }
 
   AllRegisters = 0;
@@ -1152,10 +1180,14 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
     // Spilling is local, so reset this per-block
     AnySpilled = false;
 
+    auto BlockIROp = BlockHeader->CW<IR::IROp_CodeBlock>();
+
     // At the start of each block, all registers are available.
     Available = AllRegisters;
-
-    auto BlockIROp = BlockHeader->CW<IR::IROp_CodeBlock>();
+    if (BlockIROp->NumPinnedFPRs != NumPinnedFPRs) [[unlikely]] {
+      UsePinnedFPRs(BlockIROp->NumPinnedFPRs);
+      Available = AllRegisters;
+    }
 
     // Backwards pass: analyze kill bits and SRA affinities
     {

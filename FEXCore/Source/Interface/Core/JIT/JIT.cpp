@@ -802,6 +802,11 @@ Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::In
   RAPass->AddRegisters(IR::RegClass::GPR, GeneralRegisters.size());
   RAPass->AddRegisters(IR::RegClass::GPRFixed, StaticRegisters.size());
   RAPass->AddRegisters(IR::RegClass::FPR, GeneralFPRegisters.size());
+  static_assert(IR::GetPinnedFPRBase(true) + IR::MaxPinnedFPRs <= 32, "Doesn't fit in PhysicalRegister");
+  LOGMAN_THROW_A_FMT(StaticFPRegisters.size() == IR::GetPinnedFPRBase(CTX->Config.Is64BitMode) &&
+                       GeneralFPRegisters.size() >= IR::MinDynamicFPRs &&
+                       StaticFPRegisters.size() + GeneralFPRegisters.size() <= 32,
+                     "Pinned registers don't fit");
   RAPass->AddRegisters(IR::RegClass::FPRFixed, StaticFPRegisters.size());
   RAPass->SetNumPairRegs(PairRegisters);
 
@@ -961,8 +966,7 @@ void Arm64JITCore::EnsureAFPActive() {
     return;
   }
   BlockAFPEnsured = true;
-  PendingAFPColdStubs.emplace_back();
-  auto& Stub = PendingAFPColdStubs.back();
+  auto& Stub = PendingAFPColdStubs.emplace_back(PendingAFPColdStub {.PinnedFPRSlots = CurrentPinnedSlots});
   // Hot path: 2 instructions, not-taken branch when AFP is already active; preserves all RA regs (incl. LR) and NZCV.
   ldrb(TMP1.W(), STATE, offsetof(FEXCore::Core::CpuStateFrame, AFPActive));
   cbz_OrRestart(ARMEmitter::Size::i32Bit, TMP1, &Stub.ColdLabel);
@@ -1109,7 +1113,32 @@ void Arm64JITCore::ClearPendingStateBeforeStores() {
 }
 
 Arm64JITCore::PendingOpStub& Arm64JITCore::AddOpStub(OpType Emit, const IR::IROp_Header* IROp, IR::Ref Node) {
-  return PendingOpStubs.emplace_back(PendingOpStub {.Emit = Emit, .IROp = IROp, .Node = Node, .GuestOpcode = DebugData->GuestOpcodes.back()});
+  return PendingOpStubs.emplace_back(PendingOpStub {
+    .Emit = Emit,
+    .IROp = IROp,
+    .Node = Node,
+    .GuestOpcode = DebugData->GuestOpcodes.back(),
+    .PinnedFPRSlots = CurrentPinnedSlots,
+  });
+}
+
+void Arm64JITCore::UpdatePinnedVectorRange(uint64_t PinnedSlots) {
+  if (PinnedSlots == CurrentPinnedSlots) {
+    return;
+  }
+
+  const uint32_t Offset = GetCursorOffset();
+  if (CurrentPinnedSlots != 0) {
+    PinnedVectorRanges.back().HostEnd = Offset;
+  }
+  if (PinnedSlots != 0) {
+    auto& Range = PinnedVectorRanges.emplace_back(JITPinnedVectorRange {.HostBegin = Offset});
+    for (; Range.Count < IR::MaxPinnedFPRs && ((PinnedSlots >> (Range.Count * 8)) & 0xFF) != 0; ++Range.Count) {
+      Range.Slot[Range.Count] = ((PinnedSlots >> (Range.Count * 8)) & 0xFF) - 1;
+      Range.VReg[Range.Count] = GetVReg(IR::PhysicalRegister(IR::RegClass::FPRFixed, StaticFPRegisters.size() + Range.Count)).Idx();
+    }
+  }
+  CurrentPinnedSlots = PinnedSlots;
 }
 
 CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size, bool SingleInst, const FEXCore::IR::IRListView* IR,
@@ -1214,6 +1243,8 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   PendingDivideErrorStubs.clear();
   PendingCodeChangedStubs.clear();
   PendingFloatFlagsStubs.clear();
+  CurrentPinnedSlots = 0;
+  PinnedVectorRanges.clear();
 #ifdef _WIN32
   PendingExternalEntryStubs.clear();
 #endif
@@ -1321,8 +1352,10 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
         b_OrRestart(PendingTargetLabel);
         PendingTargetLabel = nullptr;
       }
+      UpdatePinnedVectorRange(BlockIROp->PinnedFPRSlots);
 
       if (BlockIROp->EntryPoint) {
+        LOGMAN_THROW_A_FMT(CurrentPinnedSlots == 0, "EntryPoint must not have pinned vector state");
         uint64_t BlockStartRIP = Entry + BlockIROp->GuestEntryOffset;
 
 #ifdef _WIN32
@@ -1436,6 +1469,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     b_OrRestart(PendingTargetLabel);
   }
   PendingTargetLabel = nullptr;
+  UpdatePinnedVectorRange(0);
 
   if (PendingCallReturnTargetLabel) {
     b_OrRestart(PendingCallReturnTargetLabel);
@@ -1454,13 +1488,19 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
       msr(ARMEmitter::SystemRegister::FPCR, TMP1);
     };
 
-    if (PendingAFPColdStubs.size() == 1 || RequiresFarARM64Jumps) {
+    const uint64_t FirstPinnedSlots = PendingAFPColdStubs.front().PinnedFPRSlots;
+    const bool UniformPinnedSlots = std::ranges::all_of(
+      PendingAFPColdStubs, [&](const auto& Stub) { return Stub.PinnedFPRSlots == FirstPinnedSlots; });
+    if (PendingAFPColdStubs.size() == 1 || RequiresFarARM64Jumps || !UniformPinnedSlots) {
       for (auto& Stub : PendingAFPColdStubs) {
+        UpdatePinnedVectorRange(Stub.PinnedFPRSlots);
         BindOrRestart(&Stub.ColdLabel);
         EmitEnableAFPBody();
         b_OrRestart(&Stub.ResumeLabel);
       }
+      UpdatePinnedVectorRange(0);
     } else {
+      UpdatePinnedVectorRange(FirstPinnedSlots);
       ARMEmitter::ForwardLabel SharedEnableAFP;
       for (auto& Stub : PendingAFPColdStubs) {
         BindOrRestart(&Stub.ColdLabel);
@@ -1470,6 +1510,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
       BindOrRestart(&SharedEnableAFP);
       EmitEnableAFPBody();
       br(TMP2);
+      UpdatePinnedVectorRange(0);
     }
   }
 
@@ -1587,22 +1628,27 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
       DebugData->GuestOpcodes.push_back(GuestOpcode);
     };
     for (auto& Stub : PendingOpStubs) {
+      UpdatePinnedVectorRange(Stub.PinnedFPRSlots);
       BindOrRestart(&Stub.ColdLabel);
       AddGuestOpcode(Stub.GuestOpcode);
       (this->*Stub.Emit)(Stub.IROp, Stub.Node);
       b_OrRestart(&Stub.ResumeLabel);
     }
+    UpdatePinnedVectorRange(0);
     // The code after the stubs keeps the guest instruction that it had without them.
     AddGuestOpcode(LastGuestOpcode);
   }
 
   for (auto& Stub : PendingFloatFlagsStubs) {
+    UpdatePinnedVectorRange(Stub.PinnedFPRSlots);
     BindOrRestart(&Stub.Label);
     EmitFloatFlags(Stub.Cond, Stub.Flags);
     b_OrRestart(Stub.Target);
   }
+  UpdatePinnedVectorRange(0);
 
   for (auto& Stub : PendingDivideErrorStubs) {
+    UpdatePinnedVectorRange(Stub.PinnedFPRSlots);
     BindOrRestart(&Stub.Label);
     // The frontend gets the guest state at this HLT the same way as at a fault of a memory access.
     DebugData->GuestOpcodes.push_back({Stub.GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin, Stub.CarryInverted});
@@ -1616,6 +1662,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
       ARMEmitter::Reg::zr);
     hlt(0);
   }
+  UpdatePinnedVectorRange(0);
 
   EmitCodeChangedStubs();
 
@@ -1703,7 +1750,15 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   //
   // The bits at OffsetToCarryNotInverted, OffsetToPendingState and OffsetToRoundingInFCW follow.
 
-  const auto JITRIPEntriesBegin = JITBlockTailLocation + sizeof(JITBlockTail);
+  // The pinned vector ranges come first because they need to be aligned.
+  JITBlockTail.NumberOfPinnedVectorRanges = PinnedVectorRanges.size();
+  JITBlockTail.OffsetToPinnedVectorRanges = sizeof(JITBlockTail);
+  const auto PinnedVectorRangesSize = PinnedVectorRanges.size() * sizeof(JITPinnedVectorRange);
+  if (PinnedVectorRangesSize != 0) {
+    memcpy(JITBlockTailLocation + sizeof(JITBlockTail), PinnedVectorRanges.data(), PinnedVectorRangesSize);
+  }
+
+  const auto JITRIPEntriesBegin = JITBlockTailLocation + sizeof(JITBlockTail) + PinnedVectorRangesSize;
   auto JITRIPEntriesLocation = JITRIPEntriesBegin;
 
   {

@@ -27,7 +27,7 @@ def update_performance_numbers(performance_json_path, performance_json, new_json
             d = performance_json["Instructions"][key]
             d.pop('x86InstructionCount', None)
             d = insert_before(d, "ExpectedInstructionCount",
-                              ("x86InstructionCount", len(d["x86Insts"])))
+                              ("x86InstructionCount", sum(1 for Inst in d["x86Insts"] if not Inst.strip().endswith(':'))))
             performance_json["Instructions"][key] = d
 
     # Output to the original file.

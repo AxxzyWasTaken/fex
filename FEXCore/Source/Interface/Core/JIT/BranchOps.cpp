@@ -129,6 +129,7 @@ DEF_OP(ExitFunction) {
           .NewRIP = NewRIP,
           .PushCallRet = PushCallRet,
         });
+        LOGMAN_THROW_A_FMT(CurrentPinnedSlots == 0, "ExitFunction must be a barrier for pinned vector state");
         auto& QpcStub = PendingQPCFallbackStubs.back();
         const Arm64ECFastLeafOffsets Offsets {
           .SuspendDoorbell = offsetof(FEXCore::Core::CpuStateFrame, SuspendDoorbell),
@@ -399,6 +400,7 @@ DEF_OP(ExitFunction) {
       // Fast CallRetStack return path: 4 adjacent instructions with a NOT-TAKEN cbnz on hit,
       // falling straight through into `ret TMP2` in the same fetch group. On miss, jump to an
       // out-of-line L1 lookup + Dispatcher fallback stub that balances the CPU hardware RAS.
+      LOGMAN_THROW_A_FMT(CurrentPinnedSlots == 0, "ExitFunction must be a barrier for pinned vector state");
       PendingRetMissStubs.emplace_back(PendingRetMissStub {.RipReg = RipReg});
       auto& Stub = PendingRetMissStubs.back();
       ldp<ARMEmitter::IndexType::POST>(TMP1, TMP2, REG_CALLRET_SP, 0x10);
@@ -436,6 +438,7 @@ DEF_OP(ExitFunction) {
     sub(TMP3, TMP3, RipReg.X());
 
     const bool IsCall = Op->Hint == IR::BranchHint::Call;
+    LOGMAN_THROW_A_FMT(CurrentPinnedSlots == 0, "ExitFunction must be a barrier for pinned vector state");
     PendingL1ColdStubs.emplace_back(PendingL1ColdStub {.RipReg = RipReg, .IsCall = IsCall});
     auto& Stub = PendingL1ColdStubs.back();
     cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP3, &Stub.ColdLabel);
@@ -502,8 +505,13 @@ DEF_OP(CondJump) {
 
   if (Op->TrueFloatFlags) {
     LOGMAN_THROW_A_FMT(Op->FromNZCV, "CondJump: Float flags without a compare");
-    auto& Stub = PendingFloatFlagsStubs.emplace_back(
-      PendingFloatFlagsStub {.Label = {}, .Target = TrueTargetLabel, .Cond = Op->Cond, .Flags = Op->TrueFloatFlags});
+    auto& Stub = PendingFloatFlagsStubs.emplace_back(PendingFloatFlagsStub {
+      .Label = {},
+      .Target = TrueTargetLabel,
+      .Cond = Op->Cond,
+      .Flags = Op->TrueFloatFlags,
+      .PinnedFPRSlots = CurrentPinnedSlots,
+    });
     b_OrRestart(MapCC(Op->Cond), &Stub.Label);
   } else if (Op->FromNZCV) {
     b_OrRestart(MapCC(Op->Cond), TrueTargetLabel);
@@ -783,6 +791,7 @@ DEF_OP(ValidateCode) {
   }
   sub(ARMEmitter::Size::i32Bit, TMP1, WorkingReg, CRCReg);
 
+  LOGMAN_THROW_A_FMT(CurrentPinnedSlots == 0, "ValidateCode must be a barrier for pinned vector state");
   auto& Stub = PendingCodeChangedStubs.emplace_back();
   Stub.GuestEntryOffset = Op->GuestEntryOffset;
   cbnz_OrRestart(ARMEmitter::Size::i32Bit, TMP1, &Stub.ColdLabel);

@@ -230,7 +230,7 @@ def parse_json_data(json_filepath, json_filename, json_data, output_binary_path)
         MemData += struct.pack('128s', item.Name.encode("ascii"))
         MemData += struct.pack('q', item.ExpectedInstructionCount)
         MemData += struct.pack('Q', len(item.Code))
-        MemData += struct.pack('Q', len(item.Instructions))
+        MemData += struct.pack('Q', sum(1 for Inst in item.Instructions if not Inst.strip().endswith(':')))
         MemData += struct.pack('I', 0x41424344)
         MemData += item.Code
 
