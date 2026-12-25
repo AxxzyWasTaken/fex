@@ -42,12 +42,14 @@ struct LazyAFPAnalysis {
     bool CanAssume;
     bool NeededAtEntry;
     bool NeededAtExit;
-    uint8_t NumSuccs;
-    uint32_t Succs[2]; ///< The last one is the block that a conditional jump falls through to
+    bool HasFallthrough;
+    uint16_t NumSuccs;
+    uint32_t SuccBegin; ///< When HasFallthrough is true, the last successor is the fallthrough target
   };
 
   fextl::vector<uint8_t> EnsuredAtEntry;
   fextl::vector<BlockInfo> Blocks;
+  fextl::vector<uint32_t> SuccTargets;
 };
 
 constexpr LazyAFPAnalysis::Effect ClassifyLazyAFP(IR::IROps Op) {
@@ -184,7 +186,7 @@ struct LazyAFPOp {
 inline constexpr auto LazyAFPOps = [] {
   std::array<LazyAFPOp, IR::OP_LAST + 1> Ret {};
   for (size_t Op = 0; Op < Ret.size(); ++Op) {
-    Ret[Op] = {.Effect = ClassifyLazyAFP(IR::IROps(Op)), .IsJump = Op == IR::OP_JUMP || Op == IR::OP_CONDJUMP};
+    Ret[Op] = {.Effect = ClassifyLazyAFP(IR::IROps(Op)), .IsJump = Op == IR::OP_JUMP || Op == IR::OP_CONDJUMP || Op == IR::OP_SWITCHJUMP};
   }
   return Ret;
 }();
@@ -202,6 +204,7 @@ inline void AnalyzeLazyAFP(const IR::IRListView& IR, F&& CanAssume, InvertPred&&
   const uint32_t BlockCount = IR.GetHeader()->BlockCount;
   auto& Blocks = Out.Blocks;
   Blocks.assign(BlockCount, LazyAFPAnalysis::BlockInfo {});
+  Out.SuccTargets.clear();
 
   auto BlockID = [&IR](IR::OrderedNodeWrapper Block) {
     return IR.GetOp<IR::IROp_CodeBlock>(Block)->ID;
@@ -212,23 +215,41 @@ inline void AnalyzeLazyAFP(const IR::IRListView& IR, F&& CanAssume, InvertPred&&
     auto& Block = Blocks[BlockOp->ID];
     Block.CanAssume = !BlockOp->EntryPoint && BlockOp->ID != 0 && CanAssume(BlockOp->ID);
     Block.NeededAtEntry = true;
+    auto RecordJump = [&](const IR::IROp_Header* ExitOp) {
+      if (ExitOp->Op == IR::OP_JUMP) {
+        Block.SuccBegin = static_cast<uint32_t>(Out.SuccTargets.size());
+        Out.SuccTargets.push_back(BlockID(ExitOp->template C<IR::IROp_Jump>()->TargetBlock));
+        Block.NumSuccs = 1;
+        Block.HasFallthrough = true;
+      } else if (ExitOp->Op == IR::OP_CONDJUMP) {
+        const auto* Jump = ExitOp->template C<IR::IROp_CondJump>();
+        const bool Inverted = IsCondJumpInverted(BlockOp->ID, Jump);
+        Block.SuccBegin = static_cast<uint32_t>(Out.SuccTargets.size());
+        Out.SuccTargets.push_back(BlockID(Inverted ? Jump->FalseBlock : Jump->TrueBlock));
+        Out.SuccTargets.push_back(BlockID(Inverted ? Jump->TrueBlock : Jump->FalseBlock));
+        Block.NumSuccs = 2;
+        Block.HasFallthrough = true;
+      } else if (ExitOp->Op == IR::OP_SWITCHJUMP) {
+        const auto* Jump = ExitOp->template C<IR::IROp_SwitchJump>();
+        Block.SuccBegin = static_cast<uint32_t>(Out.SuccTargets.size());
+        Out.SuccTargets.push_back(BlockID(Jump->FallbackBlock));
+        for (const auto Target : IR.GetSwitchJumpTargets(Jump)) {
+          Out.SuccTargets.push_back(BlockID(Target));
+        }
+        Block.NumSuccs = static_cast<uint16_t>(1 + Jump->Count);
+        Block.HasFallthrough = false;
+      }
+    };
 
     const uint8_t Packed = BlockOp->LazyAFPEffect;
     if (Packed & LazyAFPAnalysis::PopulatedBit) {
       Block.First = static_cast<Effect>(Packed & 3U);
       Block.Last = static_cast<Effect>((Packed >> 2) & 3U);
-      auto CodeLast = IR.at(BlockOp->Last);
-      --CodeLast;
-      auto [ExitNode, ExitOp] = CodeLast();
-      if (ExitOp->Op == IR::OP_JUMP) {
-        Block.Succs[0] = BlockID(ExitOp->template C<IR::IROp_Jump>()->TargetBlock);
-        Block.NumSuccs = 1;
-      } else if (ExitOp->Op == IR::OP_CONDJUMP) {
-        const auto* Jump = ExitOp->template C<IR::IROp_CondJump>();
-        const bool Inverted = IsCondJumpInverted(BlockOp->ID, Jump);
-        Block.Succs[0] = BlockID(Inverted ? Jump->FalseBlock : Jump->TrueBlock);
-        Block.Succs[1] = BlockID(Inverted ? Jump->TrueBlock : Jump->FalseBlock);
-        Block.NumSuccs = 2;
+      if (BlockOp->Last != BlockOp->Begin) {
+        auto CodeLast = IR.at(BlockOp->Last);
+        --CodeLast;
+        auto [ExitNode, ExitOp] = CodeLast();
+        RecordJump(ExitOp);
       }
     } else {
       for (auto [CodeNode, IROp] : IR.GetCode(BlockNode)) {
@@ -236,17 +257,8 @@ inline void AnalyzeLazyAFP(const IR::IRListView& IR, F&& CanAssume, InvertPred&&
         if (Op.Effect != Effect::None) {
           Block.First = Block.First == Effect::None ? Op.Effect : Block.First;
           Block.Last = Op.Effect;
-        } else if (!Op.IsJump) {
-          continue;
-        } else if (IROp->Op == IR::OP_JUMP) {
-          Block.Succs[0] = BlockID(IROp->template C<IR::IROp_Jump>()->TargetBlock);
-          Block.NumSuccs = 1;
-        } else {
-          const auto* Jump = IROp->template C<IR::IROp_CondJump>();
-          const bool Inverted = IsCondJumpInverted(BlockOp->ID, Jump);
-          Block.Succs[0] = BlockID(Inverted ? Jump->FalseBlock : Jump->TrueBlock);
-          Block.Succs[1] = BlockID(Inverted ? Jump->TrueBlock : Jump->FalseBlock);
-          Block.NumSuccs = 2;
+        } else if (Op.IsJump) {
+          RecordJump(IROp);
         }
       }
     }
@@ -259,7 +271,7 @@ inline void AnalyzeLazyAFP(const IR::IRListView& IR, F&& CanAssume, InvertPred&&
       auto& Block = Blocks[ID];
       Block.NeededAtExit = Block.NumSuccs != 0;
       for (uint32_t i = 0; i < Block.NumSuccs; ++i) {
-        const auto& Succ = Blocks[Block.Succs[i]];
+        const auto& Succ = Blocks[Out.SuccTargets[Block.SuccBegin + i]];
         Block.NeededAtExit &= Succ.CanAssume && Succ.NeededAtEntry;
       }
       const bool Needed = Block.First == Effect::None ? Block.NeededAtExit : Block.First == Effect::Needs;
@@ -282,8 +294,8 @@ inline void AnalyzeLazyAFP(const IR::IRListView& IR, F&& CanAssume, InvertPred&&
         continue;
       }
       for (uint32_t i = 0; i < Block.NumSuccs; ++i) {
-        const uint32_t Succ = Block.Succs[i];
-        const bool FallsThrough = i + 1 == Block.NumSuccs;
+        const uint32_t Succ = Out.SuccTargets[Block.SuccBegin + i];
+        const bool FallsThrough = Block.HasFallthrough && (i + 1 == Block.NumSuccs);
         if (FallsThrough && Blocks[Succ].NeededAtEntry) {
           continue;
         }

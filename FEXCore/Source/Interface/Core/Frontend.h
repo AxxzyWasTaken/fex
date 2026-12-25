@@ -7,6 +7,7 @@
 
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/CodeCache.h>
+#include <FEXCore/Core/X86Enums.h>
 #include <FEXCore/Utils/ThreadPoolAllocator.h>
 #include <FEXCore/fextl/set.h>
 #include <FEXCore/fextl/vector.h>
@@ -186,6 +187,8 @@ class Decoder final {
 public:
   static constexpr size_t MAX_INST_SIZE = 15;
   static constexpr size_t MAX_INLINED_LEAF_BODY_INSNS = 16;
+  static constexpr size_t MIN_SWITCH_JUMP_TABLE_CASES = 3;
+  static constexpr size_t MAX_SWITCH_JUMP_TABLE_CASES = 64;
 
   // CRC of the bytes an SMC check validates for Inst, which starts at GuestCode: the decoder's CRC of its own copy, or for an
   // instruction too long for that copy (a FEX thunk), whose InstCRC is 0, the CRC of the guest bytes.
@@ -250,6 +253,23 @@ public:
     bool IsDiskCacheWindowed {};
   };
 
+  struct SwitchJumpTable final {
+    uint64_t JmpPC {};
+    uint64_t LoadPC {};
+    uint64_t TableAddr {};
+    uint64_t ExpectedBase {};
+    IR::OpSize IndexSize {IR::OpSize::i64Bit};
+    uint8_t IndexReg {FEXCore::X86State::REG_INVALID};
+    uint8_t TargetReg {FEXCore::X86State::REG_INVALID};
+    uint8_t GuardBaseReg {FEXCore::X86State::REG_INVALID};
+    uint16_t Count {};
+    bool IsMemIndirectJmp {};
+    bool BaseIsRIPRelative {};
+    bool IndexOverwrittenBeforeJmp {};
+    bool BaseOverwrittenBeforeJmp {};
+    std::array<uint64_t, MAX_SWITCH_JUMP_TABLE_CASES> CaseTargets {};
+  };
+
   struct DecodedBlockInformation final {
     uint64_t TotalInstructionCount;
     bool Is64BitMode {};
@@ -260,6 +280,7 @@ public:
     FlatOrderedSet CodePages; // Start addresses of all pages touching the block
     fextl::robin_map<uint64_t, InlinedLeafCall> InlinedLeaves;
     fextl::vector<FEXCore::X86Tables::DecodedInst> InlinedLeafInstructions;
+    fextl::robin_map<uint64_t, SwitchJumpTable> SwitchTables;
     // The last call or jump that is translated together with code that isn't between it and the end of the block's address range: a small
     // function or a retpoline. 0 if there is none. If an instruction changes such code, its address doesn't show that this code runs next,
     // so all instructions up to here have to leave the block at once if they change code.
@@ -353,7 +374,8 @@ private:
   void BackfillBlockInstCRCs(const uint8_t* BaseInstStream, DecodedBlocks& Block, uint64_t Count);
   void RefillFastBuf(uint64_t PC);
 
-  void BranchTargetInMultiblockRange();
+  void BranchTargetInMultiblockRange(const uint8_t* BaseInstStream);
+  bool TryDiscoverSwitchJumpTable(const uint8_t* BaseInstStream);
   bool TryRewriteRetpoline(const uint8_t* BaseInstStream, uint64_t BranchPC, uint64_t TargetRIP, bool IsCall,
                            bool WantsDataMasks, bool BlockForceFullSMC, DecodedBlocks& Block);
   bool TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t CallPC, uint64_t NextRIP, uint64_t TargetRIP,
@@ -483,6 +505,7 @@ private:
   FlatOrderedSet CurrentBlockTargets;
   FlatDescendingSet BlocksToDecode;
   FlatOrderedSet VisitedBlocks;
+  FlatOrderedSet SwitchCaseTargets;
   fextl::set<uint64_t>* ExternalBranches {nullptr};
 
   const fextl::robin_map<uint32_t, GuestRelocationType>* Relocations {nullptr};

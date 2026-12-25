@@ -904,6 +904,15 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
         OpDisp->StartNewBlock();
         OpDisp->SetGuestBlock({Block.DecodedInstructions, Block.NumInstructions});
 
+        const FEXCore::Frontend::Decoder::SwitchJumpTable* BlockSwitchTable = nullptr;
+        if (Block.NumInstructions != 0 && !BlockInfo->SwitchTables.empty()) [[unlikely]] {
+          if (auto SwitchIt = BlockInfo->SwitchTables.find(Block.DecodedInstructions[Block.NumInstructions - 1].PC);
+              SwitchIt != BlockInfo->SwitchTables.end()) {
+            BlockSwitchTable = &SwitchIt->second;
+          }
+        }
+        OpDisp->SetBlockSwitchTable(BlockSwitchTable);
+
         const uint64_t InstsInBlock = Block.NumInstructions;
         if (InstsInBlock == 0) [[unlikely]] {
           // Special case for an empty instruction block.
@@ -1079,6 +1088,10 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
                   ForceTSO = IR::ForceTSOMode::ForceEnabled;
                 }
                 OpDisp->SetForceTSO(ForceTSO);
+              }
+
+              if (BlockSwitchTable && InstAddress == BlockSwitchTable->LoadPC) [[unlikely]] {
+                OpDisp->CaptureSwitchOperands();
               }
 
               std::invoke(Fn, OpDisp, DecodedInfo);

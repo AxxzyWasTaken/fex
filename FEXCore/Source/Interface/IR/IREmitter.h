@@ -12,6 +12,7 @@
 #include <FEXCore/fextl/vector.h>
 
 #include <algorithm>
+#include <span>
 #include <stdint.h>
 #include <string.h>
 
@@ -120,6 +121,29 @@ public:
   }
   IRPair<IROp_CondJump> _CondJump(Ref ssa0, Ref ssa1, Ref ssa2, CondClass cond = CondClass::NEQ) {
     return _CondJump(ssa0, _Constant(0), ssa1, ssa2, cond, GetOpSize(ssa0));
+  }
+
+  uint32_t AllocateSwitchJumpTable(std::span<const OrderedNodeWrapper> Targets) {
+    const size_t CurOffset = DualListData.DataSize();
+    const size_t AlignMask = alignof(OrderedNodeWrapper) - 1;
+    const size_t Pad = (alignof(OrderedNodeWrapper) - (CurOffset & AlignMask)) & AlignMask;
+    if (Pad != 0) {
+      (void)DualListData.DataAllocate(Pad);
+    }
+    const size_t TableOffset = DualListData.DataSize();
+    const size_t Bytes = Targets.size() * sizeof(OrderedNodeWrapper);
+    void* Dst = DualListData.DataAllocate(Bytes);
+    if (Bytes != 0) {
+      memcpy(Dst, Targets.data(), Bytes);
+    }
+    LOGMAN_THROW_A_FMT(TableOffset <= UINT32_MAX, "SwitchJump table offset overflow");
+    return static_cast<uint32_t>(TableOffset);
+  }
+
+  void SetSwitchJumpTarget(IROp_SwitchJump* Op, uint16_t Index, Ref Target) {
+    LOGMAN_THROW_A_FMT(Index < Op->Count, "SwitchJump target index out of range");
+    auto* Table = reinterpret_cast<OrderedNodeWrapper*>(DualListData.DataBegin() + Op->TableOffset);
+    Table[Index] = WrapNode(Target);
   }
 
   IRPair<IROp_LoadContext> _LoadContextGPR(OpSize ByteSize, uint32_t Offset) {

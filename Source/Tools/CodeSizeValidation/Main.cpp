@@ -61,6 +61,8 @@ public:
 
     ClearStats();
     memcpy(CodeStart, Data, SizeBytes);
+    CurrentTestBase = reinterpret_cast<uint64_t>(CodeStart);
+    CurrentTestSize = SizeBytes;
 
     if (MaxInst == -1) {
       // Compile the NOP.
@@ -73,6 +75,11 @@ public:
 
   bool InfoPrintingDisabled() const {
     return SetupInfoDisabled;
+  }
+
+  bool IsInCurrentTestBlob(uint64_t Address, uint64_t Size) const {
+    return CurrentTestSize != 0 && Size != 0 && Address + Size >= Address && Address >= CurrentTestBase &&
+           Address + Size <= CurrentTestBase + CurrentTestSize;
   }
 
   void CalculateBaseStats(FEXCore::Context::Context* CTX, FEXCore::Core::InternalThreadState* Thread);
@@ -88,6 +95,8 @@ private:
   ssize_t HeaderSize {-1};
 
   void* CodeStart {};
+  uint64_t CurrentTestBase {};
+  uint64_t CurrentTestSize {};
   constexpr static size_t MAX_CODE_SIZE = 512 * 1024 * 1024;
 
   bool SetupInfoDisabled {};
@@ -462,6 +471,15 @@ public:
 
   FEXCore::HLE::ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) override {
     return {0, UINT64_MAX, true};
+  }
+
+  bool IsGuestRangeReadOnly(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, uint64_t Size, uint64_t CodeAddress = 0,
+                            bool* SameImageSection = nullptr) override {
+    const bool ReadOnly = CodeSize::Validation && CodeSize::Validation->IsInCurrentTestBlob(Address, Size);
+    if (SameImageSection) {
+      *SameImageSection = ReadOnly;
+    }
+    return ReadOnly;
   }
 };
 } // namespace

@@ -90,6 +90,17 @@ public:
   virtual void MarkOvercommitRange(uint64_t Start, uint64_t Length) {}
   virtual void UnmarkOvercommitRange(uint64_t Start, uint64_t Length) {}
   virtual ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) = 0;
+  // Returns true iff every byte in [Address, Address + Size) is mapped readable and non-writable
+  // (excluding shared mappings that could be modified via another alias) and is tracked for
+  // invalidation if its protection changes. Sets *SameImageSection (when non-null) if the range
+  // belongs to the same immutable file-backed image as CodeAddress.
+  virtual bool IsGuestRangeReadOnly(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, uint64_t Size, uint64_t CodeAddress = 0,
+                                    bool* SameImageSection = nullptr) {
+    if (SameImageSection) {
+      *SameImageSection = false;
+    }
+    return false;
+  }
   virtual std::optional<ExecutableFileSectionInfo> LookupExecutableFileSection(Core::InternalThreadState* Thread, uint64_t GuestAddr) = 0;
 
   virtual void PreCompile() {}

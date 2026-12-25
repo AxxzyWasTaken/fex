@@ -323,6 +323,17 @@
         "HasSideEffects": true,
         "RAOverride": "2"
       },
+      "SwitchJump OpSize:#Size, GPR:$Index, SSA:$FallbackBlock, u32:$TableOffset, u16:$Count": {
+        "Desc": ["Branches to one of Count blocks stored at TableOffset in the IR data arena using Index, or FallbackBlock if Index >= Count."],
+        "DestSize": "Size",
+        "HasSideEffects": true,
+        "RAOverride": "1",
+        "ArgPrinter": false,
+        "EmitValidation": [
+          "Size == FEXCore::IR::OpSize::i32Bit || Size == FEXCore::IR::OpSize::i64Bit",
+          "Count >= 2 && Count <= 64"
+        ]
+      },
       "ExitFunction OpSize:#Size, GPR:$NewRIP, BranchHint:$Hint, GPR:$CallReturnAddress, SSA:$CallReturnBlock, i64:$PatchSiteAddress{0}, i64:$PatchSiteSize{0}": {
         "Desc": ["Exits the current JIT function with a target RIP - optionally patchable from guest bytes for caching"
                 ],

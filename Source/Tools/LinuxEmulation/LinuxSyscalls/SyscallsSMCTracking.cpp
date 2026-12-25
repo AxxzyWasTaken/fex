@@ -489,6 +489,9 @@ void SyscallHandler::ClearInlineSMCState(uintptr_t Base, uintptr_t Size) {
     TrappedPages.Remove({Range.Base, Range.End});
     PagesWithCode.Remove({Range.Base, Range.End});
   }
+  if (!ReadOnlyTableIntervals.Empty()) {
+    ReadOnlyTableIntervals.Remove({Range.Base, Range.End});
+  }
   if (ActiveSMCFaultEntries != 0) {
     const uint64_t NumPages = Range.Size() / SMCPageSize;
     if (NumPages <= INLINE_SMC_FAULT_TABLE_SETS / 4) {
@@ -811,6 +814,66 @@ FEXCore::HLE::ExecutableRangeInfo SyscallHandler::QueryGuestExecutableRange(FEXC
 
   std::shared_lock InlineLock(InlineSMCMutex);
   return ClipToInlineSMCIntervalsLocked(Address, Range);
+}
+
+bool SyscallHandler::IsGuestRangeReadOnly(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, uint64_t Size, uint64_t CodeAddress,
+                                          bool* SameImageSection) {
+  if (SameImageSection) {
+    *SameImageSection = false;
+  }
+  if (Size == 0 || Address + Size < Address) {
+    return false;
+  }
+
+  auto lk = FEXCore::GuardSignalDeferringSection<std::shared_lock>(VMATracking.Mutex, Thread);
+
+  VMATracking::MappedResource* CodeResource = nullptr;
+  if (CodeAddress != 0) {
+    auto CodeEntry = VMATracking.FindVMAEntry(CodeAddress);
+    if (CodeEntry != VMATracking.VMAs.end() && CodeEntry->second.Resource && CodeEntry->second.Resource->MappedFile) {
+      CodeResource = CodeEntry->second.Resource;
+    }
+  }
+
+  bool AllSameImage = CodeResource != nullptr;
+  bool HasNonExecPage = false;
+  const uint64_t End = Address + Size;
+  uint64_t Cur = Address;
+
+  while (Cur < End) {
+    auto Entry = VMATracking.FindVMAEntry(Cur);
+    if (Entry == VMATracking.VMAs.end()) {
+      return false;
+    }
+    const auto& VMA = Entry->second;
+    if (!VMA.Prot.Readable || VMA.Prot.Writable || VMA.Flags.Shared) {
+      return false;
+    }
+    if (!VMA.Prot.Executable) {
+      HasNonExecPage = true;
+    }
+    if (AllSameImage && (!VMA.Resource || VMA.Resource != CodeResource)) {
+      AllSameImage = false;
+    }
+    const uint64_t EntryEnd = Entry->first + VMA.Length;
+    if (EntryEnd <= Cur) {
+      return false;
+    }
+    Cur = std::min(EntryEnd, End);
+  }
+
+  if (HasNonExecPage) {
+    const auto PageRange = FEXCore::Utils::ComputeSMCHostPageRange(Address, Size, GetSMCPageSize());
+    if (!PageRange.Empty()) {
+      std::unique_lock InlineLock(InlineSMCMutex);
+      ReadOnlyTableIntervals.Insert({PageRange.Base, PageRange.End});
+    }
+  }
+
+  if (SameImageSection) {
+    *SameImageSection = AllSameImage;
+  }
+  return true;
 }
 
 struct ReadELFHeadersResult {
@@ -1381,6 +1444,19 @@ uint64_t SyscallHandler::GuestMprotect(FEXCore::Core::InternalThreadState* Threa
         break;
       }
       Invalidate = Decodable(It->second.Prot);
+    }
+
+    if (!Invalidate) {
+      const auto PageRange = FEXCore::Utils::ComputeSMCHostPageRange(Base, ChangedLen, SMCPageSize);
+      if (!PageRange.Empty()) {
+        std::unique_lock InlineLock(InlineSMCMutex);
+        if (!ReadOnlyTableIntervals.Empty() && ReadOnlyTableIntervals.Intersect({PageRange.Base, PageRange.End})) {
+          Invalidate = true;
+          if ((prot & PROT_WRITE) || !(prot & PROT_READ)) {
+            ReadOnlyTableIntervals.Remove({PageRange.Base, PageRange.End});
+          }
+        }
+      }
     }
 
     TrackMprotect(Thread, addr, ChangedLen, prot);

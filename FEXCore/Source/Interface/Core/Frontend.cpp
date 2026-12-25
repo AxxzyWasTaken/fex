@@ -2323,7 +2323,868 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
   return true;
 }
 
-void Decoder::BranchTargetInMultiblockRange() {
+bool Decoder::TryDiscoverSwitchJumpTable(const uint8_t* BaseInstStream) {
+  if (!CTX->Config.Multiblock || Kind == UnitKind::Counted || HitBadRelocation) {
+    return false;
+  }
+
+  // Only inspect live guest memory mappings (skip offline buffer-relocated checks like CheckIfCacheable).
+  if (reinterpret_cast<uintptr_t>(BaseInstStream) != EntryPoint) {
+    return false;
+  }
+
+  // Must have enough instruction budget remaining for at least the minimum switch cases.
+  if (DecodedSize + MIN_SWITCH_JUMP_TABLE_CASES >= MaxInst || DecodedSize <= BlockStartOffset) {
+    return false;
+  }
+
+  const auto& JmpInst = *DecodeInst;
+  if (!JmpInst.TableInfo || JmpInst.TableInfo->OpcodeDispatcher.OpDispatch != &IR::OpDispatchBuilder::JUMPAbsoluteOp) {
+    return false;
+  }
+
+  // Reject 16-bit operand size, lock prefix, or 16-bit/32-bit address-size overrides on the jump.
+  if (JmpInst.Flags & (DecodeFlags::FLAG_OPERAND_SIZE | DecodeFlags::FLAG_ADDRESS_SIZE | DecodeFlags::FLAG_LOCK)) {
+    return false;
+  }
+
+  const bool Is64Bit = BlockInfo.Is64BitMode;
+  const uint32_t PtrBytes = Is64Bit ? 8 : 4;
+  const IR::OpSize AddrSize = Is64Bit ? IR::OpSize::i64Bit : IR::OpSize::i32Bit;
+
+  const size_t CurCount = DecodedSize - BlockStartOffset;
+  const X86Tables::DecodedInst* CurInsts = &DecodedBuffer[BlockStartOffset];
+  const uint64_t SwitchBlockEntry = CurInsts[0].PC;
+  const uint64_t JmpEnd = JmpInst.PC + JmpInst.InstSize;
+
+  auto IsSimpleGPR = [](const X86Tables::DecodedOperand& Op) -> bool {
+    return Op.IsGPR() && !Op.Data.GPR.HighBits && Op.Data.GPR.GPR <= FEXCore::X86State::REG_R15;
+  };
+
+  auto GetDstBytes = [](const X86Tables::DecodedInst& Inst) -> uint32_t {
+    const uint32_t SizeFlag = DecodeFlags::GetSizeDstFlags(Inst.Flags);
+    if (SizeFlag < DecodeFlags::SIZE_8BIT || SizeFlag > DecodeFlags::SIZE_64BIT) {
+      return 0;
+    }
+    return 1U << (SizeFlag - 1);
+  };
+
+  auto IsPrimaryGroup1 = [](const X86Tables::DecodedInst& Inst) -> bool {
+    return (Inst.OPRaw == 0x80 || Inst.OPRaw == 0x81 || Inst.OPRaw == 0x83) && Inst.TableInfo >= X86Tables::PrimaryInstGroupOps.data() &&
+           Inst.TableInfo < X86Tables::PrimaryInstGroupOps.data() + X86Tables::PrimaryInstGroupOps.size();
+  };
+
+  auto IsBaseOp = [](const X86Tables::DecodedInst& Inst, uint16_t Op) -> bool {
+    return Inst.OP == Op && Inst.TableInfo == &X86Tables::BaseOps[Op];
+  };
+
+  auto IsSecondOp = [](const X86Tables::DecodedInst& Inst, uint16_t Op) -> bool {
+    return Inst.OP == Op && Inst.TableInfo == &X86Tables::SecondBaseOps[Op];
+  };
+
+  auto IsMOVSXD = [Is64Bit](const X86Tables::DecodedInst& Inst) -> bool {
+    return Is64Bit && Inst.OPRaw == 0x63 && Inst.TableInfo && Inst.TableInfo->OpcodeDispatcher.OpDispatch == &IR::OpDispatchBuilder::MOVSXDOp;
+  };
+
+  auto IsNoFlagClobber = [&](const X86Tables::DecodedInst& Inst) -> bool {
+    if (!Inst.TableInfo) {
+      return false;
+    }
+    if (IsBaseOp(Inst, 0x88) || IsBaseOp(Inst, 0x89) || IsBaseOp(Inst, 0x8A) || IsBaseOp(Inst, 0x8B) || IsBaseOp(Inst, 0x8D) ||
+        IsBaseOp(Inst, 0x90) || IsMOVSXD(Inst)) {
+      return true;
+    }
+    if (Inst.OP >= 0xB0 && Inst.OP <= 0xBF && IsBaseOp(Inst, Inst.OP)) {
+      return true;
+    }
+    if ((Inst.OP >= 0x50 && Inst.OP <= 0x57 && IsBaseOp(Inst, Inst.OP)) || IsBaseOp(Inst, 0x68) || IsBaseOp(Inst, 0x6A)) {
+      return true;
+    }
+    if ((Inst.OPRaw == 0xC6 || Inst.OPRaw == 0xC7) && Inst.TableInfo >= X86Tables::PrimaryInstGroupOps.data() &&
+        Inst.TableInfo < X86Tables::PrimaryInstGroupOps.data() + X86Tables::PrimaryInstGroupOps.size()) {
+      X86Tables::ModRMDecoded ModRM {.Hex = Inst.ModRM};
+      return ModRM.reg == 0;
+    }
+    if (IsSecondOp(Inst, 0x1F) || IsSecondOp(Inst, 0xB6) || IsSecondOp(Inst, 0xB7) || IsSecondOp(Inst, 0xBE) || IsSecondOp(Inst, 0xBF) ||
+        (Inst.OP >= 0x40 && Inst.OP <= 0x4F && IsSecondOp(Inst, Inst.OP)) || (Inst.OP >= 0x90 && Inst.OP <= 0x9F && IsSecondOp(Inst, Inst.OP))) {
+      return true;
+    }
+    return false;
+  };
+
+  auto InstMayWriteGPR = [&](const X86Tables::DecodedInst& Inst, uint8_t Reg) -> bool {
+    if (!Inst.TableInfo) {
+      return true;
+    }
+    // Read-only / control-flow ops that write no GPRs.
+    if ((Inst.OP >= 0x38 && Inst.OP <= 0x3D && IsBaseOp(Inst, Inst.OP)) || IsBaseOp(Inst, 0x84) || IsBaseOp(Inst, 0x85) ||
+        IsBaseOp(Inst, 0xA8) || IsBaseOp(Inst, 0xA9) || IsBaseOp(Inst, 0x90) || IsSecondOp(Inst, 0x1F) ||
+        (Inst.OP >= 0x70 && Inst.OP <= 0x7F && IsBaseOp(Inst, Inst.OP)) ||
+        (Inst.OP >= 0x80 && Inst.OP <= 0x8F && IsSecondOp(Inst, Inst.OP)) || IsBaseOp(Inst, 0xE9) || IsBaseOp(Inst, 0xEB)) {
+      return false;
+    }
+    if (IsPrimaryGroup1(Inst)) {
+      X86Tables::ModRMDecoded ModRM {.Hex = Inst.ModRM};
+      if (ModRM.reg == 7) {
+        return false; // CMP
+      }
+      return Inst.Dest.IsGPR() && Inst.Dest.Data.GPR.GPR == Reg;
+    }
+    if ((Inst.OPRaw == 0xF6 || Inst.OPRaw == 0xF7) && Inst.TableInfo >= X86Tables::PrimaryInstGroupOps.data() &&
+        Inst.TableInfo < X86Tables::PrimaryInstGroupOps.data() + X86Tables::PrimaryInstGroupOps.size()) {
+      X86Tables::ModRMDecoded ModRM {.Hex = Inst.ModRM};
+      if (ModRM.reg == 0 || ModRM.reg == 1) {
+        return false; // TEST
+      }
+      return true;
+    }
+    if ((Inst.OP >= 0x50 && Inst.OP <= 0x57 && IsBaseOp(Inst, Inst.OP)) || IsBaseOp(Inst, 0x68) || IsBaseOp(Inst, 0x6A)) {
+      return Reg == FEXCore::X86State::REG_RSP;
+    }
+    if (IsBaseOp(Inst, 0xE8) && (Inst.Src[0].IsLiteral() || Inst.Src[0].IsLiteralPatchable()) && Inst.Src[0].Literal() == 0) {
+      return Reg == FEXCore::X86State::REG_RSP;
+    }
+    if (Inst.OP >= 0x58 && Inst.OP <= 0x5F && IsBaseOp(Inst, Inst.OP)) {
+      return Reg == FEXCore::X86State::REG_RSP || (Inst.Dest.IsGPR() && Inst.Dest.Data.GPR.GPR == Reg);
+    }
+    // Basic ALU ops 0x00..0x35 (ADD/OR/ADC/SBB/AND/SUB/XOR).
+    if (Inst.OP <= 0x35 && (Inst.OP & 7) <= 5 && IsBaseOp(Inst, Inst.OP)) {
+      if ((Inst.OP & 7) >= 4) {
+        return Reg == FEXCore::X86State::REG_RAX;
+      }
+      return Inst.Dest.IsGPR() && Inst.Dest.Data.GPR.GPR == Reg;
+    }
+    // MOV / LEA / MOVSXD / MOVZX / MOVSX / CMOVcc / SETcc / MOV imm.
+    if (IsNoFlagClobber(Inst)) {
+      return Inst.Dest.IsGPR() && Inst.Dest.Data.GPR.GPR == Reg;
+    }
+    // Group 2 shifts (0xC0/0xC1/0xD0..0xD3).
+    if ((Inst.OPRaw == 0xC0 || Inst.OPRaw == 0xC1 || (Inst.OPRaw >= 0xD0 && Inst.OPRaw <= 0xD3)) &&
+        Inst.TableInfo >= X86Tables::PrimaryInstGroupOps.data() &&
+        Inst.TableInfo < X86Tables::PrimaryInstGroupOps.data() + X86Tables::PrimaryInstGroupOps.size()) {
+      return Inst.Dest.IsGPR() && Inst.Dest.Data.GPR.GPR == Reg;
+    }
+    // Group 5 INC/DEC (0xFE/0xFF /0, /1).
+    if ((Inst.OPRaw == 0xFE || Inst.OPRaw == 0xFF) && Inst.TableInfo >= X86Tables::PrimaryInstGroupOps.data() &&
+        Inst.TableInfo < X86Tables::PrimaryInstGroupOps.data() + X86Tables::PrimaryInstGroupOps.size()) {
+      X86Tables::ModRMDecoded ModRM {.Hex = Inst.ModRM};
+      if (ModRM.reg == 0 || ModRM.reg == 1) {
+        return Inst.Dest.IsGPR() && Inst.Dest.Data.GPR.GPR == Reg;
+      }
+    }
+    // Conservatively treat any other instruction as potentially writing any GPR.
+    return true;
+  };
+
+  auto MatchGPRMove = [&](const X86Tables::DecodedInst& Inst, uint8_t DstReg, uint8_t& OutSrcReg, bool AllowExtend) -> bool {
+    if (!IsSimpleGPR(Inst.Dest) || Inst.Dest.Data.GPR.GPR != DstReg || !IsSimpleGPR(Inst.Src[0])) {
+      return false;
+    }
+    const uint32_t DstBytes = GetDstBytes(Inst);
+    if ((IsBaseOp(Inst, 0x89) || IsBaseOp(Inst, 0x8B)) && (DstBytes == PtrBytes || (AllowExtend && DstBytes == 4))) {
+      OutSrcReg = Inst.Src[0].Data.GPR.GPR;
+      return true;
+    }
+    if (AllowExtend && (IsSecondOp(Inst, 0xB6) || IsSecondOp(Inst, 0xB7) || IsMOVSXD(Inst))) {
+      OutSrcReg = Inst.Src[0].Data.GPR.GPR;
+      return true;
+    }
+    return false;
+  };
+
+  // Step 1: Identify the table load (and optional base addition) feeding JmpInst.
+  size_t LoadIdx = CurCount;
+  size_t AddIdx = CurCount;
+  bool IsMemIndirectJmp = false;
+  bool IsDirectPointer = false;
+  bool IsSignedOffset = false;
+  uint32_t EntrySize = 0;
+  uint8_t IndexReg = FEXCore::X86State::REG_INVALID;
+  uint8_t TableBaseReg = FEXCore::X86State::REG_INVALID;
+  uint8_t AddBaseReg = FEXCore::X86State::REG_INVALID;
+  uint8_t TargetReg = FEXCore::X86State::REG_INVALID;
+  int64_t TableDisp = 0;
+  int64_t AddDisp = 0;
+
+  auto MatchTableLoadSIB = [&](const X86Tables::DecodedInst& Inst, uint32_t RequiredScale, uint8_t& OutBase, uint8_t& OutIndex,
+                               int64_t& OutDisp) -> bool {
+    if (Inst.Flags & (DecodeFlags::FLAG_SEGMENTS | DecodeFlags::FLAG_ADDRESS_SIZE | DecodeFlags::FLAG_LOCK)) {
+      return false;
+    }
+    if (!Inst.Src[0].IsSIB()) {
+      return false;
+    }
+    const auto& SIB = Inst.Src[0].Data.SIB;
+    if (SIB.Index == FEXCore::X86State::REG_INVALID || SIB.Index > FEXCore::X86State::REG_R15 || SIB.Scale != RequiredScale) {
+      return false;
+    }
+    if (SIB.Base != FEXCore::X86State::REG_INVALID && SIB.Base > FEXCore::X86State::REG_R15) {
+      return false;
+    }
+    OutBase = SIB.Base;
+    OutIndex = SIB.Index;
+    OutDisp = SIB.Offset;
+    return true;
+  };
+
+  if (JmpInst.Src[0].IsSIB()) {
+    // Idiom 2a: direct memory-indirect `jmp [table + idx*PtrBytes (+ disp)]`.
+    if (!MatchTableLoadSIB(JmpInst, PtrBytes, TableBaseReg, IndexReg, TableDisp)) {
+      return false;
+    }
+    LoadIdx = CurCount - 1;
+    IsMemIndirectJmp = true;
+    IsDirectPointer = true;
+    EntrySize = PtrBytes;
+  } else if (IsSimpleGPR(JmpInst.Src[0])) {
+    TargetReg = JmpInst.Src[0].Data.GPR.GPR;
+    uint8_t CurReg = TargetReg;
+
+    // Walk backward from JmpInst to find the instruction defining TargetReg.
+    size_t DefIdx = CurCount;
+    for (size_t i = CurCount - 1; i-- > 0;) {
+      const auto& Inst = CurInsts[i];
+      if (!InstMayWriteGPR(Inst, CurReg)) {
+        continue;
+      }
+      uint8_t CopySrc = FEXCore::X86State::REG_INVALID;
+      if (MatchGPRMove(Inst, CurReg, CopySrc, /*AllowExtend=*/false)) {
+        CurReg = CopySrc;
+        continue;
+      }
+      DefIdx = i;
+      break;
+    }
+
+    if (DefIdx >= CurCount) {
+      return false;
+    }
+
+    const auto& DefInst = CurInsts[DefIdx];
+    if (IsBaseOp(DefInst, 0x8B) && GetDstBytes(DefInst) == PtrBytes && IsSimpleGPR(DefInst.Dest) && DefInst.Dest.Data.GPR.GPR == CurReg &&
+        MatchTableLoadSIB(DefInst, PtrBytes, TableBaseReg, IndexReg, TableDisp)) {
+      // Idiom 2b: `mov target, [table + idx*PtrBytes (+ disp)]; jmp target`.
+      LoadIdx = DefIdx;
+      IsDirectPointer = true;
+      EntrySize = PtrBytes;
+    } else {
+      // Idiom 1 / Idiom 3: `add target, base` or `lea target, [off + base (+ disp)]`.
+      uint8_t OpA = FEXCore::X86State::REG_INVALID;
+      uint8_t OpB = FEXCore::X86State::REG_INVALID;
+      if ((IsBaseOp(DefInst, 0x01) || IsBaseOp(DefInst, 0x03)) && !(DefInst.Flags & DecodeFlags::FLAG_LOCK) &&
+          GetDstBytes(DefInst) == PtrBytes && IsSimpleGPR(DefInst.Dest) && DefInst.Dest.Data.GPR.GPR == CurReg && IsSimpleGPR(DefInst.Src[0])) {
+        OpA = DefInst.Dest.Data.GPR.GPR;
+        OpB = DefInst.Src[0].Data.GPR.GPR;
+        AddIdx = DefIdx;
+      } else if (IsBaseOp(DefInst, 0x8D) && GetDstBytes(DefInst) == PtrBytes && IsSimpleGPR(DefInst.Dest) &&
+                 DefInst.Dest.Data.GPR.GPR == CurReg && DefInst.Src[0].IsSIB() && !(DefInst.Flags & DecodeFlags::FLAG_ADDRESS_SIZE)) {
+        const auto& SIB = DefInst.Src[0].Data.SIB;
+        if (SIB.Scale == 1 && SIB.Base != FEXCore::X86State::REG_INVALID && SIB.Index != FEXCore::X86State::REG_INVALID &&
+            SIB.Base <= FEXCore::X86State::REG_R15 && SIB.Index <= FEXCore::X86State::REG_R15) {
+          OpA = SIB.Base;
+          OpB = SIB.Index;
+          AddDisp = static_cast<int32_t>(SIB.Offset);
+          AddIdx = DefIdx;
+        }
+      }
+
+      if (AddIdx >= CurCount || OpA == OpB) {
+        return false;
+      }
+
+      // Trace backward from AddIdx to locate the 32-bit offset table load feeding OpA or OpB.
+      uint8_t TrackA = OpA;
+      uint8_t TrackB = OpB;
+      bool AClobbered = false;
+      bool BClobbered = false;
+      for (size_t i = AddIdx; i-- > 0;) {
+        const auto& Inst = CurInsts[i];
+        const bool WritesA = !AClobbered && InstMayWriteGPR(Inst, TrackA);
+        const bool WritesB = !BClobbered && InstMayWriteGPR(Inst, TrackB);
+        if (!WritesA && !WritesB) {
+          continue;
+        }
+
+        auto TryMatch32BitTableLoad = [&](uint8_t ExpectedDst, uint8_t OtherReg, bool OtherClobbered) -> bool {
+          if (OtherClobbered || !IsSimpleGPR(Inst.Dest) || Inst.Dest.Data.GPR.GPR != ExpectedDst) {
+            return false;
+          }
+          const bool Signed32 = IsMOVSXD(Inst) && GetDstBytes(Inst) == 8;
+          const bool Unsigned32 = IsBaseOp(Inst, 0x8B) && GetDstBytes(Inst) == 4;
+          if (!Signed32 && !Unsigned32) {
+            return false;
+          }
+          if (!MatchTableLoadSIB(Inst, 4, TableBaseReg, IndexReg, TableDisp)) {
+            return false;
+          }
+          LoadIdx = i;
+          AddBaseReg = OtherReg;
+          IsSignedOffset = Signed32;
+          EntrySize = 4;
+          return true;
+        };
+
+        if (WritesA && TryMatch32BitTableLoad(TrackA, TrackB, BClobbered)) {
+          break;
+        }
+        if (WritesB && TryMatch32BitTableLoad(TrackB, TrackA, AClobbered)) {
+          break;
+        }
+
+        // Allow following simple register moves before marking a candidate clobbered.
+        if (WritesA) {
+          uint8_t CopySrc = FEXCore::X86State::REG_INVALID;
+          if (MatchGPRMove(Inst, TrackA, CopySrc, /*AllowExtend=*/false)) {
+            TrackA = CopySrc;
+          } else {
+            AClobbered = true;
+          }
+        }
+        if (WritesB) {
+          uint8_t CopySrc = FEXCore::X86State::REG_INVALID;
+          if (MatchGPRMove(Inst, TrackB, CopySrc, /*AllowExtend=*/false)) {
+            TrackB = CopySrc;
+          } else {
+            BClobbered = true;
+          }
+        }
+        if (AClobbered && BClobbered) {
+          break;
+        }
+      }
+    }
+  } else {
+    return false;
+  }
+
+  if (LoadIdx >= CurCount || IndexReg == FEXCore::X86State::REG_INVALID) {
+    return false;
+  }
+
+  // Helper to find the nearest earlier decoded predecessor of BlockEntry in BlockInfo.Blocks.
+  auto FindForwardPredecessor = [&](uint64_t TargetEntry, const DecodedBlocks*& OutPred, bool& OutFallthrough) -> bool {
+    OutPred = nullptr;
+    OutFallthrough = false;
+    // Prefer a direct fallthrough predecessor (highest entry < TargetEntry whose end == TargetEntry).
+    for (auto It = BlockInfo.Blocks.rbegin(); It != BlockInfo.Blocks.rend(); ++It) {
+      const auto& B = *It;
+      if (B.Entry >= TargetEntry || B.NumInstructions == 0 || B.BlockStatus != DecodedBlockStatus::SUCCESS) {
+        continue;
+      }
+      const auto& Last = B.DecodedInstructions[B.NumInstructions - 1];
+      const uint64_t EndPC = B.Entry + B.Size;
+      const bool IsUncondEnd = (Last.TableInfo->Flags & X86Tables::InstFlags::FLAGS_BLOCK_END) != 0;
+      if (EndPC == TargetEntry && !IsUncondEnd) {
+        OutPred = &B;
+        OutFallthrough = true;
+        return true;
+      }
+      if ((IsBaseOp(Last, 0xE9) || IsBaseOp(Last, 0xEB) || (Last.OP >= 0x70 && Last.OP <= 0x7F && IsBaseOp(Last, Last.OP)) ||
+           (Last.OP >= 0x80 && Last.OP <= 0x8F && IsSecondOp(Last, Last.OP))) &&
+          (Last.Src[0].IsLiteral() || Last.Src[0].IsLiteralPatchable())) {
+        uint64_t TakenTarget = EndPC + Last.Src[0].Literal();
+        if (!Is64Bit) {
+          TakenTarget &= 0xFFFFFFFFULL;
+        }
+        if (TakenTarget == TargetEntry) {
+          OutPred = &B;
+          OutFallthrough = false;
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  // Step 2: Resolve constant base register(s) (in current block or hoisted in a predecessor chain).
+  auto TryResolveBaseInSlice = [&](const X86Tables::DecodedInst* Insts, size_t Count, uint8_t& Reg, uint64_t& OutVal, bool& OutIsRIPRel) -> int {
+    // Returns: 1 = resolved, 0 = untouched through slice, -1 = clobbered by non-constant op.
+    for (size_t i = Count; i-- > 0;) {
+      const auto& Inst = Insts[i];
+      if (!InstMayWriteGPR(Inst, Reg)) {
+        continue;
+      }
+      if (IsBaseOp(Inst, 0x8D) && IsSimpleGPR(Inst.Dest) && Inst.Dest.Data.GPR.GPR == Reg && GetDstBytes(Inst) == PtrBytes) {
+        if (Is64Bit && Inst.Src[0].IsRIPRelative()) {
+          OutVal = Inst.PC + Inst.InstSize + static_cast<int32_t>(Inst.Src[0].Data.RIPLiteral.Value);
+          OutIsRIPRel = true;
+          return 1;
+        }
+        if (Is64Bit && Inst.Src[0].IsRIPRelativeRelocation()) {
+          OutVal = EntryPoint + Inst.Src[0].Data.RIPLiteral.Value;
+          OutIsRIPRel = true;
+          return 1;
+        }
+        if (!Is64Bit && Inst.Src[0].IsRIPRelative()) {
+          OutVal = static_cast<uint32_t>(Inst.Src[0].Data.RIPLiteral.Value);
+          OutIsRIPRel = false;
+          return 1;
+        }
+      }
+      if (((Inst.OP >= 0xB8 && Inst.OP <= 0xBF && IsBaseOp(Inst, Inst.OP)) ||
+           (Inst.OPRaw == 0xC7 && Inst.TableInfo >= X86Tables::PrimaryInstGroupOps.data() &&
+            Inst.TableInfo < X86Tables::PrimaryInstGroupOps.data() + X86Tables::PrimaryInstGroupOps.size() &&
+            X86Tables::ModRMDecoded {.Hex = Inst.ModRM}.reg == 0)) &&
+          IsSimpleGPR(Inst.Dest) && Inst.Dest.Data.GPR.GPR == Reg && GetDstBytes(Inst) >= 4 &&
+          (Inst.Src[0].IsLiteral() || Inst.Src[0].IsLiteralPatchable())) {
+        OutVal = Inst.Src[0].Literal();
+        if (!Is64Bit || GetDstBytes(Inst) == 4) {
+          OutVal &= 0xFFFFFFFFULL;
+        }
+        OutIsRIPRel = false;
+        return 1;
+      }
+      // 32-bit PIC GOT calculation: `call +0; pop reg; add reg, imm32`.
+      if (!Is64Bit && i >= 2) {
+        const bool IsGrp1Add = IsPrimaryGroup1(Inst) && X86Tables::ModRMDecoded {.Hex = Inst.ModRM}.reg == 0 && IsSimpleGPR(Inst.Dest) &&
+                               Inst.Dest.Data.GPR.GPR == Reg && GetDstBytes(Inst) == 4 &&
+                               (Inst.Src[1].IsLiteral() || Inst.Src[1].IsLiteralPatchable());
+        const bool IsEaxAdd = IsBaseOp(Inst, 0x05) && Reg == FEXCore::X86State::REG_RAX && GetDstBytes(Inst) == 4 &&
+                              (Inst.Src[0].IsLiteral() || Inst.Src[0].IsLiteralPatchable());
+        if (IsGrp1Add || IsEaxAdd) {
+          const auto& PopInst = Insts[i - 1];
+          const auto& CallInst = Insts[i - 2];
+          if (PopInst.OP >= 0x58 && PopInst.OP <= 0x5F && IsBaseOp(PopInst, PopInst.OP) && IsSimpleGPR(PopInst.Dest) &&
+              PopInst.Dest.Data.GPR.GPR == Reg && IsBaseOp(CallInst, 0xE8) &&
+              (CallInst.Src[0].IsLiteral() || CallInst.Src[0].IsLiteralPatchable()) && CallInst.Src[0].Literal() == 0) {
+            const uint64_t AddImm = IsGrp1Add ? Inst.Src[1].Literal() : Inst.Src[0].Literal();
+            OutVal = (PopInst.PC + static_cast<int32_t>(AddImm)) & 0xFFFFFFFFULL;
+            OutIsRIPRel = true;
+            return 1;
+          }
+        }
+      }
+      uint8_t CopySrc = FEXCore::X86State::REG_INVALID;
+      if (MatchGPRMove(Inst, Reg, CopySrc, /*AllowExtend=*/false)) {
+        Reg = CopySrc;
+        continue;
+      }
+      return -1;
+    }
+    return 0;
+  };
+
+  auto ResolveConstantBase = [&](uint8_t BaseReg, size_t BeforeIdx, uint64_t& OutVal, bool& OutDefinedInBlock, bool& OutIsRIPRel) -> bool {
+    uint8_t TrackReg = BaseReg;
+    const int LocalRes = TryResolveBaseInSlice(CurInsts, BeforeIdx, TrackReg, OutVal, OutIsRIPRel);
+    if (LocalRes == 1) {
+      OutDefinedInBlock = true;
+      return true;
+    }
+    if (LocalRes < 0) {
+      return false;
+    }
+
+    // Not defined in current block; walk up to 4 forward predecessors for a hoisted base load.
+    uint64_t WalkEntry = SwitchBlockEntry;
+    for (int Hop = 0; Hop < 4; ++Hop) {
+      const DecodedBlocks* Pred = nullptr;
+      bool Fallthrough = false;
+      if (!FindForwardPredecessor(WalkEntry, Pred, Fallthrough)) {
+        return false;
+      }
+      const int PredRes = TryResolveBaseInSlice(Pred->DecodedInstructions, Pred->NumInstructions, TrackReg, OutVal, OutIsRIPRel);
+      if (PredRes == 1) {
+        OutDefinedInBlock = false;
+        return true;
+      }
+      if (PredRes < 0) {
+        return false;
+      }
+      WalkEntry = Pred->Entry;
+    }
+    return false;
+  };
+
+  uint64_t TableBaseVal = 0;
+  bool TableBaseDefinedInBlock = true;
+  bool TableBaseIsRIPRel = false;
+  if (TableBaseReg != FEXCore::X86State::REG_INVALID) {
+    if (!ResolveConstantBase(TableBaseReg, LoadIdx, TableBaseVal, TableBaseDefinedInBlock, TableBaseIsRIPRel)) {
+      return false;
+    }
+  }
+
+  uint64_t AddBaseVal = 0;
+  bool AddBaseDefinedInBlock = true;
+  bool AddBaseIsRIPRel = false;
+  if (AddBaseReg != FEXCore::X86State::REG_INVALID) {
+    if (AddBaseReg == TableBaseReg) {
+      AddBaseVal = TableBaseVal;
+      AddBaseDefinedInBlock = TableBaseDefinedInBlock;
+      AddBaseIsRIPRel = TableBaseIsRIPRel;
+    } else if (!ResolveConstantBase(AddBaseReg, AddIdx, AddBaseVal, AddBaseDefinedInBlock, AddBaseIsRIPRel)) {
+      return false;
+    }
+  }
+
+  // At most one hoisted base register may require a runtime guard.
+  uint8_t GuardBaseReg = FEXCore::X86State::REG_INVALID;
+  uint64_t ExpectedBase = 0;
+  bool BaseIsRIPRelative = false;
+  if (TableBaseReg != FEXCore::X86State::REG_INVALID && !TableBaseDefinedInBlock) {
+    if (AddBaseReg != FEXCore::X86State::REG_INVALID && AddBaseReg != TableBaseReg && !AddBaseDefinedInBlock) {
+      return false;
+    }
+    GuardBaseReg = TableBaseReg;
+    ExpectedBase = TableBaseVal;
+    BaseIsRIPRelative = TableBaseIsRIPRel;
+  } else if (AddBaseReg != FEXCore::X86State::REG_INVALID && !AddBaseDefinedInBlock) {
+    // Ensure AddBaseReg is not overwritten between LoadIdx and AddIdx so capturing at LoadIdx is exact.
+    for (size_t k = LoadIdx; k < AddIdx; ++k) {
+      if (InstMayWriteGPR(CurInsts[k], AddBaseReg)) {
+        return false;
+      }
+    }
+    GuardBaseReg = AddBaseReg;
+    ExpectedBase = AddBaseVal;
+    BaseIsRIPRelative = AddBaseIsRIPRel;
+  }
+
+  uint64_t TableAddr = 0;
+  if (TableBaseReg != FEXCore::X86State::REG_INVALID) {
+    TableAddr = TableBaseVal + static_cast<int64_t>(static_cast<int32_t>(TableDisp));
+  } else {
+    TableAddr = Is64Bit ? static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(TableDisp))) :
+                          static_cast<uint64_t>(static_cast<uint32_t>(TableDisp));
+  }
+  if (!Is64Bit) {
+    TableAddr &= 0xFFFFFFFFULL;
+  }
+
+  // Step 3: Discover the switch case count [MIN_SWITCH_JUMP_TABLE_CASES..MAX_SWITCH_JUMP_TABLE_CASES]
+  // from a dominating `and idx, (Pow2-1)` or `cmp idx, N; ja/jae/jbe/jb`.
+  uint16_t Count = 0;
+  uint8_t TrackedIdx = IndexReg;
+
+  auto TryMatchAndMask = [&](const X86Tables::DecodedInst& Inst, uint8_t Reg) -> uint16_t {
+    uint64_t Mask = 0;
+    if (IsPrimaryGroup1(Inst) && X86Tables::ModRMDecoded {.Hex = Inst.ModRM}.reg == 4 && IsSimpleGPR(Inst.Dest) &&
+        Inst.Dest.Data.GPR.GPR == Reg && GetDstBytes(Inst) >= 4 && (Inst.Src[1].IsLiteral() || Inst.Src[1].IsLiteralPatchable())) {
+      Mask = Inst.Src[1].Literal();
+    } else if (IsBaseOp(Inst, 0x25) && Reg == FEXCore::X86State::REG_RAX && GetDstBytes(Inst) >= 4 &&
+               (Inst.Src[0].IsLiteral() || Inst.Src[0].IsLiteralPatchable())) {
+      Mask = Inst.Src[0].Literal();
+    } else {
+      return 0;
+    }
+    if (Mask >= MIN_SWITCH_JUMP_TABLE_CASES - 1 && Mask <= MAX_SWITCH_JUMP_TABLE_CASES - 1 && (((Mask + 1) & Mask) == 0)) {
+      return static_cast<uint16_t>(Mask + 1);
+    }
+    return 0;
+  };
+
+  auto TryMatchCmpImm = [&](const X86Tables::DecodedInst& Inst, uint8_t Reg, uint64_t& OutImm) -> bool {
+    if (IsPrimaryGroup1(Inst) && X86Tables::ModRMDecoded {.Hex = Inst.ModRM}.reg == 7 && IsSimpleGPR(Inst.Dest) &&
+        Inst.Dest.Data.GPR.GPR == Reg && (Inst.Src[1].IsLiteral() || Inst.Src[1].IsLiteralPatchable())) {
+      OutImm = Inst.Src[1].Literal();
+      return true;
+    }
+    if ((IsBaseOp(Inst, 0x3C) || IsBaseOp(Inst, 0x3D)) && Reg == FEXCore::X86State::REG_RAX &&
+        (Inst.Src[0].IsLiteral() || Inst.Src[0].IsLiteralPatchable())) {
+      OutImm = Inst.Src[0].Literal();
+      return true;
+    }
+    return false;
+  };
+
+  // Scan current block backward from LoadIdx for `and` mask or index register aliases.
+  bool IdxClobbered = false;
+  for (size_t i = LoadIdx; i-- > 0;) {
+    const auto& Inst = CurInsts[i];
+    if (!InstMayWriteGPR(Inst, TrackedIdx)) {
+      continue;
+    }
+    if (const uint16_t MaskCount = TryMatchAndMask(Inst, TrackedIdx)) {
+      Count = MaskCount;
+      break;
+    }
+    uint8_t CopySrc = FEXCore::X86State::REG_INVALID;
+    if (MatchGPRMove(Inst, TrackedIdx, CopySrc, /*AllowExtend=*/true)) {
+      TrackedIdx = CopySrc;
+      continue;
+    }
+    IdxClobbered = true;
+    break;
+  }
+
+  if (Count == 0 && !IdxClobbered) {
+    uint64_t WalkEntry = SwitchBlockEntry;
+    for (int Hop = 0; Hop < 2 && Count == 0; ++Hop) {
+      const DecodedBlocks* Pred = nullptr;
+      bool Fallthrough = false;
+      if (!FindForwardPredecessor(WalkEntry, Pred, Fallthrough)) {
+        break;
+      }
+
+      const auto& BranchInst = Pred->DecodedInstructions[Pred->NumInstructions - 1];
+      bool HasUnsignedBoundsBranch = false;
+      bool IsInclusive = false;
+      if (Fallthrough) {
+        if (IsBaseOp(BranchInst, 0x77) || IsSecondOp(BranchInst, 0x87)) {
+          // JA / JNBE default -> in-range is idx <= N (Count = N + 1).
+          HasUnsignedBoundsBranch = true;
+          IsInclusive = true;
+        } else if (IsBaseOp(BranchInst, 0x73) || IsSecondOp(BranchInst, 0x83)) {
+          // JAE / JNB default -> in-range is idx < N (Count = N).
+          HasUnsignedBoundsBranch = true;
+          IsInclusive = false;
+        }
+      } else {
+        if (IsBaseOp(BranchInst, 0x76) || IsSecondOp(BranchInst, 0x86)) {
+          // JBE switch_block -> in-range is idx <= N (Count = N + 1).
+          HasUnsignedBoundsBranch = true;
+          IsInclusive = true;
+        } else if (IsBaseOp(BranchInst, 0x72) || IsSecondOp(BranchInst, 0x82)) {
+          // JB switch_block -> in-range is idx < N (Count = N).
+          HasUnsignedBoundsBranch = true;
+          IsInclusive = false;
+        }
+      }
+
+      if (HasUnsignedBoundsBranch) {
+        uint8_t PredIdx = TrackedIdx;
+        for (size_t i = Pred->NumInstructions - 1; i-- > 0;) {
+          const auto& Inst = Pred->DecodedInstructions[i];
+          uint64_t CmpImm = 0;
+          if (TryMatchCmpImm(Inst, PredIdx, CmpImm)) {
+            if (CmpImm <= MAX_SWITCH_JUMP_TABLE_CASES) {
+              const uint64_t Candidate = IsInclusive ? (CmpImm + 1) : CmpImm;
+              if (Candidate >= MIN_SWITCH_JUMP_TABLE_CASES && Candidate <= MAX_SWITCH_JUMP_TABLE_CASES) {
+                Count = static_cast<uint16_t>(Candidate);
+              }
+            }
+            break;
+          }
+          if (!IsNoFlagClobber(Inst)) {
+            break;
+          }
+          if (InstMayWriteGPR(Inst, PredIdx)) {
+            uint8_t CopySrc = FEXCore::X86State::REG_INVALID;
+            if (MatchGPRMove(Inst, PredIdx, CopySrc, /*AllowExtend=*/true)) {
+              PredIdx = CopySrc;
+            } else {
+              break;
+            }
+          }
+        }
+      }
+
+      if (Count != 0) {
+        break;
+      }
+
+      // Check for an `and` mask or pass through an unmodifying intermediate block.
+      bool PredClobbered = false;
+      for (size_t i = Pred->NumInstructions; i-- > 0;) {
+        const auto& Inst = Pred->DecodedInstructions[i];
+        if (!InstMayWriteGPR(Inst, TrackedIdx)) {
+          continue;
+        }
+        if (const uint16_t MaskCount = TryMatchAndMask(Inst, TrackedIdx)) {
+          Count = MaskCount;
+          break;
+        }
+        uint8_t CopySrc = FEXCore::X86State::REG_INVALID;
+        if (MatchGPRMove(Inst, TrackedIdx, CopySrc, /*AllowExtend=*/true)) {
+          TrackedIdx = CopySrc;
+          continue;
+        }
+        PredClobbered = true;
+        break;
+      }
+      if (PredClobbered) {
+        break;
+      }
+      WalkEntry = Pred->Entry;
+    }
+  }
+
+  if (Count < MIN_SWITCH_JUMP_TABLE_CASES || Count > MAX_SWITCH_JUMP_TABLE_CASES) {
+    return false;
+  }
+
+  // Step 4: Verify the entire jump table lies in immutable read-only memory.
+  const uint64_t TableBytes = static_cast<uint64_t>(Count) * EntrySize;
+  if (TableBytes == 0 || TableAddr + TableBytes < TableAddr) {
+    return false;
+  }
+
+  bool SameImageSection = false;
+  bool TableReadOnly = CTX->SyscallHandler->IsGuestRangeReadOnly(Thread, TableAddr, TableBytes, JmpInst.PC, &SameImageSection);
+  if (!TableReadOnly) {
+    // Also permit tables embedded inside a verified non-writable, non-inline-SMC executable range
+    // (e.g., .text constant pools, ARM64EC, or test harnesses implementing QueryGuestExecutableRange).
+    bool AllInROExec = true;
+    uint64_t Cur = TableAddr;
+    const uint64_t End = TableAddr + TableBytes;
+    while (Cur < End) {
+      const auto Info = CTX->SyscallHandler->QueryGuestExecutableRange(Thread, Cur);
+      if (Info.Size == 0 || Info.Writable || Info.NeedsInlineSMCChecks) {
+        AllInROExec = false;
+        break;
+      }
+      const uint64_t RangeEnd = Info.Base + Info.Size;
+      if (RangeEnd <= Cur) {
+        AllInROExec = false;
+        break;
+      }
+      Cur = std::min(RangeEnd, End);
+    }
+    if (AllInROExec) {
+      TableReadOnly = true;
+      if (auto CodeSec = CTX->SyscallHandler->LookupExecutableFileSection(Thread, JmpInst.PC)) {
+        if (TableAddr >= CodeSec->FileStartVA && End <= CodeSec->EndVA) {
+          SameImageSection = true;
+        }
+      }
+    }
+  }
+  if (!TableReadOnly) {
+    return false;
+  }
+
+  // Step 5: Fault-safely read all Count table entries and validate every case target.
+  std::array<uint8_t, MAX_SWITCH_JUMP_TABLE_CASES * 8> RawTable {};
+  const size_t Copied = FEXCore::FaultSafeGuestRead::CopyGuestBytes(RawTable.data(), reinterpret_cast<const void*>(TableAddr), TableBytes);
+  if (Copied != TableBytes) {
+    return false;
+  }
+
+  SwitchJumpTable Table {};
+  Table.JmpPC = JmpInst.PC;
+  Table.LoadPC = CurInsts[LoadIdx].PC;
+  Table.TableAddr = TableAddr;
+  Table.ExpectedBase = ExpectedBase;
+  Table.IndexSize = AddrSize;
+  Table.IndexReg = IndexReg;
+  Table.TargetReg = TargetReg;
+  Table.GuardBaseReg = GuardBaseReg;
+  Table.Count = Count;
+  Table.IsMemIndirectJmp = IsMemIndirectJmp;
+  Table.BaseIsRIPRelative = BaseIsRIPRelative;
+
+  // Check if IndexReg or GuardBaseReg is overwritten between LoadIdx (inclusive) and JmpInst (exclusive).
+  if (!IsMemIndirectJmp) {
+    for (size_t k = LoadIdx; k + 1 < CurCount; ++k) {
+      if (InstMayWriteGPR(CurInsts[k], IndexReg)) {
+        Table.IndexOverwrittenBeforeJmp = true;
+      }
+      if (GuardBaseReg != FEXCore::X86State::REG_INVALID && InstMayWriteGPR(CurInsts[k], GuardBaseReg)) {
+        Table.BaseOverwrittenBeforeJmp = true;
+      }
+    }
+  }
+
+  // Save/restore executable range cache & hit flags around checking case target executability.
+  const uint64_t SavedExecBase = ExecutableRangeBase;
+  const uint64_t SavedExecEnd = ExecutableRangeEnd;
+  const bool SavedExecWritable = ExecutableRangeWritable;
+  const bool SavedExecInlineSMC = ExecutableRangeNeedsInlineSMCChecks;
+  const bool SavedHitInlineSMC = HitInlineSMCCheckRange;
+  const bool SavedHitNonExec = HitNonExecutableRange;
+  const uint32_t SavedHitBreakpoint = HitBreakpoint;
+
+  HitNonExecutableRange = false;
+  HitBreakpoint = ~0U;
+
+  bool AllTargetsValid = true;
+  std::array<uint64_t, MAX_SWITCH_JUMP_TABLE_CASES> UniqueTargets {};
+  size_t UniqueTargetCount = 0;
+
+  const uint64_t MaxTargetAddr = std::min(JmpEnd + MAX_FORWARD_BRANCH_DIST, SectionMaxAddress);
+  for (uint16_t i = 0; i < Count; ++i) {
+    uint64_t TargetRIP = 0;
+    if (IsDirectPointer) {
+      if (Is64Bit) {
+        std::memcpy(&TargetRIP, &RawTable[i * 8], 8);
+      } else {
+        uint32_t Addr32 = 0;
+        std::memcpy(&Addr32, &RawTable[i * 4], 4);
+        TargetRIP = Addr32;
+      }
+    } else {
+      uint32_t RawOff = 0;
+      std::memcpy(&RawOff, &RawTable[i * 4], 4);
+      const int64_t Delta = IsSignedOffset ? static_cast<int64_t>(static_cast<int32_t>(RawOff)) : static_cast<int64_t>(RawOff);
+      TargetRIP = AddBaseVal + AddDisp + Delta;
+      if (!Is64Bit) {
+        TargetRIP &= 0xFFFFFFFFULL;
+      }
+    }
+
+    bool Valid = TargetRIP >= EntryPoint && TargetRIP < MaxTargetAddr;
+#ifdef ARCHITECTURE_arm64ec
+    Valid = Valid && !RtlIsEcCode(TargetRIP);
+#endif
+    if (!Valid || CheckRangeExecutable(TargetRIP, 1) != 1 || HitBreakpoint != ~0U) {
+      AllTargetsValid = false;
+      break;
+    }
+
+    Table.CaseTargets[i] = TargetRIP;
+
+    bool Seen = false;
+    for (size_t u = 0; u < UniqueTargetCount; ++u) {
+      if (UniqueTargets[u] == TargetRIP) {
+        Seen = true;
+        break;
+      }
+    }
+    if (!Seen) {
+      UniqueTargets[UniqueTargetCount++] = TargetRIP;
+    }
+  }
+
+  ExecutableRangeBase = SavedExecBase;
+  ExecutableRangeEnd = SavedExecEnd;
+  ExecutableRangeWritable = SavedExecWritable;
+  ExecutableRangeNeedsInlineSMCChecks = SavedExecInlineSMC;
+  HitInlineSMCCheckRange = SavedHitInlineSMC;
+  HitNonExecutableRange = SavedHitNonExec;
+  HitBreakpoint = SavedHitBreakpoint;
+
+  if (!AllTargetsValid || DecodedSize + UniqueTargetCount >= MaxInst) {
+    return false;
+  }
+
+  // Step 6: Commit table pages to BlockInfo.CodePages (without write-protecting non-exec .rodata)
+  // and enqueue all unique case targets into the current multiblock.
+  const uint64_t FirstTablePage = TableAddr & FEXCore::Utils::FEX_PAGE_MASK;
+  const uint64_t LastTablePage = (TableAddr + TableBytes - 1) & FEXCore::Utils::FEX_PAGE_MASK;
+  for (uint64_t Page = FirstTablePage;; Page += FEXCore::Utils::FEX_PAGE_SIZE) {
+    RecordCodePage(Page);
+    if (Page == LastTablePage) {
+      break;
+    }
+  }
+
+  const bool IsTableDiskCacheWindowed = SameImageSection && IsFileBacked && !IsDirectPointer &&
+                                        (GuardBaseReg == FEXCore::X86State::REG_INVALID || BaseIsRIPRelative) && TableAddr >= EntryPoint &&
+                                        TableAddr + TableBytes <= EntryPoint + MAX_FORWARD_BRANCH_DIST;
+  if (IsTableDiskCacheWindowed) {
+    DecodedMaxAddress = std::max(DecodedMaxAddress, TableAddr + TableBytes);
+  } else {
+    BlockInfo.HasNonDiskCacheableInline = true;
+  }
+  if (TableAddr < JmpInst.PC || !IsTableDiskCacheWindowed) {
+    BlockInfo.LastFoldedBranch = std::max(BlockInfo.LastFoldedBranch, JmpInst.PC);
+  }
+
+  for (size_t u = 0; u < UniqueTargetCount; ++u) {
+    const uint64_t TargetRIP = UniqueTargets[u];
+    SwitchCaseTargets.insert(TargetRIP);
+    AddBranchTarget(TargetRIP);
+    if (TargetRIP < JmpInst.PC) {
+      BlockInfo.LastFoldedBranch = std::max(BlockInfo.LastFoldedBranch, JmpInst.PC);
+    }
+  }
+
+  BlockInfo.SwitchTables.emplace(JmpInst.PC, Table);
+  return true;
+}
+
+void Decoder::BranchTargetInMultiblockRange(const uint8_t* BaseInstStream) {
   if (!CTX->Config.Multiblock) {
     return;
   }
@@ -2416,7 +3277,12 @@ void Decoder::BranchTargetInMultiblockRange() {
     break;
   case 0xC2: // RET imm
   case 0xC3: // RET
-  default: return; break;
+  default:
+    if (DecodeInst->TableInfo && DecodeInst->TableInfo->OpcodeDispatcher.OpDispatch == &IR::OpDispatchBuilder::JUMPAbsoluteOp) {
+      TryDiscoverSwitchJumpTable(BaseInstStream);
+    }
+    return;
+    break;
   }
 
   if (GPRSize == IR::OpSize::i32Bit) {
@@ -2858,7 +3724,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
       // Inline-SMC units are never stored in the disk cache (see DiskCache.cpp), so deduplicating their non-entry blocks is always safe.
       // Code that counts how often it runs doesn't matter here, as it runs only a few times.
       const bool AllowInlineSMCDedup = CanDedupInlineSMC && HasInlineSMCBlock;
-      if (!EntryBlock && (CanDedupBlock || AllowInlineSMCDedup) &&
+      if (!EntryBlock && (CanDedupBlock || AllowInlineSMCDedup) && !SwitchCaseTargets.contains(RIPToDecode) &&
           (CTX->Config.HotCount() > 0 ? Thread->LookupCache->HasFinalBlock(RIPToDecode) : Thread->LookupCache->FindBlock(Thread, RIPToDecode) != 0)) {
         Paused = false;
         continue;
@@ -3049,6 +3915,13 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
               ++It;
             }
           }
+          for (auto It = BlockInfo.SwitchTables.begin(); It != BlockInfo.SwitchTables.end();) {
+            if (It->first >= BlockIt->Entry && It->first < BlockIt->Entry + BlockIt->Size) {
+              It = BlockInfo.SwitchTables.erase(It);
+            } else {
+              ++It;
+            }
+          }
           TotalInstructions -= BlockIt->NumInstructions;
           DecodedSize = BlockStartOffset;
           InstStream -= PCOffset;
@@ -3143,7 +4016,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
               BackfillBlockInstCRCs(_InstStream, *BlockIt, BlockIt->NumInstructions);
             }
           }
-          BranchTargetInMultiblockRange();
+          BranchTargetInMultiblockRange(_InstStream);
         }
 
         break;
@@ -3232,8 +4105,10 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
   BlockInfo.Blocks.clear();
   BlockInfo.InlinedLeaves.clear();
   BlockInfo.InlinedLeafInstructions.clear();
+  BlockInfo.SwitchTables.clear();
   BlockInfo.LastFoldedBranch = 0;
   VisitedBlocks.clear();
+  SwitchCaseTargets.clear();
   CurrentBlockTargets.clear();
   // Reset internal state management
   Paused = false;

@@ -37,9 +37,9 @@ private:
                                        NativeExitPred&& IsNativeECExit, fextl::vector<uint32_t>& BlockOrder,
                                        MultiblockSuspendAnalysis& Out);
 
-  struct EdgePair {
+  struct EdgeRange {
+    uint32_t Begin {};
     uint32_t Count {};
-    uint32_t Dst[2] {};
   };
 
   struct PredEdge {
@@ -49,7 +49,8 @@ private:
 
   // Persistent per-thread scratch storage reused across compiles so steady-state analysis
   // performs zero heap allocations.
-  fextl::vector<EdgePair> Succs;
+  fextl::vector<EdgeRange> Succs;
+  fextl::vector<uint32_t> SuccTargets;
   fextl::vector<uint8_t> IsCallBlock;
   fextl::vector<std::pair<uint32_t, uint32_t>> BackEdges;
   fextl::vector<uint8_t> HasGuestOffsetOrEntry;
@@ -131,7 +132,7 @@ inline void AnalyzeMultiblockSuspend(const IR::IRListView* IR, uint64_t Entry, b
     }
     auto [ExitNode, ExitOp] = CodeLast();
 
-    if (ExitOp->Op != IR::OP_JUMP && ExitOp->Op != IR::OP_CONDJUMP) {
+    if (ExitOp->Op != IR::OP_JUMP && ExitOp->Op != IR::OP_CONDJUMP && ExitOp->Op != IR::OP_SWITCHJUMP) {
       if (ExitOp->Op == IR::OP_EXITFUNCTION) {
         const auto* ExitFnOp = ExitOp->C<IR::IROp_ExitFunction>();
         if (ExitFnOp->Hint == IR::BranchHint::Call) {
@@ -173,14 +174,17 @@ inline void AnalyzeMultiblockSuspend(const IR::IRListView* IR, uint64_t Entry, b
   bool HasNativeECExit = false;
   bool AllBlocksLeafEligible = !SingleInst && !CheckTF && !BlockDebugging;
 
-  Out.Succs.assign(BlockCount, MultiblockSuspendAnalysis::EdgePair {});
+  Out.Succs.assign(BlockCount, MultiblockSuspendAnalysis::EdgeRange {});
+  Out.SuccTargets.clear();
   Out.IsCallBlock.assign(BlockCount, 0);
   Out.BackEdges.clear();
 
   auto AddEdge = [&](uint32_t SrcID, uint32_t DstID, bool CheckBackEdge) {
-    if (Out.Succs[SrcID].Count < 2) {
-      Out.Succs[SrcID].Dst[Out.Succs[SrcID].Count++] = DstID;
+    if (Out.Succs[SrcID].Count == 0) {
+      Out.Succs[SrcID].Begin = static_cast<uint32_t>(Out.SuccTargets.size());
     }
+    Out.SuccTargets.push_back(DstID);
+    ++Out.Succs[SrcID].Count;
     if (CheckBackEdge && BlockOrder[DstID] <= BlockOrder[SrcID]) {
       Out.IsBackEdgeTarget[DstID] = 1;
       HasAnyBackEdge = true;
@@ -210,6 +214,14 @@ inline void AnalyzeMultiblockSuspend(const IR::IRListView* IR, uint64_t Entry, b
       const auto* FalseBlock = IR->GetOp<IR::IROp_CodeBlock>(CondJumpOp->FalseBlock);
       AddEdge(SrcID, TrueBlock->ID, /*CheckBackEdge=*/true);
       AddEdge(SrcID, FalseBlock->ID, /*CheckBackEdge=*/true);
+    } else if (ExitOp->Op == IR::OP_SWITCHJUMP) {
+      const auto* SwitchJumpOp = ExitOp->C<IR::IROp_SwitchJump>();
+      const auto* FallbackBlock = IR->GetOp<IR::IROp_CodeBlock>(SwitchJumpOp->FallbackBlock);
+      AddEdge(SrcID, FallbackBlock->ID, /*CheckBackEdge=*/true);
+      for (const auto Target : IR->GetSwitchJumpTargets(SwitchJumpOp)) {
+        const auto* TargetBlock = IR->GetOp<IR::IROp_CodeBlock>(Target);
+        AddEdge(SrcID, TargetBlock->ID, /*CheckBackEdge=*/true);
+      }
     } else if (ExitOp->Op == IR::OP_EXITFUNCTION) {
       const auto* ExitFnOp = ExitOp->C<IR::IROp_ExitFunction>();
       if (ExitFnOp->Hint == IR::BranchHint::Call) {
@@ -261,7 +273,7 @@ inline void AnalyzeMultiblockSuspend(const IR::IRListView* IR, uint64_t Entry, b
     }
     for (uint32_t u = 0; u < BlockCount; ++u) {
       for (uint32_t i = 0; i < Out.Succs[u].Count; ++i) {
-        const uint32_t v = Out.Succs[u].Dst[i];
+        const uint32_t v = Out.SuccTargets[Out.Succs[u].Begin + i];
         const uint32_t EdgeIdx = static_cast<uint32_t>(Out.PredEdges.size());
         Out.PredEdges.push_back({u, Out.PredHead[v]});
         Out.PredHead[v] = EdgeIdx;
@@ -290,7 +302,7 @@ inline void AnalyzeMultiblockSuspend(const IR::IRListView* IR, uint64_t Entry, b
       for (size_t q = 0; q < Out.Queue.size(); ++q) {
         const uint32_t Cur = Out.Queue[q];
         for (uint32_t i = 0; i < Out.Succs[Cur].Count; ++i) {
-          const uint32_t Nxt = Out.Succs[Cur].Dst[i];
+          const uint32_t Nxt = Out.SuccTargets[Out.Succs[Cur].Begin + i];
           if (Out.FwdStamp[Nxt] != Gen) {
             Out.FwdStamp[Nxt] = Gen;
             Out.Queue.push_back(Nxt);
