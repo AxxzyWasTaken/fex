@@ -364,7 +364,18 @@ GuestToHostMap::RetiredTables GuestToHostMap::Retire(const LookupCacheWriteLockT
   // No block of this generation may be found through L3 anymore. Its blocks can still be copied elsewhere.
   ReuseBlockList = std::move(BlockList);
   ReuseBlocks = std::move(Blocks);
-  RetiredCodePages = std::move(CodePages);
+  if (RetiredCodePages.empty()) {
+    RetiredCodePages = std::move(CodePages);
+  } else {
+    for (auto& [Page, Entries] : CodePages) {
+      auto& Dst = RetiredCodePages[Page];
+      if (Dst.empty()) {
+        Dst = std::move(Entries);
+      } else {
+        Dst.insert(Dst.end(), Entries.begin(), Entries.end());
+      }
+    }
+  }
   BlockList.clear();
   Blocks.clear();
   CodePages.clear();
@@ -431,7 +442,7 @@ bool GuestToHostMap::SurvivorSearch::FindUsedBlocks() {
   }
 
   if (LookAtNext(Map.BlockList, NumEntriesSeen, [this](const auto& Entry) {
-        if (std::atomic_ref(Entry.second.Used).load(std::memory_order_relaxed) && Entry.second.BlockBegin) {
+        if (std::atomic_ref(Entry.second.Used).load(std::memory_order_relaxed) && !Entry.second.Counted && Entry.second.BlockBegin) {
           Select(Entry.second.BlockBegin);
         }
       })) {
@@ -441,7 +452,7 @@ bool GuestToHostMap::SurvivorSearch::FindUsedBlocks() {
   const auto* Snap = Map.GetCarriedSnapshot();
   return Snap && LookAtNext(Snap->Entries, NumCarriedSeen, [this](const auto& Entry) {
            if (std::atomic_ref(Entry.second.Used).load(std::memory_order_relaxed)) {
-             if (auto It = Map.BlockList.find(Entry.first); It != Map.BlockList.end() && It->second.BlockBegin) {
+             if (auto It = Map.BlockList.find(Entry.first); It != Map.BlockList.end() && !It->second.Counted && It->second.BlockBegin) {
                Select(It->second.BlockBegin);
              }
            }
@@ -457,7 +468,7 @@ bool GuestToHostMap::SurvivorSearch::FollowExits() {
     const auto From = Pending.back();
     Pending.pop_back();
     for (const auto& Exit : Map.LinkedExitsWithin(From, Selected.at(From))) {
-      if (auto Target = Map.BlockList.find(Exit.Target); Target != Map.BlockList.end() && Target->second.BlockBegin) {
+      if (auto Target = Map.BlockList.find(Exit.Target); Target != Map.BlockList.end() && !Target->second.Counted && Target->second.BlockBegin) {
         Select(Target->second.BlockBegin);
       }
     }
