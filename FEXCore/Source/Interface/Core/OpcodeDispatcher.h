@@ -3349,19 +3349,9 @@ private:
     return _LoadMemAutoTSO(RegClass::FPR, Size, A, Align);
   }
 
-  AddressMode SelectPairAddressMode(AddressMode A, IR::OpSize Size) {
-    LOGMAN_THROW_A_FMT(Size != IR::OpSize::iUnsized, "Invalid size!");
-    const auto SizeInt = IR::OpSizeToSize(Size);
-    AddressMode Out {};
-
-    signed OffsetEl = A.Offset / SizeInt;
-    if ((A.Offset % SizeInt) == 0 && OffsetEl >= -64 && OffsetEl < 64) {
-      Out.Offset = A.Offset;
-      A.Offset = 0;
-    }
-
-    Out.Base = LoadEffectiveAddressCached(A, GetGPROpSize(), true, false);
-    return Out;
+  AddressMode SelectPairAddressMode(const AddressMode& A, IR::OpSize Size) {
+    const auto CacheCtx = MakeAddrCacheContext();
+    return FEXCore::IR::SelectPairAddressMode(this, A, GetGPROpSize(), Size, &CacheCtx);
   }
 
 

@@ -1252,6 +1252,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   EntryRIP = {};
   CountUsedUp = {};
   BlockAFPEnsured = false;
+  RoundingSkipStubReg = ARMEmitter::Reg::zr;
   BlockHasArm64ECFastLeaf = false;
   BlockSkipDiskCache = false;
   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
@@ -1341,6 +1342,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     LOGMAN_THROW_A_FMT(BlockIROp->Header.Op == IR::OP_CODEBLOCK, "IR type failed to be a code block");
 #endif
     BlockAFPEnsured = IsAFPEnsuredAtEntry(BlockIROp->ID);
+    RoundingSkipStubReg = ARMEmitter::Reg::zr;
 
     auto BlockStartHostCode = GetCursorAddress<uint8_t*>();
     {

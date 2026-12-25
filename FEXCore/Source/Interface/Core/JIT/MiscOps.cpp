@@ -153,13 +153,52 @@ DEF_OP(PushRoundingMode) {
   // not turn AFP off mid-block before subsequent FP ops.
   EnsureAFPActive();
 
-  // Save the old rounding mode
-  mrs(Dest, ARMEmitter::SystemRegister::FPCR);
-
-  // vixl simulator doesn't support anything beyond ties-to-even rounding
+  // vixl simulator doesn't support anything beyond ties-to-even rounding; PopRoundingMode also returns early.
   if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
     return;
   }
+
+  bool CanUseSkipStub = false;
+  if (Op->RoundMode != 3) {
+    auto NextWrap = Node->Header.Next;
+    for (uint32_t Steps = 0; Steps < 8 && !NextWrap.IsInvalid(); ++Steps) {
+      auto NextNode = IR->GetNode(NextWrap);
+      const auto* NextOp = IR->GetOp<IR::IROp_Header>(NextNode);
+      if (NextOp->Op == IR::OP_POPROUNDINGMODE) {
+        CanUseSkipStub = GetReg(NextOp->C<IR::IROp_PopRoundingMode>()->FPCR) == Dest;
+        break;
+      }
+      if (NextOp->Op == IR::OP_ENDBLOCK || NextOp->Op == IR::OP_SPILLREGISTER || NextOp->Op == IR::OP_PUSHROUNDINGMODE) {
+        break;
+      }
+      NextWrap = NextNode->Header.Next;
+    }
+  }
+
+  if (CanUseSkipStub) {
+    // Fast path when FPCR.RMode already matches the requested mode: avoid both serializing FPCR writes
+    // by encoding Dest == 0 (unchanged) and moving the msr FPCR write/restore into out-of-line stubs.
+    // Do not touch NZCV because host flags may hold live guest flags across vcvtps2ph.
+    RoundingSkipStubReg = Dest;
+    auto& Stub = AddOpStub(&Arm64JITCore::EmitPushRoundingModeStub, IROp, Node);
+    mrs(TMP1, ARMEmitter::SystemRegister::FPCR);
+    if (Op->RoundMode == 0) {
+      and_(ARMEmitter::Size::i64Bit, Dest, TMP1, 3ULL << 22);
+    } else {
+      LOGMAN_THROW_A_FMT(Op->RoundMode == 1 || Op->RoundMode == 2, "expect a valid round mode");
+      const uint64_t ArmRMode = (Op->RoundMode == 2 ? 1ULL : 2ULL);
+      ubfx(ARMEmitter::Size::i64Bit, Dest, TMP1, 22, 2);
+      sub(ARMEmitter::Size::i64Bit, Dest, Dest, ArmRMode);
+    }
+    cbnz_OrRestart(ARMEmitter::Size::i64Bit, Dest, &Stub.ColdLabel);
+    BindOrRestart(&Stub.ResumeLabel);
+    return;
+  }
+
+  RoundingSkipStubReg = ARMEmitter::Reg::zr;
+
+  // Save the old rounding mode
+  mrs(Dest, ARMEmitter::SystemRegister::FPCR);
 
   // Insert the rounding flags, reversing the mode bits as above
   if (Op->RoundMode == 3) {
@@ -177,9 +216,40 @@ DEF_OP(PushRoundingMode) {
   msr(ARMEmitter::SystemRegister::FPCR, TMP1);
 }
 
+void Arm64JITCore::EmitPushRoundingModeStub(const IR::IROp_Header* IROp, IR::Ref Node) {
+  // TMP1 holds the original FPCR value read in PushRoundingMode.
+  auto Op = IROp->C<IR::IROp_PushRoundingMode>();
+  auto Dest = GetReg(Node);
+  if (Op->RoundMode == 0) {
+    // Original FPCR had non-zero RMode bits [23:22], so Dest = TMP1 is guaranteed non-zero.
+    and_(ARMEmitter::Size::i64Bit, TMP2, TMP1, ~(3ULL << 22));
+    msr(ARMEmitter::SystemRegister::FPCR, TMP2);
+    mov(ARMEmitter::Size::i64Bit, Dest, TMP1);
+  } else {
+    const uint64_t ArmRMode = (Op->RoundMode == 2 ? 1ULL : 2ULL);
+    and_(ARMEmitter::Size::i64Bit, TMP2, TMP1, ~(3ULL << 22));
+    orr(ARMEmitter::Size::i64Bit, TMP2, TMP2, ArmRMode << 22);
+    msr(ARMEmitter::SystemRegister::FPCR, TMP2);
+    // Tag bit 63 (RES0 in FPCR) so Dest is guaranteed non-zero even when original FPCR == 0.
+    orr(ARMEmitter::Size::i64Bit, Dest, TMP1, 1ULL << 63);
+  }
+}
+
 DEF_OP(PopRoundingMode) {
+  if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
+    return;
+  }
+
   auto Op = IROp->C<IR::IROp_PopRoundingMode>();
   auto SavedFPCR = GetReg(Op->FPCR);
+  if (SavedFPCR == RoundingSkipStubReg && RoundingSkipStubReg != ARMEmitter::Reg::zr) {
+    RoundingSkipStubReg = ARMEmitter::Reg::zr;
+    auto& Stub = AddOpStub(&Arm64JITCore::EmitPopRoundingModeStub, IROp, Node);
+    cbnz_OrRestart(ARMEmitter::Size::i64Bit, SavedFPCR, &Stub.ColdLabel);
+    BindOrRestart(&Stub.ResumeLabel);
+    return;
+  }
+
   if (HostLazyAFP) {
     // Set AFPActive non-zero before msr so hardware NEP|AH == 1 is never observed with AFPActive == 0,
     // then synchronize AFPActive with the restored FPCR's NEP|AH bits (bits [2:1]) without clobbering NZCV.
@@ -191,6 +261,21 @@ DEF_OP(PopRoundingMode) {
     and_(ARMEmitter::Size::i64Bit, TMP1, SavedFPCR, (1U << 2) | (1U << 1));
     strb(TMP1.W(), STATE, offsetof(FEXCore::Core::CpuStateFrame, AFPActive));
     InvalidateBlockAFPEnsured();
+  }
+}
+
+void Arm64JITCore::EmitPopRoundingModeStub(const IR::IROp_Header* IROp, IR::Ref Node) {
+  auto Op = IROp->C<IR::IROp_PopRoundingMode>();
+  auto SavedFPCR = GetReg(Op->FPCR);
+  and_(ARMEmitter::Size::i64Bit, TMP1, SavedFPCR, ~(1ULL << 63));
+  if (HostLazyAFP) {
+    movz(ARMEmitter::Size::i32Bit, TMP2, 1);
+    strb(TMP2.W(), STATE, offsetof(FEXCore::Core::CpuStateFrame, AFPActive));
+  }
+  msr(ARMEmitter::SystemRegister::FPCR, TMP1);
+  if (HostLazyAFP) {
+    and_(ARMEmitter::Size::i64Bit, TMP2, TMP1, (1U << 2) | (1U << 1));
+    strb(TMP2.W(), STATE, offsetof(FEXCore::Core::CpuStateFrame, AFPActive));
   }
 }
 
