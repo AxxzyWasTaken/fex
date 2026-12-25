@@ -10,10 +10,12 @@
 #include <FEXCore/Core/CoreState.h>
 #include <FEXCore/Core/HostFeatures.h>
 #include <FEXCore/Core/SignalDelegator.h>
+#include <FEXCore/Core/X86Enums.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/fextl/vector.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <optional>
@@ -386,6 +388,181 @@ TEST_CASE("GenerateIR advances past missing LOCK handler on second instruction",
     REQUIRE(Res.IRView.has_value());
     CHECK(Res.TotalInstructions == 1);
     CHECK(Res.TotalInstructionsLength == 4);
+
+    Env.Thread->OpDispatcher->DelayedDisownBuffer();
+    Env.Thread->FrontendDecoder->ValidateDisownedOrFree();
+    Env.Thread->OpDispatcher->ValidateDisownedOrFree();
+  }
+}
+
+TEST_CASE("x87 memory state stores flush virtual stack and cached C0-C3 before faulting guest stores", "[OpDispatch][X87]") {
+  OpDispatchTestEnv Env;
+  auto* CTXImpl = static_cast<FEXCore::Context::ContextImpl*>(Env.CTX.get());
+  const uint64_t Base = reinterpret_cast<uint64_t>(Env.CodeBuf);
+
+  constexpr uint32_t TopOffset = offsetof(FEXCore::Core::CPUState, flags) + FEXCore::X86State::X87FLAG_TOP_LOC;
+  constexpr uint32_t FTWOffset = offsetof(FEXCore::Core::CPUState, AbridgedFTW);
+  constexpr uint32_t C0Offset = offsetof(FEXCore::Core::CPUState, flags) + FEXCore::X86State::X87FLAG_C0_LOC;
+  constexpr uint32_t C1Offset = offsetof(FEXCore::Core::CPUState, flags) + FEXCore::X86State::X87FLAG_C1_LOC;
+  constexpr uint32_t C2Offset = offsetof(FEXCore::Core::CPUState, flags) + FEXCore::X86State::X87FLAG_C2_LOC;
+  constexpr uint32_t C3Offset = offsetof(FEXCore::Core::CPUState, flags) + FEXCore::X86State::X87FLAG_C3_LOC;
+
+  struct X87PreStoreSummary {
+    bool SawGuestStore {};
+    bool SawContextStackStoreBeforeGuestStore {};
+    bool SawContextStackStoreAfterGuestStore {};
+    bool SawContextStackStoreAfterMarker {};
+    bool SawTopStoreAfterMarker {};
+    bool SawFTWStoreAfterMarker {};
+    uint8_t FlushedCFlagsBeforeGuestStore {};
+    uint8_t FlushedCFlagsAfterMarker {};
+  };
+
+  auto AnalyzeBeforeFirstGuestStore = [&](size_t BufOffset, const uint8_t* Code, size_t CodeSize,
+                                          FEXCore::IR::IROps MarkerOp = FEXCore::IR::OP_DUMMY) {
+    const uint64_t RIP = Base + BufOffset;
+    std::memcpy(Env.CodeBuf + BufOffset, Code, CodeSize);
+    Env.Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Env.Thread, RIP, 0);
+    auto Res = CTXImpl->GenerateIR(Env.Thread, RIP, false, 0);
+    REQUIRE(Res.IRView.has_value());
+
+    X87PreStoreSummary S {};
+    bool SawMarker = (MarkerOp == FEXCore::IR::OP_DUMMY);
+    for (auto [BlockNode, BlockHeader] : Res.IRView->GetBlocks()) {
+      for (auto [CodeNode, IROp] : Res.IRView->GetCode(BlockNode)) {
+        if (MarkerOp != FEXCore::IR::OP_DUMMY && IROp->Op == MarkerOp) {
+          SawMarker = true;
+          continue;
+        }
+        if (IROp->Op == FEXCore::IR::OP_STOREMEM) {
+          const auto* Store = IROp->C<FEXCore::IR::IROp_StoreMem>();
+          if (Store->ToContext) {
+            if (!S.SawGuestStore) {
+              S.SawContextStackStoreBeforeGuestStore = true;
+              if (SawMarker) {
+                S.SawContextStackStoreAfterMarker = true;
+              }
+            } else {
+              S.SawContextStackStoreAfterGuestStore = true;
+            }
+          } else {
+            S.SawGuestStore = true;
+          }
+        } else if (IROp->Op == FEXCore::IR::OP_STORECONTEXT && !S.SawGuestStore) {
+          const uint32_t Offset = IROp->C<FEXCore::IR::IROp_StoreContext>()->Offset;
+          if (SawMarker) {
+            if (Offset == TopOffset) {
+              S.SawTopStoreAfterMarker = true;
+            } else if (Offset == FTWOffset) {
+              S.SawFTWStoreAfterMarker = true;
+            }
+          }
+          uint8_t FlagBit = 0;
+          if (Offset == C0Offset) {
+            FlagBit = 1U << 0;
+          } else if (Offset == C1Offset) {
+            FlagBit = 1U << 1;
+          } else if (Offset == C2Offset) {
+            FlagBit = 1U << 2;
+          } else if (Offset == C3Offset) {
+            FlagBit = 1U << 3;
+          }
+          S.FlushedCFlagsBeforeGuestStore |= FlagBit;
+          if (SawMarker) {
+            S.FlushedCFlagsAfterMarker |= FlagBit;
+          }
+        }
+      }
+    }
+
+    Env.Thread->OpDispatcher->DelayedDisownBuffer();
+    Env.Thread->FrontendDecoder->ValidateDisownedOrFree();
+    Env.Thread->OpDispatcher->ValidateDisownedOrFree();
+    return S;
+  };
+
+  // 1) fninit; fld tword [rsi]; f2xm1; fnstsw [rdi]; fstp tword [rdi+0x10]; ret
+  // Models the Accurate_* X87 jit_500 SMC-fault pattern: fnstsw [mem] followed by another store.
+  {
+    const uint8_t Code[] = {0xDB, 0xE3, 0xDB, 0x2E, 0xD9, 0xF0, 0xDD, 0x3F, 0xDB, 0x7F, 0x10, 0xC3};
+    const auto S = AnalyzeBeforeFirstGuestStore(0, Code, sizeof(Code), FEXCore::IR::OP_F80F2XM1);
+    CHECK(S.SawGuestStore);
+    CHECK(S.SawContextStackStoreAfterMarker);
+    CHECK(S.SawTopStoreAfterMarker);
+    CHECK(S.SawFTWStoreAfterMarker);
+    CHECK(S.FlushedCFlagsBeforeGuestStore == 0xF);
+    CHECK_FALSE(S.SawContextStackStoreAfterGuestStore);
+  }
+
+  // 2) fninit; fld1; fld1; fprem; fnstsw [rdi]; mov [rdi+8], eax; ret
+  // Models FPREM_KeepsConditionCodes: fprem clears C2 in X87FlagCache before fnstsw [mem] can fault.
+  {
+    const uint8_t Code[] = {0xDB, 0xE3, 0xD9, 0xE8, 0xD9, 0xE8, 0xD9, 0xF8, 0xDD, 0x3F, 0x89, 0x47, 0x08, 0xC3};
+    const auto S = AnalyzeBeforeFirstGuestStore(64, Code, sizeof(Code), FEXCore::IR::OP_F80FPREM);
+    CHECK(S.SawGuestStore);
+    CHECK(S.SawContextStackStoreAfterMarker);
+    CHECK((S.FlushedCFlagsAfterMarker & (1U << 2)) != 0);
+  }
+
+  // 3) fnstenv / fnsave / fxsave must flush dirty C0..C3 and the x87 stack before their first guest store.
+  {
+    // fninit; fld1; fnstenv [rdi]; ret
+    const uint8_t FnStEnv[] = {0xDB, 0xE3, 0xD9, 0xE8, 0xD9, 0x37, 0xC3};
+    const auto S = AnalyzeBeforeFirstGuestStore(128, FnStEnv, sizeof(FnStEnv));
+    CHECK(S.SawGuestStore);
+    CHECK(S.SawContextStackStoreBeforeGuestStore);
+    CHECK(S.FlushedCFlagsBeforeGuestStore == 0xF);
+  }
+  {
+    // fninit; fld1; fnsave [rdi]; ret
+    const uint8_t FnSave[] = {0xDB, 0xE3, 0xD9, 0xE8, 0xDD, 0x37, 0xC3};
+    const auto S = AnalyzeBeforeFirstGuestStore(192, FnSave, sizeof(FnSave));
+    CHECK(S.SawGuestStore);
+    CHECK(S.SawContextStackStoreBeforeGuestStore);
+    CHECK(S.FlushedCFlagsBeforeGuestStore == 0xF);
+  }
+  {
+    // fninit; fld1; fxsave [rdi]; ret
+    const uint8_t FxSave[] = {0xDB, 0xE3, 0xD9, 0xE8, 0x0F, 0xAE, 0x07, 0xC3};
+    const auto S = AnalyzeBeforeFirstGuestStore(256, FxSave, sizeof(FxSave));
+    CHECK(S.SawGuestStore);
+    CHECK(S.SawContextStackStoreBeforeGuestStore);
+    CHECK(S.FlushedCFlagsBeforeGuestStore == 0xF);
+  }
+
+  // 4) fnstsw ax must continue to preserve the virtual x87 stack without flushing mm[] to context.
+  {
+    // fninit; fld1; fadd st0, st0; fnstsw ax; fstp qword [rdi]; ret
+    const uint8_t Code[] = {0xDB, 0xE3, 0xD9, 0xE8, 0xDC, 0xC0, 0xDF, 0xE0, 0xDD, 0x1F, 0xC3};
+    const auto S = AnalyzeBeforeFirstGuestStore(320, Code, sizeof(Code));
+    CHECK(S.SawGuestStore);
+    CHECK_FALSE(S.SawContextStackStoreBeforeGuestStore);
+    CHECK_FALSE(S.SawContextStackStoreAfterGuestStore);
+  }
+
+  // 5) Dirty cached x87 condition flags alone must set PendingState on subsequent faulting instructions.
+  {
+    // fld1; fcomp st0; mov dword [rdi], eax; ret
+    const uint64_t RIP = Base + 384;
+    const uint8_t Code[] = {0xD9, 0xE8, 0xD8, 0xD8, 0x89, 0x07, 0xC3};
+    std::memcpy(Env.CodeBuf + 384, Code, sizeof(Code));
+    Env.Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Env.Thread, RIP, 0);
+    auto Res = CTXImpl->GenerateIR(Env.Thread, RIP, false, 0);
+    REQUIRE(Res.IRView.has_value());
+    CHECK(Res.IRView->GetHeader()->HasPendingState);
+
+    bool FoundMovWithPendingState = false;
+    for (auto [BlockNode, BlockHeader] : Res.IRView->GetBlocks()) {
+      for (auto [CodeNode, IROp] : Res.IRView->GetCode(BlockNode)) {
+        if (IROp->Op == FEXCore::IR::OP_GUESTOPCODE) {
+          const auto* GuestOp = IROp->C<FEXCore::IR::IROp_GuestOpcode>();
+          if (GuestOp->GuestEntryOffset == 4 && GuestOp->PendingState) {
+            FoundMovWithPendingState = true;
+          }
+        }
+      }
+    }
+    CHECK(FoundMovWithPendingState);
 
     Env.Thread->OpDispatcher->DelayedDisownBuffer();
     Env.Thread->FrontendDecoder->ValidateDisownedOrFree();

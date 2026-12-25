@@ -393,7 +393,8 @@ void OpDispatchBuilder::X87FNSTENV(OpcodeArgs) {
   // 4 bytes : data pointer offset
   // 4 bytes : data pointer selector
 
-  // Before we store anything we need to sync our stack to the registers.
+  // Before we store anything we need to sync our stack and cached condition flags.
+  FlushX87FlagCache(false);
   _SyncStackToSlow();
 
   const auto Size = OpSizeFromSrc(Op);
@@ -483,6 +484,7 @@ void OpDispatchBuilder::X87LDENV(OpcodeArgs) {
 
 void OpDispatchBuilder::X87FNSAVE(OpcodeArgs) {
   LeaveBlockAtOnce();
+  FlushX87FlagCache(false);
   _SyncStackToSlow();
 
   // 14 bytes for 16bit
@@ -814,11 +816,17 @@ Ref OpDispatchBuilder::ReconstructFSW_Helper(Ref T) {
 // There's no load Status Word instruction but you can load it through frstor
 // or fldenv.
 void OpDispatchBuilder::X87FNSTSW(OpcodeArgs, bool DestRAX) {
-  Ref TopValue = _ReadStackTop();
-  Ref StatusWord = ReconstructFSW_Helper(TopValue);
   if (DestRAX) {
+    Ref TopValue = _ReadStackTop();
+    Ref StatusWord = ReconstructFSW_Helper(TopValue);
     StoreGPRRegister(X86State::REG_RAX, StatusWord, OpSize::i16Bit);
   } else {
+    // Memory-destination fnstsw can fault on an SMC-protected page and trigger
+    // LeaveBlock (especially when another store follows in the same block), so
+    // materialize dirty x87 condition flags and the virtual stack before storing.
+    FlushX87FlagCache(false);
+    Ref TopValue = _SyncStackToSlow();
+    Ref StatusWord = ReconstructFSW_Helper(TopValue);
     StoreResultGPR(Op, StatusWord);
   }
 }

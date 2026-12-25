@@ -878,6 +878,7 @@ void X87StackOptimization::Run(IREmitter* Emit) {
       }
 
       case OP_INITSTACK: {
+        SlowPath = false;
         StackData.clear();
         InvalidateCachedRegs();
         break;
@@ -1133,10 +1134,11 @@ void X87StackOptimization::Run(IREmitter* Emit) {
       }
 
       case OP_SYNCSTACKTOSLOW: {
-        // This synchronizes stack values but doesn't necessarily moves us off the FastPath!
-        Ref NewTop = SynchronizeStackValues();
+        MigrateToSlowPathIf(true);
         FlushCachedRegs();
-        IREmit->ReplaceUsesWithAfter(CodeNode, NewTop, CodeNode);
+        if (CodeNode->GetUses() != 0) {
+          IREmit->ReplaceUsesWithAfter(CodeNode, GetTopWithCache_Slow(), CodeNode);
+        }
         break;
       }
 

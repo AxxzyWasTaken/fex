@@ -1296,7 +1296,7 @@ public:
     GuestInstruction.LeaveAtOnce = LeaveAtOnce;
     if (Mark) {
       GuestInstruction.Mark = CarryMark();
-      const bool PendingState = !LeaveAtOnce && (RegCache.Written & ~StaticRegisterMask()) != 0;
+      const bool PendingState = !LeaveAtOnce && HasPendingBlockState();
       if (PendingState) [[unlikely]] {
         CurrentHeader->HasPendingState = true;
       }
@@ -1576,11 +1576,15 @@ private:
     return GPRMask | FPRMask;
   }
 
+  [[nodiscard]] bool HasPendingBlockState() const {
+    return (RegCache.Written & ~StaticRegisterMask()) != 0 || X87FlagCache.DirtyMask != 0;
+  }
+
   [[gnu::noinline]] void MarkGuestInstruction() {
     GuestInstruction.Mark = CarryMark();
-    // Upper halves of YMM registers, MMX registers and FS and GS bases stay in the cache until the end of the block. X87StackOptimization
-    // does the same with the x87 stack, and adds that to the mark.
-    const bool PendingState = !GuestInstruction.LeaveAtOnce && (RegCache.Written & ~StaticRegisterMask()) != 0;
+    // Upper halves of YMM registers, MMX registers, FS/GS bases, and cached x87 C0-C3 flags stay in the cache until the end of the
+    // block. X87StackOptimization does the same with the x87 stack, and adds that to the mark.
+    const bool PendingState = !GuestInstruction.LeaveAtOnce && HasPendingBlockState();
     if (PendingState) [[unlikely]] {
       CurrentHeader->HasPendingState = true;
     }
