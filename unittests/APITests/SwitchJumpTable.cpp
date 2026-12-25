@@ -108,6 +108,35 @@ public:
 };
 #endif
 
+void* MapLow32BitMemory(size_t Size, int Prot) {
+  int HintFlags = MAP_PRIVATE | MAP_ANONYMOUS;
+#ifdef MAP_32BIT
+  HintFlags |= MAP_32BIT;
+#endif
+  for (uint64_t Hint = 0x2000'0000ULL; Hint <= 0xE000'0000ULL; Hint += 0x1000'0000ULL) {
+#ifdef MAP_FIXED_NOREPLACE
+    void* FixedPtr = mmap(reinterpret_cast<void*>(Hint), Size, Prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (FixedPtr != MAP_FAILED) {
+      const uint64_t Addr = reinterpret_cast<uint64_t>(FixedPtr);
+      if (Addr != 0 && Addr + Size <= 0x1'0000'0000ULL) {
+        return FixedPtr;
+      }
+      munmap(FixedPtr, Size);
+    }
+#endif
+    void* Ptr = mmap(reinterpret_cast<void*>(Hint), Size, Prot, HintFlags, -1, 0);
+    if (Ptr == MAP_FAILED) {
+      continue;
+    }
+    const uint64_t Addr = reinterpret_cast<uint64_t>(Ptr);
+    if (Addr != 0 && Addr + Size <= 0x1'0000'0000ULL) {
+      return Ptr;
+    }
+    munmap(Ptr, Size);
+  }
+  return MAP_FAILED;
+}
+
 struct SwitchTestEnv {
   fextl::unique_ptr<FEXCore::Context::Context> CTX;
   DummySignalDelegator SignalDelegation;
@@ -142,13 +171,18 @@ struct SwitchTestEnv {
     auto HostFeatures = FEX::FetchHostFeatures(true);
     HostFeatures.IsInstCountCI = false;
 
-    const int MapFlags = MAP_PRIVATE | MAP_ANONYMOUS | (Is64Bit ? 0 : MAP_32BIT);
-    CodeBuf = static_cast<uint8_t*>(mmap(nullptr, CodeBufSize, PROT_READ | PROT_WRITE, MapFlags, -1, 0));
-    REQUIRE(CodeBuf != MAP_FAILED);
-    TableBuf = static_cast<uint8_t*>(mmap(nullptr, TableBufSize, PROT_READ | PROT_WRITE, MapFlags, -1, 0));
-    REQUIRE(TableBuf != MAP_FAILED);
-    StackBuf = static_cast<uint8_t*>(mmap(nullptr, StackBufSize, PROT_READ | PROT_WRITE, MapFlags, -1, 0));
-    REQUIRE(StackBuf != MAP_FAILED);
+    auto AllocBuf = [this](size_t Size) -> uint8_t* {
+      void* Ptr = Is64Bit ? mmap(nullptr, Size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) :
+                            MapLow32BitMemory(Size, PROT_READ | PROT_WRITE);
+      REQUIRE(Ptr != MAP_FAILED);
+      if (!Is64Bit) {
+        REQUIRE(reinterpret_cast<uint64_t>(Ptr) + Size <= 0x1'0000'0000ULL);
+      }
+      return static_cast<uint8_t*>(Ptr);
+    };
+    CodeBuf = AllocBuf(CodeBufSize);
+    TableBuf = AllocBuf(TableBufSize);
+    StackBuf = AllocBuf(StackBufSize);
     std::memset(CodeBuf, 0xCC, CodeBufSize);
     std::memset(TableBuf, 0, TableBufSize);
     std::memset(StackBuf, 0, StackBufSize);
@@ -160,7 +194,8 @@ struct SwitchTestEnv {
         munmap(TableBuf, TableBufSize);
         // Reserve a single contiguous 6-page region and split into CodeBuf (4 pages) + TableBuf (2 pages).
         munmap(CodeBuf, CodeBufSize);
-        auto* Combined = static_cast<uint8_t*>(mmap(nullptr, CodeBufSize + TableBufSize, PROT_READ | PROT_WRITE, MapFlags, -1, 0));
+        auto* Combined =
+          static_cast<uint8_t*>(mmap(nullptr, CodeBufSize + TableBufSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
         REQUIRE(Combined != MAP_FAILED);
         CodeBuf = Combined;
         TableBuf = Combined + CodeBufSize;
