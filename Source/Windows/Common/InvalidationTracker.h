@@ -43,6 +43,7 @@ public:
   void InvalidateAlignedInterval(uint64_t Address, uint64_t Size, bool Free);
   void InvalidateBlock(FEXCore::Core::InternalThreadState* CallingThread, uint64_t EntryRIP, uint64_t FailingRIP,
                        uint64_t HostBlockBegin = 0);
+  void InvalidateDataWriteInterval(uint64_t Address, uint64_t Size);
   void ReprotectRWXIntervals(uint64_t Address, uint64_t Size);
   bool HandleRWXAccessViolation(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, uint64_t FaultAddress);
 
@@ -70,6 +71,10 @@ public:
 private:
   // NOTE: Must be called with IntervalsLock held.
   void ClearSMCFaultTrackerRangeLocked(uint64_t Base, uint64_t End);
+  // NOTE: Must be called with IntervalsLock held.
+  void PromoteHostPageToInlineSMCLocked(uint64_t HostBase, uint64_t HostEnd);
+  // NOTE: Must be called with IntervalsLock held.
+  void UntrapHostPageRWXLocked(uint64_t HostBase, uint64_t HostEnd);
   // NOTE: Must be called with IntervalsLock held.
   bool IsExecutableProtLocked(ULONG Prot) const;
 
