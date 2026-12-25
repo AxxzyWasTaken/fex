@@ -1,0 +1,172 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "EnabledHostFeatures": [
+      "FLAGM",
+      "FLAGM2"
+    ],
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "RPRES",
+      "AFP",
+      "MOPS"
+    ]
+  },
+  "Comment": [
+    "Verify LocalMemoryForwarding eliminates intra-block redundant loads and",
+    "forwards store-to-load values while strictly honoring x86-TSO ordering,",
+    "aliasing, and partial-width/upper-lane semantics."
+  ],
+  "Instructions": {
+    "64-bit GPR store-to-load forward": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "mov [rsp + 0x20], rax",
+        "mov rbx, [rsp + 0x20]"
+      ],
+      "ExpectedArm64ASM": [
+        "str x4, [x8, #32]",
+        "mov x6, x4"
+      ]
+    },
+    "32-bit ALU store-to-load forward (zero-extended)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "add eax, edx",
+        "mov [rsp + 0x20], eax",
+        "mov ebx, [rsp + 0x20]"
+      ],
+      "ExpectedArm64ASM": [
+        "eor x27, x4, x5",
+        "adds w26, w4, w5",
+        "mov x4, x26",
+        "str w4, [x8, #32]",
+        "cfinv",
+        "mov x6, x4"
+      ]
+    },
+    "8-bit dirty GPR store-to-load movzx": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "mov [rsp + 0x20], al",
+        "movzx ebx, byte [rsp + 0x20]"
+      ],
+      "ExpectedArm64ASM": [
+        "strb w4, [x8, #32]",
+        "uxtb x6, w4"
+      ]
+    },
+    "adjacent disjoint stack stores forward both": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "mov [rsp + 0x20], rax",
+        "mov [rsp + 0x28], rdx",
+        "mov rbx, [rsp + 0x20]",
+        "mov rcx, [rsp + 0x28]"
+      ],
+      "ExpectedArm64ASM": [
+        "stp x4, x5, [x8, #32]",
+        "mov x6, x4",
+        "mov x7, x5"
+      ]
+    },
+    "push then reload and pop": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "push rax",
+        "mov rbx, [rsp]",
+        "pop rcx"
+      ],
+      "ExpectedArm64ASM": [
+        "str x4, [x8, #-8]!",
+        "mov x6, x4",
+        "ldr x7, [x8], #8"
+      ]
+    },
+    "128-bit FPR store-to-load forward": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "movups [rsp + 0x20], xmm0",
+        "movups xmm1, [rsp + 0x20]"
+      ],
+      "ExpectedArm64ASM": [
+        "str q16, [x8, #32]",
+        "mov v17.16b, v16.16b"
+      ]
+    },
+    "32-bit scalar FPR store-to-addss forward (dirty upper lanes)": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "movss [rsp + 0x20], xmm0",
+        "addss xmm1, [rsp + 0x20]"
+      ],
+      "ExpectedArm64ASM": [
+        "str s16, [x8, #32]",
+        "fadd s0, s17, s16",
+        "mov v17.s[0], v0.s[0]"
+      ]
+    },
+    "GPR redundant load elimination": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "mov rax, [rdi + 0x10]",
+        "mov rbx, [rdi + 0x10]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr x4, [x11, #16]",
+        "mov x6, x4"
+      ]
+    },
+    "unknown-base aliasing store blocks forwarding": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "mov [rdi], rax",
+        "mov [rsi], rdx",
+        "mov rbx, [rdi]"
+      ],
+      "ExpectedArm64ASM": [
+        "str x4, [x11]",
+        "str x5, [x10]",
+        "ldr x6, [x11]"
+      ]
+    },
+    "seqlock intervening load preserves second load": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "mov eax, [rdi]",
+        "mov ecx, [rdi + 8]",
+        "mov edx, [rdi]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr w4, [x11]",
+        "ldr w7, [x11, #8]",
+        "ldr w5, [x11]"
+      ]
+    },
+    "mfence blocks forwarding": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "mov [rdi + 0x20], rax",
+        "mfence",
+        "mov rbx, [rdi + 0x20]"
+      ],
+      "ExpectedArm64ASM": [
+        "str x4, [x11, #32]",
+        "dmb ish",
+        "ldr x6, [x11, #32]"
+      ]
+    }
+  }
+}

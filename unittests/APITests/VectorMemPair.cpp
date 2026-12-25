@@ -411,6 +411,8 @@ TEST_CASE("VectorMemPair - Ascending RSP xmm accesses pair into ldp/stp q; desce
     for (int i = 0; i < 8; ++i) {
       AppendMovupsXmmToMem(Code, /*rsp=*/4, 32 + i * 16, static_cast<uint8_t>(6 + i));
     }
+    // Separate stores from reloads with a fence so local store-to-load forwarding does not elide the ldp reloads.
+    Code.insert(Code.end(), {0x0F, 0xAE, 0xE8}); // lfence
     for (int i = 0; i < 8; ++i) {
       AppendMovupsMemToXmm(Code, static_cast<uint8_t>(i), /*rsp=*/4, 32 + i * 16);
     }
@@ -603,6 +605,8 @@ TEST_CASE("VectorMemPair - Cross-instruction 64-bit GPR RSP stack pairing, RBP n
     AppendMovGpr64ToMem(Code, /*rsp=*/4, 0x28, 5);
     AppendMovGpr64ToMem(Code, /*rsp=*/4, 0x30, 6);
     AppendMovGpr64ToMem(Code, /*rsp=*/4, 0x38, 7);
+    // Separate prologue saves from epilogue reloads with a fence so local forwarding does not elide ldp x.
+    Code.insert(Code.end(), {0x0F, 0xAE, 0xE8}); // lfence
     // Reload into r12(12), r13(13), r14(14), r15(15)
     AppendMovMemToGpr64(Code, 12, /*rsp=*/4, 0x20);
     AppendMovMemToGpr64(Code, 13, /*rsp=*/4, 0x28);
@@ -642,6 +646,8 @@ TEST_CASE("VectorMemPair - Cross-instruction 64-bit GPR RSP stack pairing, RBP n
     AppendMovGpr64ToMem(Code, /*rsp=*/4, -24, 6);
     AppendMovGpr64ToMem(Code, /*rsp=*/4, -32, 12);
     AppendMovGpr64ToMem(Code, /*rsp=*/4, -40, 13);
+    // Separate stores from reloads with a fence so local forwarding does not elide the descending loads.
+    Code.insert(Code.end(), {0x0F, 0xAE, 0xE8}); // lfence
     AppendMovMemToGpr64(Code, 14, /*rsp=*/4, -16);
     AppendMovMemToGpr64(Code, 15, /*rsp=*/4, -24);
     AppendMovMemToGpr64(Code, 8, /*rsp=*/4, -32);
