@@ -356,7 +356,8 @@ struct AddrCacheContext {
 Ref LoadEffectiveAddress(IREmitter* IREmit, const AddressMode& A, IR::OpSize GPRSize, bool AddSegmentBase, bool AllowUpperGarbage = false,
                          const AddrCacheContext* CacheCtx = nullptr);
 AddressMode SelectAddressMode(IREmitter* IREmit, const AddressMode& A, IR::OpSize GPRSize, bool HostSupportsTSOImm9, bool AtomicTSO,
-                              bool Vector, IR::OpSize AccessSize, const AddrCacheContext* CacheCtx = nullptr);
+                              bool Vector, IR::OpSize AccessSize, const AddrCacheContext* CacheCtx = nullptr,
+                              bool AllowInlineOffset = false);
 AddressMode SelectPairAddressMode(IREmitter* IREmit, const AddressMode& A, IR::OpSize GPRSize, IR::OpSize AccessSize,
                                   const AddrCacheContext* CacheCtx = nullptr);
 

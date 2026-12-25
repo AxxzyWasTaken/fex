@@ -138,7 +138,7 @@ DEF_OP(ExitFunction) {
       if (Plan.Dispatch == Arm64ECFastLeafDispatch::InlineQPC) {
         BlockHasArm64ECFastLeaf = true;
         if (PushCallRet) {
-          PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
+          PendingCallReturnTargetLabel = CallReturnTarget(Op->CallReturnBlock);
         }
         PendingQPCFallbackStubs.emplace_back(PendingQPCFallbackStub {
           .NewRIP = NewRIP,
@@ -169,7 +169,7 @@ DEF_OP(ExitFunction) {
         // (x9 can hold CallReturnAddressReg when SupportsAPFLG reclaims REG_PF). Only push when the return
         // block is known because DispatcherLoopTopEnterEC does not pop on a miss.
         auto CallReturnAddressReg = GetReg(Op->CallReturnAddress).X();
-        PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
+        PendingCallReturnTargetLabel = CallReturnTarget(Op->CallReturnBlock);
         (void)adr(TMP1, &l_CallReturn);
         stp<ARMEmitter::IndexType::PRE>(CallReturnAddressReg, TMP1, REG_CALLRET_SP, -0x10);
       }
@@ -387,7 +387,7 @@ DEF_OP(ExitFunction) {
       if (Op->Hint == IR::BranchHint::Call) {
         if (KnownCallReturn) {
           auto CallReturnAddressReg = GetReg(Op->CallReturnAddress).X();
-          PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
+          PendingCallReturnTargetLabel = CallReturnTarget(Op->CallReturnBlock);
           (void)adr(TMP1, &l_CallReturn);
           stp<ARMEmitter::IndexType::PRE>(CallReturnAddressReg, TMP1, REG_CALLRET_SP, -0x10);
         } else {
@@ -470,7 +470,7 @@ DEF_OP(ExitFunction) {
       if (!Op->CallReturnBlock.IsInvalid()) {
         ARMEmitter::ForwardLabel l_CallReturn;
         auto CallReturnAddressReg = GetReg(Op->CallReturnAddress).X();
-        PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
+        PendingCallReturnTargetLabel = CallReturnTarget(Op->CallReturnBlock);
         (void)adr(TMP1, &l_CallReturn);
         stp<ARMEmitter::IndexType::PRE>(CallReturnAddressReg, TMP1, REG_CALLRET_SP, -0x10);
         blr(TMP2);
@@ -484,13 +484,6 @@ DEF_OP(ExitFunction) {
       br(TMP2);
     }
   }
-}
-
-DEF_OP(Jump) {
-  const auto Op = IROp->C<IR::IROp_Jump>();
-
-  EnsureAFPForTarget(Op->TargetBlock);
-  PendingTargetLabel = JumpTarget(Op->TargetBlock);
 }
 
 void Arm64JITCore::EmitFloatFlags(IR::CondClass Cond, uint8_t Flags) {

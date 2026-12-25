@@ -12,6 +12,7 @@ $end_info$
 #include "Interface/IR/RegisterAllocationData.h"
 #include "Interface/IR/Passes.h"
 #include "Interface/Core/CPUID.h"
+#include "Interface/Core/JIT/LazyAFPAnalysis.h"
 #include <FEXCore/Core/X86Enums.h>
 #include <FEXCore/IR/IR.h>
 #include <FEXCore/Utils/EnumUtils.h>
@@ -118,7 +119,7 @@ namespace {
   }
 
   // What the two passes over a block ask about every op, so that they only have to look it up once.
-  enum OpTrait : uint16_t {
+  enum OpTrait : uint32_t {
     // Loads a statically allocated register.
     TRAIT_SRA_LOAD = 1U << 0,
     // A preference that got propagated through a tied source must not be hoisted across this op.
@@ -144,12 +145,24 @@ namespace {
     TRAIT_MOVE = 1U << 10,
     TRAIT_INLINE_CONSTANT = 1U << 11,
     TRAIT_GUEST_OPCODE = 1U << 12,
-    // The number of arguments is in the bits above.
-    TRAIT_ARGS_SHIFT = 13,
+    // OP_ALLOCATEGPR, OP_ALLOCATEGPRAFTER, or OP_ALLOCATEFPR.
+    TRAIT_IS_ALLOCATE = 1U << 13,
+    // LazyAFPAnalysis::Effect (0=None, 1=Needs, 2=Disables), 2 bits [14:15].
+    TRAIT_LAZY_AFP_SHIFT = 14,
+    TRAIT_LAZY_AFP_MASK = 3U,
+    // Tied source index + 1 (0 if none), 3 bits [16:18].
+    TRAIT_TIED_SHIFT = 16,
+    TRAIT_TIED_MASK = 7U,
+    // Static RegClass (IR::GetRegClass(Op)), 3 bits [19:21].
+    TRAIT_CLASS_SHIFT = 19,
+    TRAIT_CLASS_MASK = 7U,
+    // The number of arguments is in the bits above [22:31].
+    TRAIT_ARGS_SHIFT = 22,
   };
 
   constexpr auto OpTraits = [] {
-    std::array<uint16_t, IR::OP_LAST + 1> Traits {};
+    static_assert(IR::NumClasses <= 8, "RegClass must fit in 3 trait bits");
+    std::array<uint32_t, IR::OP_LAST + 1> Traits {};
     for (size_t Op = 0; Op < Traits.size(); ++Op) {
       const uint32_t NumArgs = IR::IRRAArgs[Op];
       Traits[Op] |= NumArgs << TRAIT_ARGS_SHIFT;
@@ -157,11 +170,20 @@ namespace {
         // Too many for the bits that are left. This isn't a constant expression, so it doesn't compile.
         std::abort();
       }
+      const uint32_t ClassRaw = FEXCore::ToUnderlying(IR::IRRegClasses[Op]);
+      Traits[Op] |= (ClassRaw & TRAIT_CLASS_MASK) << TRAIT_CLASS_SHIFT;
       if (IR::IRDest[Op]) {
         Traits[Op] |= TRAIT_HAS_DEST;
       }
-      if (const int TiedIdx = GetTiedSourceForCoalesce(IR::IROps(Op)); TiedIdx >= 0 && TiedIdx < int(NumArgs) && !IR::HasSideEffects_[Op]) {
-        Traits[Op] |= TRAIT_PROPAGATES;
+      const int TiedIdx = GetTiedSourceForCoalesce(IR::IROps(Op));
+      if (TiedIdx >= 0) {
+        if (TiedIdx + 1 > int(TRAIT_TIED_MASK)) {
+          std::abort();
+        }
+        Traits[Op] |= uint32_t(TiedIdx + 1) << TRAIT_TIED_SHIFT;
+        if (TiedIdx < int(NumArgs) && !IR::HasSideEffects_[Op]) {
+          Traits[Op] |= TRAIT_PROPAGATES;
+        }
       }
       if (IR::HasSideEffects_[Op]) {
         Traits[Op] |= TRAIT_ENDS_CHAINS;
@@ -169,6 +191,8 @@ namespace {
       if (IR::CanFault_[Op]) {
         Traits[Op] |= TRAIT_CAN_FAULT;
       }
+      const uint32_t LazyAFP = FEXCore::ToUnderlying(CPU::ClassifyLazyAFP(IR::IROps(Op)));
+      Traits[Op] |= (LazyAFP & TRAIT_LAZY_AFP_MASK) << TRAIT_LAZY_AFP_SHIFT;
     }
     for (auto Op : {IR::OP_LOADMEMPAIR, IR::OP_POP, IR::OP_POPTWO, IR::OP_MEMCPY, IR::OP_CASPAIR, IR::OP_DIV, IR::OP_UDIV}) {
       Traits[Op] |= TRAIT_WRITES_ARGUMENTS;
@@ -183,9 +207,10 @@ namespace {
     for (auto Op : {IR::OP_STOREREGISTER, IR::OP_STOREPF, IR::OP_STOREAF}) {
       Traits[Op] |= TRAIT_SRA_STORE | TRAIT_MAYBE_TRIVIAL;
     }
-    for (auto Op : {IR::OP_ALLOCATEGPR, IR::OP_ALLOCATEGPRAFTER, IR::OP_ALLOCATEFPR, IR::OP_RMWHANDLE}) {
-      Traits[Op] |= TRAIT_MAYBE_TRIVIAL;
+    for (auto Op : {IR::OP_ALLOCATEGPR, IR::OP_ALLOCATEGPRAFTER, IR::OP_ALLOCATEFPR}) {
+      Traits[Op] |= TRAIT_MAYBE_TRIVIAL | TRAIT_IS_ALLOCATE;
     }
+    Traits[IR::OP_RMWHANDLE] |= TRAIT_MAYBE_TRIVIAL;
     for (auto Op : {IR::OP_PUSH, IR::OP_POP, IR::OP_LOADMEM, IR::OP_STOREMEM, IR::OP_LOADCONTEXT, IR::OP_STORECONTEXT}) {
       Traits[Op] |= TRAIT_MERGES_WITH_SAME;
     }
@@ -210,6 +235,9 @@ namespace {
       }
       if ((Trait & (TRAIT_INLINE_CONSTANT | TRAIT_GUEST_OPCODE)) &&
           (NumArgs != 0 || (Trait & (TRAIT_HAS_DEST | TRAIT_CAN_FAULT)) || !(Trait & TRAIT_ENDS_CHAINS))) {
+        std::abort();
+      }
+      if ((Trait & (TRAIT_SRA | TRAIT_INLINE_CONSTANT | TRAIT_GUEST_OPCODE)) && ((Trait >> TRAIT_LAZY_AFP_SHIFT) & TRAIT_LAZY_AFP_MASK) != 0) {
         std::abort();
       }
     }
@@ -297,7 +325,10 @@ public:
 
   // If this is false then TryPostRAMerge would not do anything. That is so for nearly every op. LastTraits is 0 without a LastNode.
   static bool MayPostRAMerge(const IRListView& IR, Ref LastNode, uint32_t LastTraits, Ref CodeNode, const IROp_Header* IROp, uint32_t Traits) {
-    if (((Traits & TRAIT_MERGES_WITH_ANY) | (Traits & LastTraits & TRAIT_MERGES_WITH_SAME) | (LastTraits & TRAIT_MOVE)) == 0 || !LastNode) {
+    if (((Traits & TRAIT_MERGES_WITH_ANY) | (Traits & LastTraits & TRAIT_MERGES_WITH_SAME) | (LastTraits & TRAIT_MOVE)) == 0) [[likely]] {
+      return false;
+    }
+    if (!LastNode) {
       return false;
     }
 
@@ -783,35 +814,40 @@ private:
   }
 
   // The register that the result of an op should get. Invalid if there is none left.
-  PhysicalRegister ChooseReg(const IROp_Header* IROp, uint64_t FreeRegs) const {
+  PhysicalRegister ChooseReg(const IROp_Header* IROp, uint32_t Traits, uint64_t FreeRegs) const {
     // Try to handle tied registers. This can fail, the JIT will insert moves.
-    if (int TiedIdx = GetTiedSourceForCoalesce(IROp->Op); TiedIdx >= 0) {
-      auto Reg = PhysicalRegister(IROp->Args[TiedIdx]);
+    if (const uint32_t TiedPlusOne = (Traits >> TRAIT_TIED_SHIFT) & TRAIT_TIED_MASK; TiedPlusOne != 0) {
+      auto Reg = PhysicalRegister(IROp->Args[TiedPlusOne - 1]);
 
       if (Reg.AsRegClass() != RegClass::GPRFixed && Reg.AsRegClass() != RegClass::FPRFixed && (FreeRegs & GetRegBit(Reg))) {
         return Reg;
       }
     }
 
-    const RegClass Class = GetRegClassFromNode(IROp);
+    RegClass Class = static_cast<RegClass>((Traits >> TRAIT_CLASS_SHIFT) & TRAIT_CLASS_MASK);
+    if (Class == RegClass::Complex) {
+      Class = GetRegClassFromNode(IROp);
+    }
     const uint32_t Free = GetRegsOfClass(FreeRegs, Class);
 
     // Try to coalesce reserved pairs. Just a heuristic to remove some moves.
-    if (IROp->Op == OP_ALLOCATEGPR && IROp->C<IROp_AllocateGPR>()->ForPair) {
-      // Only choose base register R if R and R + 1 are both free
-      uint32_t Pairs = Free & (Free >> 1);
+    if (Traits & TRAIT_IS_ALLOCATE) [[unlikely]] {
+      if (IROp->Op == OP_ALLOCATEGPR && IROp->C<IROp_AllocateGPR>()->ForPair) {
+        // Only choose base register R if R and R + 1 are both free
+        uint32_t Pairs = Free & (Free >> 1);
 
-      // Only consider aligned registers in the pair region
-      constexpr uint32_t EVEN_BITS = 0x55555555;
-      Pairs &= (EVEN_BITS & ((1u << PairRegs) - 1));
+        // Only consider aligned registers in the pair region
+        constexpr uint32_t EVEN_BITS = 0x55555555;
+        Pairs &= (EVEN_BITS & ((1u << PairRegs) - 1));
 
-      if (Pairs) {
-        return PhysicalRegister(RegClass::GPR, std::countr_zero(Pairs));
-      }
-    } else if (IROp->Op == OP_ALLOCATEGPRAFTER) {
-      auto After = PhysicalRegister(IROp->Args[0]);
-      if ((After.Reg & 1) == 0 && Free & (1ull << (After.Reg + 1))) {
-        return PhysicalRegister(RegClass::GPR, After.Reg + 1);
+        if (Pairs) {
+          return PhysicalRegister(RegClass::GPR, std::countr_zero(Pairs));
+        }
+      } else if (IROp->Op == OP_ALLOCATEGPRAFTER) {
+        auto After = PhysicalRegister(IROp->Args[0]);
+        if ((After.Reg & 1) == 0 && Free & (1ull << (After.Reg + 1))) {
+          return PhysicalRegister(RegClass::GPR, After.Reg + 1);
+        }
       }
     }
 
@@ -822,7 +858,7 @@ private:
   void AssignReg(IROp_Header* IROp, IROp_CodeBlock* Block, Ref CodeNode, IROp_Header* Pivot) {
     LOGMAN_THROW_A_FMT(PreferredReg(CodeNode).IsInvalid(), "Only nodes from before this pass have preferences");
 
-    if (const auto Reg = ChooseReg(IROp, Available); !Reg.IsInvalid()) {
+    if (const auto Reg = ChooseReg(IROp, OpTraits[IROp->Op], Available); !Reg.IsInvalid()) {
       SetReg(CodeNode, Reg);
     } else {
       SpillAndAssignReg(IROp, Block, CodeNode, Pivot);
@@ -830,7 +866,7 @@ private:
   }
 
   // Assign a register for a given Node if there is none left. This inserts a spill instruction before CodeNode.
-  void SpillAndAssignReg(IROp_Header* IROp, IROp_CodeBlock* Block, Ref CodeNode, IROp_Header* Pivot) {
+  [[gnu::noinline]] void SpillAndAssignReg(IROp_Header* IROp, IROp_CodeBlock* Block, Ref CodeNode, IROp_Header* Pivot) {
     // Spill to make room in the register file.
     const RegClass Class = GetRegClassFromNode(IROp);
     IREmit->SetWriteCursorBefore(CodeNode);
@@ -840,6 +876,100 @@ private:
     const uint32_t Free = GetRegsOfClass(Available, Class);
     LOGMAN_THROW_A_FMT(Free != 0, "Post-condition of spilling");
     SetReg(CodeNode, PhysicalRegister(Class, std::countr_zero(Free)));
+  }
+
+  // Evict a live SSA value currently occupying SRAReg before an SRA load/store.
+  [[gnu::noinline]] void EvictSRAReg(PhysicalRegister SRAReg, Ref Old, Ref CodeNode, IROp_CodeBlock* BlockIROp, IROp_Header* IROp,
+                                     uint64_t& FreeRegs) {
+    IREmit->SetWriteCursorBefore(CodeNode);
+
+    Ref Copy;
+    if (SRAReg.AsRegClass() == RegClass::FPRFixed) {
+      IROp_Header* Header = IR->GetOp<IROp_Header>(Old);
+      Copy = IREmit->_VMov(Header->Size, OrderedNodeWrapper::FromImmediate(SRAReg.Raw));
+    } else {
+      Copy = IREmit->_Copy(OrderedNodeWrapper::FromImmediate(SRAReg.Raw));
+    }
+
+    Available = FreeRegs;
+    FreeReg(SRAReg);
+    AssignReg(IR->GetOp<IROp_Header>(Copy), BlockIROp, Copy, IROp);
+    RemapReg(Old, PhysicalRegister(Copy));
+    FreeRegs = Available;
+  }
+
+  // Fill spilled sources and update next-use tracking when a block has spilled.
+  [[gnu::noinline]] bool FillSpilledSources(Ref CodeNode, IROp_CodeBlock* BlockIROp, IROp_Header* IROp, int NumArgs, uint64_t& FreeRegs) {
+    bool InsertedAny = false;
+    Available = FreeRegs;
+    for (int s = 0; s < NumArgs; ++s) {
+      auto V = IROp->Args[s];
+      V.ClearKill();
+
+      if (!IsValidArg(V)) {
+        continue;
+      }
+
+      Ref Old = IR->GetNode(V);
+
+      SourceIndex--;
+      LOGMAN_THROW_A_FMT(SourceIndex >= 0, "Consistent source count");
+      NextUses[V.ID().Value] = SourcesNextUses[SourceIndex];
+
+      if (!IsInRegisterFile(Old, Available)) {
+        IREmit->SetWriteCursorBefore(CodeNode);
+        InsertedAny = true;
+
+        Ref Fill = InsertFill(Old);
+
+        AssignReg(IR->GetOp<IROp_Header>(Fill), BlockIROp, Fill, IROp);
+        RemapReg(Old, PhysicalRegister(Fill));
+      }
+    }
+    FreeRegs = Available;
+    return InsertedAny;
+  }
+
+  // Propagate a valid SRA preference backward through a killed TiedSource operand.
+  [[gnu::noinline]] void PropagateTiedPreference(const IRListView& View, const IROp_Header* IROp, int NumArgs, PhysicalRegister ValidPref,
+                                                 uint64_t& ChainedPreferences) {
+    const int TiedIdx = GetPropagatableTiedSource(IROp);
+    if (TiedIdx < 0) {
+      return;
+    }
+    const auto TiedArg = IROp->Args[TiedIdx];
+    if (TiedArg.IsInvalid() || TiedArg.IsImmediate() || !TiedArg.HasKill()) {
+      return;
+    }
+    auto TiedArgUnmarked = TiedArg;
+    TiedArgUnmarked.ClearKill();
+    if (!IsValidArg(TiedArgUnmarked)) {
+      return;
+    }
+    const uint32_t TiedID = TiedArgUnmarked.ID().Value;
+    for (int i = 0; i < NumArgs; ++i) {
+      if (i == TiedIdx || IROp->Args[i].IsInvalid() || IROp->Args[i].IsImmediate()) {
+        continue;
+      }
+      if (IROp->Args[i].ID().Value == TiedID) {
+        return;
+      }
+    }
+    Ref TiedNode = View.GetNode(TiedArgUnmarked);
+    if (!PreferredReg(TiedNode).IsInvalid()) {
+      return;
+    }
+    const IROp_Header* TiedOp = IR->GetOp<IROp_Header>(TiedNode);
+    const auto TiedClass = GetRegClassFromNode(TiedOp);
+    const bool ClassMatches = (ValidPref.AsRegClass() == RegClass::GPRFixed && TiedClass == RegClass::GPR) ||
+                              (ValidPref.AsRegClass() == RegClass::FPRFixed && TiedClass == RegClass::FPR);
+    const bool IsSRAOp = TiedOp->Op == OP_LOADREGISTER || TiedOp->Op == OP_LOADPF || TiedOp->Op == OP_LOADAF ||
+                         TiedOp->Op == OP_ALLOCATEGPR || TiedOp->Op == OP_ALLOCATEGPRAFTER || TiedOp->Op == OP_ALLOCATEFPR;
+    if (ClassMatches && !IsSRAOp) {
+      TiedNode->PreferredReg = ValidPref.Raw;
+      RegToSSA[ValidPref.Raw] = TiedNode;
+      ChainedPreferences |= GetRegBit(ValidPref);
+    }
   }
 };
 
@@ -1239,9 +1369,16 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
   // The loops below go through every op of the function. Work on copies that nothing else points to, so that the base
   // pointers stay in registers.
   const IRListView View = IR_;
+  const uintptr_t ListBase = View.GetListData();
+  const uintptr_t DataBase = View.GetData();
+  auto UnlinkDirect = [ListBase](OrderedNodeWrapper PrevWrap, OrderedNodeWrapper NextWrap) {
+    PrevWrap.GetNode(ListBase)->Header.Next = NextWrap;
+    NextWrap.GetNode(ListBase)->Header.Previous = PrevWrap;
+  };
 
   SSACount = View.GetSSACount();
   HasSpillSlots = false;
+  bool AnyLazyAFPNeeds = false;
 
   // Arguments that are not there refer to this node. It must never get a kill bit, or they would no longer count as invalid.
   LOGMAN_THROW_A_FMT(View.WrapNode(IREmit->Invalid()).IsInvalid(), "The invalid node has to be the first");
@@ -1263,10 +1400,8 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
 
     // Backwards pass: analyze kill bits and SRA affinities
     {
-      // Reverse iteration is not yet working with the iterators
-      // We grab these nodes this way so we can iterate easily
-      auto CodeBegin = View.at(BlockIROp->Begin);
-      auto CodeLast = View.at(BlockIROp->Last);
+      const OrderedNodeWrapper BeginWrap = BlockIROp->Begin;
+      OrderedNodeWrapper CurWrap = BlockIROp->Last;
 
       // Track chained TiedSource-propagated SRA preferences separately so they are
       // never hoisted across GuestOpcode or potentially faulting / side-effecting ops.
@@ -1282,9 +1417,10 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
       // The first one after the current op, which was removed from the list.
       Ref NextInlineConstant = nullptr;
 
-      for (;; --CodeLast) {
-        auto [CodeNode, IROp] = CodeLast();
-        // End of iteration gunk
+      for (;;) {
+        Ref CodeNode = CurWrap.GetNode(ListBase);
+        const OrderedNodeWrapper PrevWrap = CodeNode->Header.Previous;
+        IROp_Header* IROp = CodeNode->Op(DataBase);
 
         const uint32_t Traits = OpTraits[IROp->Op];
 
@@ -1305,14 +1441,21 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
             // That is all for a load. It has no arguments, and it always gets the register that it loads.
             if (Traits & TRAIT_SRA_LOAD) {
               RegToSSA[Reg.Raw] = CodeNode;
+              CurWrap = PrevWrap;
               continue;
             }
 
-            const Ref Value = GetStoredValue(View, IROp);
+            auto Arg = IROp->Args[0];
+            const Ref Value = Arg.GetNode(ListBase);
             Value->PreferredReg = Reg.Raw;
             RegToSSA[Reg.Raw] = Value;
             HoistableStores |= Bit;
-            MarkLastUse(View, &IROp->Args[0]);
+            if (!Value->FoundLastUse) {
+              Arg.SetKill();
+            }
+            IROp->Args[0] = Arg;
+            Value->FoundLastUse = 1;
+            CurWrap = PrevWrap;
             continue;
           }
 
@@ -1324,9 +1467,10 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
           // Inline constants are data of the ops that use them, which don't need the list to find them. So nothing after this has to go
           // past them.
           if (Traits & TRAIT_INLINE_CONSTANT) {
-            IREmit->RemovePostRA(CodeNode);
+            UnlinkDirect(PrevWrap, CodeNode->Header.Next);
             NextInlineConstant = CodeNode;
           }
+          CurWrap = PrevWrap;
           continue;
         }
 
@@ -1337,8 +1481,8 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
 
         // For a compare of two constants, the JIT looks at the op that follows. An inline constant there has to stay, so that it doesn't
         // see the one after that. Only the next one can be there, and the ops around that are still the same.
-        if (IROp->Op == OP_SUBNZCV && NextInlineConstant && View.GetOp<IROp_Header>(IROp->Args[0])->Op == OP_INLINECONSTANT) {
-          IREmit->RestorePostRA(NextInlineConstant);
+        if (IROp->Op == OP_SUBNZCV && NextInlineConstant && View.GetOp<IROp_Header>(IROp->Args[0])->Op == OP_INLINECONSTANT) [[unlikely]] {
+          NextInlineConstant->Header.Previous.GetNode(ListBase)->append(ListBase, NextInlineConstant);
           NextInlineConstant = nullptr;
         }
 
@@ -1377,49 +1521,14 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
         // operand within the same guest instruction so destructive ARM64 ops
         // (e.g. VFCVTN2, VBFCVTN2, VInsElement, VAES*, VSha*) execute in place
         // without an extra register-to-register move.
-        if ((Traits & TRAIT_PROPAGATES) && !ValidPref.IsInvalid()) {
-          if (const int TiedIdx = GetPropagatableTiedSource(IROp); TiedIdx >= 0) {
-            const auto TiedArg = IROp->Args[TiedIdx];
-            if (!TiedArg.IsInvalid() && !TiedArg.IsImmediate() && TiedArg.HasKill()) {
-              auto TiedArgUnmarked = TiedArg;
-              TiedArgUnmarked.ClearKill();
-              if (IsValidArg(TiedArgUnmarked)) {
-                const uint32_t TiedID = TiedArgUnmarked.ID().Value;
-                bool AliasesOtherArg = false;
-                for (int i = 0; i < NumArgs; ++i) {
-                  if (i == TiedIdx || IROp->Args[i].IsInvalid() || IROp->Args[i].IsImmediate()) {
-                    continue;
-                  }
-                  if (IROp->Args[i].ID().Value == TiedID) {
-                    AliasesOtherArg = true;
-                    break;
-                  }
-                }
-                Ref TiedNode = View.GetNode(TiedArgUnmarked);
-                if (!AliasesOtherArg && PreferredReg(TiedNode).IsInvalid()) {
-                  const IROp_Header* TiedOp = IR->GetOp<IROp_Header>(TiedNode);
-                  const auto TiedClass = GetRegClassFromNode(TiedOp);
-                  const bool ClassMatches =
-                    (ValidPref.AsRegClass() == RegClass::GPRFixed && TiedClass == RegClass::GPR) ||
-                    (ValidPref.AsRegClass() == RegClass::FPRFixed && TiedClass == RegClass::FPR);
-                  const bool IsSRAOp = TiedOp->Op == OP_LOADREGISTER || TiedOp->Op == OP_LOADPF || TiedOp->Op == OP_LOADAF ||
-                                       TiedOp->Op == OP_ALLOCATEGPR || TiedOp->Op == OP_ALLOCATEGPRAFTER ||
-                                       TiedOp->Op == OP_ALLOCATEFPR;
-                  if (ClassMatches && !IsSRAOp) {
-                    TiedNode->PreferredReg = ValidPref.Raw;
-                    RegToSSA[ValidPref.Raw] = TiedNode;
-                    ChainedPreferences |= GetRegBit(ValidPref);
-                  }
-                }
-              }
-            }
-          }
+        if ((Traits & TRAIT_PROPAGATES) && !ValidPref.IsInvalid()) [[unlikely]] {
+          PropagateTiedPreference(View, IROp, NumArgs, ValidPref, ChainedPreferences);
         }
 
-        // Rest is iteration gunk
-        if (CodeLast == CodeBegin) {
+        if (CurWrap == BeginWrap) {
           break;
         }
+        CurWrap = PrevWrap;
       }
     }
 
@@ -1453,11 +1562,17 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
     uint64_t FreeRegs = Available;
     const uint64_t BlockPrePinnedOut = HasHoisted ? Hoister.GetBlockPrePinnedOutMask(BlockIROp->ID) : 0ULL;
     bool InHoistedSuffix = false;
+    // Packed per-block LazyAFP summary: [1:0]=First, [3:2]=Last, bit 4=AnyNeeds.
+    uint8_t BlockAFP = 0;
+    // Cached AnySpilled | HasSpillSlots so the hot loop avoids member loads per op.
+    bool LocalSpilledOrSlots = HasSpillSlots;
 
     // Forward pass: Assign registers, spilling & optimizing as we go.
-    for (auto [CodeNode, IROp] : View.GetCode(BlockNode)) {
+    for (OrderedNodeWrapper CurWrap = BlockIROp->Begin; !CurWrap.IsInvalid();) {
+      Ref CodeNode = CurWrap.GetNode(ListBase);
+      const OrderedNodeWrapper NextWrap = CodeNode->Header.Next;
+      IROp_Header* IROp = CodeNode->Op(DataBase);
       const uint32_t Traits = OpTraits[IROp->Op];
-      bool AnySpilledBeforeThisInstruction = AnySpilled;
 
       // These do not read or write registers, and must be skipped for merging.
       // Since we'd be doing this check anyway for merging, do the check now so
@@ -1467,6 +1582,7 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
       // that LastNode is no longer in the same guest instruction.
       if (Traits & (TRAIT_GUEST_OPCODE | TRAIT_INLINE_CONSTANT)) {
         LastNodeSameGuestOpcode &= !(Traits & TRAIT_GUEST_OPCODE);
+        CurWrap = NextWrap;
         continue;
       }
 
@@ -1487,92 +1603,106 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
         SRAReg = PreferredReg(CodeNode);
         const uint64_t Bit = GetRegBit(SRAReg);
 
-        if (!(FreeRegs & Bit)) {
-          const Ref Node = (Traits & TRAIT_SRA_LOAD) ? CodeNode : GetStoredValue(View, IROp);
-          Ref Old = RegToSSA[SRAReg.Raw];
-
-          if (Old != Node) {
-            // Before inserting instructions, we need to set the cursor and
-            // reset LastNode so we don't merge across an inserted copy.
-            // Otherwise, we would erroneously miss the copy when determining if
-            // we can merge, and end up unsoundly merging a mov+xchg sequence.
-            IREmit->SetWriteCursorBefore(CodeNode);
-            ForgetLastNode();
-
-            Ref Copy;
-
-            if (SRAReg.AsRegClass() == RegClass::FPRFixed) {
-              IROp_Header* Header = IR->GetOp<IROp_Header>(Old);
-              Copy = IREmit->_VMov(Header->Size, OrderedNodeWrapper::FromImmediate(SRAReg.Raw));
-            } else {
-              Copy = IREmit->_Copy(OrderedNodeWrapper::FromImmediate(SRAReg.Raw));
-            }
-
-            Available = FreeRegs;
-            FreeReg(SRAReg);
-            AssignReg(IR->GetOp<IROp_Header>(Copy), BlockIROp, Copy, IROp);
-            RemapReg(Old, PhysicalRegister(Copy));
-            FreeRegs = Available;
-          }
-        }
-
-        // That is all for a load. It has the value in its register now, and only exists for RA.
         if (Traits & TRAIT_SRA_LOAD) {
+          if (!(FreeRegs & Bit)) {
+            Ref Old = RegToSSA[SRAReg.Raw];
+            if (Old != CodeNode) {
+              EvictSRAReg(SRAReg, Old, CodeNode, BlockIROp, IROp, FreeRegs);
+              ForgetLastNode();
+              LocalSpilledOrSlots = AnySpilled | HasSpillSlots;
+            }
+          }
           LOGMAN_THROW_A_FMT(FreeRegs & Bit, "Nothing else can have the register of a load");
           FreeRegs &= ~Bit;
           RecordReg(CodeNode, SRAReg);
-          IREmit->RemovePostRA(CodeNode);
+          UnlinkDirect(CodeNode->Header.Previous, NextWrap);
+          CurWrap = NextWrap;
+          continue;
+        }
+
+        // Fast path for non-spilling SRA stores (1 arg, pre-assigned/no dest, usually coalesced).
+        if (!LocalSpilledOrSlots) [[likely]] {
+          auto Arg = IROp->Args[0];
+          const bool Kill = Arg.HasKill();
+          Arg.ClearKill();
+          const Ref Value = Arg.GetNode(ListBase);
+
+          if (!(FreeRegs & Bit)) {
+            Ref Old = RegToSSA[SRAReg.Raw];
+            if (Old == Value) [[likely]] {
+              LOGMAN_THROW_A_FMT(CurrentReg(Value) == SRAReg, "SRA coalesced source register mismatch");
+              FreeRegs |= Bit & (0 - uint64_t(Kill));
+              UnlinkDirect(CodeNode->Header.Previous, NextWrap);
+              CurWrap = NextWrap;
+              continue;
+            }
+            EvictSRAReg(SRAReg, Old, CodeNode, BlockIROp, IROp, FreeRegs);
+            ForgetLastNode();
+            LocalSpilledOrSlots = AnySpilled | HasSpillSlots;
+          }
+
+          const PhysicalRegister Reg = CurrentReg(Value);
+          LOGMAN_THROW_A_FMT(Reg.IsInvalid() ? !IsValidArg(Arg) : IsInRegisterFile(Value, FreeRegs), "sources in file");
+          FreeRegs |= GetRegBit(Reg) & (0 - uint64_t(Kill));
+          IROp->Args[0] = Reg.IsInvalid() ? Arg : OrderedNodeWrapper::FromImmediate(Reg.Raw);
+          if (Reg == SRAReg) {
+            UnlinkDirect(CodeNode->Header.Previous, NextWrap);
+          } else if (MayPostRAMerge(View, LastNode, LastTraits, CodeNode, IROp, Traits) &&
+                     TryPostRAMerge(LastNode, CodeNode, IROp, LastNodeSameGuestOpcode)) [[unlikely]] {
+            LastNode->Unlink(ListBase);
+            ForgetLastNode();
+          } else {
+            LastNode = CodeNode;
+            LastTraits = Traits;
+            LastNodeSameGuestOpcode = true;
+          }
+          CurWrap = NextWrap;
           continue;
         }
       }
 
-      // Fill all sources that are not already in the register file.
-      //
-      // This happens before freeing killed sources, since we need all sources in
-      // the register file simultaneously.
-      //
-      // Also update next-use info, again only relevant if we've spilled.
-      const int NumArgs = Traits >> TRAIT_ARGS_SHIFT;
-
-      if (AnySpilledBeforeThisInstruction) [[unlikely]] {
-        Available = FreeRegs;
-        for (int s = 0; s < NumArgs; ++s) {
-          auto V = IROp->Args[s];
-          V.ClearKill();
-
-          if (!IsValidArg(V)) {
-            continue;
-          }
-
-          Ref Old = IR->GetNode(V);
-
-          SourceIndex--;
-          LOGMAN_THROW_A_FMT(SourceIndex >= 0, "Consistent source count");
-          NextUses[V.ID().Value] = SourcesNextUses[SourceIndex];
-
-          if (!IsInRegisterFile(Old, Available)) {
-            IREmit->SetWriteCursorBefore(CodeNode);
-            ForgetLastNode();
-
-            Ref Fill = InsertFill(Old);
-
-            AssignReg(IR->GetOp<IROp_Header>(Fill), BlockIROp, Fill, IROp);
-            RemapReg(Old, PhysicalRegister(Fill));
-          }
+      // Track per-block LazyAFP summary (only ~1% of ops carry an effect).
+      if (Traits & (TRAIT_LAZY_AFP_MASK << TRAIT_LAZY_AFP_SHIFT)) [[unlikely]] {
+        const uint8_t AFPEff = static_cast<uint8_t>((Traits >> TRAIT_LAZY_AFP_SHIFT) & TRAIT_LAZY_AFP_MASK);
+        if ((BlockAFP & 3U) == 0) {
+          BlockAFP |= AFPEff;
         }
-        FreeRegs = Available;
+        BlockAFP = static_cast<uint8_t>((BlockAFP & ~0x0CU) | (AFPEff << 2));
+        if (AFPEff == FEXCore::ToUnderlying(CPU::LazyAFPAnalysis::Effect::Needs)) {
+          BlockAFP |= 0x10U;
+        }
       }
 
-      // Not in the loop below, because the compiler makes a branch of it for each argument there.
-      if (HasSpillSlots) [[unlikely]] {
-        FreeKilledSpillSlots(IROp, NumArgs);
+      const int NumArgs = Traits >> TRAIT_ARGS_SHIFT;
+
+      if (LocalSpilledOrSlots) [[unlikely]] {
+        const bool SpilledBefore = AnySpilled;
+        if (Traits & TRAIT_SRA_STORE) {
+          const uint64_t Bit = GetRegBit(SRAReg);
+          if (!(FreeRegs & Bit)) {
+            const Ref Node = GetStoredValue(View, IROp);
+            Ref Old = RegToSSA[SRAReg.Raw];
+            if (Old != Node) {
+              EvictSRAReg(SRAReg, Old, CodeNode, BlockIROp, IROp, FreeRegs);
+              ForgetLastNode();
+            }
+          }
+        }
+        if (SpilledBefore) {
+          if (FillSpilledSources(CodeNode, BlockIROp, IROp, NumArgs, FreeRegs)) {
+            ForgetLastNode();
+          }
+        }
+        if (HasSpillSlots) {
+          FreeKilledSpillSlots(IROp, NumArgs);
+        }
       }
 
       for (int s = 0; s < NumArgs; ++s) {
         auto Arg = IROp->Args[s];
         const bool Kill = Arg.HasKill();
         Arg.ClearKill();
-        const Ref Value = View.GetNode(Arg);
+        const Ref Value = Arg.GetNode(ListBase);
 
         // Inline constants and invalid arguments have no register and stay as they are.
         const PhysicalRegister Reg = CurrentReg(Value);
@@ -1603,7 +1733,7 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
               }
             }
           } else {
-            Reg = ChooseReg(IROp, FreeRegs);
+            Reg = ChooseReg(IROp, Traits, FreeRegs);
           }
 
           if (!Reg.IsInvalid()) [[likely]] {
@@ -1613,6 +1743,7 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
             Available = FreeRegs;
             SpillAndAssignReg(IROp, BlockIROp, CodeNode, IROp);
             FreeRegs = Available;
+            LocalSpilledOrSlots = true;
             ForgetLastNode();
           }
         } else if (HasHoisted && Hoister.IsPrePinnedDef(View.GetID(CodeNode).Value)) {
@@ -1622,24 +1753,30 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
                                                                                     "definition");
           RemapReg(CodeNode, Reg);
           ForgetLastNode();
+          CurWrap = NextWrap;
           continue;
         }
       }
 
-      if ((Traits & TRAIT_MAYBE_TRIVIAL) && IsTrivial(CodeNode, IROp, SRAReg)) {
+      if ((Traits & TRAIT_MAYBE_TRIVIAL) && IsTrivial(CodeNode, IROp, SRAReg)) [[unlikely]] {
         // Delete instructions that only exist for RA
-        IREmit->RemovePostRA(CodeNode);
+        UnlinkDirect(CodeNode->Header.Previous, NextWrap);
       } else if (MayPostRAMerge(View, LastNode, LastTraits, CodeNode, IROp, Traits) &&
-                 TryPostRAMerge(LastNode, CodeNode, IROp, LastNodeSameGuestOpcode)) {
+                 TryPostRAMerge(LastNode, CodeNode, IROp, LastNodeSameGuestOpcode)) [[unlikely]] {
         // Merge adjacent instructions
-        IREmit->RemovePostRA(LastNode);
+        LastNode->Unlink(ListBase);
         ForgetLastNode();
       } else {
         LastNode = CodeNode;
         LastTraits = Traits;
         LastNodeSameGuestOpcode = true;
       }
+
+      CurWrap = NextWrap;
     }
+
+    BlockIROp->LazyAFPEffect = static_cast<uint8_t>(CPU::LazyAFPAnalysis::PopulatedBit | (BlockAFP & 0x0FU));
+    AnyLazyAFPNeeds |= (BlockAFP & 0x10U) != 0;
 
     if (AnySpilled) {
       LOGMAN_THROW_A_FMT(SourceIndex == 0, "Consistent source count in block");
@@ -1662,6 +1799,7 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
     }
   }
 
+  IR->GetHeader()->HasLazyAFPOps = AnyLazyAFPNeeds;
   IR->GetHeader()->PostRA = true;
 }
 

@@ -783,6 +783,24 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
 
 void Arm64JITCore::Op_NoOp(const IR::IROp_Header* IROp, IR::Ref Node) {}
 
+void Arm64JITCore::Op_InlineConstant(const IR::IROp_Header* IROp, IR::Ref Node) {}
+
+void Arm64JITCore::Op_InlineEntrypointOffset(const IR::IROp_Header* IROp, IR::Ref Node) {}
+
+void Arm64JITCore::Op_GuestOpcode(const IR::IROp_Header* IROp, IR::Ref Node) {
+  auto Op = IROp->C<IR::IROp_GuestOpcode>();
+  // metadata
+  DebugData->GuestOpcodes.push_back({static_cast<uint64_t>(Op->GuestEntryOffset), GetCursorAddress<uint8_t*>() - CodeData.BlockBegin,
+                                     Op->CarryInverted, Op->PendingState, Op->RoundingInFCW});
+}
+
+void Arm64JITCore::Op_Jump(const IR::IROp_Header* IROp, IR::Ref Node) {
+  const auto Op = IROp->C<IR::IROp_Jump>();
+
+  EnsureAFPForTarget(Op->TargetBlock);
+  PendingTargetLabel = JumpTarget(Op->TargetBlock);
+}
+
 Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::InternalThreadState* Thread)
   : CPUBackend(*ctx, Thread)
   , Arm64Emitter(ctx)
@@ -857,47 +875,6 @@ void Arm64JITCore::ClearCache() {
 }
 
 Arm64JITCore::~Arm64JITCore() {}
-
-bool Arm64JITCore::IsInlineConstant(const IR::OrderedNodeWrapper& WNode, uint64_t* Value) const {
-  if (WNode.IsImmediate()) {
-    return false;
-  }
-
-  auto OpHeader = IR->GetOp<IR::IROp_Header>(WNode);
-
-  if (OpHeader->Op == IR::IROps::OP_INLINECONSTANT) {
-    auto Op = OpHeader->C<IR::IROp_InlineConstant>();
-    if (Value) {
-      *Value = Op->Constant;
-    }
-    return true;
-  } else {
-    return false;
-  }
-}
-
-bool Arm64JITCore::IsInlineEntrypointOffset(const IR::OrderedNodeWrapper& WNode, uint64_t* Value) const {
-  if (WNode.IsImmediate()) {
-    return false;
-  }
-
-  auto OpHeader = IR->GetOp<IR::IROp_Header>(WNode);
-
-  if (OpHeader->Op == IR::IROps::OP_INLINEENTRYPOINTOFFSET) {
-    auto Op = OpHeader->C<IR::IROp_InlineEntrypointOffset>();
-    if (Value) {
-      uint64_t Mask = ~0ULL;
-      const auto Size = OpHeader->Size;
-      if (Size == IR::OpSize::i32Bit) {
-        Mask = 0xFFFF'FFFFULL;
-      }
-      *Value = (Entry + Op->Offset) & Mask;
-    }
-    return true;
-  } else {
-    return false;
-  }
-}
 
 void Arm64JITCore::EmitTFCheck() {
   ARMEmitter::ForwardLabel l_TFUnset;
@@ -1187,39 +1164,44 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 
   if (CTX->Config.NeedsPendingInterruptFaultCheck) {
     const uint32_t BlockCount = IR->GetHeader()->BlockCount;
-    BlockOrder.assign(BlockCount, ~0U);
-    IsBackEdgeTarget.assign(BlockCount, 0);
+    if (BlockCount == 1) {
+      BlockOrder.assign(1, 0);
+      IsBackEdgeTarget.assign(1, 0);
+    } else {
+      BlockOrder.assign(BlockCount, ~0U);
+      IsBackEdgeTarget.assign(BlockCount, 0);
 
-    uint32_t Order = 0;
-    for (const auto& LayoutEntry : BlockLayout.OrderedBlocks) {
-      BlockOrder[LayoutEntry.BlockOp->ID] = Order++;
-    }
+      uint32_t Order = 0;
+      for (const auto& LayoutEntry : BlockLayout.OrderedBlocks) {
+        BlockOrder[LayoutEntry.BlockOp->ID] = Order++;
+      }
 
-    auto MarkIfBackEdge = [&](IR::OrderedNodeWrapper DstWrapper, uint32_t SrcOrder) {
-      auto DstBlock = IR->GetOp<FEXCore::IR::IROp_CodeBlock>(DstWrapper);
-      if (BlockOrder[DstBlock->ID] <= SrcOrder) {
-        IsBackEdgeTarget[DstBlock->ID] = 1;
-      }
-    };
+      auto MarkIfBackEdge = [&](IR::OrderedNodeWrapper DstWrapper, uint32_t SrcOrder) {
+        auto DstBlock = IR->GetOp<FEXCore::IR::IROp_CodeBlock>(DstWrapper);
+        if (BlockOrder[DstBlock->ID] <= SrcOrder) {
+          IsBackEdgeTarget[DstBlock->ID] = 1;
+        }
+      };
 
-    for (const auto& LayoutEntry : BlockLayout.OrderedBlocks) {
-      auto BlockIROp = LayoutEntry.BlockOp;
-      const uint32_t SrcOrder = BlockOrder[BlockIROp->ID];
-      if (BlockIROp->Last == BlockIROp->Begin) {
-        continue;
-      }
-      auto CodeLast = IR->at(BlockIROp->Last);
-      auto [LastNode, LastOp] = CodeLast();
-      if (LastOp->Op == IR::OP_ENDBLOCK) {
-        --CodeLast;
-      }
-      auto [ExitNode, ExitOp] = CodeLast();
-      if (ExitOp->Op == IR::OP_JUMP) {
-        MarkIfBackEdge(ExitOp->C<IR::IROp_Jump>()->TargetBlock, SrcOrder);
-      } else if (ExitOp->Op == IR::OP_CONDJUMP) {
-        auto CondJumpOp = ExitOp->C<IR::IROp_CondJump>();
-        MarkIfBackEdge(CondJumpOp->TrueBlock, SrcOrder);
-        MarkIfBackEdge(CondJumpOp->FalseBlock, SrcOrder);
+      for (const auto& LayoutEntry : BlockLayout.OrderedBlocks) {
+        auto BlockIROp = LayoutEntry.BlockOp;
+        const uint32_t SrcOrder = BlockOrder[BlockIROp->ID];
+        if (BlockIROp->Last == BlockIROp->Begin) {
+          continue;
+        }
+        auto CodeLast = IR->at(BlockIROp->Last);
+        auto [LastNode, LastOp] = CodeLast();
+        if (LastOp->Op == IR::OP_ENDBLOCK) {
+          --CodeLast;
+        }
+        auto [ExitNode, ExitOp] = CodeLast();
+        if (ExitOp->Op == IR::OP_JUMP) {
+          MarkIfBackEdge(ExitOp->C<IR::IROp_Jump>()->TargetBlock, SrcOrder);
+        } else if (ExitOp->Op == IR::OP_CONDJUMP) {
+          auto CondJumpOp = ExitOp->C<IR::IROp_CondJump>();
+          MarkIfBackEdge(CondJumpOp->TrueBlock, SrcOrder);
+          MarkIfBackEdge(CondJumpOp->FalseBlock, SrcOrder);
+        }
       }
     }
 
@@ -1258,9 +1240,23 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   }
 
   uint32_t SSACount = IR->GetSSACount();
-  JumpTargets.clear();
-  CallReturnTargets.clear();
-  OnlyBlockReturnTarget = {};
+  const uint32_t BlockCount = IR->GetHeader()->BlockCount;
+  if (JumpTargets.size() < BlockCount) {
+    JumpTargets.resize(BlockCount);
+  }
+  for (uint32_t i = 0; i < BlockCount; ++i) {
+    JumpTargets[i].Reset();
+  }
+  HasMultipleBlocks = BlockCount > 1;
+  if (HasMultipleBlocks) {
+    if (CallReturnTargets.size() < BlockCount) {
+      CallReturnTargets.resize(BlockCount);
+    }
+    for (uint32_t i = 0; i < BlockCount; ++i) {
+      CallReturnTargets[i].Reset();
+    }
+  }
+  OnlyBlockReturnTarget.Reset();
   PendingJumpThunks.clear();
   PendingAFPColdStubs.clear();
 #ifdef ARCHITECTURE_arm64ec
@@ -1284,7 +1280,6 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   RoundingSkipStubReg = ARMEmitter::Reg::zr;
   BlockHasArm64ECFastLeaf = false;
   BlockSkipDiskCache = false;
-  JumpTargets.resize(IR->GetHeader()->BlockCount, {});
   Relocations.resize(PrevNumAllocations, FEXCore::CPU::Relocation::Default()); // Discard any relocations generated from a previous attempt
 
   CodeData.EntryPoints.clear();
@@ -1351,7 +1346,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 
   // LazyAFP: find the blocks that every jump enters with AFP enabled, so that loops don't check it in each iteration.
   LazyAFP.EnsuredAtEntry.clear();
-  if (HostLazyAFP && IR->GetHeader()->BlockCount > 1) {
+  if (HostLazyAFP && IR->GetHeader()->HasLazyAFPOps && IR->GetHeader()->BlockCount > 1) {
     AnalyzeLazyAFP(
       *IR,
       [&](uint32_t ID) {
@@ -1377,7 +1372,6 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 
     auto BlockStartHostCode = GetCursorAddress<uint8_t*>();
     {
-      const auto Node = IR->GetID(BlockNode);
       const auto Target = &JumpTargets[BlockIROp->ID];
 
       // if there's a pending branch, and it is not fall-through
@@ -1401,10 +1395,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
         const bool WillEmitEntryPoint = CheckTF || SpillSlots != 0;
 #endif
 
-        auto* ReturnTarget = &OnlyBlockReturnTarget;
-        if (IR->GetHeader()->BlockCount > 1) {
-          ReturnTarget = &CallReturnTargets.try_emplace(Node).first->second;
-        }
+        auto* ReturnTarget = HasMultipleBlocks ? &CallReturnTargets[BlockIROp->ID] : &OnlyBlockReturnTarget;
         if (PendingTargetLabel) {
           // If there is a fallthrough branch to this block, skip over the entrypoint code
           // (no branch needed when EmitEntryPoint emits 0 bytes).
@@ -1481,7 +1472,12 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     }
 
     VTBL2TableCached = false;
-    for (auto [CodeNode, IROp] : IR->GetCode(BlockNode)) {
+    const uintptr_t ListBase = IR->GetListData();
+    const uintptr_t DataBase = IR->GetData();
+    for (IR::OrderedNodeWrapper CurWrap = BlockIROp->Begin; !CurWrap.IsInvalid();) {
+      IR::Ref CodeNode = CurWrap.GetNode(ListBase);
+      CurWrap = CodeNode->Header.Next;
+      const auto* IROp = CodeNode->Op(DataBase);
       if (IROp->Op != FEXCore::IR::IROps::OP_VTBL2) {
         VTBL2TableCached = false;
       }
@@ -1804,6 +1800,9 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     JITBlockTail.OffsetToRIPEntries = JITRIPEntriesBegin - JITBlockTailLocation;
     uintptr_t CurrentRIPOffset = 0;
     uint64_t CurrentPCOffset = 0;
+    bool AnyCarryNotInverted = false;
+    bool AnyPendingState = false;
+    bool AnyRoundingInFCW = false;
 
     for (const auto& GuestOpcode : DebugData->GuestOpcodes) {
       int64_t HostPCOffset = GuestOpcode.HostEntryOffset - CurrentPCOffset;
@@ -1813,11 +1812,14 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 
       CurrentPCOffset = GuestOpcode.HostEntryOffset;
       CurrentRIPOffset = GuestOpcode.GuestEntryOffset;
+      AnyCarryNotInverted |= !GuestOpcode.CarryInverted;
+      AnyPendingState |= GuestOpcode.PendingState;
+      AnyRoundingInFCW |= GuestOpcode.RoundingInFCW;
     }
 
     // Stores one bit for each entry and returns the offset to them, or 0 if none is set.
-    auto StoreBits = [&](auto IsSet) -> uint32_t {
-      if (std::ranges::none_of(DebugData->GuestOpcodes, IsSet)) {
+    auto StoreBits = [&](bool Any, auto IsSet) -> uint32_t {
+      if (!Any) {
         return 0;
       }
 
@@ -1837,9 +1839,11 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
       }
       return Offset;
     };
-    JITBlockTail.OffsetToCarryNotInverted = StoreBits([](const auto& GuestOpcode) -> bool { return !GuestOpcode.CarryInverted; });
-    JITBlockTail.OffsetToPendingState = StoreBits([](const auto& GuestOpcode) -> bool { return GuestOpcode.PendingState; });
-    JITBlockTail.OffsetToRoundingInFCW = StoreBits([](const auto& GuestOpcode) -> bool { return GuestOpcode.RoundingInFCW; });
+    JITBlockTail.OffsetToCarryNotInverted =
+      StoreBits(AnyCarryNotInverted, [](const auto& GuestOpcode) -> bool { return !GuestOpcode.CarryInverted; });
+    JITBlockTail.OffsetToPendingState = StoreBits(AnyPendingState, [](const auto& GuestOpcode) -> bool { return GuestOpcode.PendingState; });
+    JITBlockTail.OffsetToRoundingInFCW =
+      StoreBits(AnyRoundingInFCW, [](const auto& GuestOpcode) -> bool { return GuestOpcode.RoundingInFCW; });
   }
 
   SetCursorOffset(JITRIPEntriesLocation - CodeData.BlockBegin);
