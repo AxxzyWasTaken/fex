@@ -5,6 +5,7 @@
 #include "Interface/Core/Dispatcher/Arm64ECFastLeaves.h"
 #include <CodeEmitter/Emitter.h>
 #include <FEXCore/Core/CoreState.h>
+#include <FEXCore/Debug/InternalThreadState.h>
 #endif
 
 #include <FEXCore/fextl/memory.h>
@@ -148,6 +149,8 @@ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed) {
       .FastLeafAcquireSRWSh = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafAcquireSRWSh),
       .FastLeafReleaseSRWSh = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafReleaseSRWSh),
       .FastLeafReleaseSRWEx = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafReleaseSRWEx),
+      .FastLeafTlsSetValue =
+        offsetof(FEXCore::Core::InternalThreadState, FastLeafTlsSetValue) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState),
     };
     ARMEmitter::Emitter Emit(Ptr, Arm64ECTrampolineLayout::TotalAlignedSize);
     ReservedHeaderBytes = EmitArm64ECTrampolineIsland(Emit, Offsets);

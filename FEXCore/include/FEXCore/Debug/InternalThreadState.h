@@ -141,6 +141,11 @@ struct alignas(FEXCore::Utils::FEX_PAGE_SIZE) InternalThreadState : public FEXCo
   // before spilling so hot uncacheable native targets skip the cold C++ helper; cleared on
   // code invalidation so remapped/reprotected targets are re-evaluated.
   uint64_t LastUncacheableNativeEC {};
+  // Additional ARM64EC fast-leaf pointers placed after InterruptFaultPage so
+  // BaseFrameState -> InterruptFaultPage offset stays 3776 bytes.
+  uint64_t FastLeafTlsSetValue {};
+  uint64_t DirectCallECLeaf0ArgDirect {};
+  uint64_t DirectCallECLeaf1ArgDirect {};
 #endif
 };
 static_assert(std::is_standard_layout_v<FEXCore::Core::InternalThreadState>);

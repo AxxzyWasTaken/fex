@@ -126,6 +126,9 @@ DEF_OP(ExitFunction) {
       FEXCore::HLE::SyscallHandler::Arm64ECEntryThunkInfo EntryThunkInfo {};
       if (LeafKind == FEXCore::HLE::Arm64ECFastLeafKind::None && !Op->PatchSiteAddress && !CTX->CodeCache.IsGeneratingCache && CTX->SyscallHandler) {
         EntryThunkInfo = CTX->SyscallHandler->ResolveArm64ECEntryThunkInfo(Entry, NewRIP);
+        if (EntryThunkInfo.CrossDllResolved) {
+          BlockSkipDiskCache = true;
+        }
         if (EntryThunkInfo.AutoLeafKind == FEXCore::HLE::Arm64ECFastLeafKind::NoneUncacheable) {
           BlockSkipDiskCache = true;
         } else if (EntryThunkInfo.AutoLeafKind != FEXCore::HLE::Arm64ECFastLeafKind::None) {
@@ -164,6 +167,55 @@ DEF_OP(ExitFunction) {
         if (PushCallRet) {
           BindOrRestart(&QpcStub.CallReturnLabel);
         }
+        return;
+      }
+      if (Plan.Dispatch == Arm64ECFastLeafDispatch::InlineTlsSetValue) {
+        BlockHasArm64ECFastLeaf = true;
+        PendingCallReturnTargetLabel = CallReturnTarget(Op->CallReturnBlock);
+        PendingTlsSetValueFallbackStubs.emplace_back(PendingTlsSetValueFallbackStub {
+          .NewRIP = NewRIP,
+        });
+        LOGMAN_THROW_A_FMT(CurrentPinnedSlots == 0, "ExitFunction must be a barrier for pinned vector state");
+        auto& TlsStub = PendingTlsSetValueFallbackStubs.back();
+        const Arm64ECFastLeafOffsets Offsets {
+          .SuspendDoorbell = offsetof(FEXCore::Core::CpuStateFrame, SuspendDoorbell),
+          .CallRetSP = offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp),
+          .StateRIP = offsetof(FEXCore::Core::CpuStateFrame, State.rip),
+          .ExitFunctionEC = offsetof(FEXCore::Core::CpuStateFrame, Pointers.ExitFunctionEC),
+          .DispatcherLoopTop = offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop),
+          .WineQpcArm64Info = offsetof(FEXCore::Core::CpuStateFrame, Pointers.WineQpcArm64Info),
+        };
+        EmitArm64ECInlineTlsSetValueFastPath(*this, Offsets, &TlsStub.ColdLabel);
+        BindOrRestart(&TlsStub.CallReturnLabel);
+        return;
+      }
+      if (Plan.Dispatch == Arm64ECFastLeafDispatch::DirectCallLeafStub) {
+        BlockHasArm64ECFastLeaf = true;
+        PendingCallReturnTargetLabel = CallReturnTarget(Op->CallReturnBlock);
+        LOGMAN_THROW_A_FMT(CurrentPinnedSlots == 0, "ExitFunction must be a barrier for pinned vector state");
+        // Direct-CALL fast-leaf path elides CallRetStack push/pop on the hot path; the stub
+        // saves caller LR on EmulatorStackBase, invokes `blr x9`, restores LR, adds 8 to guest RSP,
+        // and returns directly here via `ret`. Fallback pushes {GuestReturnRIP, CallerLR} onto
+        // live CallRetStack before entering ExitFunctionEC.
+        if (Op->PatchSiteAddress) {
+          InsertGuestPatchableMove(RelocationTypes::RELOC_GUEST_PATCHABLE_RIP_MOVE, EC_CALL_CHECKER_PC_REG, NewRIP, Op->PatchSiteAddress,
+                                   Op->PatchSiteSize);
+        } else {
+          InsertGuestRIPMove(EC_CALL_CHECKER_PC_REG, NewRIP);
+        }
+        constexpr size_t Direct0Offset = offsetof(FEXCore::Core::InternalThreadState, DirectCallECLeaf0ArgDirect) -
+                                         offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+        constexpr size_t Direct1Offset = offsetof(FEXCore::Core::InternalThreadState, DirectCallECLeaf1ArgDirect) -
+                                         offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+        static_assert(Direct0Offset % 8 == 0 && Direct0Offset <= 32760 && Direct1Offset % 8 == 0 && Direct1Offset <= 32760, "DirectCallECLe"
+                                                                                                                            "af*Direct "
+                                                                                                                            "offsets must "
+                                                                                                                            "fit scaled "
+                                                                                                                            "ldr "
+                                                                                                                            "immediate");
+        const size_t PtrOffset = (LeafKind == FEXCore::HLE::Arm64ECFastLeafKind::Direct1Arg) ? Direct1Offset : Direct0Offset;
+        ldr(TMP2, STATE.R(), PtrOffset);
+        blr(TMP2);
         return;
       }
       if (PushCallRet) {
@@ -214,6 +266,14 @@ DEF_OP(ExitFunction) {
         case FEXCore::HLE::Arm64ECFastLeafKind::FastReleaseSRWEx:
           PtrOffset = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafReleaseSRWEx);
           break;
+        case FEXCore::HLE::Arm64ECFastLeafKind::FastTlsSetValue: {
+          constexpr size_t FastTlsSetValueOffset =
+            offsetof(FEXCore::Core::InternalThreadState, FastLeafTlsSetValue) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+          static_assert(FastTlsSetValueOffset % 8 == 0 && FastTlsSetValueOffset <= 32760, "FastLeafTlsSetValue offset must fit scaled ldr "
+                                                                                          "immediate");
+          PtrOffset = FastTlsSetValueOffset;
+          break;
+        }
         default:
           PtrOffset = offsetof(FEXCore::Core::CpuStateFrame, Pointers.ExitFunctionEC);
           break;
