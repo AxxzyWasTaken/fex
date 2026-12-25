@@ -456,8 +456,8 @@ TEST_CASE("LICM: Pure ALU and vector bitwise chains hoisted, conditional Neg and
   }
 }
 
-TEST_CASE("LICM: Safe read-only header LoadMem hoisting and negative safety guards", "[LICM]") {
-  SECTION("Store-free RIP-relative LoadMem hoisted with GuestOpcode in preheader") {
+TEST_CASE("LICM: Guest memory loads are never hoisted while RIP anchors still hoist", "[LICM]") {
+  SECTION("Store-free RIP-relative LoadMem stays in loop while EntrypointOffset hoists") {
     auto Res = RunRAAndValidate([](IREmitter& IREmit) {
       auto B = CreateSimpleLoopSkeleton(IREmit);
       IREmit.SetCurrentCodeBlock(B.Entry);
@@ -466,7 +466,6 @@ TEST_CASE("LICM: Safe read-only header LoadMem hoisting and negative safety guar
 
       IREmit.SetCurrentCodeBlock(B.Loop);
       IREmit._GuestOpcode(16, true, false, false, false);
-      // Even after an earlier loop-variant faultable load in Header, RIP-relative LoadMem is safe to hoist.
       Ref Ptr = IREmit._LoadRegister(4, RegClass::GPR, OpSize::i64Bit);
       Ref Idx = IREmit._LoadRegister(1, RegClass::GPR, OpSize::i64Bit);
       Ref Elem = IREmit._LoadMem(RegClass::FPR, OpSize::i128Bit, Ptr, Idx, OpSize::i128Bit, MemOffsetType::SXTX, 16);
@@ -481,14 +480,35 @@ TEST_CASE("LICM: Safe read-only header LoadMem hoisting and negative safety guar
     });
 
     REQUIRE(Res.SpillOps == 0);
-    REQUIRE(Res.FindBlock(0)->CountOp(OP_LOADMEM) == 1);
-    REQUIRE(Res.FindBlock(0)->CountOp(OP_GUESTOPCODE) >= 1);
-    REQUIRE(Res.FindBlock(1)->CountOp(OP_LOADMEM) == 1);
+    REQUIRE(Res.FindBlock(0)->CountOp(OP_LOADMEM) == 0);
+    REQUIRE(Res.FindBlock(0)->CountOp(OP_ENTRYPOINTOFFSET) == 1);
+    REQUIRE(Res.FindBlock(1)->CountOp(OP_LOADMEM) == 2);
     REQUIRE(Res.FindBlock(1)->CountOp(OP_ENTRYPOINTOFFSET) == 0);
   }
 
-  SECTION("First-op invariant-base LoadMemSigned hoisted, but blocked after prior faulting op") {
-    auto ResHoisted = RunRAAndValidate([](IREmitter& IREmit) {
+  SECTION("First-op invariant-base LoadMem and LoadMemSigned stay in loop for hardware-TSO visibility") {
+    auto ResLoadMem = RunRAAndValidate([](IREmitter& IREmit) {
+      auto B = CreateSimpleLoopSkeleton(IREmit);
+      IREmit.SetCurrentCodeBlock(B.Entry);
+      StoreGPR(IREmit, 1, IREmit._Constant(0));
+      IREmit._Jump(B.Loop);
+
+      IREmit.SetCurrentCodeBlock(B.Loop);
+      IREmit._GuestOpcode(16, true, false, false, false);
+      Ref Ptr = IREmit._LoadRegister(4, RegClass::GPR, OpSize::i64Bit);
+      Ref Val = IREmit._LoadMem(RegClass::GPR, OpSize::i64Bit, Ptr, OpSize::i64Bit);
+      Ref Acc = IREmit._Add(OpSize::i64Bit, IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit), Val);
+      StoreGPR(IREmit, 0, Acc);
+      EmitSimpleLoopLatch(IREmit, B.Loop, B.Exit);
+
+      IREmit.SetCurrentCodeBlock(B.Exit);
+      EmitExit(IREmit);
+    });
+
+    REQUIRE(ResLoadMem.FindBlock(0)->CountOp(OP_LOADMEM) == 0);
+    REQUIRE(ResLoadMem.FindBlock(1)->CountOp(OP_LOADMEM) == 1);
+
+    auto ResSigned = RunRAAndValidate([](IREmitter& IREmit) {
       auto B = CreateSimpleLoopSkeleton(IREmit);
       IREmit.SetCurrentCodeBlock(B.Entry);
       StoreGPR(IREmit, 1, IREmit._Constant(0));
@@ -506,33 +526,8 @@ TEST_CASE("LICM: Safe read-only header LoadMem hoisting and negative safety guar
       EmitExit(IREmit);
     });
 
-    REQUIRE(ResHoisted.FindBlock(0)->CountOp(OP_LOADMEMSIGNED) == 1);
-    REQUIRE(ResHoisted.FindBlock(0)->CountOp(OP_GUESTOPCODE) >= 1);
-    REQUIRE(ResHoisted.FindBlock(1)->CountOp(OP_LOADMEMSIGNED) == 0);
-
-    auto ResBlocked = RunRAAndValidate([](IREmitter& IREmit) {
-      auto B = CreateSimpleLoopSkeleton(IREmit);
-      IREmit.SetCurrentCodeBlock(B.Entry);
-      StoreGPR(IREmit, 1, IREmit._Constant(0));
-      IREmit._Jump(B.Loop);
-
-      IREmit.SetCurrentCodeBlock(B.Loop);
-      IREmit._GuestOpcode(16, true, false, false, false);
-      // Prior faultable LoadMem blocks hoisting a non-RIP LoadMemSigned after it.
-      Ref PtrA = IREmit._LoadRegister(3, RegClass::GPR, OpSize::i64Bit);
-      Ref First = IREmit._LoadMem(RegClass::GPR, OpSize::i64Bit, PtrA, IREmit._LoadRegister(1, RegClass::GPR, OpSize::i64Bit),
-                                  OpSize::i64Bit, MemOffsetType::SXTX, 8);
-      Ref PtrB = IREmit._LoadRegister(4, RegClass::GPR, OpSize::i64Bit);
-      Ref Val = IREmit._LoadMemSigned(OpSize::i64Bit, OpSize::i32Bit, PtrB, IREmit.Invalid(), OpSize::i32Bit, MemOffsetType::SXTX, 1);
-      StoreGPR(IREmit, 0, IREmit._Add(OpSize::i64Bit, First, Val));
-      EmitSimpleLoopLatch(IREmit, B.Loop, B.Exit);
-
-      IREmit.SetCurrentCodeBlock(B.Exit);
-      EmitExit(IREmit);
-    });
-
-    REQUIRE(ResBlocked.FindBlock(0)->CountOp(OP_LOADMEMSIGNED) == 0);
-    REQUIRE(ResBlocked.FindBlock(1)->CountOp(OP_LOADMEMSIGNED) == 1);
+    REQUIRE(ResSigned.FindBlock(0)->CountOp(OP_LOADMEMSIGNED) == 0);
+    REQUIRE(ResSigned.FindBlock(1)->CountOp(OP_LOADMEMSIGNED) == 1);
   }
 
   SECTION("StoreMem, AtomicFetchAdd, Fence, Yield, ValidateCode, CycleCounter, LoadMemTSO block LoadMem hoisting") {
