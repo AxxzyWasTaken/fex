@@ -182,7 +182,7 @@ ContextImpl::GuestInstructionInfo ContextImpl::GetGuestInstructionFromHostPC(FEX
   auto RIPEntry = reinterpret_cast<const uint8_t*>(Tail + InlineTail->OffsetToRIPEntries);
 
   uint64_t StartingHostPC = BlockBegin;
-  GuestInstructionInfo Info {.InlineTail = InlineTail, .RIP = InlineTail->RIP};
+  GuestInstructionInfo Info {.InlineTail = InlineTail, .BlockBegin = BlockBegin, .RIP = InlineTail->RIP};
 
   uint32_t i = 0;
   for (; i < InlineTail->NumberOfRIPEntries; ++i) {
@@ -1527,23 +1527,26 @@ ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t Gu
       }
     }
     auto* Shared = Thread->LookupCache->Shared;
+    const auto BlockBegin = reinterpret_cast<uint64_t>(CompiledCode.BlockBegin);
     if (Counted) {
       // Threads can only get here at the same time while the code buffer changes. A lost count doesn't matter then.
       NumCountedUnits.store(NumCountedUnits.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
       // This caches it as well, because it can be the code of another thread, which may be from more pages than this unit.
-      CodePtr = reinterpret_cast<uint8_t*>(Thread->LookupCache->AddBlockMapping(GuestRIP, CodePages, CodePtr, WriteLock, 0, true));
+      CodePtr = reinterpret_cast<uint8_t*>(Thread->LookupCache->AddBlockMapping(GuestRIP, CodePages, CodePtr, WriteLock, BlockBegin, true));
       const auto Start = Shared->FunctionStartOf(GuestRIP);
       Thread->FrontendDecoder->ForEachSuccessor(Start, [&](uint64_t Next) { Shared->FunctionStarts.try_emplace(Next, Start); });
     } else {
-      const auto BlockBegin = reinterpret_cast<uint64_t>(CompiledCode.BlockBegin);
+      const bool HasInlineSMC =
+        BlockInfo && std::ranges::any_of(BlockInfo->Blocks, [](const auto& Block) { return Block.ForceFullSMCDetection; });
+      const auto Origin = HasInlineSMC ? GuestToHostMap::BlockOrigin::InlineSMC : GuestToHostMap::BlockOrigin::New;
       for (auto [GuestAddr, HostAddr] : CompiledCode.EntryPoints) {
         const auto& Entry = Shared->AddBlockMapping(GuestAddr, CodePages, HostAddr, WriteLock, BlockBegin);
-        if (Reason == CompileReason::Hot) {
+        if (Reason == CompileReason::Hot && !HasInlineSMC) {
           // It has run often, so it's worth carrying into the next code buffer.
           Entry.MarkUsed();
         }
       }
-      Thread->LookupCache->AddBlockRecord(BlockBegin, CompiledCode.Size, std::move(EntryRIPs), WriteLock);
+      Thread->LookupCache->AddBlockRecord(BlockBegin, CompiledCode.Size, std::move(EntryRIPs), WriteLock, Origin);
     }
   }
   if (!Counted) {
@@ -1622,7 +1625,9 @@ uintptr_t ContextImpl::ReuseRetiredBlock(FEXCore::Core::InternalThreadState* Thr
         HostCode = reinterpret_cast<uintptr_t>(NewHost);
       }
     }
-    Thread->LookupCache->AddBlockRecord(Begin, Block->Size, std::move(EntryRIPs), WriteLock, GuestToHostMap::BlockOrigin::Reused);
+    const auto ReusedOrigin = Block->Origin == GuestToHostMap::BlockOrigin::InlineSMC ? GuestToHostMap::BlockOrigin::InlineSMC :
+                                                                                        GuestToHostMap::BlockOrigin::Reused;
+    Thread->LookupCache->AddBlockRecord(Begin, Block->Size, std::move(EntryRIPs), WriteLock, ReusedOrigin);
   }
   for (auto [Entry, OldHost] : Block->Entries) {
     const auto NewHost = Begin + (OldHost - Block->Begin);
@@ -2042,6 +2047,91 @@ bool ContextImpl::InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length
   return Invalidated;
 }
 
+bool ContextImpl::InvalidateCodeBuffersBlock(uint64_t EntryRIP, uint64_t FailingRIP, fextl::vector<uint64_t>& DroppedEntries,
+                                             fextl::vector<uint64_t>& DroppedPages, uint64_t HostBlockBegin) {
+  FEXCORE_PROFILE_SCOPED("InvalidateCodeBuffersBlock");
+
+#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+  LOGMAN_THROW_A_FMT(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
+#endif
+  bool Invalidated = false;
+  fextl::vector<fextl::shared_ptr<CPU::CodeBuffer>> Unsevered;
+  {
+    std::scoped_lock lk {CodeBufferListLock};
+    auto it = CodeBufferList.begin();
+    while (it != CodeBufferList.end()) {
+      if (auto Strong = it->lock()) {
+        Invalidated |= Strong->LookupCache->InvalidateBlock(EntryRIP, FailingRIP, DroppedEntries, DroppedPages, HostBlockBegin);
+        if (Strong->LookupCache->ReuseBlocksLinked) {
+          Unsevered.push_back(std::move(Strong));
+        }
+        it++;
+      } else {
+        it = CodeBufferList.erase(it);
+      }
+    }
+  }
+
+  auto Dedupe = [](fextl::vector<uint64_t>& Vec) {
+    if (Vec.size() > 1) {
+      std::ranges::sort(Vec);
+      const auto Unique = std::ranges::unique(Vec);
+      Vec.erase(Unique.begin(), Unique.end());
+    }
+  };
+  Dedupe(DroppedEntries);
+  Dedupe(DroppedPages);
+
+  if (!DroppedEntries.empty()) {
+    for (const auto& Strong : Unsevered) {
+      Strong->LookupCache->SeverUnseveredLinksTo(DroppedEntries);
+    }
+  }
+  return Invalidated;
+}
+
+bool ContextImpl::TryInvalidateObsoleteBlockLocal(FEXCore::Core::InternalThreadState* Thread, uint64_t EntryRIP, uint64_t FailingRIP,
+                                                  uint64_t HostBlockBegin) {
+  if (!Thread || HostBlockBegin == 0) {
+    return false;
+  }
+
+  auto lk = GuardSignalDeferringSection<std::shared_lock>(CodeInvalidationMutex, Thread);
+
+  uintptr_t LiveEntryHostCode = 0;
+  uintptr_t LiveFailingHostCode = 0;
+  const auto* ThreadShared = Thread->LookupCache->Shared;
+  {
+    std::scoped_lock ListLk {CodeBufferListLock};
+    for (const auto& Weak : CodeBufferList) {
+      if (auto Strong = Weak.lock()) {
+        auto ReadLk = Strong->LookupCache->AcquireReadLock();
+        if (Strong->LookupCache->IsBlockPresent(EntryRIP, FailingRIP, HostBlockBegin, ReadLk)) {
+          return false;
+        }
+        if (Strong->LookupCache.get() == ThreadShared) {
+          if (const auto* Entry = Strong->LookupCache->FindBlock(EntryRIP, ReadLk)) {
+            LiveEntryHostCode = Entry->HostCode;
+          }
+          if (FailingRIP != EntryRIP) {
+            if (const auto* Entry = Strong->LookupCache->FindBlock(FailingRIP, ReadLk)) {
+              LiveFailingHostCode = Entry->HostCode;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // HostBlockBegin is already absent from all code buffers. With CodeInvalidationMutex held shared,
+  // no cross-thread invalidation can mutate Thread's local lookup cache concurrently.
+  Thread->LookupCache->DropStaleCacheEntry(EntryRIP, LiveEntryHostCode);
+  if (FailingRIP != EntryRIP) {
+    Thread->LookupCache->DropStaleCacheEntry(FailingRIP, LiveFailingHostCode);
+  }
+  return true;
+}
+
 void ContextImpl::InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length, bool CodeDropped) {
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
   LOGMAN_THROW_A_FMT(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
@@ -2065,6 +2155,22 @@ void ContextImpl::InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadS
     // This may cause access violations in the thread on Windows as zeroing is not atomic, this is handled by the frontend
     Allocator::VirtualDontNeed(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
   }
+}
+
+void ContextImpl::InvalidateThreadCachedBlock(FEXCore::Core::InternalThreadState* Thread, std::span<const uint64_t> DroppedEntries,
+                                              std::span<const uint64_t> DroppedPages, bool ForceDropL1L2) {
+#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+  LOGMAN_THROW_A_FMT(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
+#endif
+
+  // Every basic block on an inline-SMC page (and under CONFIG_SMC_FULL) starts with ValidateCode,
+  // and CALL always terminates its basic block (with tiny-leaf inlining and retpoline rewriting disabled
+  // on inline-SMC ranges). Returning via CallRetStack into a modified block on the inline-checked page
+  // therefore always executes ValidateCode first and exits cleanly without needing a per-thread
+  // VirtualDontNeed(CallRetStackBase). If a dropped unit spanned multiple pages, InvalidateBlock records
+  // all of its pages in RetiredCodePages so any later write to a write-trapped page still clears
+  // CallRetStackBase via InvalidateThreadCachedCodeRange.
+  Thread->LookupCache->InvalidateCacheEntries(DroppedEntries, DroppedPages, ForceDropL1L2);
 }
 
 void ContextImpl::CountCodeDrop() {
@@ -2121,7 +2227,10 @@ void ContextImpl::ThreadRemoveCodeEntryFromJit(FEXCore::Core::CpuStateFrame* Fra
     ERROR_AND_DIE_FMT("Changed code left from an unknown block at {:#x}", HostPC);
   }
   Frame->State.rip = Info.RIP;
-  CTX->SyscallHandler->InvalidateGuestCodeRange(Frame->Thread, Info.InlineTail->RIP, 1);
+  if (Info.BlockBegin != 0 && CTX->TryInvalidateObsoleteBlockLocal(Frame->Thread, Info.InlineTail->RIP, Info.RIP, Info.BlockBegin)) {
+    return;
+  }
+  CTX->SyscallHandler->InvalidateGuestCodeBlock(Frame->Thread, Info.InlineTail->RIP, Info.RIP, Info.BlockBegin);
 }
 
 std::optional<CustomIRResult>

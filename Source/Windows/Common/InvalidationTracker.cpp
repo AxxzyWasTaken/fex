@@ -452,6 +452,42 @@ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t S
   InvalidateIntervalInternalLocked(InvalidateRange.Offset, InvalidateRange.End - InvalidateRange.Offset);
 }
 
+void InvalidationTracker::InvalidateBlock(FEXCore::Core::InternalThreadState* CallingThread, uint64_t EntryRIP, uint64_t FailingRIP,
+                                          uint64_t HostBlockBegin) {
+  std::scoped_lock CodeLock(CTX.GetCodeInvalidationMutex());
+  fextl::vector<uint64_t> DroppedEntries;
+  fextl::vector<uint64_t> DroppedPages;
+  const bool Invalidated = CTX.InvalidateCodeBuffersBlock(EntryRIP, FailingRIP, DroppedEntries, DroppedPages, HostBlockBegin);
+  if (!Invalidated) {
+    // Another thread already invalidated this compiled unit (and cleared every thread's caches for it).
+    // Only purge the calling thread's own L1/L2 entries so it picks up the replacement without walking
+    // all threads or bumping CodeDrops.
+    if (CallingThread) {
+      DroppedEntries.push_back(EntryRIP);
+      DroppedPages.push_back(EntryRIP >> 12);
+      if (FailingRIP != EntryRIP) {
+        DroppedEntries.push_back(FailingRIP);
+        if ((FailingRIP >> 12) != (EntryRIP >> 12)) {
+          DroppedPages.push_back(FailingRIP >> 12);
+        }
+      }
+      CTX.InvalidateThreadCachedBlock(CallingThread, DroppedEntries, DroppedPages, true);
+    }
+    return;
+  }
+
+  for (auto Thread : Threads) {
+    CTX.InvalidateThreadCachedBlock(Thread.second, DroppedEntries, DroppedPages, Thread.second == CallingThread);
+  }
+  // Single-page inline-SMC units have ValidateCode at every basic block entry (with CALL terminating
+  // blocks and tiny-leaf/retpoline inlining disabled), so neither CallRetStack nor an unlocked L2->L1
+  // fill can execute stale guest code. Only bump CodeDrops for multi-page units that may have spanned
+  // onto a write-trapped page without ValidateCode.
+  if (DroppedPages.size() > 1) {
+    CTX.CountCodeDrop();
+  }
+}
+
 void InvalidationTracker::ReprotectRWXIntervals(uint64_t Address, uint64_t Size) {
   // The decoder protects a page before it reads it, so before it asks whether the page is executable. If this is the first code of a
   // view, its writable pages have to be learnt now. They would stay unprotected otherwise, and writes to this code go unnoticed.
