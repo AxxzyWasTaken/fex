@@ -91,6 +91,35 @@ struct CompileStats {
   size_t BaseLoads {0};
 };
 
+void* MapLow32BitMemory(size_t Size) {
+  int HintFlags = MAP_PRIVATE | MAP_ANONYMOUS;
+#ifdef MAP_32BIT
+  HintFlags |= MAP_32BIT;
+#endif
+  for (uint64_t Hint = 0x2000'0000ULL; Hint <= 0xE000'0000ULL; Hint += 0x1000'0000ULL) {
+#ifdef MAP_FIXED_NOREPLACE
+    void* FixedPtr = mmap(reinterpret_cast<void*>(Hint), Size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (FixedPtr != MAP_FAILED) {
+      const uint64_t Addr = reinterpret_cast<uint64_t>(FixedPtr);
+      if (Addr != 0 && Addr + Size <= 0x1'0000'0000ULL) {
+        return FixedPtr;
+      }
+      munmap(FixedPtr, Size);
+    }
+#endif
+    void* Ptr = mmap(reinterpret_cast<void*>(Hint), Size, PROT_READ | PROT_WRITE, HintFlags, -1, 0);
+    if (Ptr == MAP_FAILED) {
+      continue;
+    }
+    const uint64_t Addr = reinterpret_cast<uint64_t>(Ptr);
+    if (Addr != 0 && Addr + Size <= 0x1'0000'0000ULL) {
+      return Ptr;
+    }
+    munmap(Ptr, Size);
+  }
+  return MAP_FAILED;
+}
+
 struct MemFwdEnv {
   fextl::unique_ptr<FEXCore::Context::Context> CTX;
   DummySignalDelegator SignalDelegation;
@@ -165,10 +194,9 @@ struct MemFwdEnv {
       SentinelStopRIP = 0x0000'7FFF'DEAD'0000ULL;
     } else {
       // 32-bit guest pointers must fit in uint32_t.
-      Mem = static_cast<uint8_t*>(
-        mmap(reinterpret_cast<void*>(0x2000'0000ULL), TotalMemSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0));
+      Mem = static_cast<uint8_t*>(MapLow32BitMemory(TotalMemSize));
       REQUIRE(Mem != MAP_FAILED);
-      REQUIRE(reinterpret_cast<uint64_t>(Mem) + TotalMemSize < 0x1'0000'0000ULL);
+      REQUIRE(reinterpret_cast<uint64_t>(Mem) + TotalMemSize <= 0x1'0000'0000ULL);
       SentinelStopRIP = 0x1FFF'0000ULL;
     }
     REQUIRE(Mem != MAP_FAILED);
