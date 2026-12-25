@@ -1,0 +1,312 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "EnabledHostFeatures": [
+      "FLAGM",
+      "FLAGM2",
+      "APFLG"
+    ],
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "AFP",
+      "CSSC"
+    ]
+  },
+  "Comment": [
+    "Verifies APFLG 2x unrolling eliminates dec/inc rmif fixups while leaving already-fused",
+    "relational (CPO2/CNP2/CSM/JB2), SinkCarryInvert add, flag-killing-exit (DEC2), and adc loops compact."
+  ],
+  "Instructions": {
+    "APFLG dec rcx; jnz array sum (DEC_SUM)": {
+      "x86InstructionCount": 6,
+      "ExpectedInstructionCount": 20,
+      "x86Insts": [
+        "xor eax, eax",
+        ".loop: add rax, [rdi]",
+        "add rdi, 8",
+        "dec rcx",
+        "jnz .loop",
+        "nop"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w4, #0x0",
+        "cmp x7, #0x3 (3)",
+        "b.lo #+0x2c",
+        "ldr x20, [x11]",
+        "add x4, x4, x20",
+        "add x11, x11, #0x8 (8)",
+        "sub x7, x7, #0x1 (1)",
+        "ldr x20, [x11]",
+        "add x4, x4, x20",
+        "add x11, x11, #0x8 (8)",
+        "sub x7, x7, #0x1 (1)",
+        "cmp x7, #0x3 (3)",
+        "b.hs #-0x24",
+        "ldr x20, [x11]",
+        "add x4, x4, x20",
+        "adds x11, x11, #0x8 (8)",
+        "cset x20, lo",
+        "subs x7, x7, #0x1 (1)",
+        "rmif x20, #63, #nzCv",
+        "b.ne #-0x18"
+      ]
+    },
+    "APFLG dec ecx; jnz 32-bit array sum (DEC32)": {
+      "x86InstructionCount": 6,
+      "ExpectedInstructionCount": 20,
+      "x86Insts": [
+        "xor eax, eax",
+        ".loop: add rax, [rdi]",
+        "add rdi, 8",
+        "dec ecx",
+        "jnz .loop",
+        "nop"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w4, #0x0",
+        "cmp w7, #0x3 (3)",
+        "b.lo #+0x2c",
+        "ldr x20, [x11]",
+        "add x4, x4, x20",
+        "add x11, x11, #0x8 (8)",
+        "sub w7, w7, #0x1 (1)",
+        "ldr x20, [x11]",
+        "add x4, x4, x20",
+        "add x11, x11, #0x8 (8)",
+        "sub w7, w7, #0x1 (1)",
+        "cmp w7, #0x3 (3)",
+        "b.hs #-0x24",
+        "ldr x20, [x11]",
+        "add x4, x4, x20",
+        "adds x11, x11, #0x8 (8)",
+        "cset x20, lo",
+        "subs w7, w7, #0x1 (1)",
+        "rmif x20, #63, #nzCv",
+        "b.ne #-0x18"
+      ]
+    },
+    "APFLG dec rcx; jnz memcpy (MCPY)": {
+      "x86InstructionCount": 8,
+      "ExpectedInstructionCount": 22,
+      "x86Insts": [
+        "nop",
+        ".loop: mov rax, [rsi]",
+        "mov [rdi], rax",
+        "add rsi, 8",
+        "add rdi, 8",
+        "dec rcx",
+        "jnz .loop",
+        "nop"
+      ],
+      "ExpectedArm64ASM": [
+        "cmp x7, #0x3 (3)",
+        "b.lo #+0x34",
+        "ldr x4, [x10]",
+        "str x4, [x11]",
+        "add x10, x10, #0x8 (8)",
+        "add x11, x11, #0x8 (8)",
+        "sub x7, x7, #0x1 (1)",
+        "ldr x4, [x10]",
+        "str x4, [x11]",
+        "add x10, x10, #0x8 (8)",
+        "add x11, x11, #0x8 (8)",
+        "sub x7, x7, #0x1 (1)",
+        "cmp x7, #0x3 (3)",
+        "b.hs #-0x2c",
+        "ldr x4, [x10]",
+        "str x4, [x11]",
+        "add x10, x10, #0x8 (8)",
+        "adds x11, x11, #0x8 (8)",
+        "cset x20, lo",
+        "subs x7, x7, #0x1 (1)",
+        "rmif x20, #63, #nzCv",
+        "b.ne #-0x1c"
+      ]
+    },
+    "APFLG inc rcx; jnz array sum": {
+      "x86InstructionCount": 5,
+      "ExpectedInstructionCount": 17,
+      "x86Insts": [
+        "xor eax, eax",
+        ".loop: add rax, [rdi + rcx*8]",
+        "inc rcx",
+        "jnz .loop",
+        "nop"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w4, #0x0",
+        "cmn x7, #0x2 (2)",
+        "b.hs #+0x24",
+        "ldr x20, [x11, x7, sxtx #3]",
+        "add x4, x4, x20",
+        "add x7, x7, #0x1 (1)",
+        "ldr x20, [x11, x7, sxtx #3]",
+        "add x4, x4, x20",
+        "add x7, x7, #0x1 (1)",
+        "cmn x7, #0x2 (2)",
+        "b.lo #-0x1c",
+        "ldr x20, [x11, x7, sxtx #3]",
+        "adds x4, x4, x20",
+        "cset x20, lo",
+        "adds x7, x7, #0x1 (1)",
+        "rmif x20, #63, #nzCv",
+        "b.ne #-0x14"
+      ]
+    },
+    "APFLG add rcx, 1; jnz stays compact (SinkCarryInvert)": {
+      "x86InstructionCount": 5,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "xor eax, eax",
+        ".loop: add rax, [rdi + rcx*8]",
+        "add rcx, 1",
+        "jnz .loop",
+        "nop"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w4, #0x0",
+        "ldr x20, [x11, x7, sxtx #3]",
+        "add x4, x4, x20",
+        "adds x7, x7, #0x1 (1)",
+        "b.ne #-0xc",
+        "cfinv"
+      ]
+    },
+    "APFLG dec rcx; jnz with flag-killing exit stays compact (DEC2)": {
+      "x86InstructionCount": 8,
+      "ExpectedInstructionCount": 10,
+      "x86Insts": [
+        "xor eax, eax",
+        ".loop: add rax, [rdi]",
+        "xor rbx, [rdi + 8]",
+        "add rdi, 16",
+        "dec rcx",
+        "jnz .loop",
+        "xor rax, rbx",
+        "nop"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w4, #0x0",
+        "ldr x20, [x11]",
+        "add x4, x4, x20",
+        "ldr x20, [x11, #8]",
+        "eor x6, x6, x20",
+        "add x11, x11, #0x10 (16)",
+        "subs x7, x7, #0x1 (1)",
+        "b.ne #-0x18",
+        "eor x4, x4, x6",
+        "cmp x4, #0x0 (0)"
+      ]
+    },
+    "APFLG add rcx, 8; cmp rcx, 0x4000; jb stays compact (CPO2)": {
+      "x86InstructionCount": 6,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "xor eax, eax",
+        ".loop: add rax, [rdi + rcx]",
+        "add rcx, 8",
+        "cmp rcx, 0x4000",
+        "jb .loop",
+        "nop"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w4, #0x0",
+        "ldr x20, [x11, x7, sxtx]",
+        "add x4, x4, x20",
+        "add x7, x7, #0x8 (8)",
+        "cmp x7, #0x4000 (16384)",
+        "b.lo #-0x10"
+      ]
+    },
+    "APFLG add rcx, 8; cmp rcx, 0x3e80; jb stays compact (CNP2)": {
+      "x86InstructionCount": 6,
+      "ExpectedInstructionCount": 7,
+      "x86Insts": [
+        "xor eax, eax",
+        ".loop: add rax, [rdi + rcx]",
+        "add rcx, 8",
+        "cmp rcx, 0x3e80",
+        "jb .loop",
+        "nop"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w4, #0x0",
+        "ldr x20, [x11, x7, sxtx]",
+        "add x4, x4, x20",
+        "add x7, x7, #0x8 (8)",
+        "mov w20, #0x3e80",
+        "cmp x7, x20",
+        "b.lo #-0x14"
+      ]
+    },
+    "APFLG add rcx, 1; cmp rcx, 0x800; jb stays compact (CSM)": {
+      "x86InstructionCount": 6,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "xor eax, eax",
+        ".loop: add rax, [rdi + rcx*8]",
+        "add rcx, 1",
+        "cmp rcx, 0x800",
+        "jb .loop",
+        "nop"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w4, #0x0",
+        "ldr x20, [x11, x7, sxtx #3]",
+        "add x4, x4, x20",
+        "add x7, x7, #0x1 (1)",
+        "cmp x7, #0x800 (2048)",
+        "b.lo #-0x10"
+      ]
+    },
+    "APFLG add rcx, 2; cmp rcx, rdx; jb stays compact (JB2)": {
+      "x86InstructionCount": 7,
+      "ExpectedInstructionCount": 9,
+      "x86Insts": [
+        "xor eax, eax",
+        ".loop: add rax, [rdi + rcx*8]",
+        "xor rbx, [rdi + rcx*8 + 8]",
+        "add rcx, 2",
+        "cmp rcx, rdx",
+        "jb .loop",
+        "nop"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w4, #0x0",
+        "ldr x20, [x11, x7, sxtx #3]",
+        "add x4, x4, x20",
+        "add x20, x11, x7, lsl #3",
+        "ldr x20, [x20, #8]",
+        "eor x6, x6, x20",
+        "add x7, x7, #0x2 (2)",
+        "cmp x7, x5",
+        "b.lo #-0x1c"
+      ]
+    },
+    "APFLG adc + dec rcx; jnz carry chain stays compact (ADC_DEC)": {
+      "x86InstructionCount": 6,
+      "ExpectedInstructionCount": 10,
+      "x86Insts": [
+        "clc",
+        ".loop: adc rax, [rdi]",
+        "add rdi, 8",
+        "dec rcx",
+        "jnz .loop",
+        "nop"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w20, #0x1",
+        "rmif x20, #63, #nzCv",
+        "ldr x20, [x11]",
+        "cfinv",
+        "adc x4, x4, x20",
+        "adds x11, x11, #0x8 (8)",
+        "cset x20, lo",
+        "subs x7, x7, #0x1 (1)",
+        "rmif x20, #63, #nzCv",
+        "b.ne #-0x1c"
+      ]
+    }
+  }
+}

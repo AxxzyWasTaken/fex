@@ -79,6 +79,7 @@ void PassManager::AddDefaultPasses(Context::ContextImpl* ctx) {
       // that nothing needs stays behind unused.
       InsertPass(CreateX87RoundingModeEliminationPass());
     }
+    InsertPass(CreateLoopUnrollPass(ctx->HostFeatures.SupportsAPFLG))->SkipIfQuick = true;
     InsertPass(CreateDeadFlagCalculationEliminination(ctx->HostFeatures.SupportsAPFLG, ctx->HostFeatures.SupportsCSSC,
                                                       ctx->HostFeatures.SupportsSHA3, ctx->HostFeatures.SupportsAFP,
                                                       ctx->HostFeatures.SupportsSVE256()));
