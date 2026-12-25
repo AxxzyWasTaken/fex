@@ -5237,10 +5237,16 @@ Ref OpDispatchBuilder::DPPOpImpl(IR::OpSize DstSize, Ref Src1, Ref Src2, uint8_t
   const uint8_t SrcMask = (Mask >> 4) & SizeMask;
   const uint8_t DstMask = Mask & SizeMask;
 
-  Ref ZeroVec = LoadZeroVector(DstSize);
+  Ref ZeroVec {};
+  auto GetZeroVec = [&]() {
+    if (!ZeroVec) {
+      ZeroVec = LoadZeroVector(DstSize);
+    }
+    return ZeroVec;
+  };
   if (SrcMask == 0 || DstMask == 0) {
     // What are you even doing here? Go away.
-    return ZeroVec;
+    return GetZeroVec();
   }
 
   // First step is to do an FMUL and zero any lanes excluded by SrcMask.
@@ -5258,27 +5264,27 @@ Ref OpDispatchBuilder::DPPOpImpl(IR::OpSize DstSize, Ref Src1, Ref Src2, uint8_t
       case 0b1101:
       case 0b1110: {
         const uint32_t ExcludedLane = std::countr_zero(static_cast<uint8_t>(~SrcMask));
-        Temp = _VInsElement(OpSize::i128Bit, OpSize::i32Bit, ExcludedLane, 0, Temp, ZeroVec);
+        Temp = _VInsGPR(OpSize::i128Bit, OpSize::i32Bit, ExcludedLane, Temp, _InlineConstant(0));
         break;
       }
-      case 0b1100: Temp = _VZip2(OpSize::i128Bit, OpSize::i64Bit, ZeroVec, Temp); break;
-      case 0b0101: Temp = _VTrn(OpSize::i128Bit, OpSize::i32Bit, Temp, ZeroVec); break;
-      case 0b1010: Temp = _VTrn2(OpSize::i128Bit, OpSize::i32Bit, ZeroVec, Temp); break;
+      case 0b1100: Temp = _VZip2(OpSize::i128Bit, OpSize::i64Bit, GetZeroVec(), Temp); break;
+      case 0b0101: Temp = _VTrn(OpSize::i128Bit, OpSize::i32Bit, Temp, GetZeroVec()); break;
+      case 0b1010: Temp = _VTrn2(OpSize::i128Bit, OpSize::i32Bit, GetZeroVec(), Temp); break;
       case 0b0110:
-        Temp = _VInsElement(OpSize::i128Bit, OpSize::i32Bit, 0, 0, Temp, ZeroVec);
-        Temp = _VInsElement(OpSize::i128Bit, OpSize::i32Bit, 3, 0, Temp, ZeroVec);
+        Temp = _VInsGPR(OpSize::i128Bit, OpSize::i32Bit, 0, Temp, _InlineConstant(0));
+        Temp = _VInsGPR(OpSize::i128Bit, OpSize::i32Bit, 3, Temp, _InlineConstant(0));
         break;
       case 0b1001:
-        Temp = _VInsElement(OpSize::i128Bit, OpSize::i32Bit, 1, 0, Temp, ZeroVec);
-        Temp = _VInsElement(OpSize::i128Bit, OpSize::i32Bit, 2, 0, Temp, ZeroVec);
+        Temp = _VInsGPR(OpSize::i128Bit, OpSize::i32Bit, 1, Temp, _InlineConstant(0));
+        Temp = _VInsGPR(OpSize::i128Bit, OpSize::i32Bit, 2, Temp, _InlineConstant(0));
         break;
       // 64-bit ASIMD zip1/trn2 architecturally zero bits 127:64 before feeding 128-bit _VFAddV.
-      case 0b0001: Temp = _VZip(OpSize::i64Bit, OpSize::i32Bit, Temp, ZeroVec); break;
-      case 0b0010: Temp = _VTrn2(OpSize::i64Bit, OpSize::i32Bit, ZeroVec, Temp); break;
+      case 0b0001: Temp = _VZip(OpSize::i64Bit, OpSize::i32Bit, Temp, GetZeroVec()); break;
+      case 0b0010: Temp = _VTrn2(OpSize::i64Bit, OpSize::i32Bit, GetZeroVec(), Temp); break;
       case 0b0100:
       case 0b1000: {
         const uint32_t ActiveLane = std::countr_zero(SrcMask);
-        Temp = _VInsElement(OpSize::i128Bit, OpSize::i32Bit, ActiveLane, ActiveLane, ZeroVec, Temp);
+        Temp = _VInsElement(OpSize::i128Bit, OpSize::i32Bit, ActiveLane, ActiveLane, GetZeroVec(), Temp);
         break;
       }
       default: FEX_UNREACHABLE;
@@ -5288,8 +5294,8 @@ Ref OpDispatchBuilder::DPPOpImpl(IR::OpSize DstSize, Ref Src1, Ref Src2, uint8_t
     Temp = _VFMul(OpSize::i128Bit, OpSize::i64Bit, Src1, Src2);
     switch (SrcMask) {
     case 0b11: break;
-    case 0b01: Temp = _VZip(OpSize::i128Bit, OpSize::i64Bit, Temp, ZeroVec); break;
-    case 0b10: Temp = _VZip2(OpSize::i128Bit, OpSize::i64Bit, ZeroVec, Temp); break;
+    case 0b01: Temp = _VZip(OpSize::i128Bit, OpSize::i64Bit, Temp, GetZeroVec()); break;
+    case 0b10: Temp = _VZip2(OpSize::i128Bit, OpSize::i64Bit, GetZeroVec(), Temp); break;
     default: FEX_UNREACHABLE;
     }
   } else {
@@ -5324,11 +5330,11 @@ Ref OpDispatchBuilder::DPPOpImpl(IR::OpSize DstSize, Ref Src1, Ref Src2, uint8_t
         // _VFAddV architecturally zeroes bits [VL-1:64] (ASIMD scalar faddp / SVE faddv).
         return Temp;
       }
-      return _VZip(DstSize, ElementSize, Temp, ZeroVec);
+      return _VZip(DstSize, ElementSize, Temp, GetZeroVec());
     case 0b10:
       // Dest[63:0] = Zero
       // Dest[127:64] = Result
-      return _VZip(DstSize, ElementSize, ZeroVec, Temp);
+      return _VZip(DstSize, ElementSize, GetZeroVec(), Temp);
     case 0b11:
       // Broadcast
       // Dest[63:0] = Result
@@ -5339,7 +5345,7 @@ Ref OpDispatchBuilder::DPPOpImpl(IR::OpSize DstSize, Ref Src1, Ref Src2, uint8_t
     }
   } else {
     auto BadPath = [&]() {
-      Ref Result = ZeroVec;
+      Ref Result = GetZeroVec();
 
       for (size_t i = 0; i < IR::NumElements(DstSize, ElementSize); ++i) {
         const auto Bit = 1U << (i % 4);
@@ -5361,13 +5367,13 @@ Ref OpDispatchBuilder::DPPOpImpl(IR::OpSize DstSize, Ref Src1, Ref Src2, uint8_t
         // _VFAddV architecturally zeroes bits [VL-1:32] (ASIMD scalar faddp / SVE faddv).
         return Temp;
       }
-      return _VZip(DstSize, ElementSize, Temp, ZeroVec);
+      return _VZip(DstSize, ElementSize, Temp, GetZeroVec());
     case 0b0010:
       // Dest[31:0]   = Zero
       // Dest[63:32]  = Result
       // Dest[95:64]  = Zero
       // Dest[127:96] = Zero
-      return _VZip(DstSize >> 1, ElementSize, ZeroVec, Temp);
+      return _VZip(DstSize >> 1, ElementSize, GetZeroVec(), Temp);
     case 0b0011:
       // Dest[31:0]   = Result
       // Dest[63:32]  = Result
@@ -5379,7 +5385,7 @@ Ref OpDispatchBuilder::DPPOpImpl(IR::OpSize DstSize, Ref Src1, Ref Src2, uint8_t
       // Dest[63:32]  = Zero
       // Dest[95:64]  = Result
       // Dest[127:96] = Zero
-      return _VZip(DstSize, OpSize::i64Bit, ZeroVec, Temp);
+      return _VZip(DstSize, OpSize::i64Bit, GetZeroVec(), Temp);
     case 0b0101:
       // Dest[31:0]   = Result
       // Dest[63:32]  = Zero
@@ -5398,13 +5404,14 @@ Ref OpDispatchBuilder::DPPOpImpl(IR::OpSize DstSize, Ref Src1, Ref Src2, uint8_t
       // Dest[95:64]  = Result
       // Dest[127:96] = Zero
       Temp = _VDupElement(DstSize, ElementSize, Temp, 0);
-      return _VInsElement(DstSize, ElementSize, 3, 0, Temp, ZeroVec);
+      return DstSize == OpSize::i128Bit ? _VInsGPR(DstSize, ElementSize, 3, Temp, _InlineConstant(0)) :
+                                          _VInsElement(DstSize, ElementSize, 3, 0, Temp, GetZeroVec());
     case 0b1000:
       // Dest[31:0]   = Zero
       // Dest[63:32]  = Zero
       // Dest[95:64]  = Zero
       // Dest[127:96] = Result
-      return _VExtr(DstSize, OpSize::i8Bit, Temp, ZeroVec, 4);
+      return _VExtr(DstSize, OpSize::i8Bit, Temp, GetZeroVec(), 4);
     case 0b1001:
       // Dest[31:0]   = Result
       // Dest[63:32]  = Zero
@@ -5417,35 +5424,38 @@ Ref OpDispatchBuilder::DPPOpImpl(IR::OpSize DstSize, Ref Src1, Ref Src2, uint8_t
       // Dest[95:64]  = Zero
       // Dest[127:96] = Result
       Temp = _VDupElement(DstSize, ElementSize, Temp, 0);
-      return _VZip(DstSize, OpSize::i32Bit, ZeroVec, Temp);
+      return _VZip(DstSize, OpSize::i32Bit, GetZeroVec(), Temp);
     case 0b1011:
       // Dest[31:0]   = Result
       // Dest[63:32]  = Result
       // Dest[95:64]  = Zero
       // Dest[127:96] = Result
       Temp = _VDupElement(DstSize, ElementSize, Temp, 0);
-      return _VInsElement(DstSize, ElementSize, 2, 0, Temp, ZeroVec);
+      return DstSize == OpSize::i128Bit ? _VInsGPR(DstSize, ElementSize, 2, Temp, _InlineConstant(0)) :
+                                          _VInsElement(DstSize, ElementSize, 2, 0, Temp, GetZeroVec());
     case 0b1100:
       // Dest[31:0]   = Zero
       // Dest[63:32]  = Zero
       // Dest[95:64]  = Result
       // Dest[127:96] = Result
       Temp = _VDupElement(DstSize, ElementSize, Temp, 0);
-      return _VZip(DstSize, OpSize::i64Bit, ZeroVec, Temp);
+      return _VZip(DstSize, OpSize::i64Bit, GetZeroVec(), Temp);
     case 0b1101:
       // Dest[31:0]   = Result
       // Dest[63:32]  = Zero
       // Dest[95:64]  = Result
       // Dest[127:96] = Result
       Temp = _VDupElement(DstSize, ElementSize, Temp, 0);
-      return _VInsElement(DstSize, ElementSize, 1, 0, Temp, ZeroVec);
+      return DstSize == OpSize::i128Bit ? _VInsGPR(DstSize, ElementSize, 1, Temp, _InlineConstant(0)) :
+                                          _VInsElement(DstSize, ElementSize, 1, 0, Temp, GetZeroVec());
     case 0b1110:
       // Dest[31:0]   = Zero
       // Dest[63:32]  = Result
       // Dest[95:64]  = Result
       // Dest[127:96] = Result
       Temp = _VDupElement(DstSize, ElementSize, Temp, 0);
-      return _VInsElement(DstSize, ElementSize, 0, 0, Temp, ZeroVec);
+      return DstSize == OpSize::i128Bit ? _VInsGPR(DstSize, ElementSize, 0, Temp, _InlineConstant(0)) :
+                                          _VInsElement(DstSize, ElementSize, 0, 0, Temp, GetZeroVec());
     case 0b1111:
       // Broadcast
       // Dest[31:0]   = Result
