@@ -3349,6 +3349,7 @@ void OpDispatchBuilder::XSaveOpImpl(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::SaveX87State(OpcodeArgs, Ref MemBase) {
+  FlushX87FlagCache(false);
   _SyncStackToSlow();
 
   // Saves 512bytes to the memory location provided
