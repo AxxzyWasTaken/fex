@@ -291,12 +291,13 @@
         "Desc": ["This is a hint instruction that the CPU is likely to do a spin so it might want to pause to help out SMP",
                  "Can be implemented as a NOP if necessary"]
       },
-      "WFET GPR:$Upper, GPR:$Lower": {
+      "GPR = WFET GPR:$Upper, GPR:$Lower": {
         "HasSideEffects": true,
+        "DestSize": "OpSize::i32Bit",
         "Desc": [
-          "Implement a low power wait attempting to sleep until RDTSC >= Upper:Lower.",
-          "Will spuriously wake up."
-	]
+          "Implement a low power wait attempting to sleep until RDTSC >= Upper:Lower, clamped to an OS max-time window.",
+          "Returns 1 if clamped to the OS max-time limit and that deadline was reached, 0 otherwise. May spuriously wake up."
+        ]
       },
       "MonoBackpatcherWrite OpSize:$Size, GPR:$Value, GPR:$Addr": {
         "HasSideEffects": true,

@@ -555,6 +555,7 @@ static constexpr FlagInfo ClassifyConst(IROps Op) {
     });
 
   case OP_RDRAND: return FlagInfo::Pack({.Write = FLAG_NZCV});
+  case OP_WFET: return FlagInfo::Pack({.Write = FLAG_ALL});
 
   case OP_ADDNZCV:
   case OP_SUBNZCV:
