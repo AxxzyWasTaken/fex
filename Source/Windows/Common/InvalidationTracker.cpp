@@ -12,6 +12,7 @@
 #include <FEXCore/Core/X86Enums.h>
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Debug/InternalThreadState.h>
+#include "FEXUnixLib.h"
 #include "InvalidationTracker.h"
 #include <windef.h>
 #include <winternl.h>
@@ -19,11 +20,15 @@
 namespace FEX::Windows {
 InvalidationTracker::InvalidationTracker(FEXCore::Context::Context& CTX, const std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*>& Threads)
   : CTX {CTX}
-  , Threads {Threads} {
+  , Threads {Threads}
+  , HostPageSize {FEXCore::WinInvalidation::NormalizeHostPageSize(FEX::Windows::UnixLib::DetectHostPageSize())} {
   FEX_CONFIG_OPT(SMCChecks, SMCCHECKS);
   // Full checking validates every block's code before it runs, so it needs no
   // page traps; leaving the pages writable also lets system calls write to them.
   SMCDetectionDisabled = (SMCChecks != FEXCore::Config::CONFIG_SMC_MTRACK);
+  if (HostPageSize > FEXCore::Utils::FEX_PAGE_SIZE) {
+    LogMan::Msg::IFmt("FEX: Windows SMC tracking using host page size {} bytes", HostPageSize);
+  }
 
   MEMORY_BASIC_INFORMATION Info;
   uint64_t Address = 0;
@@ -101,6 +106,18 @@ bool InvalidationTracker::IntersectsExecutable(uint64_t Address, uint64_t Size) 
   return XIntervals.Intersect(Range) || RefusedIntervals.Intersect(Range);
 }
 
+void InvalidationTracker::ClearSMCFaultTrackerRangeLocked(uint64_t Base, uint64_t End) {
+  if (Base >= End) {
+    return;
+  }
+  if (HostPageSize > FEXCore::Utils::FEX_PAGE_SIZE) {
+    const auto HostRange = FEXCore::WinInvalidation::AlignPageRange(Base, End - Base, HostPageSize);
+    SMCFaultTracker.ClearRange(HostRange.Offset, HostRange.End);
+  } else {
+    SMCFaultTracker.ClearRange(Base, End);
+  }
+}
+
 bool InvalidationTracker::InsertIfExecutableLocked(FEXCore::IntervalList<uint64_t>::Interval ProtInterval, ULONG Prot) {
   const bool HasExec = ProtHasExec(Prot);
   const bool EffectiveExec = IsExecutableProtLocked(Prot);
@@ -117,7 +134,7 @@ bool InvalidationTracker::InsertIfExecutableLocked(FEXCore::IntervalList<uint64_
   } else {
     RWXIntervals.Remove(ProtInterval);
     InlineSMCIntervals.Remove(ProtInterval);
-    SMCFaultTracker.ClearRange(ProtInterval.Offset, ProtInterval.End);
+    ClearSMCFaultTrackerRangeLocked(ProtInterval.Offset, ProtInterval.End);
   }
   if (DEPDisabled && !HasExec) {
     DEPPromotedIntervals.Insert(ProtInterval);
@@ -133,6 +150,7 @@ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, u
     return;
   }
 
+  auto InvalidateRange = ProtInterval;
   const bool NeedsInvalidate = [&]() {
     std::unique_lock Lock(IntervalsLock);
 
@@ -159,14 +177,29 @@ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, u
 
     if (InsertIfExecutableLocked(ProtInterval, Prot)) {
       RefusedIntervals.Remove(ProtInterval);
+      if (HostPageSize > FEXCore::Utils::FEX_PAGE_SIZE) {
+        const auto HostInterval = FEXCore::WinInvalidation::AlignPageRange(Address, Size, HostPageSize);
+        if (RWXIntervals.Intersect(HostInterval)) {
+          // On > 4 KiB hosts, making any 4 KiB sub-page writable restores Linux PROT_WRITE on
+          // the entire host page, and removing a sub-page from RWXIntervals makes the host page
+          // partial (requiring inline SMC). Invalidate sibling sub-pages on that host page too.
+          InvalidateRange = HostInterval;
+        }
+      }
       return true;
     } else if (XIntervals.Intersect(ProtInterval)) {
       XIntervals.Remove(ProtInterval);
       RWXIntervals.Remove(ProtInterval);
       InlineSMCIntervals.Remove(ProtInterval);
-      SMCFaultTracker.ClearRange(ProtInterval.Offset, ProtInterval.End);
+      ClearSMCFaultTrackerRangeLocked(ProtInterval.Offset, ProtInterval.End);
       if (DEPDisabled) {
         DEPPromotedIntervals.Remove(ProtInterval);
+      }
+      if (HostPageSize > FEXCore::Utils::FEX_PAGE_SIZE) {
+        const auto HostInterval = FEXCore::WinInvalidation::AlignPageRange(Address, Size, HostPageSize);
+        if (RWXIntervals.Intersect(HostInterval)) {
+          InvalidateRange = HostInterval;
+        }
       }
       return true;
     }
@@ -176,7 +209,7 @@ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, u
 
   if (NeedsInvalidate) {
     // IntervalsLock cannot be held during invalidation
-    InvalidateIntervalInternal(ProtInterval.Offset, ProtInterval.End - ProtInterval.Offset);
+    InvalidateIntervalInternal(InvalidateRange.Offset, InvalidateRange.End - InvalidateRange.Offset);
   }
 }
 
@@ -224,7 +257,7 @@ void InvalidationTracker::HandleProcessExecuteFlagsChange(ULONG Flags) {
       XIntervals.Remove(Interval);
       RWXIntervals.Remove(Interval);
       InlineSMCIntervals.Remove(Interval);
-      SMCFaultTracker.ClearRange(Interval.Offset, Interval.End);
+      ClearSMCFaultTrackerRangeLocked(Interval.Offset, Interval.End);
     }
     DEPPromotedIntervals.Clear();
   }
@@ -353,17 +386,26 @@ InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::Inva
   // Drop the intervals before invalidating and under the same lock, so a racing compile can't cache code from the range
   // once it has been invalidated. Until EndSectionUnmap, QueryExecutableRange must not learn the view again either.
   std::scoped_lock CodeLock(CTX.GetCodeInvalidationMutex());
+  uint64_t InvalidateBase = SectionBase;
+  uint64_t InvalidateSize = SectionSize;
   if (Free) {
     std::unique_lock Lock(IntervalsLock);
     XIntervals.Remove({SectionBase, SectionBase + SectionSize});
     RWXIntervals.Remove({SectionBase, SectionBase + SectionSize});
     InlineSMCIntervals.Remove({SectionBase, SectionBase + SectionSize});
-    SMCFaultTracker.ClearRange(SectionBase, SectionBase + SectionSize);
+    ClearSMCFaultTrackerRangeLocked(SectionBase, SectionBase + SectionSize);
     DEPPromotedIntervals.Remove({SectionBase, SectionBase + SectionSize});
     RefusedIntervals.Remove({SectionBase, SectionBase + SectionSize});
     UnmappingSection = {SectionBase, SectionBase + SectionSize};
+    if (HostPageSize > FEXCore::Utils::FEX_PAGE_SIZE && SectionSize != 0) {
+      const auto HostRange = FEXCore::WinInvalidation::AlignPageRange(SectionBase, SectionSize, HostPageSize);
+      if (RWXIntervals.Intersect(HostRange)) {
+        InvalidateBase = HostRange.Offset;
+        InvalidateSize = HostRange.End - HostRange.Offset;
+      }
+    }
   }
-  InvalidateIntervalInternalLocked(SectionBase, SectionSize);
+  InvalidateIntervalInternalLocked(InvalidateBase, InvalidateSize);
 
   return {SectionBase, SectionSize};
 }
@@ -391,16 +433,23 @@ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t S
 
   // Drop the intervals before invalidating and under the same lock, so a racing compile can't cache code from the range.
   std::scoped_lock CodeLock(CTX.GetCodeInvalidationMutex());
+  auto InvalidateRange = Range;
   if (Free) {
     std::unique_lock Lock(IntervalsLock);
     XIntervals.Remove(Range);
     RWXIntervals.Remove(Range);
     InlineSMCIntervals.Remove(Range);
-    SMCFaultTracker.ClearRange(Range.Offset, Range.End);
+    ClearSMCFaultTrackerRangeLocked(Range.Offset, Range.End);
     DEPPromotedIntervals.Remove(Range);
     RefusedIntervals.Remove(Range);
+    if (HostPageSize > FEXCore::Utils::FEX_PAGE_SIZE && Address != 0) {
+      const auto HostRange = FEXCore::WinInvalidation::AlignPageRange(Address, Size, HostPageSize);
+      if (RWXIntervals.Intersect(HostRange)) {
+        InvalidateRange = HostRange;
+      }
+    }
   }
-  InvalidateIntervalInternalLocked(Range.Offset, Range.End - Range.Offset);
+  InvalidateIntervalInternalLocked(InvalidateRange.Offset, InvalidateRange.End - InvalidateRange.Offset);
 }
 
 void InvalidationTracker::ReprotectRWXIntervals(uint64_t Address, uint64_t Size) {
@@ -426,7 +475,9 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
   }
 
   {
-    const uint64_t FaultBase = FaultAddress & FEXCore::Utils::FEX_PAGE_MASK;
+    const auto FaultHostRange = FEXCore::WinInvalidation::ComputeHostAlignedFaultRange(FaultAddress, HostPageSize);
+    const uint64_t FaultHostBase = FaultHostRange.Offset;
+    const uint64_t FaultHostEnd = FaultHostRange.End;
     std::scoped_lock Lock(CTX.GetCodeInvalidationMutex());
 
     {
@@ -436,7 +487,10 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
       }
     }
 
-    const bool Invalidated = InvalidateIntervalInternalLocked(FaultBase, FEXCore::Utils::FEX_PAGE_SIZE);
+    // Invalidate the full enclosing host page: Wine ORs per-4 KiB sub-page protections when
+    // calling host mprotect(), so restoring write access on FaultAddress restores PROT_WRITE
+    // across all sibling 4 KiB sub-pages in [FaultHostBase, FaultHostEnd).
+    const bool Invalidated = InvalidateIntervalInternalLocked(FaultHostBase, FaultHostEnd - FaultHostBase);
 
     {
       std::unique_lock ILock(IntervalsLock);
@@ -444,21 +498,72 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
         return false;
       }
 
-      if (Invalidated && !SMCDetectionDisabled && !InlineSMCIntervals.Query(FaultBase).Enclosed) {
+      if (Invalidated && !SMCDetectionDisabled && !InlineSMCIntervals.Intersect(FaultHostRange)) {
         const uint64_t NowTicks = GetSMCFaultClockTicks();
         const uint64_t WindowTicks = GetSMCFaultWindowTicks();
-        if (SMCFaultTracker.RecordFault(FaultBase, NowTicks, WindowTicks)) {
-          InlineSMCIntervals.Insert({FaultBase, FaultBase + FEXCore::Utils::FEX_PAGE_SIZE});
+        if (SMCFaultTracker.RecordFault(FaultHostBase, NowTicks, WindowTicks)) {
+          if (HostPageSize <= FEXCore::Utils::FEX_PAGE_SIZE) {
+            InlineSMCIntervals.Insert(FaultHostRange);
+          } else {
+            // Promote every RWX sub-page sharing the faulting host page so sibling 4 KiB sub-pages
+            // compile with inline SMC checks once PROT_WRITE is kept enabled on this host page,
+            // while keeping InlineSMCIntervals a subset of RWXIntervals.
+            uint64_t Pos = FaultHostBase;
+            while (Pos < FaultHostEnd) {
+              const auto Query = RWXIntervals.Query(Pos);
+              if (Query.Enclosed) {
+                const uint64_t SubEnd = std::min(FaultHostEnd, FEXCore::WinInvalidation::SaturatingRangeEnd(Pos, Query.Size));
+                InlineSMCIntervals.Insert({Pos, SubEnd});
+              } else if (!Query.Size) {
+                break;
+              }
+              if (!Query.Size || Query.Size >= FaultHostEnd - Pos) {
+                break;
+              }
+              Pos += Query.Size;
+            }
+          }
         }
       }
 
       // Invalidate, then unprotect the faulting page with both CodeInvalidationMutex and IntervalsLock
       // held so concurrent VirtualProtect/VirtualFree or DEP changes cannot race with NtProtectVirtualMemory.
-      const ULONG UntrapProt = GetUntrapProt(FaultAddress);
-      ULONG TmpProt;
-      void* TmpAddress = reinterpret_cast<void*>(FaultAddress);
-      SIZE_T TmpSize = 1;
-      NtProtectVirtualMemory(NtCurrentProcess(), &TmpAddress, &TmpSize, UntrapProt, &TmpProt);
+      if (HostPageSize <= FEXCore::Utils::FEX_PAGE_SIZE) {
+        const ULONG UntrapProt = GetUntrapProt(FaultAddress);
+        ULONG TmpProt;
+        void* TmpAddress = reinterpret_cast<void*>(FaultAddress);
+        SIZE_T TmpSize = 1;
+        NtProtectVirtualMemory(NtCurrentProcess(), &TmpAddress, &TmpSize, UntrapProt, &TmpProt);
+      } else {
+        // Restore Wine's per-4 KiB vprot on all RWX sub-pages of the faulting host page so sibling
+        // sub-pages match the host PROT_WRITE state (and don't remain RX in Wine after promotion).
+        uint64_t Pos = FaultHostBase;
+        while (Pos < FaultHostEnd) {
+          const auto Query = RWXIntervals.Query(Pos);
+          if (Query.Enclosed) {
+            const uint64_t IntervalEnd = std::min(FaultHostEnd, FEXCore::WinInvalidation::SaturatingRangeEnd(Pos, Query.Size));
+            for (uint64_t ProtAddress = Pos; ProtAddress < IntervalEnd;) {
+              const auto Sub = FEXCore::WinInvalidation::NextRWXProtectSubrange(ProtAddress, IntervalEnd, false, DEPDisabled,
+                                                                                InlineSMCIntervals, DEPPromotedIntervals);
+              if (Sub.End <= Sub.Start) {
+                break;
+              }
+              void* TmpAddress = reinterpret_cast<void*>(Sub.Start);
+              SIZE_T TmpSize = static_cast<SIZE_T>(Sub.End - Sub.Start);
+              ULONG TmpProt;
+              NtProtectVirtualMemory(NtCurrentProcess(), &TmpAddress, &TmpSize, Sub.IsDEPPromoted ? PAGE_READWRITE : PAGE_EXECUTE_READWRITE,
+                                     &TmpProt);
+              ProtAddress = Sub.End;
+            }
+          } else if (!Query.Size) {
+            break;
+          }
+          if (!Query.Size || Query.Size >= FaultHostEnd - Pos) {
+            break;
+          }
+          Pos += Query.Size;
+        }
+      }
     }
   }
 
@@ -560,22 +665,9 @@ FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRangeLocke
 }
 
 FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::ClipToInlineSMCIntervals(uint64_t Address, FEXCore::HLE::ExecutableRangeInfo Range) const {
-  const auto End = Range.Base + Range.Size;
-  if (SMCDetectionDisabled || !InlineSMCIntervals.Intersect({Range.Base, End})) {
-    return Range;
-  }
-
-  // The decoder applies the result to the whole range, so it must either need inline checks throughout or nowhere.
-  const auto InlineResult = InlineSMCIntervals.Query(Address);
-  if (InlineResult.Enclosed && Range.Writable) {
-    const auto ClippedBase = std::max(Range.Base, InlineResult.Interval.Offset);
-    const auto ClippedEnd = std::min(End, InlineResult.Interval.End);
-    return {ClippedBase, ClippedEnd - ClippedBase, true, true};
-  }
-
-  // A non-writable range may begin below writable pages that precede Address, so start at Address.
-  const auto ClippedEnd = (!InlineResult.Enclosed && InlineResult.Size) ? std::min(End, Address + InlineResult.Size) : End;
-  return {Address, ClippedEnd - Address, Range.Writable};
+  const auto Clipped = FEXCore::WinInvalidation::ClipExecutableRangeForSMC(
+    Address, Range.Base, Range.Base + Range.Size, Range.Writable, SMCDetectionDisabled, HostPageSize, RWXIntervals, InlineSMCIntervals);
+  return {Clipped.Base, Clipped.Size, Clipped.Writable, Clipped.NeedsInlineSMCChecks};
 }
 
 void InvalidationTracker::DetectMonoBackpatcherBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPc) {
@@ -682,6 +774,81 @@ bool InvalidationTracker::ProtectRWXIntervalsInternal(uint64_t Address, uint64_t
 
   if (SMCDetectionDisabled) {
     return false;
+  }
+
+  if (HostPageSize > FEXCore::Utils::FEX_PAGE_SIZE) {
+    const auto HostRange = FEXCore::WinInvalidation::AlignPageRange(Address, Size, HostPageSize);
+    if (HostRange.Offset == HostRange.End) {
+      return false;
+    }
+
+    if (!ForWriteLocked) {
+      if (!RWXIntervals.Intersect(HostRange)) {
+        return false;
+      }
+
+      // On > 4 KiB hosts, Wine computes host mprotect() permissions as the bitwise OR of all
+      // 4 KiB sub-pages in each host page. Trap complete RWX host pages together so Linux
+      // actually drops PROT_WRITE; partial host pages (e.g. RWX adjacent to RW data) are
+      // skipped here and validated inline via ClipExecutableRangeForSMC.
+      bool HitRWXInterval = false;
+      for (uint64_t Cur = HostRange.Offset; Cur < HostRange.End;) {
+        const auto TrapRange = FEXCore::WinInvalidation::NextTrappableRWXRange(Cur, HostRange.End, HostPageSize, RWXIntervals);
+        if (TrapRange.Offset >= TrapRange.End) {
+          break;
+        }
+        HitRWXInterval = true;
+        for (uint64_t ProtAddress = TrapRange.Offset; ProtAddress < TrapRange.End;) {
+          const auto Sub = FEXCore::WinInvalidation::NextRWXProtectSubrange(ProtAddress, TrapRange.End, true, DEPDisabled,
+                                                                            InlineSMCIntervals, DEPPromotedIntervals, HostPageSize);
+          if (Sub.End <= Sub.Start) {
+            break;
+          }
+          if (!Sub.Skip) {
+            void* TmpAddress = reinterpret_cast<void*>(Sub.Start);
+            SIZE_T TmpSize = static_cast<SIZE_T>(Sub.End - Sub.Start);
+            ULONG TmpProt;
+            const ULONG TargetProt = Sub.IsDEPPromoted ? PAGE_READONLY : PAGE_EXECUTE_READ;
+            NtProtectVirtualMemory(NtCurrentProcess(), &TmpAddress, &TmpSize, TargetProt, &TmpProt);
+          }
+          ProtAddress = Sub.End;
+        }
+        Cur = TrapRange.End;
+      }
+      return HitRWXInterval;
+    }
+
+    // ForWriteLocked == true: untrap for an untracked write (e.g. NtReadFile).
+    if (!RWXIntervals.Intersect({Address, End})) {
+      return false;
+    }
+    InvalidateIntervalInternalLocked(HostRange.Offset, HostRange.End - HostRange.Offset);
+    for (uint64_t Cur = HostRange.Offset; Cur < HostRange.End;) {
+      const auto Query = RWXIntervals.Query(Cur);
+      if (Query.Enclosed) {
+        const uint64_t IntervalEnd = std::min(HostRange.End, FEXCore::WinInvalidation::SaturatingRangeEnd(Cur, Query.Size));
+        for (uint64_t ProtAddress = Cur; ProtAddress < IntervalEnd;) {
+          const auto Sub = FEXCore::WinInvalidation::NextRWXProtectSubrange(ProtAddress, IntervalEnd, false, DEPDisabled,
+                                                                            InlineSMCIntervals, DEPPromotedIntervals);
+          if (Sub.End <= Sub.Start) {
+            break;
+          }
+          void* TmpAddress = reinterpret_cast<void*>(Sub.Start);
+          SIZE_T TmpSize = static_cast<SIZE_T>(Sub.End - Sub.Start);
+          ULONG TmpProt;
+          const ULONG TargetProt = Sub.IsDEPPromoted ? PAGE_READWRITE : PAGE_EXECUTE_READWRITE;
+          NtProtectVirtualMemory(NtCurrentProcess(), &TmpAddress, &TmpSize, TargetProt, &TmpProt);
+          ProtAddress = Sub.End;
+        }
+      } else if (!Query.Size) {
+        break;
+      }
+      if (!Query.Size || Query.Size >= HostRange.End - Cur) {
+        break;
+      }
+      Cur += Query.Size;
+    }
+    return true;
   }
 
   bool HitRWXInterval = false;
