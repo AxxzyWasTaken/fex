@@ -11,12 +11,13 @@
 
 using namespace FEXCore::IR;
 using FEXCore::CPU::AnalyzeLazyAFP;
+using FEXCore::CPU::ClassifyLazyAFP;
 using FEXCore::CPU::LazyAFPAnalysis;
 
 namespace {
 struct BlockSpec {
   bool EntryPoint;
-  const char* Ops; ///< f: floating point, d: disables AFP, i: other work
+  const char* Ops; ///< f: floating point, d: disables AFP, 8: F80 fallback, p: PCMPSTR fallback, i: other work
   int Taken;       ///< Target of a conditional jump, or -1
   int Next;        ///< Where it continues, or -1 to leave the multiblock
 };
@@ -44,6 +45,12 @@ fextl::vector<uint8_t> Analyze(const fextl::vector<BlockSpec>& Specs, uint32_t N
         Emit._VFAdd(OpSize::i128Bit, OpSize::i32Bit, Value, Value);
       } else if (*Op == 'd') {
         Emit._ProcessorID();
+      } else if (*Op == '8') {
+        Ref Value = Emit._LoadRegister(0, RegClass::FPR, OpSize::i128Bit);
+        Emit._F80Add(Value, Value);
+      } else if (*Op == 'p') {
+        Ref Value = Emit._LoadRegister(0, RegClass::FPR, OpSize::i128Bit);
+        Emit._VPCMPISTRX(Value, Value, 0);
       } else {
         Emit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
       }
@@ -70,14 +77,12 @@ TEST_CASE("LazyAFP - the check moves out of a loop") {
   // Behind a jump around the loop.
   CHECK(Analyze({{true, "i", 2, 1}, {false, "if", 1, 2}, {false, "i", -1, -1}}) == Result {0, 1, 0});
   // Two loops in each other, and a block without floating point at the end of the outer loop.
-  CHECK(Analyze({{true, "i", -1, 1}, {false, "i", -1, 2}, {false, "f", 2, 3}, {false, "i", 1, 4}, {false, "", -1, -1}}) ==
-        Result {0, 1, 1, 1, 1});
+  CHECK(Analyze({{true, "i", -1, 1}, {false, "i", -1, 2}, {false, "f", 2, 3}, {false, "i", 1, 4}, {false, "", -1, -1}}) == Result {0, 1, 1, 1, 1});
 }
 
 TEST_CASE("LazyAFP - no path gets another check") {
   // Floating point on only one of the paths through the loop.
-  CHECK(Analyze({{true, "i", -1, 1}, {false, "i", 3, 2}, {false, "f", -1, 3}, {false, "i", 1, 4}, {false, "", -1, -1}}) ==
-        Result {0, 0, 1, 0, 0});
+  CHECK(Analyze({{true, "i", -1, 1}, {false, "i", 3, 2}, {false, "f", -1, 3}, {false, "i", 1, 4}, {false, "", -1, -1}}) == Result {0, 0, 1, 0, 0});
   // The taken path leads to the loop, and the other one doesn't need it.
   CHECK(Analyze({{true, "i", 1, 2}, {false, "f", 1, 2}, {false, "i", -1, -1}}) == Result {0, 0, 0});
 }
@@ -91,4 +96,26 @@ TEST_CASE("LazyAFP - blocks that can start with AFP disabled") {
   CHECK(Analyze({{true, "f", -1, 1}, {true, "f", 1, 2}, {false, "f", -1, -1}}) == Result {0, 0, 1});
   // The caller rules a block out.
   CHECK(Analyze({{true, "f", -1, 1}, {false, "f", 1, 2}, {false, "f", -1, -1}}, 1) == Result {0, 0, 1});
+  // F80 and PCMPSTR fallbacks call out via ABIHandlers, disabling AFP.
+  CHECK(Analyze({{true, "i", -1, 1}, {false, "f8", 1, 2}, {false, "i", -1, -1}}) == Result {0, 0, 0});
+  CHECK(Analyze({{true, "i", -1, 1}, {false, "fp", 1, 2}, {false, "i", -1, -1}}) == Result {0, 0, 0});
+  // Floating-point op after an F80/PCMPSTR fallback re-enables AFP for successors.
+  CHECK(Analyze({{true, "f", -1, 1}, {false, "8f", 1, 2}, {false, "i", -1, -1}}) == Result {0, 1, 1});
+  CHECK(Analyze({{true, "f", -1, 1}, {false, "pf", 1, 2}, {false, "i", -1, -1}}) == Result {0, 1, 1});
+}
+
+TEST_CASE("LazyAFP - ClassifyLazyAFP covers fallback and AFP-requiring ops") {
+  using Effect = LazyAFPAnalysis::Effect;
+
+  for (IROps Op :
+       {OP_F80ADD,        OP_F80ATAN,       OP_F80BCDLOAD, OP_F80BCDSTORE, OP_F80CMP,    OP_F80COS,         OP_F80CVT,       OP_F80CVTINT,
+        OP_F80CVTTO,      OP_F80CVTTOINT,   OP_F80DIV,     OP_F80F2XM1,    OP_F80FPREM,  OP_F80FPREM1,      OP_F80FYL2X,     OP_F80FYL2XP1,
+        OP_F80MUL,        OP_F80ROUND,      OP_F80SCALE,   OP_F80SIN,      OP_F80SINCOS, OP_F80SQRT,        OP_F80SUB,       OP_F80TAN,
+        OP_F80XTRACT_EXP, OP_F80XTRACT_SIG, OP_VPCMPESTRX, OP_VPCMPISTRX,  OP_SYSCALL,   OP_CALLBACKRETURN, OP_EXITFUNCTION, OP_BREAK}) {
+    CHECK(ClassifyLazyAFP(Op) == Effect::Disables);
+  }
+
+  for (IROps Op : {OP_PUSHROUNDINGMODE, OP_VBFCVTN, OP_VBFCVTN2, OP_VFABS, OP_VFNEG, OP_VFRECPPRECISION, OP_VFRSQRTPRECISION}) {
+    CHECK(ClassifyLazyAFP(Op) == Effect::Needs);
+  }
 }
