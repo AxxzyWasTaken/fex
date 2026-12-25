@@ -2263,6 +2263,9 @@ void Decoder::BranchTargetInMultiblockRange() {
   switch (DecodeInst->OP) {
   case 0x70 ... 0x7F:   // Conditional JUMP
   case 0x80 ... 0x8F: { // More conditional
+    if (DecodeInst->Src[0].IsLiteralLiveSMC()) {
+      return;
+    }
     // Source is a literal
     // auto RIPOffset = LoadSource(Op, Op->Src[0], Op->Flags);
     // auto RIPTargetConst = Constant(Op->PC + Op->InstSize);
@@ -2280,6 +2283,9 @@ void Decoder::BranchTargetInMultiblockRange() {
     break;
   case 0xE9:
   case 0xEB: // Both are unconditional JMP instructions
+    if (DecodeInst->Src[0].IsLiteralLiveSMC()) {
+      return;
+    }
     TargetRIP = InstEnd + DecodeInst->Src[0].Literal();
     Conditional = false;
     break;
@@ -2395,6 +2401,9 @@ bool Decoder::InstCanContinue() const {
   const auto GPRSize = GetGPROpSize();
 
   if (DecodeInst->OP == 0xE8) { // Call - immediate target
+    if (DecodeInst->Src[0].IsLiteralLiveSMC()) {
+      return false;
+    }
     const uint64_t NextRIP = DecodeInst->PC + DecodeInst->InstSize;
     TargetRIP = DecodeInst->PC + DecodeInst->InstSize + DecodeInst->Src[0].Literal();
 
@@ -2703,6 +2712,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
   // counter-intuitively, the masks are also needed for lookup on anon prefix decodes, not just stores
   const bool WantsDataMasks = CTX->DiskCache.CanHaveBlock(IsFileBacked);
   const bool CanDedupBlock = !WantsDataMasks && (IsFileBacked ? !CTX->RequiresRelocatableConstants() : !CTX->CodeCache.IsGeneratingCache);
+  const bool CanDedupInlineSMC = !CTX->CodeCache.IsGeneratingCache && (!IsFileBacked || !CTX->RequiresRelocatableConstants());
 
   while (!FinalInstruction && (Paused || !BlocksToDecode.empty())) {
     bool Pausing = false;
@@ -2714,8 +2724,10 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
       // Leave code that is already translated as an exit, which block linking turns into a branch to that translation. Decoding it
       // again would translate it twice: a branch back into a large multiblock would translate everything after it once more.
       // The code caches need multiblocks that do not depend on what else ran before, so they keep decoding.
+      // Inline-SMC units are never stored in the disk cache (see DiskCache.cpp), so deduplicating their non-entry blocks is always safe.
       // Code that counts how often it runs doesn't matter here, as it runs only a few times.
-      if (!EntryBlock && CanDedupBlock &&
+      const bool AllowInlineSMCDedup = CanDedupInlineSMC && HasInlineSMCBlock;
+      if (!EntryBlock && (CanDedupBlock || AllowInlineSMCDedup) &&
           (CTX->Config.HotCount() > 0 ? Thread->LookupCache->HasFinalBlock(RIPToDecode) : Thread->LookupCache->FindBlock(Thread, RIPToDecode) != 0)) {
         Paused = false;
         continue;
@@ -2816,12 +2828,68 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
 
       if (HitInlineSMCCheckRange) {
         BlockIt->ForceFullSMCDetection = true;
+        HasInlineSMCBlock = true;
       }
 
       // if we weren't provided relocations (guest JIT), try to detect what we can
       if (WantsDataMasks && BlockIt->BlockStatus == DecodedBlockStatus::SUCCESS && BlockInfo.Is64BitMode && !Relocations &&
           !BlockIt->ForceFullSMCDetection) {
         DetectDataMasks(OpAddress, *BlockIt);
+      }
+
+      // Hot-mutated inline-SMC stubs: when an inline-SMC unit repeatedly mutates immediates or
+      // relative branch/call displacements in place, validate only the immutable prefix/opcode
+      // (+ ModRM/SIB/disp) bytes and live-load the mutable literal from guest memory at runtime.
+      if (BlockIt->BlockStatus == DecodedBlockStatus::SUCCESS && BlockInfo.Is64BitMode && !Relocations &&
+          !CTX->CodeCache.IsGeneratingCache && !CTX->Config.SingleStepConfig &&
+          (BlockIt->ForceFullSMCDetection || CTX->Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL)) {
+        constexpr uint32_t DisallowedLiveSMCFlags =
+          X86Tables::DecodeFlags::FLAG_OPERAND_SIZE | X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE | X86Tables::DecodeFlags::FLAG_LOCK |
+          X86Tables::DecodeFlags::FLAG_REP_PREFIX | X86Tables::DecodeFlags::FLAG_REPNE_PREFIX | X86Tables::DecodeFlags::FLAG_SEGMENTS;
+        if ((DecodeInst->Flags & DisallowedLiveSMCFlags) == 0 && LastFieldReadSize != 0 && LastFieldReadOffset > 0 &&
+            LastFieldReadOffset + LastFieldReadSize == DecodeInst->InstSize && DecodeInst->InstSize <= MAX_INST_SIZE) {
+          constexpr uint16_t Group11C7MovIdx =
+            ((X86Tables::TYPE_GROUP_11 - X86Tables::TYPE_GROUP_1) << 6) | (X86Tables::OpToIndex(0xC7) << 3) | 0;
+          constexpr uint16_t Group181AluFirstIdx =
+            ((X86Tables::TYPE_GROUP_1 - X86Tables::TYPE_GROUP_1) << 6) | (X86Tables::OpToIndex(0x81) << 3) | 0;
+          constexpr uint16_t Group181AluLastIdx = Group181AluFirstIdx + 7;
+
+          const auto IsLiveSMCLiteral = [](const X86Tables::DecodedOperand& Operand) {
+            return Operand.IsLiteral() || Operand.IsLiteralPatchable();
+          };
+          X86Tables::DecodedOperand* LiveOp = nullptr;
+          const auto* Info = DecodeInst->TableInfo;
+          if ((Info == &X86Tables::BaseOps[0xE9] || Info == &X86Tables::BaseOps[0xE8] || Info == &X86Tables::BaseOps[0x68]) &&
+              IsLiveSMCLiteral(DecodeInst->Src[0]) && LastFieldReadSize == 4 && DecodeInst->InstSize >= 5) {
+            LiveOp = &DecodeInst->Src[0];
+          } else if (Info == &X86Tables::BaseOps[0xEB] && IsLiveSMCLiteral(DecodeInst->Src[0]) && LastFieldReadSize == 1 &&
+                     DecodeInst->InstSize >= 2) {
+            LiveOp = &DecodeInst->Src[0];
+          } else if (Info >= &X86Tables::SecondBaseOps[0x80] && Info <= &X86Tables::SecondBaseOps[0x8F] &&
+                     IsLiveSMCLiteral(DecodeInst->Src[0]) && LastFieldReadSize == 4 && DecodeInst->InstSize >= 6) {
+            LiveOp = &DecodeInst->Src[0];
+          } else if (Info >= &X86Tables::BaseOps[0xB8] && Info <= &X86Tables::BaseOps[0xBF] && IsLiveSMCLiteral(DecodeInst->Src[0]) &&
+                     (LastFieldReadSize == 4 || LastFieldReadSize == 8) && DecodeInst->InstSize >= LastFieldReadSize + 1) {
+            LiveOp = &DecodeInst->Src[0];
+          } else if ((Info == &X86Tables::PrimaryInstGroupOps[Group11C7MovIdx] ||
+                      (Info >= &X86Tables::PrimaryInstGroupOps[Group181AluFirstIdx] &&
+                       Info <= &X86Tables::PrimaryInstGroupOps[Group181AluLastIdx])) &&
+                     IsLiveSMCLiteral(DecodeInst->Src[1]) && LastFieldReadSize == 4 && DecodeInst->InstSize >= 6) {
+            LiveOp = &DecodeInst->Src[1];
+          }
+
+          if (LiveOp) {
+            if (HotMutatedSMCRIP) {
+              LiveOp->Type = X86Tables::DecodedOperand::OpType::LiteralLiveSMC;
+              LiveOp->Data.LiteralPatchable.FieldOffset = LastFieldReadOffset;
+              LiveOp->Data.LiteralPatchable.Width = LastFieldReadSize;
+              DecodeInst->ValidateSize = LastFieldReadOffset;
+              DecodeInst->InstCRC = FEXCore::Utils::crc32(Instruction.data(), DecodeInst->ValidateSize);
+            } else {
+              BlockInfo.HasLiveSMCCandidate = true;
+            }
+          }
+        }
       }
 
       // Can not continue this block at all on invalid instruction
@@ -3002,8 +3070,12 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
   this->SecondEntry = SecondEntry;
   NumSuccessors = 0;
   AllowTinyLeafInlining = true;
+  HasInlineSMCBlock = false;
+  HotMutatedSMCRIP = Thread && Thread->LookupCache && Thread->LookupCache->Shared &&
+                     Thread->LookupCache->Shared->IsHotMutatedSMCRIP(PC);
   BlockInfo.TotalInstructionCount = 0;
   BlockInfo.HasNonDiskCacheableInline = false;
+  BlockInfo.HasLiveSMCCandidate = false;
   BlockInfo.Blocks.clear();
   BlockInfo.InlinedLeaves.clear();
   BlockInfo.InlinedLeafInstructions.clear();

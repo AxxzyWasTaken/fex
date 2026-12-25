@@ -50,6 +50,14 @@ namespace HLE {
 } // namespace FEXCore
 
 namespace FEXCore::Context {
+struct ValidateSpan {
+  uint64_t GuestEntryOffset;
+  uint32_t Length;
+  uint32_t CRC;
+
+  bool operator==(const ValidateSpan&) const = default;
+};
+
 struct FEX_PACKED ExitFunctionLinkData {
   uint64_t HostCode;
   uint64_t GuestRIP;
@@ -461,6 +469,8 @@ public:
 
   void RemoveCustomIREntrypoint(FEXCore::Core::InternalThreadState* Thread, uintptr_t Entrypoint);
 
+  using ValidateSpan = FEXCore::Context::ValidateSpan;
+
   struct GenerateIRResult {
     std::optional<IR::IRListView> IRView;
     uint64_t TotalInstructions;
@@ -468,6 +478,8 @@ public:
     uint64_t StartAddr;
     uint64_t Length;
     bool NeedsAddGuestCodeRanges;
+    fextl::vector<ValidateSpan> ValidateSpans;
+    bool HasLiveSMCCandidate;
   };
   [[nodiscard]]
   GenerateIRResult GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, bool ExtendedDebugInfo, uint64_t MaxInst);
@@ -479,6 +491,8 @@ public:
     uint64_t StartAddr;
     uint64_t Length;
     bool NeedsAddGuestCodeRanges;
+    fextl::vector<ValidateSpan> ValidateSpans;
+    bool HasLiveSMCCandidate;
   };
   [[nodiscard]]
   CompileCodeResult CompileCode(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst = 0);
@@ -520,6 +534,9 @@ public:
   // current generation. Only RetireOldCodeBuffers changes it, holding CodeInvalidationMutex exclusively.
   fextl::shared_ptr<CPU::CodeBuffer> ReuseSource;
   uintptr_t ReuseRetiredBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP);
+  bool TryReuseLiveOrVariantSMC(FEXCore::Core::InternalThreadState* Thread, uint64_t EntryRIP, uint64_t FailingRIP,
+                                uint64_t FailedBlockBegin);
+  uintptr_t TryActivateSMCVariantForCompile(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP);
 
   // Retired generations that still have links. Only RetireOldCodeBuffers uses this. Invalidation severs the links to the blocks that it
   // drops (see GuestToHostMap::InvalidateRange).

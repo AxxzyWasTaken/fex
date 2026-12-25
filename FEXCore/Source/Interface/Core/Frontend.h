@@ -254,6 +254,7 @@ public:
     uint64_t TotalInstructionCount;
     bool Is64BitMode {};
     bool HasNonDiskCacheableInline {};
+    bool HasLiveSMCCandidate {};
     fextl::vector<DecodedBlocks> Blocks;
     fextl::set<uint64_t> EntryPoints;
     FlatOrderedSet CodePages; // Start addresses of all pages touching the block
@@ -392,6 +393,8 @@ private:
   bool ProtectCodePages {};
   bool IsFileBacked {};
   bool AllowTinyLeafInlining {true};
+  bool HotMutatedSMCRIP {};
+  bool HasInlineSMCBlock {};
   UnitKind Kind {};
   uint64_t SecondEntry {};
   std::array<uint64_t, 2> Successors {};
