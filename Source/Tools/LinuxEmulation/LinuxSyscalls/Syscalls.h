@@ -334,6 +334,8 @@ public:
   int OpenCodeMapFile() override;
 
   FEXCore::HLE::ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) override;
+  bool IsGuestRangeReadOnly(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, uint64_t Size, uint64_t CodeAddress = 0,
+                            bool* SameImageSection = nullptr) override;
 
   ///// FORK tracking /////
   void LockBeforeFork(FEXCore::Core::InternalThreadState* Thread);
@@ -443,6 +445,9 @@ private:
   // The same pages, but they stay here when a store makes them writable. FEX protects them again as soon as their code runs. Pages with
   // inline SMC checks aren't here, as they are never protected. Guarded by InlineSMCMutex.
   FEXCore::IntervalList<uint64_t> PagesWithCode;
+  // Non-executable read-only pages whose bytes were baked into translated blocks (e.g., switch jump tables in .rodata).
+  // Tracked so GuestMprotect invalidates dependent blocks if permissions ever change. Guarded by InlineSMCMutex.
+  FEXCore::IntervalList<uint64_t> ReadOnlyTableIntervals;
   // All that were ever trapped are between these. The end is 0 as long as there was none, which is so for most programs.
   std::atomic<uint64_t> TrappedPagesBegin {~0ULL};
   std::atomic<uint64_t> TrappedPagesEnd {};

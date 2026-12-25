@@ -30,7 +30,8 @@ static bool IsFragmentExit(FEXCore::IR::IROps Op) {
 bool IsBlockExit(FEXCore::IR::IROps Op) {
   switch (Op) {
   case OP_JUMP:
-  case OP_CONDJUMP: return true;
+  case OP_CONDJUMP:
+  case OP_SWITCHJUMP: return true;
   default: return IsFragmentExit(Op);
   }
 }

@@ -965,6 +965,58 @@ void OpDispatchBuilder::JUMPAbsoluteOp(OpcodeArgs) {
   CalculateDeferredFlags();
 
   BlockSetRIP = true;
+
+  if (Multiblock && CurrentBlockSwitchTable && CurrentBlockSwitchTable->JmpPC == Op->PC) {
+    const auto& Table = *CurrentBlockSwitchTable;
+    std::array<OrderedNodeWrapper, FEXCore::Frontend::Decoder::MAX_SWITCH_JUMP_TABLE_CASES> TargetWrappers;
+    bool AllTargetsPresent = Table.Count >= FEXCore::Frontend::Decoder::MIN_SWITCH_JUMP_TABLE_CASES &&
+                             Table.Count <= FEXCore::Frontend::Decoder::MAX_SWITCH_JUMP_TABLE_CASES;
+    for (uint16_t i = 0; AllTargetsPresent && i < Table.Count; ++i) {
+      auto It = JumpTargets.find(Table.CaseTargets[i]);
+      if (It == JumpTargets.end()) {
+        AllTargetsPresent = false;
+      } else {
+        TargetWrappers[i] = WrapNode(It->second.BlockEntry);
+      }
+    }
+
+    const bool NeedCapturedIndex = Table.IndexOverwrittenBeforeJmp;
+    const bool NeedCapturedBase = Table.GuardBaseReg != FEXCore::X86State::REG_INVALID && Table.BaseOverwrittenBeforeJmp;
+    const bool CaptureValid = (!NeedCapturedIndex || (CapturedSwitchIndex && CapturedSwitchBlock == CurrentCodeBlock)) &&
+                              (!NeedCapturedBase || (CapturedSwitchBase && CapturedSwitchBlock == CurrentCodeBlock));
+
+    if (AllTargetsPresent && CaptureValid) {
+      const bool IsMemIndirectJmp = Table.IsMemIndirectJmp;
+      const uint8_t TargetReg = Table.TargetReg;
+      Ref IdxRef = NeedCapturedIndex ? CapturedSwitchIndex : LoadGPRRegister(Table.IndexReg);
+
+      if (Table.GuardBaseReg != FEXCore::X86State::REG_INVALID) {
+        Ref BaseRef = NeedCapturedBase ? CapturedSwitchBase : LoadGPRRegister(Table.GuardBaseReg);
+        Ref ExpectedBaseRef = Table.BaseIsRIPRelative ? _EntrypointOffset(Table.IndexSize, static_cast<int64_t>(Table.ExpectedBase - Entry)) :
+                                                        Constant(Table.ExpectedBase);
+        Ref BaseDiff = _Xor(Table.IndexSize, BaseRef, ExpectedBaseRef);
+        const uint32_t Shift = std::countr_zero(std::bit_ceil<uint32_t>(Table.Count));
+        // Fold any non-zero bit of BaseDiff above bit (Shift - 1) without clobbering flags or splitting the block.
+        IdxRef = _Orlshl(Table.IndexSize, IdxRef, BaseDiff, Shift);
+        IdxRef = _Orlshr(Table.IndexSize, IdxRef, BaseDiff, Shift);
+      }
+
+      auto FallbackBlock = CreateNewCodeBlockAtEnd();
+      const uint32_t TableOffset = AllocateSwitchJumpTable(std::span<const OrderedNodeWrapper> {TargetWrappers.data(), Table.Count});
+      SwitchJump(Table.IndexSize, IdxRef, FallbackBlock, TableOffset, Table.Count);
+
+      SetCurrentCodeBlock(FallbackBlock);
+      StartNewBlock();
+      StartGuestInstruction(Op->PC - Entry, true);
+      if (IsMemIndirectJmp) {
+        ExitFunction(LoadSourceGPR(Op, Op->Src[0], Op->Flags));
+      } else {
+        ExitFunction(LoadGPRRegister(TargetReg));
+      }
+      return;
+    }
+  }
+
   // This is just an unconditional jump
   // This uses ModRM to determine its location
   // No way to use this effectively in multiblock

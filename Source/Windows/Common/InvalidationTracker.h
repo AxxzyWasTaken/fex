@@ -54,6 +54,7 @@ public:
   bool BeginUntrackedWriteLocked(uint64_t Address, uint64_t Size);
 
   FEXCore::HLE::ExecutableRangeInfo QueryExecutableRange(uint64_t Address);
+  bool IsRangeReadOnly(uint64_t Address, uint64_t Size, uint64_t CodeAddress = 0, bool* SameImageSection = nullptr);
 
   // Call this before the program gets an execute fault from a NoExec block. If memory that is executable was mapped there since the
   // block was compiled, this drops the block and returns true, and the program has to go on at the same address.
@@ -128,6 +129,9 @@ private:
   // Pages QueryExecutableRange refused. They may hold NoExec blocks until their code is invalidated, also if the page is executable
   // by now, so only remove a page together with that. Protected by IntervalsLock
   FEXCore::IntervalList<uint64_t> RefusedIntervals;
+  // Non-executable read-only pages whose bytes were baked into translated blocks (e.g., switch jump tables in .rdata).
+  // Protected by IntervalsLock.
+  FEXCore::IntervalList<uint64_t> ReadOnlyTableIntervals;
   // The section an in-flight NtUnmapViewOfSection removes; callers serialise unmaps. Protected by IntervalsLock
   FEXCore::IntervalList<uint64_t>::Interval UnmappingSection {};
 

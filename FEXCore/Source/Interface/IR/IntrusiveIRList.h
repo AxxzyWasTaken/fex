@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <span>
 #include <type_traits>
 
 namespace FEXCore::IR {
@@ -266,6 +267,15 @@ public:
   [[nodiscard]]
   OrderedNodeWrapper WrapNode(Ref Node) const {
     return Node->Wrapped(GetListData());
+  }
+
+  [[nodiscard]]
+  std::span<const OrderedNodeWrapper> GetSwitchJumpTargets(const IROp_SwitchJump* Op) const {
+    const size_t Offset = Op->TableOffset;
+    const size_t Bytes = static_cast<size_t>(Op->Count) * sizeof(OrderedNodeWrapper);
+    LOGMAN_THROW_A_FMT((Offset % alignof(OrderedNodeWrapper)) == 0 && Offset <= DataSize && Bytes <= DataSize - Offset,
+                       "SwitchJump target table out of bounds (Offset={}, Count={}, DataSize={})", Offset, Op->Count, DataSize);
+    return {reinterpret_cast<const OrderedNodeWrapper*>(GetData() + Offset), Op->Count};
   }
 
 private:

@@ -737,6 +737,7 @@ static constexpr bool PreservesFPRRegs(IROps Op) {
   case OP_FCMP:
   case OP_JUMP:
   case OP_CONDJUMP:
+  case OP_SWITCHJUMP:
   case OP_STORECONTEXT:
   case OP_STORECONTEXTINDEXED:
   case OP_STORECONTEXTPAIR:
@@ -2407,6 +2408,12 @@ void DeadFlagCalculationEliminination::FoldCSSC(IREmitter* IREmit, IRListView& C
         FlagsRead = CFG.Get(CurrentIR, Op->TrueBlock)->Flags | CFG.Get(CurrentIR, Op->FalseBlock)->Flags;
       } else if (ExitOp->Op == IR::OP_JUMP) {
         FlagsRead = CFG.Get(CurrentIR, ExitOp->Args[0])->Flags;
+      } else if (ExitOp->Op == IR::OP_SWITCHJUMP) {
+        auto Op = ExitOp->C<IR::IROp_SwitchJump>();
+        FlagsRead = CFG.Get(CurrentIR, Op->FallbackBlock)->Flags;
+        for (const auto Target : CurrentIR.GetSwitchJumpTargets(Op)) {
+          FlagsRead |= CFG.Get(CurrentIR, Target)->Flags;
+        }
       }
 
       auto Scan = CodeLast;
@@ -4283,6 +4290,12 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
     FlagsRead = CFG.Get(CurrentIR, Op->TrueBlock)->Flags | CFG.Get(CurrentIR, Op->FalseBlock)->Flags;
   } else if (ExitOp->Op == IR::OP_JUMP) {
     FlagsRead = CFG.Get(CurrentIR, ExitOp->Args[0])->Flags;
+  } else if (ExitOp->Op == IR::OP_SWITCHJUMP) {
+    auto Op = ExitOp->C<IR::IROp_SwitchJump>();
+    FlagsRead = CFG.Get(CurrentIR, Op->FallbackBlock)->Flags;
+    for (const auto Target : CurrentIR.GetSwitchJumpTargets(Op)) {
+      FlagsRead |= CFG.Get(CurrentIR, Target)->Flags;
+    }
   }
 
   // Track the PF/AF liveness consumed by the most recently kept
@@ -4645,7 +4658,8 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
 
       if (kSolve && !Eliminated && (IROp->Op == OP_RMIFNZCV || IROp->Op == OP_BFE || IROp->Op == OP_SBFE)) {
         NoteLoadNZCVUses(CurrentIR, IROp);
-      } else if (kAPFLG && !kSolve && !Eliminated && IROp->Op == OP_STOREAPFLG && (ExitOp->Op == OP_JUMP || ExitOp->Op == OP_CONDJUMP)) {
+      } else if (kAPFLG && !kSolve && !Eliminated && IROp->Op == OP_STOREAPFLG &&
+                 (ExitOp->Op == OP_JUMP || ExitOp->Op == OP_CONDJUMP || ExitOp->Op == OP_SWITCHJUMP)) {
         Scratch.WriteBack |= IsPFAFWriteBack(CurrentIR, IROp);
       }
     }
@@ -6858,7 +6872,7 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
       auto CodeLast = CurrentIR.at(Block->Last);
       --CodeLast;
       auto [ExitNode, ExitOp] = CodeLast();
-      if (Block->ID == 0 && ExitOp->Op != IR::OP_CONDJUMP && ExitOp->Op != IR::OP_JUMP) {
+      if (Block->ID == 0 && ExitOp->Op != IR::OP_CONDJUMP && ExitOp->Op != IR::OP_JUMP && ExitOp->Op != IR::OP_SWITCHJUMP) {
         SingleBlockNoSelfEdge = true;
         CFG.InitSingleBlock(BlockNode);
         if (APFLG) {
@@ -6888,6 +6902,26 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
         CFG.RecordEdge(CurrentIR, Block->ID, Op->FalseBlock);
       } else if (ExitOp->Op == IR::OP_JUMP) {
         CFG.RecordEdge(CurrentIR, Block->ID, ExitOp->Args[0]);
+      } else if (ExitOp->Op == IR::OP_SWITCHJUMP) {
+        auto Op = ExitOp->C<IR::IROp_SwitchJump>();
+        std::array<uint32_t, 65> RecordedTargets {};
+        size_t RecordedCount = 0;
+        auto RecordUniqueEdge = [&](OrderedNodeWrapper Target) {
+          const uint32_t TargetID = CurrentIR.GetOp<IR::IROp_CodeBlock>(Target)->ID;
+          for (size_t i = 0; i < RecordedCount; ++i) {
+            if (RecordedTargets[i] == TargetID) {
+              return;
+            }
+          }
+          if (RecordedCount < RecordedTargets.size()) {
+            RecordedTargets[RecordedCount++] = TargetID;
+          }
+          CFG.RecordEdge(CurrentIR, Block->ID, Target);
+        };
+        RecordUniqueEdge(Op->FallbackBlock);
+        for (const auto Target : CurrentIR.GetSwitchJumpTargets(Op)) {
+          RecordUniqueEdge(Target);
+        }
       }
 
       CFG.Get(Block->ID)->Node = BlockNode;

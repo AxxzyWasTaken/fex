@@ -1048,6 +1048,14 @@ void Arm64JITCore::ClearPendingStateBeforeStores() {
         LaterStores = StoresAfterJump(Op->TrueBlock) || StoresAfterJump(Op->FalseBlock);
         break;
       }
+      case IR::OP_SWITCHJUMP: {
+        const auto Op = IROp->C<IR::IROp_SwitchJump>();
+        LaterStores = StoresAfterJump(Op->FallbackBlock);
+        for (const auto Target : IR->GetSwitchJumpTargets(Op)) {
+          LaterStores |= StoresAfterJump(Target);
+        }
+        break;
+      }
       case IR::OP_EXITFUNCTION:
         // All code that can run next starts with a check.
         LaterStores = OwnStores = false;
@@ -1201,6 +1209,12 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
           auto CondJumpOp = ExitOp->C<IR::IROp_CondJump>();
           MarkIfBackEdge(CondJumpOp->TrueBlock, SrcOrder);
           MarkIfBackEdge(CondJumpOp->FalseBlock, SrcOrder);
+        } else if (ExitOp->Op == IR::OP_SWITCHJUMP) {
+          auto SwitchJumpOp = ExitOp->C<IR::IROp_SwitchJump>();
+          MarkIfBackEdge(SwitchJumpOp->FallbackBlock, SrcOrder);
+          for (const auto Target : IR->GetSwitchJumpTargets(SwitchJumpOp)) {
+            MarkIfBackEdge(Target, SrcOrder);
+          }
         }
       }
     }

@@ -273,13 +273,14 @@ constexpr auto OpTraits = [] {
   for (auto Op : {OP_BFI, OP_BFXIL, OP_BFE, OP_SBFE, OP_AND}) {
     Ret[Op] |= TRAIT_PATTERN;
   }
-  for (auto Op : {OP_COPY,         OP_BFE,         OP_SBFE,         OP_BFI,          OP_BFXIL,        OP_AND,       OP_OR,
-                  OP_ANDN,         OP_XOR,         OP_NOT,          OP_ADD,          OP_SUB,          OP_MUL,       OP_UMUL,
-                  OP_NEG,          OP_ADDSHIFT,    OP_SUBSHIFT,     OP_ANDSHIFT,     OP_XORSHIFT,     OP_XORNSHIFT, OP_ORLSHL,
-                  OP_ORLSHR,       OP_LSHL,        OP_LSHR,         OP_ASHR,         OP_ROR,          OP_EXTR,      OP_SHIFTFLAGS,
-                  OP_UMULL,        OP_SMULL,       OP_VCASTFROMGPR, OP_VINSGPR,      OP_STOREPF,      OP_STOREAF,   OP_CONDJUMP,
-                  OP_STORECONTEXT, OP_NZCVSELECT,  OP_SELECT,       OP_PARITY,       OP_ADDNZCV,      OP_SUBNZCV,   OP_TESTNZ,
-                  OP_TESTZ,        OP_SETSMALLNZV, OP_ADDWITHFLAGS, OP_SUBWITHFLAGS, OP_ANDWITHFLAGS, OP_STOREMEM,  OP_STOREMEMTSO}) {
+  for (auto Op :
+       {OP_COPY,     OP_BFE,        OP_SBFE,     OP_BFI,        OP_BFXIL,        OP_AND,          OP_OR,           OP_ANDN,
+        OP_XOR,      OP_NOT,        OP_ADD,      OP_SUB,        OP_MUL,          OP_UMUL,         OP_NEG,          OP_ADDSHIFT,
+        OP_SUBSHIFT, OP_ANDSHIFT,   OP_XORSHIFT, OP_XORNSHIFT,  OP_ORLSHL,       OP_ORLSHR,       OP_LSHL,         OP_LSHR,
+        OP_ASHR,     OP_ROR,        OP_EXTR,     OP_SHIFTFLAGS, OP_UMULL,        OP_SMULL,        OP_VCASTFROMGPR, OP_VINSGPR,
+        OP_STOREPF,  OP_STOREAF,    OP_CONDJUMP, OP_SWITCHJUMP, OP_STORECONTEXT, OP_NZCVSELECT,   OP_SELECT,       OP_PARITY,
+        OP_ADDNZCV,  OP_SUBNZCV,    OP_TESTNZ,   OP_TESTZ,      OP_SETSMALLNZV,  OP_ADDWITHFLAGS, OP_SUBWITHFLAGS, OP_ANDWITHFLAGS,
+        OP_STOREMEM, OP_STOREMEMTSO}) {
     Ret[Op] |= TRAIT_DEMAND;
   }
   for (size_t Op = 0; Op < Ret.size(); ++Op) {
@@ -742,6 +743,9 @@ uint64_t ComputeArgDemand(const IRListView& CurrentIR, const IROp_Header* Op, ui
     }
     return ~0ULL;
   }
+
+  case OP_SWITCHJUMP:
+    return (ArgIdx == IROp_SwitchJump::Index_Index) ? SizeMask(Op->Size == OpSize::i32Bit ? OpSize::i32Bit : OpSize::i64Bit) : ~0ULL;
 
   case OP_STORECONTEXT: {
     const auto* Store = Op->C<IROp_StoreContext>();

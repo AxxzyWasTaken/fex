@@ -21,6 +21,8 @@ $end_info$
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/Utils/MathUtils.h>
 
+#include <bit>
+
 namespace FEXCore::CPU {
 
 DEF_OP(CallbackReturn) {
@@ -585,6 +587,45 @@ DEF_OP(CondJump) {
 
   EnsureAFPForTarget(FallthroughBlock);
   PendingTargetLabel = JumpTarget(FallthroughBlock);
+}
+
+DEF_OP(SwitchJump) {
+  const auto* Op = IROp->C<IR::IROp_SwitchJump>();
+  const auto Targets = IR->GetSwitchJumpTargets(Op);
+  LOGMAN_THROW_A_FMT(Op->Count >= 2 && Op->Count <= 64, "SwitchJump: Invalid case count {}", Op->Count);
+  LOGMAN_THROW_A_FMT(IsGPR(Op->Index), "SwitchJump: Expected GPR index");
+
+  EnsureAFPForTarget(Op->FallbackBlock);
+  for (const auto Target : Targets) {
+    EnsureAFPForTarget(Target);
+  }
+
+  const auto IdxReg = GetReg(Op->Index);
+  const auto EmitSize = Op->Header.Size == IR::OpSize::i32Bit ? ARMEmitter::Size::i32Bit : ARMEmitter::Size::i64Bit;
+  const uint32_t Pow2 = std::bit_ceil<uint32_t>(Op->Count);
+  const uint32_t Shift = std::countr_zero(Pow2);
+  auto* const FallbackLabel = JumpTarget(Op->FallbackBlock);
+
+  // Flag-preserving bounds guard: any index >= Pow2 branches to FallbackBlock.
+  lsr(EmitSize, TMP1, IdxReg, Shift);
+  cbnz_OrRestart(EmitSize, TMP1, FallbackLabel);
+
+  // PC-relative branch trampoline table of Pow2 single-instruction 4-byte `b` entries.
+  ARMEmitter::ForwardLabel TableLabel;
+  const auto AdrRes = adr(TMP1, &TableLabel);
+  LOGMAN_THROW_A_FMT(AdrRes == ARMEmitter::BranchEncodeSucceeded::Success, "SwitchJump: adr to adjacent table failed");
+  if (EmitSize == ARMEmitter::Size::i64Bit) {
+    add(ARMEmitter::Size::i64Bit, TMP1, TMP1, IdxReg, ARMEmitter::ShiftType::LSL, 2);
+  } else {
+    add(ARMEmitter::Size::i64Bit, TMP1, TMP1, IdxReg, ARMEmitter::ExtendedType::UXTW, 2);
+  }
+  br(TMP1);
+
+  BindOrRestart(&TableLabel);
+  for (uint32_t i = 0; i < Pow2; ++i) {
+    auto* const SlotLabel = i < Op->Count ? JumpTarget(Targets[i]) : FallbackLabel;
+    b_OrRestart(SlotLabel);
+  }
 }
 
 DEF_OP(Syscall) {

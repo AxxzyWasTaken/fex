@@ -446,6 +446,23 @@ void Dump(fextl::ostringstream* out, const IRListView* IR) {
 
 #define IROP_ARGPRINTER_HELPER
 #include <FEXCore/IR/IRDefines.inc>
+      case IROps::OP_SWITCHJUMP: {
+        const auto* Op = IROp->C<IR::IROp_SwitchJump>();
+        *out << " ";
+        PrintArg(out, IR, Op->Index);
+        *out << ", ";
+        PrintArg(out, IR, Op->FallbackBlock);
+        *out << ", [";
+        const auto Targets = IR->GetSwitchJumpTargets(Op);
+        for (size_t i = 0; i < Targets.size(); ++i) {
+          if (i != 0) {
+            *out << ", ";
+          }
+          PrintArg(out, IR, Targets[i]);
+        }
+        *out << "]";
+        break;
+      }
       default: *out << "<Unknown Args>"; break;
       }
 

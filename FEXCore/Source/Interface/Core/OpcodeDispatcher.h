@@ -174,11 +174,37 @@ public:
 
     // Need to clear any named constants that were cached.
     ClearCachedNamedConstants();
+
+    CurrentBlockSwitchTable = nullptr;
+    CapturedSwitchIndex = nullptr;
+    CapturedSwitchBase = nullptr;
+    CapturedSwitchBlock = nullptr;
   }
 
   // The guest instructions of the block that is dispatched next, for decisions that depend on what follows.
   void SetGuestBlock(std::span<const X86Tables::DecodedInst> Instructions) {
     GuestBlock = Instructions;
+  }
+
+  void SetBlockSwitchTable(const FEXCore::Frontend::Decoder::SwitchJumpTable* Table) {
+    CurrentBlockSwitchTable = Table;
+    CapturedSwitchIndex = nullptr;
+    CapturedSwitchBase = nullptr;
+    CapturedSwitchBlock = nullptr;
+  }
+
+  void CaptureSwitchOperands() {
+    if (!CurrentBlockSwitchTable) {
+      return;
+    }
+    if (CurrentBlockSwitchTable->IndexOverwrittenBeforeJmp) {
+      CapturedSwitchIndex = LoadGPRRegister(CurrentBlockSwitchTable->IndexReg);
+      CapturedSwitchBlock = CurrentCodeBlock;
+    }
+    if (CurrentBlockSwitchTable->GuardBaseReg != FEXCore::X86State::REG_INVALID && CurrentBlockSwitchTable->BaseOverwrittenBeforeJmp) {
+      CapturedSwitchBase = LoadGPRRegister(CurrentBlockSwitchTable->GuardBaseReg);
+      CapturedSwitchBlock = CurrentCodeBlock;
+    }
   }
 
   IRPair<IROp_Jump> Jump() {
@@ -211,6 +237,10 @@ public:
     auto InlineConst = _InlineConstant(Bit);
     auto Cond = Set ? CondClass::TSTNZ : CondClass::TSTZ;
     return _CondJump(Src, InlineConst, InvalidNode, InvalidNode, Cond, OpSize::iInvalid, false);
+  }
+  IRPair<IROp_SwitchJump> SwitchJump(IR::OpSize Size, Ref Index, Ref FallbackBlock, uint32_t TableOffset, uint16_t Count) {
+    FlushRegisterCache();
+    return _SwitchJump(Size, Index, FallbackBlock, TableOffset, Count);
   }
   IRPair<IROp_ExitFunction> ExitFunction(Ref NewRIP, BranchHint Hint = BranchHint::None) {
     FlushRegisterCache();
@@ -2843,6 +2873,10 @@ private:
   } DotProductCheck {};
 
   std::span<const X86Tables::DecodedInst> GuestBlock {};
+  const FEXCore::Frontend::Decoder::SwitchJumpTable* CurrentBlockSwitchTable {};
+  Ref CapturedSwitchIndex {};
+  Ref CapturedSwitchBase {};
+  Ref CapturedSwitchBlock {};
 
   AddrBaseCache AddrCache {};
 

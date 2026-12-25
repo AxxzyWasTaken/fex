@@ -119,10 +119,10 @@ struct BlockLayoutState {
     uint32_t WalkStamp;          // 52..55 (local per-call BFS stamp)
     uint32_t UnplacedPreds;      // 56..59
     uint16_t LoopDepth;          // 60..61
-    uint8_t NumSuccs       : 2;  // 62 (0..2)
+    uint8_t NumSuccs       : 2;  // 62 (0..2 when HasSwitchSuccs == 0)
     uint8_t PlaceState     : 3;  // 62 (0: unready, 1: HotReady, 2: ExitReady, 3: ColdReady, 4: placed)
     uint8_t IsBackEdgeMask : 2;  // 62 (bit i set iff edge -> Succs[i] is a DFS backedge)
-    uint8_t _Pad           : 1;  // 62
+    uint8_t HasSwitchSuccs : 1;  // 62 (1 iff Succs = {SwitchSuccBegin, SwitchSuccCount})
     uint8_t Flags;               // 63 (FLAG_* bitmask)
   };
   static_assert(sizeof(BlockData) == 64);
@@ -130,7 +130,7 @@ struct BlockLayoutState {
 
   struct DfsFrame {
     uint32_t BlockID;
-    uint8_t ChildIdx;
+    uint32_t ChildIdx;
   };
 
   struct BackEdgeEntry {
@@ -156,6 +156,8 @@ struct BlockLayoutState {
   fextl::vector<uint32_t> HotReady;
   fextl::vector<uint32_t> ExitReady;
   fextl::vector<uint32_t> ColdReady;
+  fextl::vector<uint32_t> SwitchSuccs;
+  fextl::vector<uint8_t> SwitchBackEdges;
 };
 
 inline void ComputeBlockLayoutOrder(const IR::IRListView& IR, BlockLayoutState& Out) {
@@ -214,6 +216,25 @@ inline void ComputeBlockLayoutOrder(const IR::IRListView& IR, BlockLayoutState& 
 
   uint32_t EntryID = BlockLayoutState::InvalidBlockID;
   uint32_t RawIdx = 0;
+  Out.SwitchSuccs.clear();
+  Out.SwitchBackEdges.clear();
+
+  auto GetNumSuccs = [](const BlockLayoutState::BlockData& Info) -> uint32_t {
+    return Info.HasSwitchSuccs ? Info.Succs[1] : Info.NumSuccs;
+  };
+  auto GetSucc = [&](const BlockLayoutState::BlockData& Info, uint32_t Idx) -> uint32_t {
+    return Info.HasSwitchSuccs ? Out.SwitchSuccs[Info.Succs[0] + Idx] : Info.Succs[Idx];
+  };
+  auto IsBackEdge = [&](const BlockLayoutState::BlockData& Info, uint32_t Idx) -> bool {
+    return Info.HasSwitchSuccs ? (Out.SwitchBackEdges[Info.Succs[0] + Idx] != 0) : ((Info.IsBackEdgeMask & (1U << Idx)) != 0);
+  };
+  auto MarkBackEdge = [&](BlockLayoutState::BlockData& Info, uint32_t Idx) {
+    if (Info.HasSwitchSuccs) {
+      Out.SwitchBackEdges[Info.Succs[0] + Idx] = 1;
+    } else {
+      Info.IsBackEdgeMask |= static_cast<uint8_t>(1U << Idx);
+    }
+  };
 
   for (auto [BlockNode, BlockHeader] : IR.GetBlocks()) {
     auto* BlockOp = BlockHeader->CW<IR::IROp_CodeBlock>();
@@ -285,6 +306,30 @@ inline void ComputeBlockLayoutOrder(const IR::IRListView& IR, BlockLayoutState& 
           Info.Flags |= BlockLayoutState::FLAG_SELF_LOOP;
         }
       }
+    } else if (ExitOp->Op == IR::OP_SWITCHJUMP) {
+      const auto* SwitchOp = ExitOp->C<IR::IROp_SwitchJump>();
+      const uint32_t Begin = static_cast<uint32_t>(Out.SwitchSuccs.size());
+      auto AddSwitchSucc = [&](uint32_t TargetID) {
+        if (TargetID == ID) {
+          Info.Flags |= BlockLayoutState::FLAG_SELF_LOOP;
+        }
+        for (uint32_t i = Begin; i < Out.SwitchSuccs.size(); ++i) {
+          if (Out.SwitchSuccs[i] == TargetID) {
+            return;
+          }
+        }
+        Out.SwitchSuccs.push_back(TargetID);
+      };
+      for (const auto Target : IR.GetSwitchJumpTargets(SwitchOp)) {
+        AddSwitchSucc(IR.GetOp<IR::IROp_CodeBlock>(Target)->ID);
+      }
+      AddSwitchSucc(IR.GetOp<IR::IROp_CodeBlock>(SwitchOp->FallbackBlock)->ID);
+      const uint32_t Count = static_cast<uint32_t>(Out.SwitchSuccs.size()) - Begin;
+      Out.SwitchBackEdges.resize(Out.SwitchSuccs.size(), 0);
+      Info.HasSwitchSuccs = 1;
+      Info.Succs[0] = Begin;
+      Info.Succs[1] = Count;
+      Info.FallthroughSucc = Count > 0 ? Out.SwitchSuccs[Begin] : BlockLayoutState::InvalidBlockID;
     } else if (ExitOp->Op == IR::OP_EXITFUNCTION) {
       const auto* ExitFn = ExitOp->C<IR::IROp_ExitFunction>();
       if (ExitFn->Hint == IR::BranchHint::Call && !ExitFn->CallReturnBlock.IsInvalid()) {
@@ -336,9 +381,9 @@ inline void ComputeBlockLayoutOrder(const IR::IRListView& IR, BlockLayoutState& 
     const uint32_t U = Frame.BlockID;
     auto& UInfo = Blocks[U];
 
-    if (Frame.ChildIdx < UInfo.NumSuccs) {
-      const uint8_t EdgeIdx = Frame.ChildIdx++;
-      const uint32_t V = UInfo.Succs[EdgeIdx];
+    if (Frame.ChildIdx < GetNumSuccs(UInfo)) {
+      const uint32_t EdgeIdx = Frame.ChildIdx++;
+      const uint32_t V = GetSucc(UInfo, EdgeIdx);
       auto& VInfo = Blocks[V];
       if (VInfo.Tin == 0) {
         const uint32_t VTin = NextTin++;
@@ -349,7 +394,7 @@ inline void ComputeBlockLayoutOrder(const IR::IRListView& IR, BlockLayoutState& 
         Out.DfsStack.push_back({V, 0});
       } else {
         if ((VInfo.Flags & BlockLayoutState::FLAG_ON_DFS_STACK) != 0) {
-          UInfo.IsBackEdgeMask |= static_cast<uint8_t>(1U << EdgeIdx);
+          MarkBackEdge(UInfo, EdgeIdx);
           if (VInfo.HeaderBackEdgeHead == 0) {
             Out.UniqueHeaders.push_back(V);
           }
@@ -411,8 +456,8 @@ inline void ComputeBlockLayoutOrder(const IR::IRListView& IR, BlockLayoutState& 
         continue;
       }
       const uint32_t UScc = UInfo.BlockScc;
-      for (uint8_t i = 0; i < UInfo.NumSuccs; ++i) {
-        const uint32_t V = UInfo.Succs[i];
+      for (uint32_t i = 0, N = GetNumSuccs(UInfo); i < N; ++i) {
+        const uint32_t V = GetSucc(UInfo, i);
         auto& VInfo = Blocks[V];
         if (VInfo.BlockScc == UScc) {
           Out.PredEdges.push_back({U, VInfo.PredHead});
@@ -479,11 +524,10 @@ inline void ComputeBlockLayoutOrder(const IR::IRListView& IR, BlockLayoutState& 
   // and simultaneously accumulate non-backedge in-degrees (UnplacedPreds) for Stage 4.
   for (uint32_t U : Out.PostOrder) {
     auto& UInfo = Blocks[U];
-    const uint8_t NumSuccs = UInfo.NumSuccs;
-    const uint8_t BackMask = UInfo.IsBackEdgeMask;
-    for (uint8_t i = 0; i < NumSuccs; ++i) {
-      if ((BackMask & (1U << i)) == 0) {
-        ++Blocks[UInfo.Succs[i]].UnplacedPreds;
+    const uint32_t NumSuccs = GetNumSuccs(UInfo);
+    for (uint32_t i = 0; i < NumSuccs; ++i) {
+      if (!IsBackEdge(UInfo, i)) {
+        ++Blocks[GetSucc(UInfo, i)].UnplacedPreds;
       }
     }
 
@@ -495,8 +539,8 @@ inline void ComputeBlockLayoutOrder(const IR::IRListView& IR, BlockLayoutState& 
     if (NumSuccs > 0) {
       bool AllSuccsHardCold = true;
       bool AnySuccReachesLoop = false;
-      for (uint8_t i = 0; i < NumSuccs; ++i) {
-        const uint8_t VFlags = Blocks[UInfo.Succs[i]].Flags;
+      for (uint32_t i = 0; i < NumSuccs; ++i) {
+        const uint8_t VFlags = Blocks[GetSucc(UInfo, i)].Flags;
         AllSuccsHardCold &= ((VFlags & BlockLayoutState::FLAG_HARD_COLD) != 0);
         AnySuccReachesLoop |= ((VFlags & BlockLayoutState::FLAG_REACHES_LOOP) != 0);
       }
@@ -550,11 +594,10 @@ inline void ComputeBlockLayoutOrder(const IR::IRListView& IR, BlockLayoutState& 
     Out.OrderedBlocks.push_back({UInfo.Node, UInfo.BlockOp});
     Out.LayoutPos[U] = Pos;
 
-    const uint8_t NumSuccs = UInfo.NumSuccs;
-    const uint8_t BackMask = UInfo.IsBackEdgeMask;
-    for (uint8_t i = 0; i < NumSuccs; ++i) {
-      if ((BackMask & (1U << i)) == 0) {
-        const uint32_t V = UInfo.Succs[i];
+    const uint32_t NumSuccs = GetNumSuccs(UInfo);
+    for (uint32_t i = 0; i < NumSuccs; ++i) {
+      if (!IsBackEdge(UInfo, i)) {
+        const uint32_t V = GetSucc(UInfo, i);
         if (--Blocks[V].UnplacedPreds == 0) {
           EnqueueReady(V);
         }
@@ -568,20 +611,21 @@ inline void ComputeBlockLayoutOrder(const IR::IRListView& IR, BlockLayoutState& 
   while (true) {
     const uint32_t Prev = Out.OrderedBlocks.back().BlockOp->ID;
     const auto& PrevInfo = Blocks[Prev];
+    const uint32_t PrevNumSuccs = GetNumSuccs(PrevInfo);
     uint32_t Chosen = BlockLayoutState::InvalidBlockID;
 
     // 1. If no in-loop block is waiting and Prev's sole remaining forward successor is a ready
     //    0-byte forwarding jump block (or a ready normal exit when no loop-reaching hot block is
     //    waiting), place it immediately to eliminate unconditional branches and avoid stranding
     //    empty forwarding blocks before a merge target.
-    if (InLoopReadyCount == 0 && PrevInfo.NumSuccs > 0) {
+    if (InLoopReadyCount == 0 && PrevNumSuccs > 0) {
       uint32_t Candidate = BlockLayoutState::InvalidBlockID;
       uint32_t UnplacedNonBackCount = 0;
-      for (uint8_t i = 0; i < PrevInfo.NumSuccs; ++i) {
-        if ((PrevInfo.IsBackEdgeMask & (1U << i)) != 0) {
+      for (uint32_t i = 0; i < PrevNumSuccs; ++i) {
+        if (IsBackEdge(PrevInfo, i)) {
           continue;
         }
-        const uint32_t V = PrevInfo.Succs[i];
+        const uint32_t V = GetSucc(PrevInfo, i);
         if (Blocks[V].PlaceState != 4) {
           ++UnplacedNonBackCount;
           Candidate = V;
@@ -614,7 +658,12 @@ inline void ComputeBlockLayoutOrder(const IR::IRListView& IR, BlockLayoutState& 
         Out.HotReady.pop_back();
       } else {
         auto IsDirectSucc = [&](uint32_t Cand) -> bool {
-          return (PrevInfo.NumSuccs >= 1 && PrevInfo.Succs[0] == Cand) || (PrevInfo.NumSuccs == 2 && PrevInfo.Succs[1] == Cand);
+          for (uint32_t i = 0; i < PrevNumSuccs; ++i) {
+            if (GetSucc(PrevInfo, i) == Cand) {
+              return true;
+            }
+          }
+          return false;
         };
         auto IsBetter = [&](uint32_t A, uint32_t B) -> bool {
           const auto& AInfo = Blocks[A];
@@ -632,8 +681,8 @@ inline void ComputeBlockLayoutOrder(const IR::IRListView& IR, BlockLayoutState& 
           if (ADirect != BDirect) {
             return ADirect;
           }
-          const bool AFall = (PrevInfo.NumSuccs > 0 && PrevInfo.FallthroughSucc == A);
-          const bool BFall = (PrevInfo.NumSuccs > 0 && PrevInfo.FallthroughSucc == B);
+          const bool AFall = (PrevNumSuccs > 0 && PrevInfo.FallthroughSucc == A);
+          const bool BFall = (PrevNumSuccs > 0 && PrevInfo.FallthroughSucc == B);
           if (AFall != BFall) {
             return AFall;
           }
@@ -664,8 +713,8 @@ inline void ComputeBlockLayoutOrder(const IR::IRListView& IR, BlockLayoutState& 
 
     // 3. No hot blocks left: prefer a direct normal-exit successor of Prev (Fallthrough first), else FIFO ExitReady.
     if (Chosen == BlockLayoutState::InvalidBlockID) {
-      for (uint8_t i = 0; i < PrevInfo.NumSuccs; ++i) {
-        const uint32_t V = PrevInfo.Succs[i];
+      for (uint32_t i = 0; i < PrevNumSuccs; ++i) {
+        const uint32_t V = GetSucc(PrevInfo, i);
         if (Blocks[V].PlaceState == 2) {
           Chosen = V;
           break;

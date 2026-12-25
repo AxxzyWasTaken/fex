@@ -79,6 +79,8 @@ void IRValidation::Run(IREmitter* IREmit) {
     // We only allow defs local to a single block, so clear live set per block
     NodeIsLive.MemClear(Count);
 
+    size_t MaxSuccessors = 2;
+
     for (auto [CodeNode, IROp] : CurrentIR.GetCode(BlockNode)) {
       const auto ID = CurrentIR.GetID(CodeNode);
       const auto OpSize = IROp->Size;
@@ -199,15 +201,51 @@ void IRValidation::Run(IREmitter* IREmit) {
         }
         break;
       }
+      case IR::OP_SWITCHJUMP: {
+        auto Op = IROp->C<IR::IROp_SwitchJump>();
+        if (Op->Count < 2 || Op->Count > 64) {
+          HadError = true;
+          Errors << "SwitchJump %" << ID << ": Invalid case count " << Op->Count << std::endl;
+          break;
+        }
+        const size_t Offset = Op->TableOffset;
+        const size_t Bytes = static_cast<size_t>(Op->Count) * sizeof(OrderedNodeWrapper);
+        if ((Offset % alignof(OrderedNodeWrapper)) != 0 || Offset > CurrentIR.GetDataSize() || Bytes > CurrentIR.GetDataSize() - Offset) {
+          HadError = true;
+          Errors << "SwitchJump %" << ID << ": Target table out of bounds" << std::endl;
+          break;
+        }
+
+        MaxSuccessors = 1 + static_cast<size_t>(Op->Count);
+
+        auto ValidateTarget = [&](OrderedNodeWrapper Target, const char* Label) {
+          OrderedNode* TargetNode = CurrentIR.GetNode(Target);
+          CurrentBlock->Successors.emplace_back(TargetNode);
+          const FEXCore::IR::IROp_Header* TargetOp = CurrentIR.GetOp<IROp_Header>(TargetNode);
+          if (TargetOp->Op != OP_CODEBLOCK) {
+            HadError = true;
+            Errors << "SwitchJump %" << ID << ": " << Label << " jumps to Op that isn't the beginning of a block" << std::endl;
+          } else {
+            auto Block = OffsetToBlockMap.try_emplace(Target.ID()).first;
+            Block->second.Predecessors.emplace_back(BlockNode);
+          }
+        };
+
+        ValidateTarget(Op->FallbackBlock, "FallbackBlock");
+        for (const auto Target : CurrentIR.GetSwitchJumpTargets(Op)) {
+          ValidateTarget(Target, "CaseTarget");
+        }
+        break;
+      }
       default:
         // LOGMAN_MSG_A_FMT("Unknown IR Op: {}({})", IROp->Op, FEXCore::IR::GetName(IROp->Op));
         break;
       }
     }
 
-    // Blocks can only have zero (Exit), 1 (Unconditional branch) or 2 (Conditional) successors
+    // Blocks can only have zero (Exit), 1 (Unconditional branch), 2 (Conditional), or 1 + Count (SwitchJump) successors
     size_t NumSuccessors = CurrentBlock->Successors.size();
-    if (NumSuccessors > 2) {
+    if (NumSuccessors > MaxSuccessors) {
       HadError = true;
       Errors << "%" << BlockID << " Has " << NumSuccessors << " successors which is too many" << std::endl;
     }

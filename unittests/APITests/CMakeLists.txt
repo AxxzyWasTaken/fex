@@ -44,6 +44,7 @@ set(TESTS
   Shebang
   StringUtils
   SuspendAllThreads
+  SwitchJumpTable
   TinyLeafInline
   TPauseAndHBC
   TwoSteps
@@ -157,6 +158,7 @@ target_include_directories(PatchableDataMasks PRIVATE "${CMAKE_SOURCE_DIR}/FEXCo
 target_include_directories(PinnedVectorState PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(RetpolineLowering PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(RIPAnchorAndCfinv PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(SwitchJumpTable PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(TinyLeafInline PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(TPauseAndHBC PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(TwoSteps PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
@@ -175,6 +177,7 @@ if (ENABLE_VIXL_DISASSEMBLER OR ENABLE_VIXL_SIMULATOR)
   target_link_libraries(LocalMemoryForwarding PRIVATE vixl::vixl)
   target_link_libraries(LoopUnroll PRIVATE vixl::vixl)
   target_link_libraries(PatchableDataMasks PRIVATE vixl::vixl)
+  target_link_libraries(SwitchJumpTable PRIVATE vixl::vixl)
   target_link_libraries(VectorMemPair PRIVATE vixl::vixl)
 endif()
 if (ENABLE_VIXL_SIMULATOR)
@@ -185,6 +188,7 @@ if (ENABLE_VIXL_SIMULATOR)
   target_compile_definitions(ColdBranchStubs PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(LocalMemoryForwarding PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(LoopUnroll PRIVATE VIXL_SIMULATOR=1)
+  target_compile_definitions(SwitchJumpTable PRIVATE VIXL_SIMULATOR=1)
 endif()
 
 add_custom_target(api_tests

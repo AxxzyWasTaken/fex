@@ -111,7 +111,71 @@ bool InvalidationTracker::IntersectsExecutable(uint64_t Address, uint64_t Size) 
   }
 
   std::shared_lock Lock(IntervalsLock);
-  return XIntervals.Intersect(Range) || RefusedIntervals.Intersect(Range);
+  return XIntervals.Intersect(Range) || RefusedIntervals.Intersect(Range) || ReadOnlyTableIntervals.Intersect(Range);
+}
+
+bool InvalidationTracker::IsRangeReadOnly(uint64_t Address, uint64_t Size, uint64_t CodeAddress, bool* SameImageSection) {
+  if (SameImageSection) {
+    *SameImageSection = false;
+  }
+  if (Size == 0 || Address + Size < Address) {
+    return false;
+  }
+
+  const auto TableRange = FEXCore::WinInvalidation::AlignPageRange(Address, Size);
+  if (TableRange.Offset == TableRange.End) {
+    return false;
+  }
+
+  MEMORY_BASIC_INFORMATION CodeInfo {};
+  bool HasCodeImage = false;
+  if (CodeAddress != 0 && VirtualQuery(reinterpret_cast<LPCVOID>(CodeAddress), &CodeInfo, sizeof(CodeInfo)) &&
+      CodeInfo.State == MEM_COMMIT && CodeInfo.Type == MEM_IMAGE && CodeInfo.AllocationBase != nullptr) {
+    HasCodeImage = true;
+  }
+
+  bool AllSameImage = HasCodeImage;
+  const uint64_t End = Address + Size;
+  uint64_t Cur = Address;
+  while (Cur < End) {
+    MEMORY_BASIC_INFORMATION Info {};
+    if (!VirtualQuery(reinterpret_cast<LPCVOID>(Cur), &Info, sizeof(Info))) {
+      return false;
+    }
+    const ULONG BaseProt = Info.Protect & 0xFF;
+    const bool PureReadOnly = (BaseProt == PAGE_READONLY || BaseProt == PAGE_EXECUTE_READ);
+    const bool HasSpecialFlags = (Info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0;
+    const bool IsPrivateOrImage = (Info.Type == MEM_IMAGE || Info.Type == MEM_PRIVATE);
+    if (Info.State != MEM_COMMIT || !PureReadOnly || HasSpecialFlags || !IsPrivateOrImage) {
+      return false;
+    }
+    if (AllSameImage && (Info.Type != MEM_IMAGE || Info.AllocationBase != CodeInfo.AllocationBase)) {
+      AllSameImage = false;
+    }
+    const uint64_t RegionEnd = reinterpret_cast<uint64_t>(Info.BaseAddress) + Info.RegionSize;
+    if (RegionEnd <= Cur) {
+      return false;
+    }
+    Cur = std::min(RegionEnd, End);
+  }
+
+  {
+    std::unique_lock Lock(IntervalsLock);
+    // Reject trapped RWX or inline-SMC pages whose host protection may temporarily look read-only.
+    if (RWXIntervals.Intersect(TableRange) || InlineSMCIntervals.Intersect(TableRange) ||
+        (UnmappingSection.End != UnmappingSection.Offset && TableRange.Offset < UnmappingSection.End && TableRange.End > UnmappingSection.Offset)) {
+      return false;
+    }
+    const auto XQuery = XIntervals.Query(TableRange.Offset);
+    if (!XQuery.Enclosed || XQuery.Interval.End < TableRange.End) {
+      ReadOnlyTableIntervals.Insert(TableRange);
+    }
+  }
+
+  if (SameImageSection) {
+    *SameImageSection = AllSameImage;
+  }
+  return true;
 }
 
 void InvalidationTracker::ClearSMCFaultTrackerRangeLocked(uint64_t Base, uint64_t End) {
@@ -261,6 +325,9 @@ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, u
 
     if (InsertIfExecutableLocked(ProtInterval, Prot)) {
       RefusedIntervals.Remove(ProtInterval);
+      if (ProtIsWritable(Prot) || (Prot & (PAGE_GUARD | PAGE_NOACCESS)) != 0) {
+        ReadOnlyTableIntervals.Remove(ProtInterval);
+      }
       if (HostPageSize > FEXCore::Utils::FEX_PAGE_SIZE) {
         const auto HostInterval = FEXCore::WinInvalidation::AlignPageRange(Address, Size, HostPageSize);
         if (RWXIntervals.Intersect(HostInterval)) {
@@ -277,6 +344,7 @@ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, u
       if (DEPDisabled) {
         DEPPromotedIntervals.Remove(ProtInterval);
       }
+      ReadOnlyTableIntervals.Remove(ProtInterval);
       if (HostPageSize > FEXCore::Utils::FEX_PAGE_SIZE) {
         const auto HostInterval = FEXCore::WinInvalidation::AlignPageRange(Address, Size, HostPageSize);
         if (RWXIntervals.Intersect(HostInterval)) {
@@ -284,6 +352,19 @@ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, u
         }
       }
       return true;
+    } else if (ReadOnlyTableIntervals.Intersect(ProtInterval)) {
+      const ULONG BaseProt = Prot & 0xFF;
+      const bool StillPureReadOnly = (BaseProt == PAGE_READONLY || BaseProt == PAGE_EXECUTE_READ) && (Prot & (PAGE_GUARD | PAGE_NOACCESS)) == 0;
+      if (!StillPureReadOnly) {
+        ReadOnlyTableIntervals.Remove(ProtInterval);
+        if (HostPageSize > FEXCore::Utils::FEX_PAGE_SIZE) {
+          const auto HostInterval = FEXCore::WinInvalidation::AlignPageRange(Address, Size, HostPageSize);
+          if (RWXIntervals.Intersect(HostInterval)) {
+            InvalidateRange = HostInterval;
+          }
+        }
+        return true;
+      }
     }
 
     return false;
@@ -309,6 +390,7 @@ void InvalidationTracker::HandleProcessExecuteFlagsChange(ULONG Flags) {
 
   // All code is invalidated below.
   RefusedIntervals.Clear();
+  ReadOnlyTableIntervals.Clear();
 
   if (DisableDEP) {
     DEPPromotedIntervals.Clear();
@@ -478,6 +560,7 @@ InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::Inva
     ClearSMCFaultTrackerRangeLocked(SectionBase, SectionBase + SectionSize);
     DEPPromotedIntervals.Remove({SectionBase, SectionBase + SectionSize});
     RefusedIntervals.Remove({SectionBase, SectionBase + SectionSize});
+    ReadOnlyTableIntervals.Remove({SectionBase, SectionBase + SectionSize});
     UnmappingSection = {SectionBase, SectionBase + SectionSize};
     if (HostPageSize > FEXCore::Utils::FEX_PAGE_SIZE && SectionSize != 0) {
       const auto HostRange = FEXCore::WinInvalidation::AlignPageRange(SectionBase, SectionSize, HostPageSize);
@@ -524,6 +607,7 @@ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t S
     ClearSMCFaultTrackerRangeLocked(Range.Offset, Range.End);
     DEPPromotedIntervals.Remove(Range);
     RefusedIntervals.Remove(Range);
+    ReadOnlyTableIntervals.Remove(Range);
     if (HostPageSize > FEXCore::Utils::FEX_PAGE_SIZE && Address != 0) {
       const auto HostRange = FEXCore::WinInvalidation::AlignPageRange(Address, Size, HostPageSize);
       if (RWXIntervals.Intersect(HostRange)) {

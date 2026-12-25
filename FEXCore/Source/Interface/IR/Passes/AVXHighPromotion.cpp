@@ -93,7 +93,10 @@ namespace {
     IROp_CodeBlock* Op {};
     Ref Terminator {};
 
-    std::array<uint32_t, 2> Succ {NoBlock, NoBlock};
+    // Its part of AVXHighPromotion::SuccTargets. When HasFallthrough is true, index 0 is the fallthrough target.
+    uint32_t SuccBegin {};
+    uint16_t NumSuccs {};
+    bool HasFallthrough {};
 
     // Its part of AVXHighPromotion::Records.
     uint32_t FirstRecord {};
@@ -136,6 +139,8 @@ private:
   fextl::vector<BlockInfo> Blocks;
   // Block IDs in layout order.
   fextl::vector<uint32_t> Layout;
+  // Flat successor list indexed by BlockInfo::SuccBegin / NumSuccs.
+  fextl::vector<uint32_t> SuccTargets;
   // Few of the operations matter here, so they are only looked for once.
   fextl::vector<Record> Records;
   // Values that may have lost their last use.
@@ -169,6 +174,9 @@ private:
 
   std::span<Record> RecordsOf(const BlockInfo& Block) {
     return {Records.data() + Block.FirstRecord, Block.NumRecords};
+  }
+  std::span<uint32_t> SuccsOf(const BlockInfo& Block) {
+    return {SuccTargets.data() + Block.SuccBegin, Block.NumSuccs};
   }
 
   Ref EmitZero() {
@@ -304,12 +312,25 @@ void AVXHighPromotion::AddBlock(Ref Node) {
   auto [Terminator, TermOp] = Last();
   Block.Terminator = Terminator;
 
+  Block.SuccBegin = static_cast<uint32_t>(SuccTargets.size());
   if (TermOp->Op == OP_JUMP) {
-    Block.Succ[0] = IR->GetOp<IROp_CodeBlock>(TermOp->C<IROp_Jump>()->TargetBlock)->ID;
+    SuccTargets.push_back(IR->GetOp<IROp_CodeBlock>(TermOp->C<IROp_Jump>()->TargetBlock)->ID);
+    Block.NumSuccs = 1;
+    Block.HasFallthrough = true;
   } else if (TermOp->Op == OP_CONDJUMP) {
     // The JIT falls through to the false block.
-    Block.Succ[0] = IR->GetOp<IROp_CodeBlock>(TermOp->C<IROp_CondJump>()->FalseBlock)->ID;
-    Block.Succ[1] = IR->GetOp<IROp_CodeBlock>(TermOp->C<IROp_CondJump>()->TrueBlock)->ID;
+    SuccTargets.push_back(IR->GetOp<IROp_CodeBlock>(TermOp->C<IROp_CondJump>()->FalseBlock)->ID);
+    SuccTargets.push_back(IR->GetOp<IROp_CodeBlock>(TermOp->C<IROp_CondJump>()->TrueBlock)->ID);
+    Block.NumSuccs = 2;
+    Block.HasFallthrough = true;
+  } else if (TermOp->Op == OP_SWITCHJUMP) {
+    const auto* Jump = TermOp->C<IROp_SwitchJump>();
+    SuccTargets.push_back(IR->GetOp<IROp_CodeBlock>(Jump->FallbackBlock)->ID);
+    for (const auto Target : IR->GetSwitchJumpTargets(Jump)) {
+      SuccTargets.push_back(IR->GetOp<IROp_CodeBlock>(Target)->ID);
+    }
+    Block.NumSuccs = static_cast<uint16_t>(1 + Jump->Count);
+    Block.HasFallthrough = false;
   }
 
   Block.FirstRecord = Records.size();
@@ -485,10 +506,8 @@ void AVXHighPromotion::RemoveUnusedValues() {
 void AVXHighPromotion::RemoveRedundantZeroes() {
   fextl::vector<uint8_t> HasPred(Blocks.size(), 0);
   for (const uint32_t ID : Layout) {
-    for (const uint32_t Succ : Blocks[ID].Succ) {
-      if (Succ != NoBlock) {
-        HasPred[Succ] = 1;
-      }
+    for (const uint32_t Succ : SuccsOf(Blocks[ID])) {
+      HasPred[Succ] = 1;
     }
   }
   for (const uint32_t ID : Layout) {
@@ -502,8 +521,8 @@ void AVXHighPromotion::RemoveRedundantZeroes() {
     for (const uint32_t ID : Layout) {
       const auto& Block = Blocks[ID];
       const SlotMask Out = (Block.ZeroIn & Block.ZeroKeep) | Block.ZeroGen;
-      for (const uint32_t Succ : Block.Succ) {
-        if (Succ != NoBlock && (Blocks[Succ].ZeroIn & ~Out)) {
+      for (const uint32_t Succ : SuccsOf(Block)) {
+        if (Blocks[Succ].ZeroIn & ~Out) {
           Blocks[Succ].ZeroIn &= Out;
           Changed = true;
         }
@@ -538,11 +557,9 @@ void AVXHighPromotion::RemoveDeadStores() {
     for (auto It = Layout.rbegin(); It != Layout.rend(); ++It) {
       auto& Block = Blocks[*It];
       // Everything is live when leaving the multiblock.
-      SlotMask Out = Block.Succ[0] == NoBlock ? 0 : AllSlots;
-      for (const uint32_t Succ : Block.Succ) {
-        if (Succ != NoBlock) {
-          Out &= Blocks[Succ].DeadIn;
-        }
+      SlotMask Out = Block.NumSuccs == 0 ? 0 : AllSlots;
+      for (const uint32_t Succ : SuccsOf(Block)) {
+        Out &= Blocks[Succ].DeadIn;
       }
 
       const SlotMask In = (Out & Block.DeadKeep) | Block.DeadGen;
@@ -600,9 +617,9 @@ void AVXHighPromotion::FindLoops(const fextl::vector<uint32_t>& Scope, fextl::ve
       const uint32_t ID = DFSStack.back().Block;
       auto& Block = Blocks[ID];
 
-      if (DFSStack.back().NextSucc < Block.Succ.size()) {
-        const uint32_t Succ = Block.Succ[DFSStack.back().NextSucc++];
-        if (Succ == NoBlock || Blocks[Succ].Scope != ScopeID) {
+      if (DFSStack.back().NextSucc < Block.NumSuccs) {
+        const uint32_t Succ = SuccTargets[Block.SuccBegin + DFSStack.back().NextSucc++];
+        if (Blocks[Succ].Scope != ScopeID) {
           continue;
         }
         if (Blocks[Succ].Index == 0) {
@@ -624,7 +641,9 @@ void AVXHighPromotion::FindLoops(const fextl::vector<uint32_t>& Scope, fextl::ve
         for (auto It = First; It != SCCStack.end(); ++It) {
           Blocks[*It].OnStack = false;
         }
-        if (SCCStack.end() - First > 1 || Block.Succ[0] == ID || Block.Succ[1] == ID) {
+        const auto Succs = SuccsOf(Block);
+        const bool HasSelfEdge = std::find(Succs.begin(), Succs.end(), ID) != Succs.end();
+        if (SCCStack.end() - First > 1 || HasSelfEdge) {
           Loops.emplace_back(First, SCCStack.end());
         }
         SCCStack.erase(First, SCCStack.end());
@@ -700,17 +719,25 @@ uint32_t AVXHighPromotion::CreateBlock(const LoopPins& Pins) {
   return ID;
 }
 
-// Edge is an index in to BlockInfo::Succ.
+// Edge is an index in to SuccsOf(Blocks[From]).
 void AVXHighPromotion::RetargetEdge(uint32_t From, uint32_t Edge, uint32_t To) {
   auto* TermOp = IR->GetOp<IROp_Header>(Blocks[From].Terminator);
   if (TermOp->Op == OP_JUMP) {
     IREmit->SetJumpTarget(TermOp->CW<IROp_Jump>(), Blocks[To].Node);
-  } else if (Edge == 0) {
-    IREmit->SetFalseJumpTarget(TermOp->CW<IROp_CondJump>(), Blocks[To].Node);
-  } else {
-    IREmit->SetTrueJumpTarget(TermOp->CW<IROp_CondJump>(), Blocks[To].Node);
+  } else if (TermOp->Op == OP_CONDJUMP) {
+    if (Edge == 0) {
+      IREmit->SetFalseJumpTarget(TermOp->CW<IROp_CondJump>(), Blocks[To].Node);
+    } else {
+      IREmit->SetTrueJumpTarget(TermOp->CW<IROp_CondJump>(), Blocks[To].Node);
+    }
+  } else if (TermOp->Op == OP_SWITCHJUMP) {
+    if (Edge == 0) {
+      IREmit->ReplaceNodeArgument(Blocks[From].Terminator, IROp_SwitchJump::FallbackBlock_Index, Blocks[To].Node);
+    } else {
+      IREmit->SetSwitchJumpTarget(TermOp->CW<IROp_SwitchJump>(), static_cast<uint16_t>(Edge - 1), Blocks[To].Node);
+    }
   }
-  Blocks[From].Succ[Edge] = To;
+  SuccTargets[Blocks[From].SuccBegin + Edge] = To;
 }
 
 // Routes every edge from outside of the loop to Header through a new block that prepares the upper halves.
@@ -730,7 +757,10 @@ void AVXHighPromotion::AddLoopEntry(uint32_t Header, SlotMask Clear, const LoopP
   auto Jump = IREmit->_Jump();
   IREmit->SetJumpTarget(Jump, Blocks[Header].Node);
   Blocks[Entry].Terminator = Jump;
-  Blocks[Entry].Succ[0] = Header;
+  Blocks[Entry].SuccBegin = static_cast<uint32_t>(SuccTargets.size());
+  SuccTargets.push_back(Header);
+  Blocks[Entry].NumSuccs = 1;
+  Blocks[Entry].HasFallthrough = true;
   Blocks[Entry].DeadIn = Blocks[Entry].DeadOut = Blocks[Header].DeadIn;
 
   auto* HeaderOp = Blocks[Header].Op;
@@ -762,8 +792,8 @@ void AVXHighPromotion::AddLoopEntry(uint32_t Header, SlotMask Clear, const LoopP
     if (InLoop(ID)) {
       continue;
     }
-    for (uint32_t Edge = 0; Edge < Block.Succ.size(); ++Edge) {
-      if (Block.Succ[Edge] == Header) {
+    for (uint32_t Edge = 0; Edge < Block.NumSuccs; ++Edge) {
+      if (SuccTargets[Block.SuccBegin + Edge] == Header) {
         if (IR->GetOp<IROp_Header>(Block.Terminator)->Op == OP_JUMP) {
           JumpPred = ID;
         }
@@ -776,7 +806,7 @@ void AVXHighPromotion::AddLoopEntry(uint32_t Header, SlotMask Clear, const LoopP
   const auto ListBegin = IR->GetListData();
   const auto Previous = Blocks[Header].Node->Header.Previous;
   const uint32_t PreviousID = Previous.IsInvalid() ? NoBlock : IR->GetOp<IROp_CodeBlock>(Previous)->ID;
-  if (PreviousID == NoBlock || !InLoop(PreviousID) || Blocks[PreviousID].Succ[0] != Header) {
+  if (PreviousID == NoBlock || !InLoop(PreviousID) || !Blocks[PreviousID].HasFallthrough || SuccTargets[Blocks[PreviousID].SuccBegin] != Header) {
     Blocks[Header].Node->prepend(ListBegin, Blocks[Entry].Node);
     if (PreviousID == NoBlock) {
       IR->GetHeader()->Blocks = IREmit->WrapNode(Blocks[Entry].Node);
@@ -811,44 +841,58 @@ void AVXHighPromotion::AddLoopExits(const fextl::vector<uint32_t>& Loop, const L
   // Target and the block that leads to it.
   fextl::vector<std::pair<uint32_t, uint32_t>> Exits;
 
-  // The fallthrough edges go first because a block there doesn't need an extra branch.
-  for (uint32_t Edge = 0; Edge < 2; ++Edge) {
-    for (const uint32_t ID : Loop) {
-      const uint32_t Target = Blocks[ID].Succ[Edge];
-      if (Target == NoBlock || InLoop(Target)) {
-        continue;
-      }
+  const auto RewriteExitEdge = [&](uint32_t ID, uint32_t Edge, bool IsFallthrough) {
+    const uint32_t Target = SuccTargets[Blocks[ID].SuccBegin + Edge];
+    if (InLoop(Target)) {
+      return;
+    }
 
-      const SlotMask Live = Dirty & ~Blocks[Target].DeadIn;
-      if (!Live) {
-        continue;
-      }
+    const SlotMask Live = Dirty & ~Blocks[Target].DeadIn;
+    if (!Live) {
+      return;
+    }
 
-      auto Exit = std::find_if(Exits.begin(), Exits.end(), [&](const auto& Entry) { return Entry.first == Target; });
-      if (Exit == Exits.end()) {
-        const uint32_t NewBlock = CreateBlock(Pins);
-        // The pinned registers remain authoritative until all exit stores finish, so keep PinnedFPRSlots set
-        // here for state reconstruction if a signal or suspend arrives mid-spill.
-        Blocks[NewBlock].Op->PinnedFPRSlots = PinnedSlots;
-        EmitStores(Live);
-        auto Jump = IREmit->_Jump();
-        IREmit->SetJumpTarget(Jump, Blocks[Target].Node);
-        Blocks[NewBlock].Terminator = Jump;
-        Blocks[NewBlock].Succ[0] = Target;
-        Blocks[NewBlock].DeadIn = Blocks[NewBlock].DeadOut = Blocks[Target].DeadIn;
+    auto Exit = std::find_if(Exits.begin(), Exits.end(), [&](const auto& Entry) { return Entry.first == Target; });
+    if (Exit == Exits.end()) {
+      const uint32_t NewBlock = CreateBlock(Pins);
+      // The pinned registers remain authoritative until all exit stores finish, so keep PinnedFPRSlots set
+      // here for state reconstruction if a signal or suspend arrives mid-spill.
+      Blocks[NewBlock].Op->PinnedFPRSlots = PinnedSlots;
+      EmitStores(Live);
+      auto Jump = IREmit->_Jump();
+      IREmit->SetJumpTarget(Jump, Blocks[Target].Node);
+      Blocks[NewBlock].Terminator = Jump;
+      Blocks[NewBlock].SuccBegin = static_cast<uint32_t>(SuccTargets.size());
+      SuccTargets.push_back(Target);
+      Blocks[NewBlock].NumSuccs = 1;
+      Blocks[NewBlock].HasFallthrough = true;
+      Blocks[NewBlock].DeadIn = Blocks[NewBlock].DeadOut = Blocks[Target].DeadIn;
 
-        Ref After = Blocks[ID].Node;
-        if (Edge != 0) {
-          while (!After->Header.Next.IsInvalid()) {
-            After = IR->GetNode(After->Header.Next);
-          }
+      Ref After = Blocks[ID].Node;
+      if (!IsFallthrough) {
+        while (!After->Header.Next.IsInvalid()) {
+          After = IR->GetNode(After->Header.Next);
         }
-        IREmit->LinkCodeBlocks(After, Blocks[NewBlock].Node);
-
-        Exits.emplace_back(Target, NewBlock);
-        Exit = Exits.end() - 1;
       }
-      RetargetEdge(ID, Edge, Exit->second);
+      IREmit->LinkCodeBlocks(After, Blocks[NewBlock].Node);
+
+      Exits.emplace_back(Target, NewBlock);
+      Exit = Exits.end() - 1;
+    }
+    RetargetEdge(ID, Edge, Exit->second);
+  };
+
+  // The fallthrough edges go first because a block there doesn't need an extra branch.
+  for (const uint32_t ID : Loop) {
+    if (Blocks[ID].HasFallthrough && Blocks[ID].NumSuccs > 0) {
+      RewriteExitEdge(ID, 0, true);
+    }
+  }
+  for (const uint32_t ID : Loop) {
+    const uint32_t FirstNonFallthrough = Blocks[ID].HasFallthrough ? 1 : 0;
+    const uint32_t NumSuccs = Blocks[ID].NumSuccs;
+    for (uint32_t Edge = FirstNonFallthrough; Edge < NumSuccs; ++Edge) {
+      RewriteExitEdge(ID, Edge, false);
     }
   }
 }
@@ -876,8 +920,8 @@ fextl::vector<uint32_t> AVXHighPromotion::PromoteLoop(const fextl::vector<uint32
   {
     fextl::vector<uint8_t> IsHeader(Blocks.size(), 0);
     for (uint32_t ID = 0; ID < Blocks.size(); ++ID) {
-      for (const uint32_t Succ : Blocks[ID].Succ) {
-        if (Succ != NoBlock && InLoop(Succ) && !InLoop(ID)) {
+      for (const uint32_t Succ : SuccsOf(Blocks[ID])) {
+        if (InLoop(Succ) && !InLoop(ID)) {
           IsHeader[Succ] = 1;
         }
       }
@@ -1031,6 +1075,7 @@ void AVXHighPromotion::Run(IREmitter* IREmit_) {
   Blocks.clear();
   Blocks.resize(Header->BlockCount);
   Layout.clear();
+  SuccTargets.clear();
   Records.clear();
   LastScope = LastLoop = 0;
 
@@ -1039,7 +1084,7 @@ void AVXHighPromotion::Run(IREmitter* IREmit_) {
     AddBlock(Node);
     const uint32_t ID = BlockHeader->C<IROp_CodeBlock>()->ID;
     Layout.push_back(ID);
-    AnyEdge |= Blocks[ID].Succ[0] != NoBlock;
+    AnyEdge |= Blocks[ID].NumSuccs != 0;
   }
   if (!AnyEdge) {
     return;
