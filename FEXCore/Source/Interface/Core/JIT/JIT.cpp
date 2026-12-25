@@ -631,6 +631,13 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
   // EmitPendingInterruptFaultCheck sees the exact target RIP rather than a stale earlier RIP.
   Frame->State.rip = GuestRip;
 
+#ifdef ARCHITECTURE_arm64ec
+  if (GuestRip < EC_CODE_BITMAP_MAX_ADDRESS && RtlIsEcCode(GuestRip)) {
+    // The target was x86 code when this exit was made, and has been replaced by native code. Leave it to the dispatcher, which runs that.
+    return Frame->Pointers.DispatcherLoopTop;
+  }
+#endif
+
   if (TFSet) {
     // If TF is set, the cache must be skipped as different code needs to be generated.
     return Frame->Pointers.DispatcherLoopTop;
