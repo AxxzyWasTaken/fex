@@ -48,6 +48,10 @@ static inline X87Tag GetX87Tag(uint64_t (&Reg)[2], bool Valid) {
 }
 
 static inline uint16_t ConvertFromAbridgedFTW(uint16_t FSW, uint64_t (&MM)[8][2], uint8_t AbridgedFTW) {
+  if (AbridgedFTW == 0) {
+    return 0xFFFFU;
+  }
+
   const uint32_t StackTop = (FSW >> 11) & 0b111;
 
   uint16_t FTW = 0;

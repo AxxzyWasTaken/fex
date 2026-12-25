@@ -1140,6 +1140,14 @@ void X87StackOptimization::Run(IREmitter* Emit) {
         break;
       }
 
+      case OP_READSTACKTOP: {
+        // Query the current architectural x87 stack TOP without flushing live virtual stack slots
+        // or invalidating cached TOP/FTW registers.
+        Ref TopNode = SlowPath ? GetTopWithCache_Slow() : GetTopWithCache_Slow(static_cast<uint8_t>(-StackData.TopOffset) & 7);
+        IREmit->ReplaceUsesWithAfter(CodeNode, TopNode, CodeNode);
+        break;
+      }
+
       case OP_STACKFORCESLOW: {
         MigrateToSlowPathIf(true);
         InvalidateCachedRegs();

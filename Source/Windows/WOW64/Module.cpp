@@ -37,6 +37,7 @@ $end_info$
 #include "Common/JITGuardPage.h"
 #include "Common/Config.h"
 #include "Common/Exception.h"
+#include "Common/Wow64ExceptionDispatch.h"
 #include "Common/TSOHandlerConfig.h"
 #include "Common/ImageTracker.h"
 #include "Common/InvalidationTracker.h"
@@ -109,23 +110,59 @@ struct TLS {
   }
 };
 
-WOW64_CONTEXT* GetWow64Context() {
-  WOW64_CONTEXT* WowContext;
-  RtlWow64GetCurrentCpuArea(nullptr, reinterpret_cast<void**>(&WowContext), nullptr);
-  return WowContext;
+namespace Context {
+[[noreturn]] void SynchronousExceptionHandler(FEXCore::Context::Context* CTX, FEXCore::Core::CpuStateFrame* Frame);
+} // namespace Context
+
+namespace {
+uint64_t GetWowTEB(void* TEB) {
+  static constexpr size_t WowTEBOffsetMemberOffset {0x180c};
+  return static_cast<uint64_t>(
+    *reinterpret_cast<LONG*>(reinterpret_cast<uintptr_t>(TEB) + WowTEBOffsetMemberOffset) + reinterpret_cast<uint64_t>(TEB));
 }
+} // namespace
 
 struct FrontendThreadData {
   FEX::Windows::ScopedHandle ThreadHandle;
   bool InLockedRWXRead {};
   CHPE_V2_CPU_AREA_INFO CpuArea {};
+  FEX::Windows::Wow64ThreadContextCache ContextCache {};
 
   FrontendThreadData(const TLS& TLS, FEX::Windows::ScopedHandle&& ThreadHandle)
     : ThreadHandle {std::move(ThreadHandle)} {
-    CpuArea.SuspendDoorbell = reinterpret_cast<ULONG*>(&TLS.ThreadState()->CurrentFrame->SuspendDoorbell);
+    auto* Thread = TLS.ThreadState();
+    CpuArea.SuspendDoorbell = reinterpret_cast<ULONG*>(&Thread->CurrentFrame->SuspendDoorbell);
     TLS.CpuArea() = &CpuArea;
+
+    WOW64_CONTEXT* WowContext {};
+    RtlWow64GetCurrentCpuArea(nullptr, reinterpret_cast<void**>(&WowContext), nullptr);
+    ContextCache.WowContext = WowContext;
+    ContextCache.WowTEB = GetWowTEB(TLS.TEB);
+    if (WowContext) {
+      ContextCache.DefaultSs32 = static_cast<uint16_t>(WowContext->SegSs);
+    }
+
+    Thread->CurrentFrame->Pointers.SynchronousExceptionHandler = reinterpret_cast<uintptr_t>(&Context::SynchronousExceptionHandler);
   }
 };
+
+[[gnu::noinline]] WOW64_CONTEXT* GetWow64ContextSlow() {
+  WOW64_CONTEXT* WowContext {};
+  RtlWow64GetCurrentCpuArea(nullptr, reinterpret_cast<void**>(&WowContext), nullptr);
+  return WowContext;
+}
+
+WOW64_CONTEXT* GetWow64Context(FEXCore::Core::InternalThreadState* Thread = nullptr) {
+  if (!Thread) {
+    Thread = TLS {NtCurrentTeb()}.ThreadState();
+  }
+  if (Thread && Thread->FrontendPtr) [[likely]] {
+    if (auto* Cached = static_cast<WOW64_CONTEXT*>(static_cast<FrontendThreadData*>(Thread->FrontendPtr)->ContextCache.WowContext)) [[likely]] {
+      return Cached;
+    }
+  }
+  return GetWow64ContextSlow();
+}
 
 class WowSyscallHandler;
 
@@ -151,6 +188,8 @@ std::mutex ThreadCreationMutex;
 std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*> Threads;
 
 decltype(__wine_unix_call_dispatcher) WineUnixCall;
+bool IsWineProcess {};
+uint32_t KiUserExceptionDispatcher32 {};
 
 std::pair<NTSTATUS, TLS> GetThreadTLS(HANDLE Thread) {
   THREAD_BASIC_INFORMATION Info;
@@ -164,12 +203,6 @@ TLS GetTLS() {
 
 FrontendThreadData* GetFrontendThreadData(FEXCore::Core::InternalThreadState* Thread) {
   return static_cast<FrontendThreadData*>(Thread->FrontendPtr);
-}
-
-uint64_t GetWowTEB(void* TEB) {
-  static constexpr size_t WowTEBOffsetMemberOffset {0x180c};
-  return static_cast<uint64_t>(
-    *reinterpret_cast<LONG*>(reinterpret_cast<uintptr_t>(TEB) + WowTEBOffsetMemberOffset) + reinterpret_cast<uint64_t>(TEB));
 }
 
 bool IsDispatcherAddress(uint64_t Address) {
@@ -201,7 +234,8 @@ void HandleImageUnmap(uint64_t Address, uint64_t Size) {
 namespace Context {
 void LoadStateFromWowContext(FEXCore::Core::InternalThreadState* Thread) {
   auto& State = Thread->CurrentFrame->State;
-  WOW64_CONTEXT* Context = GetWow64Context();
+  auto* FrontendData = GetFrontendThreadData(Thread);
+  WOW64_CONTEXT* Context = GetWow64Context(Thread);
 
   // General register state
 
@@ -217,19 +251,39 @@ void LoadStateFromWowContext(FEXCore::Core::InternalThreadState* Thread) {
   State.rip = Context->Eip;
   CTX->SetFlagsFromCompactedEFLAGS(Thread, Context->EFlags);
 
+  const uint16_t SegFs = static_cast<uint16_t>(Context->SegFs);
+  const uint16_t SegSs = static_cast<uint16_t>(Context->SegSs);
   State.es_idx = Context->SegEs & 0xffff;
   State.cs_idx = Context->SegCs & 0xffff;
-  State.ss_idx = Context->SegSs & 0xffff;
+  State.ss_idx = SegSs;
   State.ds_idx = Context->SegDs & 0xffff;
-  State.fs_idx = Context->SegFs & 0xffff;
+  State.fs_idx = SegFs;
   State.gs_idx = Context->SegGs & 0xffff;
 
-  // The TEB is the only populated GDT entry by default
-  auto GDT = State.GetSegmentFromIndex(State, (Context->SegFs & 0xffff));
-  uint64_t WowTEB = GetWowTEB(NtCurrentTeb());
-  State.SetGDTBase(GDT, WowTEB);
-  State.SetGDTLimit(GDT, 0xF'FFFFU);
-  State.fs_cached = WowTEB;
+  // The TEB is the only populated GDT entry by default. Cache the thread's WowTEB pointer and FS
+  // selector so syscall/unixcall re-entries skip redundant GDT repacking when unchanged.
+  if (FrontendData) {
+    auto& Cache = FrontendData->ContextCache;
+    if (Cache.DefaultSs32 == 0 && SegSs != 0) {
+      Cache.DefaultSs32 = SegSs;
+    }
+    if (Cache.ShouldRebuildFsGdt(SegFs, State.fs_cached)) {
+      if (Cache.WowTEB == 0) {
+        Cache.WowTEB = GetWowTEB(NtCurrentTeb());
+      }
+      auto GDT = State.GetSegmentFromIndex(State, SegFs);
+      State.SetGDTBase(GDT, Cache.WowTEB);
+      State.SetGDTLimit(GDT, 0xF'FFFFU);
+      State.fs_cached = Cache.WowTEB;
+      Cache.RecordFsGdt(SegFs);
+    }
+  } else {
+    auto GDT = State.GetSegmentFromIndex(State, SegFs);
+    uint64_t WowTEB = GetWowTEB(NtCurrentTeb());
+    State.SetGDTBase(GDT, WowTEB);
+    State.SetGDTLimit(GDT, 0xF'FFFFU);
+    State.fs_cached = WowTEB;
+  }
   State.es_cached = 0;
   State.cs_cached = 0;
   State.ss_cached = 0;
@@ -242,12 +296,13 @@ void LoadStateFromWowContext(FEXCore::Core::InternalThreadState* Thread) {
   memcpy(State.mm, XSave->FloatRegisters, sizeof(State.mm));
 
   State.FCW = XSave->ControlWord;
-  State.flags[FEXCore::X86State::X87FLAG_IE_LOC] = XSave->StatusWord & 1;
-  State.flags[FEXCore::X86State::X87FLAG_C0_LOC] = (XSave->StatusWord >> 8) & 1;
-  State.flags[FEXCore::X86State::X87FLAG_C1_LOC] = (XSave->StatusWord >> 9) & 1;
-  State.flags[FEXCore::X86State::X87FLAG_C2_LOC] = (XSave->StatusWord >> 10) & 1;
-  State.flags[FEXCore::X86State::X87FLAG_C3_LOC] = (XSave->StatusWord >> 14) & 1;
-  State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] = (XSave->StatusWord >> 11) & 0b111;
+  const uint16_t StatusWord = XSave->StatusWord;
+  State.flags[FEXCore::X86State::X87FLAG_IE_LOC] = StatusWord & 1;
+  State.flags[FEXCore::X86State::X87FLAG_C0_LOC] = (StatusWord >> 8) & 1;
+  State.flags[FEXCore::X86State::X87FLAG_C1_LOC] = (StatusWord >> 9) & 1;
+  State.flags[FEXCore::X86State::X87FLAG_C2_LOC] = (StatusWord >> 10) & 1;
+  State.flags[FEXCore::X86State::X87FLAG_C3_LOC] = (StatusWord >> 14) & 1;
+  State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] = (StatusWord >> 11) & 0b111;
   State.AbridgedFTW = XSave->TagWord;
 
   // If any of the debug register state changed then we need to invalidate.
@@ -298,13 +353,15 @@ void LoadStateFromWowContext(FEXCore::Core::InternalThreadState* Thread) {
     }
   }
 
-  // Update context now that we have invalidated.
-  State.Dr[0] = Context->Dr0;
-  State.Dr[1] = Context->Dr1;
-  State.Dr[2] = Context->Dr2;
-  State.Dr[3] = Context->Dr3;
-  State.Dr6 = Context->Dr6;
-  State.Dr7 = Context->Dr7;
+  // Update debug registers only when modified (common case: all zero).
+  if (Dr0Changed || Dr1Changed || Dr2Changed || Dr3Changed || Context->Dr6 != State.Dr6 || Context->Dr7 != State.Dr7) [[unlikely]] {
+    State.Dr[0] = Context->Dr0;
+    State.Dr[1] = Context->Dr1;
+    State.Dr[2] = Context->Dr2;
+    State.Dr[3] = Context->Dr3;
+    State.Dr6 = Context->Dr6;
+    State.Dr7 = Context->Dr7;
+  }
 }
 
 void StoreWowContextFromState(WOW64_CONTEXT* Context) {
@@ -458,6 +515,131 @@ bool HandleSuspendInterrupt(CONTEXT* Context) {
   Context->X1 = 0; // Set ENTRY_FILL_SRA_SINGLE_INST_REG
   return true;
 }
+
+[[noreturn]]
+__attribute__((naked)) static void JumpToDispatcherFillSRA(uintptr_t TargetPC, uintptr_t ReturningSp, void* Frame) {
+  asm("mov sp, x1\n"
+      "mov x28, x2\n"
+      "mov x1, #0\n" // Zero ENTRY_FILL_SRA_SINGLE_INST_REG
+      "br x0\n");
+}
+
+bool TryDirectDispatchWow64GuestException(FEXCore::Core::InternalThreadState* Thread, WOW64_CONTEXT* WowContext,
+                                          const EXCEPTION_RECORD& GuestException, BOOL FirstChance, bool CanonicalDispatcherFrame) {
+  using LayoutT = FEX::Windows::WineWow64ExcStackLayout<WOW64_CONTEXT>;
+  static_assert(sizeof(WOW64_CONTEXT) == FEX::Windows::Wow64ExcContextSize);
+  static_assert(offsetof(LayoutT, Context) == FEX::Windows::Wow64ExcContextOffset);
+  static_assert(offsetof(LayoutT, ContextEx) == FEX::Windows::Wow64ExcContextOffset + FEX::Windows::Wow64ExcContextSize);
+  static_assert(sizeof(LayoutT) == FEX::Windows::Wow64ExcLayoutSize);
+
+  auto* FrontendData = GetFrontendThreadData(Thread);
+  const auto* Teb = reinterpret_cast<const __TEB*>(NtCurrentTeb());
+  const uint64_t WowTEB = (FrontendData && FrontendData->ContextCache.WowTEB) ? FrontendData->ContextCache.WowTEB : GetWowTEB(NtCurrentTeb());
+  const auto* Tib32 = reinterpret_cast<const NT_TIB32*>(WowTEB);
+  const uint16_t DefaultSs32 = FrontendData ? FrontendData->ContextCache.DefaultSs32 : 0;
+
+  const auto Decision = FEX::Windows::CheckDirectDispatchWow64GuestException({
+    .FirstChance = FirstChance != FALSE,
+    .IsWine = IsWineProcess,
+    .BeingDebugged = Teb && Teb->Peb && Teb->Peb->BeingDebugged != 0,
+    .HasNestedExceptionRecord = GuestException.ExceptionRecord != nullptr,
+    .CanonicalDispatcherFrame = CanonicalDispatcherFrame,
+    .KiUserExceptionDispatcher32 = KiUserExceptionDispatcher32,
+    .SuspendDoorbell = Thread->CurrentFrame->SuspendDoorbell,
+    .ExceptionFlags = GuestException.ExceptionFlags,
+    .NumberParameters = GuestException.NumberParameters,
+    .SegSs = static_cast<uint16_t>(WowContext->SegSs),
+    .DefaultSs32 = DefaultSs32,
+    .GuestEsp = WowContext->Esp,
+    .StackBase = Tib32 ? Tib32->StackBase : 0,
+    .StackLimit = Tib32 ? Tib32->StackLimit : 0,
+  });
+
+  if (!Decision.Allowed) {
+    return false;
+  }
+
+  auto* Layout = reinterpret_cast<LayoutT*>(static_cast<uintptr_t>(Decision.TargetEsp));
+  Layout->RecPtr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&Layout->Rec));
+  Layout->ContextPtr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&Layout->Context));
+  Layout->Rec.ExceptionCode = GuestException.ExceptionCode;
+  Layout->Rec.ExceptionFlags = GuestException.ExceptionFlags;
+  Layout->Rec.ExceptionRecord = 0;
+  Layout->Rec.ExceptionAddress = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(GuestException.ExceptionAddress));
+  Layout->Rec.NumberParameters = GuestException.NumberParameters;
+  for (uint32_t i = 0; i < GuestException.NumberParameters; ++i) {
+    Layout->Rec.ExceptionInformation[i] = static_cast<uint32_t>(GuestException.ExceptionInformation[i]);
+  }
+
+  Layout->Context = *WowContext;
+  Layout->Context.ContextFlags = FEX::Windows::Wow64ContextAllFlags;
+  if (GuestException.ExceptionCode == EXCEPTION_BREAKPOINT) {
+    // Match Wine wow64 call_user_exception_dispatcher() breakpoint EIP adjustment under WOW64_CPUFLAGS_SOFTWARE.
+    Layout->Context.Eip--;
+  }
+  FEX::Windows::InitWineWow64EmptyXState(Layout->ContextEx);
+
+  const uint32_t NewEFlags = WowContext->EFlags & FEX::Windows::Wow64GuestExceptionEFlagsMask;
+  WowContext->Esp = Decision.TargetEsp;
+  WowContext->Eip = KiUserExceptionDispatcher32;
+  WowContext->EFlags = NewEFlags;
+
+  auto& State = Thread->CurrentFrame->State;
+  State.rip = KiUserExceptionDispatcher32;
+  State.gregs[FEXCore::X86State::REG_RSP] = Decision.TargetEsp;
+  CTX->SetFlagsFromCompactedEFLAGS(Thread, NewEFlags);
+  return true;
+}
+
+[[noreturn]] void SynchronousExceptionHandler(FEXCore::Context::Context*, FEXCore::Core::CpuStateFrame* Frame) {
+  auto* Thread = Frame->Thread;
+  auto& Fault = Frame->SynchronousFaultData;
+  const auto& Config = SignalDelegator->GetConfig();
+
+  if (Fault.Signal == FEXCore::Core::FAULT_SIGSEGV) {
+    std::scoped_lock Lock(ThreadCreationMutex);
+    if (InvalidationTracker && InvalidationTracker->HandleStaleExecuteFault(Frame)) {
+      LogMan::Msg::DFmt("Dropped an outdated NoExec block: rip: {:X}", Frame->State.rip);
+      JumpToDispatcherFillSRA(Config.AbsoluteLoopTopAddressFillSRA, Frame->ReturningStackLocation, Frame);
+    }
+  }
+
+  WOW64_CONTEXT* WowContext = GetWow64Context(Thread);
+  auto* XSave = reinterpret_cast<XSAVE_FORMAT*>(WowContext->ExtendedRegisters);
+  XSave->ControlWord = 0x27f;
+  XSave->MxCsr = 0x1f80;
+  StoreWowContextFromState(WowContext);
+
+  EXCEPTION_RECORD Record {};
+  switch (Fault.Signal) {
+  case FEXCore::Core::FAULT_SIGILL: Record.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION; break;
+  case FEXCore::Core::FAULT_SIGFPE: Record.ExceptionCode = EXCEPTION_INT_DIVIDE_BY_ZERO; break;
+  case FEXCore::Core::FAULT_SIGTRAP:
+    switch (Fault.TrapNo) {
+    case FEXCore::X86State::X86_TRAPNO_DB: Record.ExceptionCode = EXCEPTION_SINGLE_STEP; break;
+    case FEXCore::X86State::X86_TRAPNO_BP: Record.ExceptionCode = EXCEPTION_BREAKPOINT; break;
+    default: LogMan::Msg::EFmt("Unknown SIGTRAP trap: {}", Fault.TrapNo); break;
+    }
+    break;
+  case FEXCore::Core::FAULT_SIGSEGV: Record.ExceptionCode = EXCEPTION_ACCESS_VIOLATION; break;
+  default: Record.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION; break;
+  }
+
+  BOOL FirstChance = TRUE;
+  EXCEPTION_RECORD GuestException =
+    FEX::Windows::HandleGuestException(Fault, Record, WowContext->Eip, WowContext->Eax, WowContext->Ecx, FirstChance);
+  if (GuestException.ExceptionCode == EXCEPTION_SINGLE_STEP) {
+    WowContext->EFlags &= ~(1 << FEXCore::X86State::RFLAG_TF_RAW_LOC);
+  }
+
+  if (TryDirectDispatchWow64GuestException(Thread, WowContext, GuestException, FirstChance, true)) {
+    JumpToDispatcherFillSRA(Config.AbsoluteLoopTopAddressFillSRA, Frame->ReturningStackLocation, Frame);
+  }
+
+  UnlockJITContext();
+  NtRaiseException(&GuestException, GetTLS().EntryContext(), FirstChance);
+  ERROR_AND_DIE_FMT("SynchronousExceptionHandler: NtRaiseException returned");
+}
 } // namespace Context
 
 // Calls a 1-argument function `Func` setting the parent unwind frame information to the given SP and PC
@@ -587,6 +769,7 @@ void BTCpuProcessInit() {
   SyscallHandler = fextl::make_unique<WowSyscallHandler>();
   const auto NtDll = GetModuleHandleW(L"ntdll.dll");
   const bool IsWine = !!GetProcAddress(NtDll, "wine_get_version");
+  IsWineProcess = IsWine;
   OvercommitTracker.emplace(IsWine);
 
   FEX::Windows::Allocator::SetupHooks(NtDll);
@@ -600,6 +783,7 @@ void BTCpuProcessInit() {
     auto HostFeatures = FEX::Windows::CPUFeatures::FetchHostFeatures(IsWine, FEXCore::HostFeatures::HostTypeEnum::Wow64,
                                                                      FEX::Windows::UnixLib::GetPID(), ProbeWineAPFLGCPSR);
     SupportsAPFLG = HostFeatures.SupportsAPFLG;
+    HostFeatures.ProcessFeatures.SupportsFaultFreeSynchronousFaults = true;
     FEX_CONFIG_OPT(TSOEnabled, TSOENABLED);
     if (TSOEnabled() && FEX::Windows::UnixLib::TryEnableHardwareTSO()) {
       HostFeatures.SupportsHardwareTSO = true;
@@ -617,8 +801,11 @@ void BTCpuProcessInit() {
   auto MainModule = reinterpret_cast<__TEB*>(NtCurrentTeb())->Peb->ImageBaseAddress;
   HandleImageMap(reinterpret_cast<uint64_t>(MainModule), true);
 
-  auto NtDllX86 = reinterpret_cast<SYSTEM_DLL_INIT_BLOCK*>(GetProcAddress(NtDll, "LdrSystemDllInitBlock"))->ntdll_handle;
-  HandleImageMap(NtDllX86);
+  auto* InitBlock = reinterpret_cast<SYSTEM_DLL_INIT_BLOCK*>(GetProcAddress(NtDll, "LdrSystemDllInitBlock"));
+  HandleImageMap(InitBlock->ntdll_handle);
+  if (InitBlock->pKiUserExceptionDispatcher <= 0xFFFF'FFFFULL) {
+    KiUserExceptionDispatcher32 = static_cast<uint32_t>(InitBlock->pKiUserExceptionDispatcher);
+  }
 
   CPUFeatures.emplace(*CTX, SupportsAPFLG);
 
@@ -940,10 +1127,12 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
     return true;
   }
 
-  FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSIGBUSCount, 1);
-  if (Exception->ExceptionCode == EXCEPTION_DATATYPE_MISALIGNMENT && Context::HandleUnalignedAccess(Context)) {
-    LogMan::Msg::DFmt("Handled unaligned atomic: new pc: {:X}", Context->Pc);
-    return true;
+  if (Exception->ExceptionCode == EXCEPTION_DATATYPE_MISALIGNMENT) {
+    FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSIGBUSCount, 1);
+    if (Context::HandleUnalignedAccess(Context)) {
+      LogMan::Msg::DFmt("Handled unaligned atomic: new pc: {:X}", Context->Pc);
+      return true;
+    }
   }
 
   LogMan::Msg::DFmt("Reconstructing context");
@@ -959,6 +1148,15 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
     WowContext->EFlags &= ~(1 << FEXCore::X86State::RFLAG_TF_RAW_LOC);
   }
   // wow64.dll will handle adjusting PC in the dispatched context after a breakpoint
+
+  const bool CanonicalFrame =
+    Context->Sp == Thread->CurrentFrame->ReturningStackLocation && Context->X28 == reinterpret_cast<uint64_t>(Thread->CurrentFrame);
+  if (Context::TryDirectDispatchWow64GuestException(Thread, WowContext, GuestException, FirstChance, CanonicalFrame)) {
+    const auto& Config = SignalDelegator->GetConfig();
+    Context->Pc = Config.AbsoluteLoopTopAddressFillSRA;
+    Context->X1 = 0; // Set ENTRY_FILL_SRA_SINGLE_INST_REG
+    return true;
+  }
 
   Context::UnlockJITContext();
   NtRaiseException(&GuestException, GetTLS().EntryContext(), FirstChance);

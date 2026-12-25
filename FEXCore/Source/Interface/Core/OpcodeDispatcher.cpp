@@ -4738,6 +4738,9 @@ AddressMode OpDispatchBuilder::DecodeAddress(const X86Tables::DecodedOp& Op, con
       uint64_t width = Operand.Data.Literal.Size * 8;
       A.Offset &= ((1ULL << width) - 1);
     }
+    if (!Is64BitMode) {
+      A.Cacheable = SegCacheable;
+    }
   } else if (Operand.IsGPR()) {
     // Not an address, let the caller deal with it
     A.AddrSize = GPRSize;
@@ -4791,7 +4794,9 @@ AddressMode OpDispatchBuilder::DecodeAddress(const X86Tables::DecodedOp& Op, con
       if (Operand.IsRIPRelativeRelocation()) {
         A.Base = _EntrypointOffset(GPRSize, Operand.Data.RIPLiteral.Value);
       } else {
-        A.Offset = Operand.Data.RIPLiteral.Value;
+        A.Offset = A.Segment ? static_cast<int32_t>(Operand.Data.RIPLiteral.Value) :
+                               static_cast<int64_t>(static_cast<uint32_t>(Operand.Data.RIPLiteral.Value));
+        A.Cacheable = SegCacheable;
       }
     }
   } else if (Operand.IsSIB() || Operand.IsSIBRelocation()) {
@@ -5115,6 +5120,7 @@ void OpDispatchBuilder::ResetWorkingList() {
   ClearLastDefCache();
   RegCache.Index = 0;
   AddrCache.Reset();
+  ResetX87FlagCache();
   ClearCachedNamedConstants();
 }
 
