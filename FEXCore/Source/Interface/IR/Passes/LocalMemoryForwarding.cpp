@@ -1218,7 +1218,8 @@ namespace {
       return {};
     }
 
-    Ref MaterializeForward(IREmitter* IREmit, const ForwardPlan& Plan, Ref InsertBeforeNode, uint32_t CurrentOpIdx, uint32_t LoadLastUse) {
+    Ref MaterializeForward(IREmitter* IREmit, const IRListView& CurrentIR, IROp_CodeBlock* Block, const ForwardPlan& Plan,
+                           Ref InsertBeforeNode, uint32_t CurrentOpIdx, uint32_t LoadLastUse) {
       Ref Replacement = nullptr;
       switch (Plan.Action) {
       case ForwardAction::DirectValue:
@@ -1232,11 +1233,19 @@ namespace {
       case ForwardAction::EmitBfe:
         IREmit->SetWriteCursorBefore(InsertBeforeNode);
         Replacement = IREmit->_Bfe(Plan.OpSizeArg, Plan.Width, Plan.Lsb, Plan.Entry->ValueNode).Node;
+        if (Plan.Lsb == 0) {
+          Block->PartialRegFlags |= 0x01U;
+          CurrentIR.GetHeader()->HasPartialRegCandidate = true;
+        }
         CommitLiveRangeExtension(*Plan.Entry, Plan.PressureStartIdx, CurrentOpIdx);
         break;
       case ForwardAction::EmitSbfe:
         IREmit->SetWriteCursorBefore(InsertBeforeNode);
         Replacement = IREmit->_Sbfe(Plan.OpSizeArg, Plan.Width, Plan.Lsb, Plan.Entry->ValueNode).Node;
+        if (Plan.Lsb == 0) {
+          Block->PartialRegFlags |= 0x01U;
+          CurrentIR.GetHeader()->HasPartialRegCandidate = true;
+        }
         CommitLiveRangeExtension(*Plan.Entry, Plan.PressureStartIdx, CurrentOpIdx);
         break;
       case ForwardAction::EmitVMov:
@@ -1663,7 +1672,7 @@ namespace {
 
             if (Plan.Action != ForwardAction::None) {
               if (TotalUses > 0) {
-                Ref Replacement = MaterializeForward(IREmit, Plan, CodeNode, OpIdx, LoadLastUse);
+                Ref Replacement = MaterializeForward(IREmit, CurrentIR, BlockHeader->CW<IROp_CodeBlock>(), Plan, CodeNode, OpIdx, LoadLastUse);
                 ReplaceUsesInBlock(IREmit, CurrentIR, CodeNode, Replacement, NextIt);
               }
               IREmit->Remove(CodeNode);
@@ -1733,12 +1742,13 @@ namespace {
                 }
 
                 if (PlansOK) {
+                  auto* BlockOp = BlockHeader->CW<IROp_CodeBlock>();
                   if (Out1->GetUses() > 1) {
-                    Ref Rep1 = MaterializeForward(IREmit, Plan1, CodeNode, OpIdx, Out1LastUse);
+                    Ref Rep1 = MaterializeForward(IREmit, CurrentIR, BlockOp, Plan1, CodeNode, OpIdx, Out1LastUse);
                     ReplaceUsesInBlock(IREmit, CurrentIR, Out1, Rep1, NextIt);
                   }
                   if (Out2->GetUses() > 1) {
-                    Ref Rep2 = MaterializeForward(IREmit, Plan2, CodeNode, OpIdx, Out2LastUse);
+                    Ref Rep2 = MaterializeForward(IREmit, CurrentIR, BlockOp, Plan2, CodeNode, OpIdx, Out2LastUse);
                     ReplaceUsesInBlock(IREmit, CurrentIR, Out2, Rep2, NextIt);
                   }
                   IREmit->Remove(CodeNode);

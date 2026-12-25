@@ -522,3 +522,101 @@ TEST_CASE("LocalMemoryForwarding - Dynamic register-pressure guard prevents new 
   CHECK(Res.SpillSlots == BaselineSpills);
   CHECK(Res.SpillSlots == 0);
 }
+
+TEST_CASE("LocalMemoryForwarding - Updates DFE partial-register candidate flags when emitting Bfe/Sbfe") {
+  auto RunWithDFEAndPartialReg = [](auto&& Build, bool& OutHasHeaderCand, uint8_t& OutBlockFlags) {
+    FEXCore::Utils::PooledAllocatorMalloc Allocator;
+    IREmitter IREmit(Allocator, false);
+    IREmit.ReownOrClaimBuffer();
+
+    auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 1, 0, 0);
+    auto Block = IREmit.CreateCodeNode();
+    IREmit.SetCurrentCodeBlock(Block);
+    Header.first->Blocks = IREmit.WrapNode(Block);
+
+    Build(IREmit);
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(), IREmit.Invalid());
+
+    CreateDeadFlagCalculationEliminination(/*APFLG=*/false)->Run(&IREmit);
+    REQUIRE_FALSE(IREmit.ViewIR().GetHeader()->HasPartialRegCandidate);
+    REQUIRE(IREmit.ViewIR().GetOp<IROp_CodeBlock>(Block)->PartialRegFlags == 0x80U);
+
+    CreateLocalMemoryForwardingPass(false, false)->Run(&IREmit);
+    OutHasHeaderCand = IREmit.ViewIR().GetHeader()->HasPartialRegCandidate;
+    OutBlockFlags = IREmit.ViewIR().GetOp<IROp_CodeBlock>(Block)->PartialRegFlags;
+
+    CreatePartialRegisterBfiEliminationPass()->Run(&IREmit);
+    Validation::CreateIRValidation()->Run(&IREmit);
+
+    fextl::vector<IROps> Ops;
+    auto IR = IREmit.ViewIR();
+    for (auto [CodeNode, IROp] : IR.GetCode(Block)) {
+      Ops.push_back(IROp->Op);
+    }
+    return Ops;
+  };
+
+  SECTION("Emitted lsb=0 Bfe marks block/header and allows PartialRegisterBfiElimination to fold it") {
+    bool HasHeaderCand = false;
+    uint8_t BlockFlags = 0;
+    const auto Ops = RunWithDFEAndPartialReg(
+      [](IREmitter& IREmit) {
+        Ref Base = LoadGPR(IREmit, 4);
+        Ref Val = LoadGPR(IREmit, 0);
+        Ref Off = IREmit._InlineConstant(-16);
+        IREmit._StoreMem(RegClass::GPR, OpSize::i32Bit, Val, Base, Off, OpSize::i8Bit, MemOffsetType::SXTX, 1);
+        Ref Reload = IREmit._LoadMem(RegClass::GPR, OpSize::i32Bit, Base, IREmit._InlineConstant(-16), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+        IREmit._StoreMem(RegClass::GPR, OpSize::i32Bit, Reload, Base, IREmit._InlineConstant(-8), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+      },
+      HasHeaderCand, BlockFlags);
+
+    CHECK(HasHeaderCand);
+    CHECK((BlockFlags & 0x01U) != 0U);
+    CHECK(std::count(Ops.begin(), Ops.end(), OP_LOADMEM) == 0);
+    CHECK(std::count(Ops.begin(), Ops.end(), OP_BFE) == 0);
+  }
+
+  SECTION("Emitted lsb=0 Sbfe marks block/header and allows PartialRegisterBfiElimination to fold it") {
+    bool HasHeaderCand = false;
+    uint8_t BlockFlags = 0;
+    const auto Ops = RunWithDFEAndPartialReg(
+      [](IREmitter& IREmit) {
+        Ref Base = LoadGPR(IREmit, 4);
+        Ref Val = LoadGPR(IREmit, 0);
+        Ref Off = IREmit._InlineConstant(0x10);
+        IREmit._StoreMem(RegClass::GPR, OpSize::i16Bit, Val, Base, Off, OpSize::i8Bit, MemOffsetType::SXTX, 1);
+        Ref Reload =
+          IREmit._LoadMemSigned(OpSize::i64Bit, OpSize::i16Bit, Base, IREmit._InlineConstant(0x10), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+        IREmit._StoreMem(RegClass::GPR, OpSize::i16Bit, Reload, Base, IREmit._InlineConstant(0x20), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+      },
+      HasHeaderCand, BlockFlags);
+
+    CHECK(HasHeaderCand);
+    CHECK((BlockFlags & 0x01U) != 0U);
+    CHECK(std::count(Ops.begin(), Ops.end(), OP_LOADMEMSIGNED) == 0);
+    CHECK(std::count(Ops.begin(), Ops.end(), OP_SBFE) == 0);
+  }
+
+  SECTION("LoadMemPair forwarding emitting lsb=0 Bfe marks block/header") {
+    bool HasHeaderCand = false;
+    uint8_t BlockFlags = 0;
+    const auto Ops = RunWithDFEAndPartialReg(
+      [](IREmitter& IREmit) {
+        Ref Base = LoadGPR(IREmit, 4);
+        Ref Val0 = LoadGPR(IREmit, 0);
+        Ref Val1 = LoadGPR(IREmit, 1);
+        IREmit._StoreMem(RegClass::GPR, OpSize::i32Bit, Val0, Base, IREmit._InlineConstant(0), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+        IREmit._StoreMem(RegClass::GPR, OpSize::i32Bit, Val1, Base, IREmit._InlineConstant(4), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+        Ref Out0 = IREmit._AllocateGPR(true);
+        Ref Out1 = IREmit._AllocateGPR(true);
+        IREmit._LoadMemPair(RegClass::GPR, OpSize::i32Bit, Base, 0, Out0, Out1);
+        StoreGPR(IREmit, 2, Out0);
+        StoreGPR(IREmit, 3, Out1);
+      },
+      HasHeaderCand, BlockFlags);
+
+    CHECK(HasHeaderCand);
+    CHECK((BlockFlags & 0x01U) != 0U);
+    CHECK(std::count(Ops.begin(), Ops.end(), OP_LOADMEMPAIR) == 0);
+  }
+}
