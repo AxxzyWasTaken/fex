@@ -980,9 +980,19 @@ DEF_OP(VLoadVectorMasked) {
     // Prepare yourself adventurer. For a masked load without instructions that implement it.
     LOGMAN_THROW_A_FMT(OpSize == IR::OpSize::i128Bit, "Only supports 128-bit without SVE256");
     size_t NumElements = IR::NumElements(IROp->Size, IROp->ElementSize);
+    const bool PackMask32 = IROp->ElementSize == IR::OpSize::i32Bit && NumElements == 4;
+    if (PackMask32) {
+      // Pack the upper 16 bits of all four 32-bit mask lanes into TMP3 in a single
+      // SIMD->GPR transfer so lane i's sign bit sits at bit (16 * i + 15).
+      uzp2(ARMEmitter::SubRegSize::i16Bit, VTMP2.Q(), MaskReg.Q(), MaskReg.Q());
+      umov<ARMEmitter::SubRegSize::i64Bit>(TMP3, VTMP2, 0);
+    }
 
-    // Use VTMP1 as the temporary destination
-    auto TempDst = VTMP1;
+    // Preserve architectural SRA destinations untouched on fault; non-SRA destinations can be
+    // written directly once MaskReg is no longer needed (always true after PackMask32).
+    const bool DstIsFixed = IR::PhysicalRegister(Node).AsRegClass() == IR::RegClass::FPRFixed;
+    const bool NeedsTempDst = DstIsFixed || (!PackMask32 && Dst == MaskReg);
+    auto TempDst = NeedsTempDst ? VTMP1 : Dst;
     auto WorkingReg = TMP1;
     auto TempMemReg = MemReg;
     movi(ARMEmitter::SubRegSize::i64Bit, TempDst.Q(), 0);
@@ -998,12 +1008,15 @@ DEF_OP(VLoadVectorMasked) {
 
     const uint64_t ElementSizeInBits = IR::OpSizeAsBits(IROp->ElementSize);
     for (size_t i = 0; i < NumElements; ++i) {
-      // Extract the mask element.
-      PerformMove(IROp->ElementSize, WorkingReg, MaskReg, i);
-
       // If the sign bit is zero then skip the load
       ARMEmitter::ForwardLabel Skip {};
-      (void)tbz(WorkingReg, ElementSizeInBits - 1, &Skip);
+      if (PackMask32) {
+        (void)tbz(TMP3, 16 * i + 15, &Skip);
+      } else {
+        // Extract the mask element.
+        PerformMove(IROp->ElementSize, WorkingReg, MaskReg, i);
+        (void)tbz(WorkingReg, ElementSizeInBits - 1, &Skip);
+      }
       // Do the gather load for this element into the destination
       switch (IROp->ElementSize) {
       case IR::OpSize::i8Bit: ld1<ARMEmitter::SubRegSize::i8Bit>(TempDst.Q(), i, TempMemReg); break;
@@ -1024,8 +1037,10 @@ DEF_OP(VLoadVectorMasked) {
       }
     }
 
-    // Move result.
-    mov(Dst.Q(), TempDst.Q());
+    if (NeedsTempDst) {
+      // Move result.
+      mov(Dst.Q(), TempDst.Q());
+    }
   }
 }
 
@@ -1082,8 +1097,14 @@ DEF_OP(VStoreVectorMasked) {
     // Prepare yourself adventurer. For a masked store without instructions that implement it.
     LOGMAN_THROW_A_FMT(OpSize == IR::OpSize::i128Bit, "Only supports 128-bit without SVE256");
     size_t NumElements = IR::NumElements(IROp->Size, IROp->ElementSize);
+    const bool PackMask32 = IROp->ElementSize == IR::OpSize::i32Bit && NumElements == 4;
+    if (PackMask32) {
+      // Pack the upper 16 bits of all four 32-bit mask lanes into TMP3 in a single
+      // SIMD->GPR transfer so lane i's sign bit sits at bit (16 * i + 15).
+      uzp2(ARMEmitter::SubRegSize::i16Bit, VTMP2.Q(), MaskReg.Q(), MaskReg.Q());
+      umov<ARMEmitter::SubRegSize::i64Bit>(TMP3, VTMP2, 0);
+    }
 
-    // Use VTMP1 as the temporary destination
     auto WorkingReg = TMP1;
     auto TempMemReg = MemReg;
 
@@ -1099,13 +1120,16 @@ DEF_OP(VStoreVectorMasked) {
 
     const uint64_t ElementSizeInBits = IR::OpSizeAsBits(IROp->ElementSize);
     for (size_t i = 0; i < NumElements; ++i) {
-      // Extract the mask element.
-      PerformMove(IROp->ElementSize, WorkingReg, MaskReg, i);
-
-      // If the sign bit is zero then skip the load
+      // If the sign bit is zero then skip the store
       ARMEmitter::ForwardLabel Skip {};
-      (void)tbz(WorkingReg, ElementSizeInBits - 1, &Skip);
-      // Do the gather load for this element into the destination
+      if (PackMask32) {
+        (void)tbz(TMP3, 16 * i + 15, &Skip);
+      } else {
+        // Extract the mask element.
+        PerformMove(IROp->ElementSize, WorkingReg, MaskReg, i);
+        (void)tbz(WorkingReg, ElementSizeInBits - 1, &Skip);
+      }
+      // Do the masked store for this element from the source data
       switch (IROp->ElementSize) {
       case IR::OpSize::i8Bit: st1<ARMEmitter::SubRegSize::i8Bit>(RegData.Q(), i, TempMemReg); break;
       case IR::OpSize::i16Bit: st1<ARMEmitter::SubRegSize::i16Bit>(RegData.Q(), i, TempMemReg); break;
@@ -1182,6 +1206,13 @@ void Arm64JITCore::Emulate128BitGather(IR::OpSize Size, IR::OpSize ElementSize, 
   auto WorkingReg = TMP1;
   auto TempMemReg = TMP2;
   const uint64_t ElementSizeInBits = IR::OpSizeToSize(ElementSize) * 8;
+  const bool PackMask32 = !MaskAllOnes && ElementSize == IR::OpSize::i32Bit && DataElementOffsetStart == 0 && NumDataElements == 4;
+  if (PackMask32) {
+    // Pack the upper 16 bits of all four 32-bit mask lanes into TMP3 in a single
+    // SIMD->GPR transfer so lane i's sign bit sits at bit (16 * i + 15).
+    uzp2(ARMEmitter::SubRegSize::i16Bit, VTMP2.Q(), MaskReg.Q(), MaskReg.Q());
+    umov<ARMEmitter::SubRegSize::i64Bit>(TMP3, VTMP2, 0);
+  }
 
   if (NeedsIncomingDestMove) {
     mov(ResultReg.Q(), IncomingDst.Q());
@@ -1190,11 +1221,16 @@ void Arm64JITCore::Emulate128BitGather(IR::OpSize Size, IR::OpSize ElementSize, 
   for (size_t i = DataElementOffsetStart, IndexElement = IndexElementOffsetStart; i < NumDataElements; ++i, ++IndexElement) {
     ARMEmitter::ForwardLabel Skip {};
     if (!MaskAllOnes) {
-      // Extract mask element
-      PerformMove(ElementSize, WorkingReg, MaskReg, i);
+      if (PackMask32) {
+        // Skip if the mask's sign bit isn't set
+        (void)tbz(TMP3, 16 * i + 15, &Skip);
+      } else {
+        // Extract mask element
+        PerformMove(ElementSize, WorkingReg, MaskReg, i);
 
-      // Skip if the mask's sign bit isn't set
-      (void)tbz(WorkingReg, ElementSizeInBits - 1, &Skip);
+        // Skip if the mask's sign bit isn't set
+        (void)tbz(WorkingReg, ElementSizeInBits - 1, &Skip);
+      }
     }
 
     // Extract Index Element

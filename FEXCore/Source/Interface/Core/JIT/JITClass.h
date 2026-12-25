@@ -173,6 +173,14 @@ private:
   bool BlockHasArm64ECFastLeaf {};
   bool BlockSkipDiskCache {};
 
+  // Tracks whether the immediately preceding IR op in the current basic block was a
+  // non-sequential VTBL2 that staged {VTBL2CachedTable1, VTBL2CachedTable2} in {VTMP1, VTMP2}.
+  bool VTBL2TableCached {};
+  IR::OpSize VTBL2CachedOpSize {};
+  ARMEmitter::VRegister VTBL2CachedTable1 {ARMEmitter::VReg::v0};
+  ARMEmitter::VRegister VTBL2CachedTable2 {ARMEmitter::VReg::v0};
+  ARMEmitter::VRegister VTBL2CachedDst {ARMEmitter::VReg::v0};
+
   struct PendingAFPColdStub {
     ARMEmitter::ForwardLabel ColdLabel;
     ARMEmitter::BackwardLabel ResumeLabel;

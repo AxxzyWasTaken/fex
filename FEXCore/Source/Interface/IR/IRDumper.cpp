@@ -205,8 +205,8 @@ static void PrintArg(fextl::ostringstream* out, const IRListView*, NamedVectorCo
         return "blendps_1011b";
       case NamedVectorConstant::NAMED_VECTOR_BLENDPS_1101B:
         return "blendps_1101b";
-      case NamedVectorConstant::NAMED_VECTOR_BLENDPS_1110B:
-        return "blendps_1110b";
+      case NamedVectorConstant::NAMED_VECTOR_PERM_U32_BYTE_OFFSETS:
+        return "perm_u32_byte_offsets";
       case NamedVectorConstant::NAMED_VECTOR_MOVMASKB:
         return "movmaskb";
       case NamedVectorConstant::NAMED_VECTOR_MOVMASKB_UPPER:

@@ -76,6 +76,47 @@ namespace {
     }
   }
 
+  // Returns the tied source index for ops whose ARM64 codegen is strictly destructive on
+  // the tied operand and must copy through a scratch temp (2 moves) if Dst != TiedSrc
+  // and Dst aliases another source. Choosing a free non-fixed TiedSrc instead eliminates
+  // the scratch copy (leaving at most 1 move at the subsequent StoreRegister).
+  static int GetDestructiveTiedSource(const IROp_Header* IROp) {
+    switch (IROp->Op) {
+    case IR::OP_VFMLA:
+    case IR::OP_VFNMLA:
+      // Scalar fmadd/fmsub are 4-operand and non-destructive.
+      return IROp->ElementSize == IROp->Size ? -1 : 2;
+    case IR::OP_VFMLAELEMENT:
+    case IR::OP_VFNMLAELEMENT:
+    case IR::OP_VSQRDMLAH:
+    case IR::OP_VSMLAL:
+    case IR::OP_VSMLAL2:
+    case IR::OP_VMLAELEMENT:
+    case IR::OP_VMLSELEMENT: return 2;
+    case IR::OP_VUSDOT:
+    case IR::OP_VSDOT:
+    case IR::OP_VSADALP:
+    case IR::OP_VINSELEMENT:
+    case IR::OP_VFCVTN2:
+    case IR::OP_VBFCVTN2:
+    case IR::OP_VSQXTN2:
+    case IR::OP_VUSHRNI2:
+    case IR::OP_VTBX1:
+    case IR::OP_BFI:
+    case IR::OP_BFXIL:
+    case IR::OP_VAESENC:
+    case IR::OP_VAESENCLAST:
+    case IR::OP_VAESDEC:
+    case IR::OP_VAESDECLAST:
+    case IR::OP_VSHA1C:
+    case IR::OP_VSHA1M:
+    case IR::OP_VSHA1P:
+    case IR::OP_VSHA256H:
+    case IR::OP_VSHA256H2: return 0;
+    default: return -1;
+    }
+  }
+
   // What the two passes over a block ask about every op, so that they only have to look it up once.
   enum OpTrait : uint16_t {
     // Loads a statically allocated register.
@@ -1548,7 +1589,20 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
         if (PhysicalRegister(CodeNode).IsInvalid()) {
           // Prioritize preferred registers. Without one the bit is 0.
           PhysicalRegister Reg = PreferredReg(CodeNode);
-          if (!(FreeRegs & GetRegBit(Reg))) {
+          if (FreeRegs & GetRegBit(Reg)) {
+            if (const int TiedIdx = GetDestructiveTiedSource(IROp); TiedIdx >= 0 && IROp->Args[TiedIdx].IsImmediate()) {
+              const auto TiedReg = PhysicalRegister(IROp->Args[TiedIdx]);
+              if (!TiedReg.IsInvalid() && TiedReg != Reg && TiedReg.AsRegClass() != RegClass::GPRFixed &&
+                  TiedReg.AsRegClass() != RegClass::FPRFixed && (FreeRegs & GetRegBit(TiedReg))) {
+                for (int s = 0; s < NumArgs; ++s) {
+                  if (s != TiedIdx && IROp->Args[s].IsImmediate() && PhysicalRegister(IROp->Args[s]) == Reg) {
+                    Reg = TiedReg;
+                    break;
+                  }
+                }
+              }
+            }
+          } else {
             Reg = ChooseReg(IROp, FreeRegs);
           }
 

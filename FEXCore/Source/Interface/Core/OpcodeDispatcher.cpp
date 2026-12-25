@@ -2713,7 +2713,8 @@ void OpDispatchBuilder::BTOp(OpcodeArgs, uint32_t SrcIndex, BTAction Action) {
     AddressMode Address = {
       .Segment = GetSegment(Op->Flags),
       .Base = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.LoadData = false}),
-      .Index = Src.Ref(),
+      .Index = Src.IsConstant ? nullptr : Src.Ref(),
+      .Offset = Src.IsConstant ? static_cast<int64_t>(Src.C) : 0,
       .AddrSize = HasAddressSize ? GetAddressSize(Op->Flags) : OpSize::i64Bit,
     };
 

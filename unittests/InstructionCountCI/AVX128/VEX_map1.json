@@ -3919,16 +3919,14 @@
       ]
     },
     "vpsrlw ymm0, ymm1, xmm2": {
-      "ExpectedInstructionCount": 10,
+      "ExpectedInstructionCount": 8,
       "Comment": [
         "Map 1 0b01 0xd1 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldr q2, [x28, #208]",
-        "ushr v3.2d, v18.2d, #6",
-        "cmeq v3.2d, v3.2d, #0",
-        "movi v4.16b, #0x40",
-        "bsl v3.16b, v18.16b, v4.16b",
+        "uqshl v3.2d, v18.2d, #57",
+        "ushr v3.2d, v3.2d, #57",
         "neg v3.16b, v3.16b",
         "dup v3.16b, v3.b[0]",
         "ushl v16.8h, v17.8h, v3.8h",
@@ -3951,16 +3949,14 @@
       ]
     },
     "vpsrld ymm0, ymm1, xmm2": {
-      "ExpectedInstructionCount": 10,
+      "ExpectedInstructionCount": 8,
       "Comment": [
         "Map 1 0b01 0xd2 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldr q2, [x28, #208]",
-        "ushr v3.2d, v18.2d, #6",
-        "cmeq v3.2d, v3.2d, #0",
-        "movi v4.16b, #0x40",
-        "bsl v3.16b, v18.16b, v4.16b",
+        "uqshl v3.2d, v18.2d, #57",
+        "ushr v3.2d, v3.2d, #57",
         "neg v3.16b, v3.16b",
         "dup v3.16b, v3.b[0]",
         "ushl v16.4s, v17.4s, v3.4s",
@@ -3983,16 +3979,14 @@
       ]
     },
     "vpsrlq ymm0, ymm1, xmm2": {
-      "ExpectedInstructionCount": 10,
+      "ExpectedInstructionCount": 8,
       "Comment": [
         "Map 1 0b01 0xd3 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldr q2, [x28, #208]",
-        "ushr v3.2d, v18.2d, #6",
-        "cmeq v3.2d, v3.2d, #0",
-        "movi v4.16b, #0x40",
-        "bsl v3.16b, v18.16b, v4.16b",
+        "uqshl v3.2d, v18.2d, #57",
+        "ushr v3.2d, v3.2d, #57",
         "neg v3.16b, v3.16b",
         "dup v3.16b, v3.b[0]",
         "ushl v16.2d, v17.2d, v3.2d",
@@ -4381,21 +4375,18 @@
       ]
     },
     "vpsraw ymm0, ymm1, xmm2": {
-      "ExpectedInstructionCount": 11,
+      "ExpectedInstructionCount": 8,
       "Comment": [
         "Map 1 0b01 0xe1 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldr q2, [x28, #208]",
-        "ushr v3.2d, v18.2d, #6",
-        "cmeq v3.2d, v3.2d, #0",
-        "movi v4.16b, #0x40",
-        "bsl v3.16b, v18.16b, v4.16b",
+        "uqshl v3.2d, v18.2d, #57",
+        "ushr v3.2d, v3.2d, #57",
+        "neg v3.16b, v3.16b",
         "dup v3.16b, v3.b[0]",
-        "neg v0.8h, v3.8h",
-        "sshl v16.8h, v17.8h, v0.8h",
-        "neg v0.8h, v3.8h",
-        "sshl v2.8h, v2.8h, v0.8h",
+        "sshl v16.8h, v17.8h, v3.8h",
+        "sshl v2.8h, v2.8h, v3.8h",
         "str q2, [x28, #192]"
       ]
     },
@@ -4414,21 +4405,18 @@
       ]
     },
     "vpsrad ymm0, ymm1, xmm2": {
-      "ExpectedInstructionCount": 11,
+      "ExpectedInstructionCount": 8,
       "Comment": [
         "Map 1 0b01 0xe2 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldr q2, [x28, #208]",
-        "ushr v3.2d, v18.2d, #6",
-        "cmeq v3.2d, v3.2d, #0",
-        "movi v4.16b, #0x40",
-        "bsl v3.16b, v18.16b, v4.16b",
+        "uqshl v3.2d, v18.2d, #57",
+        "ushr v3.2d, v3.2d, #57",
+        "neg v3.16b, v3.16b",
         "dup v3.16b, v3.b[0]",
-        "neg v0.4s, v3.4s",
-        "sshl v16.4s, v17.4s, v0.4s",
-        "neg v0.4s, v3.4s",
-        "sshl v2.4s, v2.4s, v0.4s",
+        "sshl v16.4s, v17.4s, v3.4s",
+        "sshl v2.4s, v2.4s, v3.4s",
         "str q2, [x28, #192]"
       ]
     },
@@ -4920,16 +4908,14 @@
       ]
     },
     "vpsllw ymm0, ymm1, xmm2": {
-      "ExpectedInstructionCount": 9,
+      "ExpectedInstructionCount": 7,
       "Comment": [
         "Map 1 0b01 0xf1 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldr q2, [x28, #208]",
-        "ushr v3.2d, v18.2d, #6",
-        "cmeq v3.2d, v3.2d, #0",
-        "movi v4.16b, #0x40",
-        "bsl v3.16b, v18.16b, v4.16b",
+        "uqshl v3.2d, v18.2d, #57",
+        "ushr v3.2d, v3.2d, #57",
         "dup v3.16b, v3.b[0]",
         "ushl v16.8h, v17.8h, v3.8h",
         "ushl v2.8h, v2.8h, v3.8h",
@@ -4950,16 +4936,14 @@
       ]
     },
     "vpslld ymm0, ymm1, xmm2": {
-      "ExpectedInstructionCount": 9,
+      "ExpectedInstructionCount": 7,
       "Comment": [
         "Map 1 0b01 0xf2 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldr q2, [x28, #208]",
-        "ushr v3.2d, v18.2d, #6",
-        "cmeq v3.2d, v3.2d, #0",
-        "movi v4.16b, #0x40",
-        "bsl v3.16b, v18.16b, v4.16b",
+        "uqshl v3.2d, v18.2d, #57",
+        "ushr v3.2d, v3.2d, #57",
         "dup v3.16b, v3.b[0]",
         "ushl v16.4s, v17.4s, v3.4s",
         "ushl v2.4s, v2.4s, v3.4s",
@@ -4980,16 +4964,14 @@
       ]
     },
     "vpsllq ymm0, ymm1, xmm2": {
-      "ExpectedInstructionCount": 9,
+      "ExpectedInstructionCount": 7,
       "Comment": [
         "Map 1 0b01 0xf3 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldr q2, [x28, #208]",
-        "ushr v3.2d, v18.2d, #6",
-        "cmeq v3.2d, v3.2d, #0",
-        "movi v4.16b, #0x40",
-        "bsl v3.16b, v18.16b, v4.16b",
+        "uqshl v3.2d, v18.2d, #57",
+        "ushr v3.2d, v3.2d, #57",
         "dup v3.16b, v3.b[0]",
         "ushl v16.2d, v17.2d, v3.2d",
         "ushl v2.2d, v2.2d, v3.2d",

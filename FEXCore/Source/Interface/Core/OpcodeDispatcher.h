@@ -2507,6 +2507,7 @@ private:
     switch (Header->Op) {
     case OP_VCMPEQ:
     case OP_VCMPEQZ:
+    case OP_VCMPTST:
     case OP_VCMPGT:
     case OP_VCMPGTZ:
     case OP_VCMPLTZ: return true;

@@ -1,0 +1,357 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "EnabledHostFeatures": [
+      "FLAGM",
+      "FLAGM2"
+    ],
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "RPRES",
+      "AFP",
+      "MOPS"
+    ]
+  },
+  "Comment": [
+    "Verify AdvSIMD masked load/store/gather mask packing and direct non-SRA destinations, consecutive VTBL2 table reuse with Dst==Src aliasing, destructive tied-source RA non-aliasing, lock bt* constant offset folding, and single-crossing cmtst/tst ptest/vptest/vtestp."
+  ],
+  "Instructions": {
+    "vpermps ymm0, ymm1, ymm0 (Dst == Src)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 15,
+      "x86Insts": [
+        "vpermps ymm0, ymm1, ymm0"
+      ],
+      "ExpectedArm64ASM": [
+        "ldp q3, q2, [x28, #192]",
+        "movi v4.4s, #0x7",
+        "movi v5.16b, #0x4",
+        "ldr q6, [x28, #3232]",
+        "and v7.16b, v17.16b, v4.16b",
+        "mul v7.4s, v7.4s, v5.4s",
+        "add v7.4s, v7.4s, v6.4s",
+        "and v2.16b, v2.16b, v4.16b",
+        "mla v6.4s, v2.4s, v5.4s",
+        "mov v0.16b, v16.16b",
+        "mov v1.16b, v3.16b",
+        "tbl v2.16b, {v0.16b, v1.16b}, v7.16b",
+        "tbl v3.16b, {v0.16b, v1.16b}, v6.16b",
+        "str q3, [x28, #192]",
+        "mov v16.16b, v2.16b"
+      ]
+    },
+    "vpermd ymm0, ymm1, ymm0 (Dst == Src)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 15,
+      "x86Insts": [
+        "vpermd ymm0, ymm1, ymm0"
+      ],
+      "ExpectedArm64ASM": [
+        "ldp q3, q2, [x28, #192]",
+        "movi v4.4s, #0x7",
+        "movi v5.16b, #0x4",
+        "ldr q6, [x28, #3232]",
+        "and v7.16b, v17.16b, v4.16b",
+        "mul v7.4s, v7.4s, v5.4s",
+        "add v7.4s, v7.4s, v6.4s",
+        "and v2.16b, v2.16b, v4.16b",
+        "mla v6.4s, v2.4s, v5.4s",
+        "mov v0.16b, v16.16b",
+        "mov v1.16b, v3.16b",
+        "tbl v2.16b, {v0.16b, v1.16b}, v7.16b",
+        "tbl v3.16b, {v0.16b, v1.16b}, v6.16b",
+        "str q3, [x28, #192]",
+        "mov v16.16b, v2.16b"
+      ]
+    },
+    "vmaskmovps ymm0, ymm0, [rax] (Dst == MaskReg)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 32,
+      "x86Insts": [
+        "vmaskmovps ymm0, ymm0, [rax]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr q2, [x28, #192]",
+        "uzp2 v1.8h, v16.8h, v16.8h",
+        "mov x2, v1.d[0]",
+        "movi v3.2d, #0x0",
+        "tbz w2, #15, #+0x8",
+        "ld1 {v3.s}[0], [x4]",
+        "add x1, x4, #0x4 (4)",
+        "tbz w2, #31, #+0x8",
+        "ld1 {v3.s}[1], [x1]",
+        "add x1, x1, #0x4 (4)",
+        "tbz x2, #47, #+0x8",
+        "ld1 {v3.s}[2], [x1]",
+        "add x1, x1, #0x4 (4)",
+        "tbz x2, #63, #+0x8",
+        "ld1 {v3.s}[3], [x1]",
+        "uzp2 v1.8h, v2.8h, v2.8h",
+        "mov x2, v1.d[0]",
+        "movi v2.2d, #0x0",
+        "add x1, x4, #0x10 (16)",
+        "tbz w2, #15, #+0x8",
+        "ld1 {v2.s}[0], [x1]",
+        "add x1, x1, #0x4 (4)",
+        "tbz w2, #31, #+0x8",
+        "ld1 {v2.s}[1], [x1]",
+        "add x1, x1, #0x4 (4)",
+        "tbz x2, #47, #+0x8",
+        "ld1 {v2.s}[2], [x1]",
+        "add x1, x1, #0x4 (4)",
+        "tbz x2, #63, #+0x8",
+        "ld1 {v2.s}[3], [x1]",
+        "str q2, [x28, #192]",
+        "mov v16.16b, v3.16b"
+      ]
+    },
+    "vmaskmovpd ymm0, ymm0, [rax] (Dst == MaskReg 64-bit)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 21,
+      "x86Insts": [
+        "vmaskmovpd ymm0, ymm0, [rax]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr q2, [x28, #192]",
+        "movi v3.2d, #0x0",
+        "mov x0, v16.d[0]",
+        "tbz x0, #63, #+0x8",
+        "ld1 {v3.d}[0], [x4]",
+        "add x1, x4, #0x8 (8)",
+        "mov x0, v16.d[1]",
+        "tbz x0, #63, #+0x8",
+        "ld1 {v3.d}[1], [x1]",
+        "movi v0.2d, #0x0",
+        "add x1, x4, #0x10 (16)",
+        "mov x0, v2.d[0]",
+        "tbz x0, #63, #+0x8",
+        "ld1 {v0.d}[0], [x1]",
+        "add x1, x1, #0x8 (8)",
+        "mov x0, v2.d[1]",
+        "tbz x0, #63, #+0x8",
+        "ld1 {v0.d}[1], [x1]",
+        "mov v2.16b, v0.16b",
+        "str q2, [x28, #192]",
+        "mov v16.16b, v3.16b"
+      ]
+    },
+    "vmaskmovps xmm0, xmm1, [rax] (SRA fault-atomic Dst)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 16,
+      "x86Insts": [
+        "vmaskmovps xmm0, xmm1, [rax]"
+      ],
+      "ExpectedArm64ASM": [
+        "uzp2 v1.8h, v17.8h, v17.8h",
+        "mov x2, v1.d[0]",
+        "movi v0.2d, #0x0",
+        "tbz w2, #15, #+0x8",
+        "ld1 {v0.s}[0], [x4]",
+        "add x1, x4, #0x4 (4)",
+        "tbz w2, #31, #+0x8",
+        "ld1 {v0.s}[1], [x1]",
+        "add x1, x1, #0x4 (4)",
+        "tbz x2, #47, #+0x8",
+        "ld1 {v0.s}[2], [x1]",
+        "add x1, x1, #0x4 (4)",
+        "tbz x2, #63, #+0x8",
+        "ld1 {v0.s}[3], [x1]",
+        "mov v16.16b, v0.16b",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "vgatherdps ymm0, [ymm1*4 + rax], ymm2": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 43,
+      "x86Insts": [
+        "vgatherdps ymm0, [ymm1*4 + rax], ymm2"
+      ],
+      "ExpectedArm64ASM": [
+        "ldp q2, q3, [x28, #192]",
+        "ldr q4, [x28, #224]",
+        "uzp2 v1.8h, v18.8h, v18.8h",
+        "mov x2, v1.d[0]",
+        "mov v5.16b, v16.16b",
+        "tbz w2, #15, #+0x10",
+        "smov x0, v17.s[0]",
+        "add x1, x4, w0, sxtw #2",
+        "ld1 {v5.s}[0], [x1]",
+        "tbz w2, #31, #+0x10",
+        "smov x0, v17.s[1]",
+        "add x1, x4, w0, sxtw #2",
+        "ld1 {v5.s}[1], [x1]",
+        "tbz x2, #47, #+0x10",
+        "smov x0, v17.s[2]",
+        "add x1, x4, w0, sxtw #2",
+        "ld1 {v5.s}[2], [x1]",
+        "tbz x2, #63, #+0x10",
+        "smov x0, v17.s[3]",
+        "add x1, x4, w0, sxtw #2",
+        "ld1 {v5.s}[3], [x1]",
+        "uzp2 v1.8h, v4.8h, v4.8h",
+        "mov x2, v1.d[0]",
+        "tbz w2, #15, #+0x10",
+        "smov x0, v3.s[0]",
+        "add x1, x4, w0, sxtw #2",
+        "ld1 {v2.s}[0], [x1]",
+        "tbz w2, #31, #+0x10",
+        "smov x0, v3.s[1]",
+        "add x1, x4, w0, sxtw #2",
+        "ld1 {v2.s}[1], [x1]",
+        "tbz x2, #47, #+0x10",
+        "smov x0, v3.s[2]",
+        "add x1, x4, w0, sxtw #2",
+        "ld1 {v2.s}[2], [x1]",
+        "tbz x2, #63, #+0x10",
+        "smov x0, v3.s[3]",
+        "add x1, x4, w0, sxtw #2",
+        "ld1 {v2.s}[3], [x1]",
+        "movi v18.2d, #0x0",
+        "stp xzr, xzr, [x28, #224]",
+        "str q2, [x28, #192]",
+        "mov v16.16b, v5.16b"
+      ]
+    },
+    "vfmaddsub132ps + vaddps chain (no scratch copy)": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 12,
+      "x86Insts": [
+        "vfmaddsub132ps ymm0, ymm1, ymm2",
+        "vaddps ymm0, ymm0, ymm3"
+      ],
+      "ExpectedArm64ASM": [
+        "ldp q2, q3, [x28, #192]",
+        "ldr q4, [x28, #224]",
+        "ldr q5, [x28, #2992]",
+        "eor v6.16b, v17.16b, v5.16b",
+        "fmla v6.4s, v16.4s, v18.4s",
+        "eor v3.16b, v3.16b, v5.16b",
+        "fmla v3.4s, v2.4s, v4.4s",
+        "mov v16.16b, v6.16b",
+        "ldr q2, [x28, #240]",
+        "fadd v16.4s, v16.4s, v19.4s",
+        "fadd v2.4s, v3.4s, v2.4s",
+        "str q2, [x28, #192]"
+      ]
+    },
+    "lock bts qword [rax], 0": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "lock bts qword [rax], 0"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w20, #0x1",
+        "ldsetalb w20, w20, [x4]",
+        "eor x20, x20, #0x1",
+        "rmif x20, #63, #nzCv"
+      ]
+    },
+    "lock btr qword [rax], 8": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "lock btr qword [rax], 8"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w20, #0x1",
+        "add x21, x4, #0x1 (1)",
+        "ldclralb w20, w20, [x21]",
+        "eor x20, x20, #0x1",
+        "rmif x20, #63, #nzCv"
+      ]
+    },
+    "lock btc qword [rax], 63": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "lock btc qword [rax], 63"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w20, #0x80",
+        "add x21, x4, #0x7 (7)",
+        "ldeoralb w20, w20, [x21]",
+        "eor x20, x20, #0x80",
+        "rmif x20, #6, #nzCv"
+      ]
+    },
+    "ptest xmm0, xmm1 + setz + setc (ZF and CF without cfinv)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 14,
+      "x86Insts": [
+        "ptest xmm0, xmm1",
+        "setz al",
+        "setc bl"
+      ],
+      "ExpectedArm64ASM": [
+        "and v2.16b, v16.16b, v17.16b",
+        "bic v3.16b, v17.16b, v16.16b",
+        "umaxp v2.4s, v2.4s, v3.4s",
+        "umaxp v2.4s, v2.4s, v2.4s",
+        "cmtst v2.4s, v2.4s, v2.4s",
+        "mov x20, v2.d[0]",
+        "tst w20, #0x1",
+        "rmif x20, #62, #nzCv",
+        "mov w26, #0x1",
+        "mov w27, #0x0",
+        "cset x20, eq",
+        "bfxil x4, x20, #0, #8",
+        "cset x20, lo",
+        "bfxil x6, x20, #0, #8"
+      ]
+    },
+    "vptest ymm0, ymm1 + setz + setc (ZF and CF without cfinv)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 19,
+      "x86Insts": [
+        "vptest ymm0, ymm1",
+        "setz al",
+        "setc bl"
+      ],
+      "ExpectedArm64ASM": [
+        "ldp q2, q3, [x28, #192]",
+        "and v4.16b, v16.16b, v17.16b",
+        "and v5.16b, v2.16b, v3.16b",
+        "orr v4.16b, v4.16b, v5.16b",
+        "bic v5.16b, v17.16b, v16.16b",
+        "bic v2.16b, v3.16b, v2.16b",
+        "orr v2.16b, v5.16b, v2.16b",
+        "umaxp v2.4s, v4.4s, v2.4s",
+        "umaxp v2.4s, v2.4s, v2.4s",
+        "cmtst v2.4s, v2.4s, v2.4s",
+        "mov x20, v2.d[0]",
+        "tst w20, #0x1",
+        "rmif x20, #62, #nzCv",
+        "mov w26, #0x1",
+        "mov w27, #0x0",
+        "cset x20, eq",
+        "bfxil x4, x20, #0, #8",
+        "cset x20, lo",
+        "bfxil x6, x20, #0, #8"
+      ]
+    },
+    "vtestps ymm0, ymm0 + setz + setc (self-test ZF and CF=1)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 11,
+      "x86Insts": [
+        "vtestps ymm0, ymm0",
+        "setz al",
+        "setc bl"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr q2, [x28, #192]",
+        "orr v2.16b, v16.16b, v2.16b",
+        "umaxv s2, v2.4s",
+        "mov w20, v2.s[0]",
+        "tst x20, #0x80000000",
+        "mov w26, #0x1",
+        "mov w27, #0x0",
+        "cset x20, eq",
+        "bfxil x4, x20, #0, #8",
+        "cset x20, lo",
+        "bfxil x6, x20, #0, #8"
+      ]
+    }
+  }
+}
