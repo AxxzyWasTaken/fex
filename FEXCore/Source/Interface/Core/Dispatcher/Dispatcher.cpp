@@ -228,9 +228,34 @@ void Dispatcher::EmitDispatcher() {
   // Reached via CallRetStack hit (`ret TMP2`) when an x64 callback invoked through ExitToX64 returns.
   // All CallRetStack returners preserve TMP1 (x10) == GuestReturnRIP (= ExitThunkReturnPC), so this
   // path never reloads from CallRetStack memory (immune to concurrent VirtualDontNeed wipes).
+  // Inline the ExitFunctionECReturn fast path directly here to eliminate the cross-DLL indirect
+  // branch while preserving strict AFP -> InSimulation -> SuspendDoorbell ordering.
+  ARMEmitter::ForwardLabel l_ExitReturnColdFallback;
   mov(EC_CALL_CHECKER_PC_REG, TMP1);
   str(REG_CALLRET_SP, STATE_PTR(CpuStateFrame, State.callret_sp));
   add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, StaticRegisters[X86State::REG_RSP], 0);
+  if (CTX->HostFeatures.SupportsAFP) {
+    if (CTX->HostFeatures.ProcessFeatures.LazyAFP) {
+      ldrb(TMP3, STATE_PTR(CpuStateFrame, AFPActive));
+      ldr(TMP2, ARMEmitter::XReg::x18, TEB_CPU_AREA_OFFSET);
+      (void)cbnz(ARMEmitter::Size::i32Bit, TMP3, &l_ExitReturnColdFallback);
+    } else {
+      ldr(TMP2, ARMEmitter::XReg::x18, TEB_CPU_AREA_OFFSET);
+      mrs(TMP3, ARMEmitter::SystemRegister::FPCR);
+      bic(ARMEmitter::Size::i64Bit, TMP3, TMP3, (1U << 2) | (1U << 1)); // Clear NEP|AH, preserve FIZ
+      msr(ARMEmitter::SystemRegister::FPCR, TMP3);
+      strb(ARMEmitter::WReg::zr, STATE_PTR(CpuStateFrame, AFPActive));
+    }
+  } else {
+    ldr(TMP2, ARMEmitter::XReg::x18, TEB_CPU_AREA_OFFSET);
+  }
+  static_assert(CPU_AREA_IN_SIMULATION_OFFSET == 0x0, "CHPE_V2_CPU_AREA_INFO::InSimulation offset mismatch");
+  strb(ARMEmitter::WReg::zr, TMP2, CPU_AREA_IN_SIMULATION_OFFSET);
+  ldr(TMP3.W(), STATE_PTR(CpuStateFrame, SuspendDoorbell));
+  (void)cbnz(ARMEmitter::Size::i32Bit, TMP3, &l_ExitReturnColdFallback);
+  ret(EC_CALL_CHECKER_PC_REG);
+
+  (void)Bind(&l_ExitReturnColdFallback);
   constexpr size_t ExitECReturnOffset =
     offsetof(FEXCore::Core::InternalThreadState, ExitFunctionECReturn) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
   static_assert(ExitECReturnOffset % 8 == 0 && ExitECReturnOffset <= 32760, "ExitFunctionECReturn offset must fit scaled ldr immediate");

@@ -4,6 +4,7 @@
 #include <optional>
 #include <span>
 
+#include <FEXCore/Core/Arm64ECEntryThunk.h>
 #include <FEXCore/Core/CodeCache.h>
 #include <FEXCore/IR/IR.h>
 #include <FEXCore/fextl/string.h>
@@ -87,6 +88,19 @@ public:
   // the same PE image as BlockEntry, or returns 0 if dynamic resolution is required.
   virtual uint64_t ResolveArm64ECEntryThunk(uint64_t BlockEntry, uint64_t NativeECAddress) const {
     return 0;
+  }
+
+  struct Arm64ECEntryThunkInfo {
+    uint64_t EntryThunk {};
+    FEXCore::Arm64ECStandardEntryThunkKind FusedKind {FEXCore::Arm64ECStandardEntryThunkKind::None};
+    Arm64ECFastLeafKind AutoLeafKind {Arm64ECFastLeafKind::None};
+  };
+
+  // Extended ARM64EC entry-thunk resolution: classifies standard integer/void `$ientry_thunk`s
+  // for FEX's fused `.seh_proc` entry/return bridges and auto-discovers verified pure leaves
+  // across arbitrary MEM_IMAGE DLLs.
+  virtual Arm64ECEntryThunkInfo ResolveArm64ECEntryThunkInfo(uint64_t BlockEntry, uint64_t NativeECAddress) const {
+    return {ResolveArm64ECEntryThunk(BlockEntry, NativeECAddress)};
   }
 };
 } // namespace FEXCore::HLE

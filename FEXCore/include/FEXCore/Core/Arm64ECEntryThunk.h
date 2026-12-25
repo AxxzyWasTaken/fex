@@ -1,0 +1,693 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+
+#include <FEXCore/Core/SignalDelegator.h>
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+
+namespace FEXCore {
+
+// Standard ARM64EC `$ientry_thunk` shapes that can be executed directly by FEX's
+// fused `.seh_proc` entry/return bridges (`ExitFunctionECFused_<Kind>`), eliminating
+// the DLL's `$ientry_thunk` indirect branch, GOT load, and global flag check.
+//
+// `Void4`/`Int4` take 0..4 integer args in x0..x3 (0 stack args).
+// `Void5..8`/`Int5..8` additionally load 1..4 64-bit integer stack args from [x4 + 0x20..0x38]
+// into x4..x7. `Int*` copies `x0` -> `x8` (RAX) on return; `Void*` does not.
+enum class Arm64ECStandardEntryThunkKind : uint8_t {
+  None = 0,
+  Void4,
+  Int4,
+  Void5,
+  Int5,
+  Void6,
+  Int6,
+  Void7,
+  Int7,
+  Void8,
+  Int8,
+  Count,
+};
+
+constexpr size_t ARM64EC_FUSED_ENTRY_COUNT = static_cast<size_t>(Arm64ECStandardEntryThunkKind::Count) - 1;
+static_assert(ARM64EC_FUSED_ENTRY_COUNT == 10);
+
+struct Arm64ECEntryThunkVerification {
+  Arm64ECStandardEntryThunkKind Kind {Arm64ECStandardEntryThunkKind::None};
+  // Resolved address of the GOT/IAT slot loaded via `adrp`+`ldr` for `__os_arm64x_dispatch_ret`.
+  uint64_t GotSlotAddress {};
+  // Exact verified byte length of the `$ientry_thunk` (from `stp q6, q7` through `br xDst`).
+  uint32_t VerifiedBytes {};
+};
+
+namespace Detail {
+
+  constexpr int64_t SignExtendEntryBits(uint64_t Val, unsigned Bits) {
+    const uint64_t SignBit = 1ULL << (Bits - 1U);
+    const uint64_t Mask = (1ULL << Bits) - 1ULL;
+    Val &= Mask;
+    return static_cast<int64_t>((Val ^ SignBit) - SignBit);
+  }
+
+  constexpr bool IsFusedArgLoadReg(uint32_t Reg) {
+    return Reg >= 4U && Reg <= 8U;
+  }
+
+} // namespace Detail
+
+// Verifies that the 14 bytes at `Address` are an unmodified, 16-byte aligned ARM64EC
+// `.hexpthk` fast-forward sequence:
+//   48 8b c4          mov rax, rsp
+//   48 89 58 20       mov [rax + 0x20], rbx
+//   55                push rbp
+//   5d                pop rbp
+//   e9 <rel32>        jmp NativeEC
+// On match, writes the jump target into `OutTarget` and returns true.
+inline bool IsUnmodifiedArm64ECFfs(uint64_t Address, const uint8_t Bytes[14], uint64_t& OutTarget) {
+  if (!Bytes || (Address & 0xFULL) != 0) {
+    return false;
+  }
+  static constexpr uint8_t ExpectedPrefix[10] = {0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x20, 0x55, 0x5D, 0xE9};
+  if (std::memcmp(Bytes, ExpectedPrefix, sizeof(ExpectedPrefix)) != 0) {
+    return false;
+  }
+  int32_t Rel32 {};
+  std::memcpy(&Rel32, Bytes + sizeof(ExpectedPrefix), sizeof(Rel32));
+  const int64_t Target = static_cast<int64_t>(Address + 14ULL) + static_cast<int64_t>(Rel32);
+  if (Target <= 0) {
+    return false;
+  }
+  OutTarget = static_cast<uint64_t>(Target);
+  return true;
+}
+
+// Verifies that `Insns[0..MaxInsns)` at `ThunkAddr` is a standard integer/void ARM64EC
+// `$ientry_thunk` (0..4 register args + 0..4 64-bit stack args, exact 176-byte q6..q15/fp/lr
+// frame, `blr x9`, `adrp+ldr` of `__os_arm64x_dispatch_ret`, optional `mov x8, x0`,
+// exact epilogue, and `br xDst`).
+//
+// Rejects float/double/XMM/HVA/sret/vararg/9+-arg/custom thunks. Callers MUST still verify
+// that `*(uint64_t*)Result.GotSlotAddress == &RetToEntryThunk` in a read-only image page.
+inline Arm64ECEntryThunkVerification VerifyArm64ECEntryThunk(const uint32_t* Insns, size_t MaxInsns, uint64_t ThunkAddr) {
+  Arm64ECEntryThunkVerification Fail {};
+  if (!Insns || (ThunkAddr & 3ULL) != 0 || MaxInsns < 17) {
+    return Fail;
+  }
+
+  static constexpr uint32_t Prologue[7] = {
+    0xADBA9FE6U, // stp q6,  q7,  [sp, #-176]!
+    0xAD0127E8U, // stp q8,  q9,  [sp, #32]
+    0xAD022FEAU, // stp q10, q11, [sp, #64]
+    0xAD0337ECU, // stp q12, q13, [sp, #96]
+    0xAD043FEEU, // stp q14, q15, [sp, #128]
+    0xA90A7BFDU, // stp x29, x30, [sp, #160]
+    0x910283FDU, // add x29, sp, #160
+  };
+  for (size_t i = 0; i < 7; ++i) {
+    if (Insns[i] != Prologue[i]) {
+      return Fail;
+    }
+  }
+
+  // Symbolically track x4..x8 before `blr x9` to accept both LLVM (`ldp x8, x5, [x4, #0x20];
+  // ...; mov x4, x8`) and direct (`ldr`/`ldp` into x4..x7) stack-arg marshaling sequences.
+  enum class ArgVal : uint8_t {
+    Unknown = 0,
+    InitialX4,
+    Slot0, // [x4_init + 0x20] -> arg5 (x4)
+    Slot1, // [x4_init + 0x28] -> arg6 (x5)
+    Slot2, // [x4_init + 0x30] -> arg7 (x6)
+    Slot3, // [x4_init + 0x38] -> arg8 (x7)
+  };
+  std::array<ArgVal, 32> Regs {};
+  Regs[4] = ArgVal::InitialX4;
+
+  auto OffsetToSlot = [](int64_t ByteOff, ArgVal& OutSlot) -> bool {
+    switch (ByteOff) {
+    case 0x20: OutSlot = ArgVal::Slot0; return true;
+    case 0x28: OutSlot = ArgVal::Slot1; return true;
+    case 0x30: OutSlot = ArgVal::Slot2; return true;
+    case 0x38: OutSlot = ArgVal::Slot3; return true;
+    default: return false;
+    }
+  };
+
+  size_t Idx = 7;
+  constexpr uint32_t BlrX9 = 0xD63F0120U;
+  constexpr size_t MaxArgLoadInsns = 6;
+  size_t ArgInsns = 0;
+  while (Idx < MaxInsns && Insns[Idx] != BlrX9) {
+    if (ArgInsns >= MaxArgLoadInsns) {
+      return Fail;
+    }
+    const uint32_t Insn = Insns[Idx];
+    if ((Insn & 0xFFC00000U) == 0xF9400000U) {
+      // ldr xRt, [xRn, #imm12*8]
+      const uint32_t Rn = (Insn >> 5U) & 0x1FU;
+      const uint32_t Rt = Insn & 0x1FU;
+      const int64_t ByteOff = static_cast<int64_t>((Insn >> 10U) & 0xFFFU) * 8;
+      ArgVal Slot {};
+      if (Regs[Rn] != ArgVal::InitialX4 || !Detail::IsFusedArgLoadReg(Rt) || !OffsetToSlot(ByteOff, Slot)) {
+        return Fail;
+      }
+      Regs[Rt] = Slot;
+    } else if ((Insn & 0xFFC00000U) == 0xA9400000U) {
+      // ldp xRt, xRt2, [xRn, #simm7*8] (signed offset, no writeback)
+      const uint32_t Rn = (Insn >> 5U) & 0x1FU;
+      const uint32_t Rt = Insn & 0x1FU;
+      const uint32_t Rt2 = (Insn >> 10U) & 0x1FU;
+      const int64_t ByteOff = Detail::SignExtendEntryBits((Insn >> 15U) & 0x7FU, 7) * 8;
+      ArgVal SlotA {}, SlotB {};
+      if (Regs[Rn] != ArgVal::InitialX4 || Rt == Rt2 || !Detail::IsFusedArgLoadReg(Rt) || !Detail::IsFusedArgLoadReg(Rt2) ||
+          !OffsetToSlot(ByteOff, SlotA) || !OffsetToSlot(ByteOff + 8, SlotB)) {
+        return Fail;
+      }
+      Regs[Rt] = SlotA;
+      Regs[Rt2] = SlotB;
+    } else if ((Insn & 0xFFE0FFE0U) == 0xAA0003E0U) {
+      // mov xRd, xRm (orr xRd, xzr, xRm)
+      const uint32_t Rd = Insn & 0x1FU;
+      const uint32_t Rm = (Insn >> 16U) & 0x1FU;
+      if (!Detail::IsFusedArgLoadReg(Rd) || !Detail::IsFusedArgLoadReg(Rm) || Regs[Rm] == ArgVal::Unknown) {
+        return Fail;
+      }
+      Regs[Rd] = Regs[Rm];
+    } else {
+      return Fail;
+    }
+    ++Idx;
+    ++ArgInsns;
+  }
+
+  if (Idx >= MaxInsns || Insns[Idx] != BlrX9) {
+    return Fail;
+  }
+
+  // Classify stack-arg count (0..4) from final symbolic values of x4..x7.
+  uint32_t NumStackArgs = 0;
+  if (Regs[4] == ArgVal::InitialX4 && Regs[5] == ArgVal::Unknown && Regs[6] == ArgVal::Unknown && Regs[7] == ArgVal::Unknown) {
+    NumStackArgs = 0;
+  } else {
+    static constexpr std::array<ArgVal, 4> ExpectedSlots = {ArgVal::Slot0, ArgVal::Slot1, ArgVal::Slot2, ArgVal::Slot3};
+    while (NumStackArgs < 4 && Regs[4 + NumStackArgs] == ExpectedSlots[NumStackArgs]) {
+      ++NumStackArgs;
+    }
+    if (NumStackArgs == 0) {
+      return Fail;
+    }
+    for (uint32_t i = NumStackArgs; i < 4; ++i) {
+      if (Regs[4 + i] != ArgVal::Unknown) {
+        return Fail;
+      }
+    }
+  }
+  ++Idx; // advance past `blr x9`
+
+  // Post-call block before epilogue: `adrp xBase, #page`, `ldr xDst, [xBase, #imm]`,
+  // and optional `mov x8, x0` (before `adrp`, between `adrp` and `ldr`, or after `ldr`).
+  constexpr uint32_t MovX8X0 = 0xAA0003E8U;
+  constexpr uint32_t Epilogue0 = 0xA94A7BFDU; // ldp x29, x30, [sp, #160]
+  bool SawAdrp = false;
+  bool SawLdr = false;
+  bool HasIntRet = false;
+  uint32_t AdrpReg = 31U;
+  uint32_t DstReg = 31U;
+  size_t AdrpIdx = 0;
+  uint32_t AdrpInsn = 0;
+  uint32_t LdrInsn = 0;
+
+  while (Idx < MaxInsns && Insns[Idx] != Epilogue0) {
+    const uint32_t Insn = Insns[Idx];
+    if (Insn == MovX8X0) {
+      if (HasIntRet) {
+        return Fail;
+      }
+      // Reject if `mov x8, x0` clobbers the live adrp base / branch target, or if `x0` was already clobbered.
+      if ((SawAdrp && (!SawLdr && AdrpReg == 8U)) || (SawLdr && DstReg == 8U) || (SawAdrp && AdrpReg == 0U) || (SawLdr && DstReg == 0U)) {
+        return Fail;
+      }
+      HasIntRet = true;
+    } else if (!SawAdrp && (Insn & 0x9F000000U) == 0x90000000U) {
+      // adrp xRd, #page
+      AdrpReg = Insn & 0x1FU;
+      if (AdrpReg == 31U || AdrpReg == 29U || AdrpReg == 30U || AdrpReg == 18U) {
+        return Fail;
+      }
+      SawAdrp = true;
+      AdrpIdx = Idx;
+      AdrpInsn = Insn;
+    } else if (SawAdrp && !SawLdr && (Insn & 0xFFC00000U) == 0xF9400000U) {
+      // ldr xRt, [xRn, #imm12*8]
+      const uint32_t Rn = (Insn >> 5U) & 0x1FU;
+      DstReg = Insn & 0x1FU;
+      if (Rn != AdrpReg || DstReg == 31U || DstReg == 29U || DstReg == 30U || DstReg == 18U) {
+        return Fail;
+      }
+      if (HasIntRet && DstReg == 8U) {
+        return Fail;
+      }
+      SawLdr = true;
+      LdrInsn = Insn;
+    } else {
+      return Fail;
+    }
+    ++Idx;
+  }
+
+  if (!SawAdrp || !SawLdr || Idx + 7 > MaxInsns) {
+    return Fail;
+  }
+
+  static constexpr uint32_t Epilogue[6] = {
+    0xA94A7BFDU, // ldp x29, x30, [sp, #160]
+    0xAD443FEEU, // ldp q14, q15, [sp, #128]
+    0xAD4337ECU, // ldp q12, q13, [sp, #96]
+    0xAD422FEAU, // ldp q10, q11, [sp, #64]
+    0xAD4127E8U, // ldp q8,  q9,  [sp, #32]
+    0xACC59FE6U, // ldp q6,  q7,  [sp], #176
+  };
+  for (size_t i = 0; i < 6; ++i) {
+    if (Insns[Idx + i] != Epilogue[i]) {
+      return Fail;
+    }
+  }
+  Idx += 6;
+
+  const uint32_t ExpectedBr = 0xD61F0000U | (DstReg << 5U);
+  if (Insns[Idx] != ExpectedBr) {
+    return Fail;
+  }
+  ++Idx;
+
+  // Decode GOT slot address from `adrp` + `ldr`.
+  const uint64_t AdrpPC = ThunkAddr + AdrpIdx * sizeof(uint32_t);
+  const uint64_t Immlo = (AdrpInsn >> 29U) & 0x3U;
+  const uint64_t Immhi = (AdrpInsn >> 5U) & 0x7FFFFU;
+  const int64_t PageDelta = Detail::SignExtendEntryBits((Immhi << 2U) | Immlo, 21) << 12;
+  const uint64_t PageBase = (AdrpPC & ~0xFFFULL) + static_cast<uint64_t>(PageDelta);
+  const uint64_t LdrOff = static_cast<uint64_t>((LdrInsn >> 10U) & 0xFFFU) * 8ULL;
+
+  static constexpr std::array<Arm64ECStandardEntryThunkKind, 10> KindTable = {
+    Arm64ECStandardEntryThunkKind::Void4, Arm64ECStandardEntryThunkKind::Int4,  Arm64ECStandardEntryThunkKind::Void5,
+    Arm64ECStandardEntryThunkKind::Int5,  Arm64ECStandardEntryThunkKind::Void6, Arm64ECStandardEntryThunkKind::Int6,
+    Arm64ECStandardEntryThunkKind::Void7, Arm64ECStandardEntryThunkKind::Int7,  Arm64ECStandardEntryThunkKind::Void8,
+    Arm64ECStandardEntryThunkKind::Int8,
+  };
+
+  return Arm64ECEntryThunkVerification {
+    .Kind = KindTable[NumStackArgs * 2U + (HasIntRet ? 1U : 0U)],
+    .GotSlotAddress = PageBase + LdrOff,
+    .VerifiedBytes = static_cast<uint32_t>(Idx * sizeof(uint32_t)),
+  };
+}
+
+enum class Arm64ECPureLeafSafety : uint8_t {
+  Unsafe = 0,
+  // Pure GPR DAG leaf with zero user-memory reads/writes (only optional TEB/PC-rel reads).
+  // Safe for DirectCallECLeaf0Arg without page-straddle guard.
+  PureNoUserMem,
+  // Pure GPR DAG leaf whose user-memory accesses derive strictly from x0 + const within
+  // [0, 32), with at most one store/atomic per path and x1..x3 unmodified at every user-memory
+  // access (so fault replay via DirectCallECLeaf1Arg is exact and side-effect-free).
+  PureSinglePtrX0,
+};
+
+struct Arm64ECPureLeafSafetyResult {
+  Arm64ECPureLeafSafety Safety {Arm64ECPureLeafSafety::Unsafe};
+  uint32_t VerifiedBytes {};
+};
+
+// Strict memory-provenance verifier layered on top of VerifyArm64ECPureLeaf for auto-discovering
+// DirectCallECLeaf0Arg / DirectCallECLeaf1Arg candidates across arbitrary MEM_IMAGE DLLs.
+inline Arm64ECPureLeafSafetyResult VerifyArm64ECPureLeafSafety(const uint32_t* Insns, size_t MaxInsns = 64) {
+  Arm64ECPureLeafSafetyResult Unsafe {};
+  if (!Insns || MaxInsns == 0) {
+    return Unsafe;
+  }
+  const size_t ClampedMax = MaxInsns > 64 ? 64 : MaxInsns;
+  const size_t BodyBytes = VerifyArm64ECPureLeaf(Insns, ClampedMax);
+  if (BodyBytes == 0) {
+    return Unsafe;
+  }
+  const size_t NumInsns = BodyBytes / sizeof(uint32_t);
+
+  enum class ProvKind : uint8_t {
+    Bottom = 0,
+    X0Const,
+    TebConst,
+    PCRel,
+    Unknown,
+  };
+  struct RegProv {
+    ProvKind Kind {ProvKind::Bottom};
+    int64_t Offset {};
+
+    bool operator==(const RegProv& O) const {
+      return Kind == O.Kind && Offset == O.Offset;
+    }
+  };
+  struct FlowState {
+    bool Reachable {false};
+    bool WrittenMem {false};
+    uint8_t DirtyArgMask {}; // bits 1..3 track writes to x1..x3
+    std::array<RegProv, 31> Regs {};
+  };
+
+  auto JoinProv = [](RegProv A, RegProv B) -> RegProv {
+    if (A.Kind == ProvKind::Bottom) {
+      return B;
+    }
+    if (B.Kind == ProvKind::Bottom) {
+      return A;
+    }
+    if (A == B) {
+      return A;
+    }
+    return {ProvKind::Unknown, 0};
+  };
+
+  std::array<FlowState, 64> States {};
+  States[0].Reachable = true;
+  for (auto& R : States[0].Regs) {
+    R = {ProvKind::Unknown, 0};
+  }
+  States[0].Regs[0] = {ProvKind::X0Const, 0};
+  States[0].Regs[18] = {ProvKind::TebConst, 0};
+
+  auto MergeInto = [&](size_t Target, const FlowState& Out) {
+    auto& Dst = States[Target];
+    if (!Dst.Reachable) {
+      Dst = Out;
+      return;
+    }
+    Dst.WrittenMem |= Out.WrittenMem;
+    Dst.DirtyArgMask |= Out.DirtyArgMask;
+    for (size_t r = 0; r < 31; ++r) {
+      Dst.Regs[r] = JoinProv(Dst.Regs[r], Out.Regs[r]);
+    }
+  };
+
+  auto SetReg = [](FlowState& St, uint32_t Rd, RegProv Val) {
+    if (Rd >= 31U) {
+      return;
+    }
+    St.Regs[Rd] = Val;
+    if (Rd >= 1U && Rd <= 3U) {
+      St.DirtyArgMask |= static_cast<uint8_t>(1U << Rd);
+    }
+  };
+
+  bool UsesX0Mem = false;
+  constexpr int64_t MaxSafeTebOffset = 0x1800;
+
+  auto CheckMemOp = [&](const FlowState& St, uint32_t Rn, int64_t ByteOff, uint32_t AccessSize, bool IsStore, bool IsAtomic) -> bool {
+    if (Rn >= 31U) {
+      return false;
+    }
+    const RegProv Base = St.Regs[Rn];
+    if (IsStore || IsAtomic) {
+      // Stores and atomics are only permitted on x0 + [0, 32), at most once per path,
+      // and only while x1..x3 are unmodified so fault replay is exact.
+      if (Base.Kind != ProvKind::X0Const || St.WrittenMem || St.DirtyArgMask != 0) {
+        return false;
+      }
+      const int64_t EffOff = Base.Offset + ByteOff;
+      if (EffOff < 0 || EffOff + static_cast<int64_t>(AccessSize) > 32) {
+        return false;
+      }
+      if (IsAtomic && (EffOff % static_cast<int64_t>(AccessSize)) != 0) {
+        return false;
+      }
+      UsesX0Mem = true;
+      return true;
+    }
+
+    // Pure load: allow TEB [0, 0x1800), PC-relative static read, or x0 + [0, 32).
+    if (Base.Kind == ProvKind::TebConst) {
+      const int64_t EffOff = Base.Offset + ByteOff;
+      return EffOff >= 0 && EffOff + static_cast<int64_t>(AccessSize) <= MaxSafeTebOffset;
+    }
+    if (Base.Kind == ProvKind::PCRel) {
+      return ByteOff >= 0 && ByteOff <= 0x1000;
+    }
+    if (Base.Kind == ProvKind::X0Const) {
+      if (St.DirtyArgMask != 0) {
+        return false;
+      }
+      const int64_t EffOff = Base.Offset + ByteOff;
+      if (EffOff < 0 || EffOff + static_cast<int64_t>(AccessSize) > 32) {
+        return false;
+      }
+      UsesX0Mem = true;
+      return true;
+    }
+    return false;
+  };
+
+  for (size_t Idx = 0; Idx < NumInsns; ++Idx) {
+    const uint32_t Insn = Insns[Idx];
+
+    // Enforce strict forward-only DAG (reject any backward branch so direct leaves have
+    // strictly bounded O(1) runtime with no unbounded spin loops and exact single-pass flow).
+    if (Insn == 0xD65F03C0U) {
+      continue; // ret
+    }
+    if ((Insn & 0xFC000000U) == 0x14000000U) {
+      const int32_t Off = Detail::SignExtendLeafOffset<26>(Insn & 0x03FFFFFFU);
+      const int64_t Target = static_cast<int64_t>(Idx) + Off;
+      if (Target <= static_cast<int64_t>(Idx) || Target >= static_cast<int64_t>(NumInsns)) {
+        return Unsafe;
+      }
+      if (States[Idx].Reachable) {
+        MergeInto(static_cast<size_t>(Target), States[Idx]);
+      }
+      continue;
+    }
+    if ((Insn & 0xFF000010U) == 0x54000000U || (Insn & 0x7E000000U) == 0x34000000U) {
+      const int32_t Off = Detail::SignExtendLeafOffset<19>((Insn >> 5U) & 0x7FFFFU);
+      const int64_t Target = static_cast<int64_t>(Idx) + Off;
+      if (Target <= static_cast<int64_t>(Idx) || Target >= static_cast<int64_t>(NumInsns)) {
+        return Unsafe;
+      }
+      if (States[Idx].Reachable) {
+        MergeInto(static_cast<size_t>(Target), States[Idx]);
+        if (Idx + 1 < NumInsns) {
+          MergeInto(Idx + 1, States[Idx]);
+        }
+      }
+      continue;
+    }
+    if ((Insn & 0x7E000000U) == 0x36000000U) {
+      const int32_t Off = Detail::SignExtendLeafOffset<14>((Insn >> 5U) & 0x3FFFU);
+      const int64_t Target = static_cast<int64_t>(Idx) + Off;
+      if (Target <= static_cast<int64_t>(Idx) || Target >= static_cast<int64_t>(NumInsns)) {
+        return Unsafe;
+      }
+      if (States[Idx].Reachable) {
+        MergeInto(static_cast<size_t>(Target), States[Idx]);
+        if (Idx + 1 < NumInsns) {
+          MergeInto(Idx + 1, States[Idx]);
+        }
+      }
+      continue;
+    }
+
+    if (!States[Idx].Reachable) {
+      continue;
+    }
+    FlowState Out = States[Idx];
+
+    // Safe hints / barriers (no register or memory effects).
+    if (Insn == 0xD503201FU || (Insn & 0xFFFFF0FFU) == 0xD503305FU || (Insn & 0xFFFFF0FFU) == 0xD503309FU ||
+        (Insn & 0xFFFFF0FFU) == 0xD50330BFU || (Insn & 0xFFFFF0FFU) == 0xD50330DFU) {
+      // No state change.
+    } else if ((Insn & 0x1F000000U) == 0x10000000U) {
+      // ADR / ADRP -> PCRel
+      SetReg(Out, Insn & 0x1FU, {ProvKind::PCRel, 0});
+    } else if ((Insn & 0x1F800000U) == 0x11000000U) {
+      // Add/Sub (immediate)
+      const uint32_t Rd = Insn & 0x1FU;
+      const uint32_t Rn = (Insn >> 5U) & 0x1FU;
+      const bool Is64 = ((Insn >> 31U) & 1U) != 0;
+      const bool IsSub = ((Insn >> 30U) & 1U) != 0;
+      const uint32_t Shift = (Insn >> 22U) & 3U;
+      RegProv Val {ProvKind::Unknown, 0};
+      if (Is64 && Shift <= 1U && Rn < 31U) {
+        const int64_t Imm = static_cast<int64_t>((Insn >> 10U) & 0xFFFU) << (Shift * 12U);
+        const int64_t Delta = IsSub ? -Imm : Imm;
+        const RegProv Base = Out.Regs[Rn];
+        if (Base.Kind == ProvKind::X0Const || Base.Kind == ProvKind::TebConst) {
+          Val = {Base.Kind, Base.Offset + Delta};
+        } else if (Base.Kind == ProvKind::PCRel && !IsSub && Imm <= 0x1000) {
+          Val = {ProvKind::PCRel, 0};
+        }
+      }
+      SetReg(Out, Rd, Val);
+    } else if ((Insn & 0xFFE0FFE0U) == 0xAA0003E0U) {
+      // mov xRd, xRm (orr xRd, xzr, xRm)
+      const uint32_t Rd = Insn & 0x1FU;
+      const uint32_t Rm = (Insn >> 16U) & 0x1FU;
+      const RegProv Val = (Rm < 31U) ? Out.Regs[Rm] : RegProv {ProvKind::Unknown, 0};
+      SetReg(Out, Rd, Val);
+    } else if ((Insn & 0x1FE00C10U) == 0x1A400000U || (Insn & 0x1FE00C10U) == 0x1A400800U) {
+      // Conditional compare (writes NZCV only).
+    } else if ((Insn & 0x3F000000U) == 0x39000000U) {
+      // GPR Load/Store unsigned immediate
+      const uint32_t Size = (Insn >> 30U) & 3U;
+      const uint32_t AccessSize = 1U << Size;
+      const uint32_t Opc = (Insn >> 22U) & 3U;
+      const bool IsPrfm = (Size == 3U && Opc == 2U);
+      const bool IsStore = (Opc == 0U);
+      const uint32_t Rn = (Insn >> 5U) & 0x1FU;
+      const uint32_t Rt = Insn & 0x1FU;
+      const int64_t ByteOff = static_cast<int64_t>((Insn >> 10U) & 0xFFFU) * static_cast<int64_t>(AccessSize);
+      if (!IsPrfm) {
+        if (!CheckMemOp(Out, Rn, ByteOff, AccessSize, IsStore, false)) {
+          return Unsafe;
+        }
+        if (IsStore) {
+          Out.WrittenMem = true;
+        } else {
+          SetReg(Out, Rt, {ProvKind::Unknown, 0});
+        }
+      }
+    } else if ((Insn & 0x3F000000U) == 0x38000000U) {
+      // GPR Load/Store unscaled / pre / post / reg-offset / LSE atomic
+      const uint32_t Size = (Insn >> 30U) & 3U;
+      const uint32_t AccessSize = 1U << Size;
+      const uint32_t Opc = (Insn >> 22U) & 3U;
+      const uint32_t Sub = (Insn >> 10U) & 3U;
+      const uint32_t Rn = (Insn >> 5U) & 0x1FU;
+      const uint32_t Rt = Insn & 0x1FU;
+      if (((Insn >> 21U) & 1U) != 0) {
+        if (Sub != 0U) {
+          return Unsafe; // Reject register-offset loads/stores
+        }
+        // LSE atomic (ldadd*/swp*/ldclr*/ldeor*/ldset*/...)
+        if (!CheckMemOp(Out, Rn, 0, AccessSize, false, true)) {
+          return Unsafe;
+        }
+        Out.WrittenMem = true;
+        SetReg(Out, Rt, {ProvKind::Unknown, 0});
+      } else {
+        const bool IsPrfm = (Size == 3U && Opc == 2U);
+        const bool IsStore = (Opc == 0U);
+        const int64_t Simm9 = Detail::SignExtendEntryBits((Insn >> 12U) & 0x1FFU, 9);
+        const int64_t ByteOff = (Sub == 1U) ? 0 : Simm9;
+        if (!IsPrfm) {
+          if (!CheckMemOp(Out, Rn, ByteOff, AccessSize, IsStore, false)) {
+            return Unsafe;
+          }
+          if (IsStore) {
+            Out.WrittenMem = true;
+          } else {
+            SetReg(Out, Rt, {ProvKind::Unknown, 0});
+          }
+        }
+        if (Sub == 1U || Sub == 3U) {
+          RegProv NewRn {ProvKind::Unknown, 0};
+          if (Rn < 31U && (Out.Regs[Rn].Kind == ProvKind::X0Const || Out.Regs[Rn].Kind == ProvKind::TebConst)) {
+            NewRn = {Out.Regs[Rn].Kind, Out.Regs[Rn].Offset + Simm9};
+          }
+          SetReg(Out, Rn, NewRn);
+        }
+      }
+    } else if ((Insn & 0x3F000000U) == 0x08000000U) {
+      // GPR Load/Store exclusive / load-acquire / store-release / LSE CAS
+      const uint32_t Size = (Insn >> 30U) & 3U;
+      const uint32_t AccessSize = 1U << Size;
+      const uint32_t Rn = (Insn >> 5U) & 0x1FU;
+      const uint32_t Rt = Insn & 0x1FU;
+      const uint32_t Rs = (Insn >> 16U) & 0x1FU;
+      if ((Insn & 0x3FA07C00U) == 0x08A07C00U) {
+        // LSE CAS/CASA/CASL/CASAL
+        if (!CheckMemOp(Out, Rn, 0, AccessSize, false, true)) {
+          return Unsafe;
+        }
+        Out.WrittenMem = true;
+        SetReg(Out, Rs, {ProvKind::Unknown, 0});
+      } else {
+        const bool O2 = ((Insn >> 23U) & 1U) != 0;
+        const bool L = ((Insn >> 22U) & 1U) != 0;
+        if (!O2) {
+          if (L) {
+            if (!CheckMemOp(Out, Rn, 0, AccessSize, false, false)) {
+              return Unsafe;
+            }
+            SetReg(Out, Rt, {ProvKind::Unknown, 0});
+          } else {
+            if (!CheckMemOp(Out, Rn, 0, AccessSize, false, true)) {
+              return Unsafe;
+            }
+            Out.WrittenMem = true;
+            SetReg(Out, Rs, {ProvKind::Unknown, 0});
+          }
+        } else {
+          if (L) {
+            if (!CheckMemOp(Out, Rn, 0, AccessSize, false, false)) {
+              return Unsafe;
+            }
+            SetReg(Out, Rt, {ProvKind::Unknown, 0});
+          } else {
+            if (!CheckMemOp(Out, Rn, 0, AccessSize, true, false)) {
+              return Unsafe;
+            }
+            Out.WrittenMem = true;
+          }
+        }
+      }
+    } else if ((Insn & 0x3E000000U) == 0x28000000U) {
+      // GPR Load/Store pair (LDP/STP/LDNP/STNP)
+      const uint32_t Opc = (Insn >> 30U) & 3U;
+      const uint32_t ElemSize = (Opc == 2U) ? 8U : 4U;
+      const uint32_t AccessSize = 2U * ElemSize;
+      const uint32_t Mode = (Insn >> 23U) & 3U;
+      const bool IsLoad = ((Insn >> 22U) & 1U) != 0;
+      const int64_t Simm7 = Detail::SignExtendEntryBits((Insn >> 15U) & 0x7FU, 7);
+      const int64_t ScaledImm = Simm7 * static_cast<int64_t>(ElemSize);
+      const int64_t ByteOff = (Mode == 1U) ? 0 : ScaledImm;
+      const uint32_t Rn = (Insn >> 5U) & 0x1FU;
+      const uint32_t Rt = Insn & 0x1FU;
+      const uint32_t Rt2 = (Insn >> 10U) & 0x1FU;
+      if (!CheckMemOp(Out, Rn, ByteOff, AccessSize, !IsLoad, false)) {
+        return Unsafe;
+      }
+      if (IsLoad) {
+        SetReg(Out, Rt, {ProvKind::Unknown, 0});
+        SetReg(Out, Rt2, {ProvKind::Unknown, 0});
+      } else {
+        Out.WrittenMem = true;
+      }
+      if (Mode == 1U || Mode == 3U) {
+        RegProv NewRn {ProvKind::Unknown, 0};
+        if (Rn < 31U && (Out.Regs[Rn].Kind == ProvKind::X0Const || Out.Regs[Rn].Kind == ProvKind::TebConst)) {
+          NewRn = {Out.Regs[Rn].Kind, Out.Regs[Rn].Offset + ScaledImm};
+        }
+        SetReg(Out, Rn, NewRn);
+      }
+    } else if ((Insn & 0x3F000000U) == 0x18000000U) {
+      // GPR Load register (literal) - PC-relative, no user memory.
+      const uint32_t Opc = (Insn >> 30U) & 3U;
+      if (Opc != 3U) {
+        SetReg(Out, Insn & 0x1FU, {ProvKind::Unknown, 0});
+      }
+    } else {
+      // Any other verified ALU instruction (writes Rd in bits [4:0]).
+      SetReg(Out, Insn & 0x1FU, {ProvKind::Unknown, 0});
+    }
+
+    if (Idx + 1 < NumInsns) {
+      MergeInto(Idx + 1, Out);
+    }
+  }
+
+  return Arm64ECPureLeafSafetyResult {
+    .Safety = UsesX0Mem ? Arm64ECPureLeafSafety::PureSinglePtrX0 : Arm64ECPureLeafSafety::PureNoUserMem,
+    .VerifiedBytes = static_cast<uint32_t>(BodyBytes),
+  };
+}
+
+} // namespace FEXCore

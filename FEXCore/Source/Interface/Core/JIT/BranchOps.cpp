@@ -116,6 +116,21 @@ DEF_OP(ExitFunction) {
         BlockSkipDiskCache = true;
         LeafKind = FEXCore::HLE::Arm64ECFastLeafKind::None;
       }
+
+      // For non-patchable intra-image constant ARM64EC exits, resolve immutable entry-thunk info
+      // once. This may auto-discover a verified pure leaf across any MEM_IMAGE DLL, classify a
+      // standard integer/void `$ientry_thunk` for FEX's fused `.seh_proc` bridge, or fall back to
+      // `ExitFunctionECDirect`.
+      FEXCore::HLE::SyscallHandler::Arm64ECEntryThunkInfo EntryThunkInfo {};
+      if (LeafKind == FEXCore::HLE::Arm64ECFastLeafKind::None && !Op->PatchSiteAddress && !CTX->CodeCache.IsGeneratingCache && CTX->SyscallHandler) {
+        EntryThunkInfo = CTX->SyscallHandler->ResolveArm64ECEntryThunkInfo(Entry, NewRIP);
+        if (EntryThunkInfo.AutoLeafKind == FEXCore::HLE::Arm64ECFastLeafKind::NoneUncacheable) {
+          BlockSkipDiskCache = true;
+        } else if (EntryThunkInfo.AutoLeafKind != FEXCore::HLE::Arm64ECFastLeafKind::None) {
+          LeafKind = EntryThunkInfo.AutoLeafKind;
+        }
+      }
+
       ARMEmitter::ForwardLabel l_CallReturn;
       const auto Plan = PlanArm64ECFastLeafSite(LeafKind, Op->Hint, !Op->CallReturnBlock.IsInvalid(), RequiresFarARM64Jumps,
                                                 Op->PatchSiteAddress != 0);
@@ -219,55 +234,62 @@ DEF_OP(ExitFunction) {
           InsertGuestRIPMove(EC_CALL_CHECKER_PC_REG, NewRIP);
         }
 
-        // For non-patchable intra-image constant ARM64EC exits, resolve the immutable entry thunk
-        // at JIT compile time so ExitFunctionECDirect can branch directly without loading [x9, #-4].
-        uint64_t ResolvedEntryThunk = 0;
-        if (!Op->PatchSiteAddress && !CTX->CodeCache.IsGeneratingCache && CTX->SyscallHandler) {
-          ResolvedEntryThunk = CTX->SyscallHandler->ResolveArm64ECEntryThunk(Entry, NewRIP);
-        }
-
-        bool UseDirectExit = false;
-        if (ResolvedEntryThunk != 0) {
-          const int64_t Delta = static_cast<int64_t>(ResolvedEntryThunk - NewRIP);
-          const uint64_t AbsDelta = Delta >= 0 ? static_cast<uint64_t>(Delta) : static_cast<uint64_t>(-Delta);
-          if (AbsDelta < (1ULL << 24)) {
-            // Image-relative delta from x9 (relocatable across ASLR / DiskCache): 1-2 ALU ops, 0 memory loads.
-            const uint32_t Hi12 = static_cast<uint32_t>((AbsDelta >> 12) & 0xFFFU);
-            const uint32_t Lo12 = static_cast<uint32_t>(AbsDelta & 0xFFFU);
-            if (Delta >= 0) {
-              if (Hi12 != 0 && Lo12 != 0) {
-                add(ARMEmitter::Size::i64Bit, TMP1.R(), EC_CALL_CHECKER_PC_REG.R(), Hi12, /*LSL12=*/true);
-                add(ARMEmitter::Size::i64Bit, TMP1.R(), TMP1.R(), Lo12);
-              } else if (Hi12 != 0) {
-                add(ARMEmitter::Size::i64Bit, TMP1.R(), EC_CALL_CHECKER_PC_REG.R(), Hi12, /*LSL12=*/true);
+        if (EntryThunkInfo.FusedKind != FEXCore::Arm64ECStandardEntryThunkKind::None) {
+          // Fused entry+call+return bridge: skips the DLL's `$ientry_thunk`, GOT load,
+          // and `x10` delta computation (works at any DLL distance > 16 MiB too). Keep out
+          // of DiskCache so per-process thunk/GOT page tracking stays exact.
+          BlockSkipDiskCache = true;
+          const size_t FusedIdx = static_cast<size_t>(EntryThunkInfo.FusedKind) - 1;
+          constexpr size_t BaseFusedOffset =
+            offsetof(FEXCore::Core::InternalThreadState, ExitFunctionECFused) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+          static_assert(BaseFusedOffset % 8 == 0 && (BaseFusedOffset + (FEXCore::ARM64EC_FUSED_ENTRY_COUNT - 1) * sizeof(uint64_t)) <= 32760,
+                        "ExitFunctionECFused offsets must fit scaled ldr immediate");
+          ldr(TMP2, STATE, BaseFusedOffset + FusedIdx * sizeof(uint64_t));
+        } else {
+          const uint64_t ResolvedEntryThunk = EntryThunkInfo.EntryThunk;
+          bool UseDirectExit = false;
+          if (ResolvedEntryThunk != 0) {
+            const int64_t Delta = static_cast<int64_t>(ResolvedEntryThunk - NewRIP);
+            const uint64_t AbsDelta = Delta >= 0 ? static_cast<uint64_t>(Delta) : static_cast<uint64_t>(-Delta);
+            if (AbsDelta < (1ULL << 24)) {
+              // Image-relative delta from x9 (relocatable across ASLR / DiskCache): 1-2 ALU ops, 0 memory loads.
+              const uint32_t Hi12 = static_cast<uint32_t>((AbsDelta >> 12) & 0xFFFU);
+              const uint32_t Lo12 = static_cast<uint32_t>(AbsDelta & 0xFFFU);
+              if (Delta >= 0) {
+                if (Hi12 != 0 && Lo12 != 0) {
+                  add(ARMEmitter::Size::i64Bit, TMP1.R(), EC_CALL_CHECKER_PC_REG.R(), Hi12, /*LSL12=*/true);
+                  add(ARMEmitter::Size::i64Bit, TMP1.R(), TMP1.R(), Lo12);
+                } else if (Hi12 != 0) {
+                  add(ARMEmitter::Size::i64Bit, TMP1.R(), EC_CALL_CHECKER_PC_REG.R(), Hi12, /*LSL12=*/true);
+                } else {
+                  add(ARMEmitter::Size::i64Bit, TMP1.R(), EC_CALL_CHECKER_PC_REG.R(), Lo12);
+                }
               } else {
-                add(ARMEmitter::Size::i64Bit, TMP1.R(), EC_CALL_CHECKER_PC_REG.R(), Lo12);
+                if (Hi12 != 0 && Lo12 != 0) {
+                  sub(ARMEmitter::Size::i64Bit, TMP1.R(), EC_CALL_CHECKER_PC_REG.R(), Hi12, /*LSL12=*/true);
+                  sub(ARMEmitter::Size::i64Bit, TMP1.R(), TMP1.R(), Lo12);
+                } else if (Hi12 != 0) {
+                  sub(ARMEmitter::Size::i64Bit, TMP1.R(), EC_CALL_CHECKER_PC_REG.R(), Hi12, /*LSL12=*/true);
+                } else {
+                  sub(ARMEmitter::Size::i64Bit, TMP1.R(), EC_CALL_CHECKER_PC_REG.R(), Lo12);
+                }
               }
-            } else {
-              if (Hi12 != 0 && Lo12 != 0) {
-                sub(ARMEmitter::Size::i64Bit, TMP1.R(), EC_CALL_CHECKER_PC_REG.R(), Hi12, /*LSL12=*/true);
-                sub(ARMEmitter::Size::i64Bit, TMP1.R(), TMP1.R(), Lo12);
-              } else if (Hi12 != 0) {
-                sub(ARMEmitter::Size::i64Bit, TMP1.R(), EC_CALL_CHECKER_PC_REG.R(), Hi12, /*LSL12=*/true);
-              } else {
-                sub(ARMEmitter::Size::i64Bit, TMP1.R(), EC_CALL_CHECKER_PC_REG.R(), Lo12);
-              }
+              UseDirectExit = true;
+            } else if (!CTX->RequiresRelocatableConstants()) {
+              LoadConstant(ARMEmitter::Size::i64Bit, TMP1, ResolvedEntryThunk);
+              BlockSkipDiskCache = true;
+              UseDirectExit = true;
             }
-            UseDirectExit = true;
-          } else if (!CTX->RequiresRelocatableConstants()) {
-            LoadConstant(ARMEmitter::Size::i64Bit, TMP1, ResolvedEntryThunk);
-            BlockSkipDiskCache = true;
-            UseDirectExit = true;
+          }
+
+          if (UseDirectExit) {
+            ldr(TMP2, STATE_PTR(CpuStateFrame, Pointers.ExitFunctionECDirect));
+          } else {
+            ldr(TMP2, STATE_PTR(CpuStateFrame, Pointers.ExitFunctionEC));
           }
         }
-
-        if (UseDirectExit) {
-          ldr(TMP2, STATE_PTR(CpuStateFrame, Pointers.ExitFunctionECDirect));
-        } else {
-          ldr(TMP2, STATE_PTR(CpuStateFrame, Pointers.ExitFunctionEC));
-        }
         if (PushCallRet) {
-          // Direct CALL to EC export: blr keeps CPU HW RAS matched to RetToEntryThunk / DispatcherLoopTopEnterEC `ret`.
+          // Direct CALL to EC export: blr keeps CPU HW RAS matched to RetToEntryThunk / ExitFunctionECFusedFastReturn `ret`.
           blr(TMP2);
           (void)Bind(&l_CallReturn);
         } else {
