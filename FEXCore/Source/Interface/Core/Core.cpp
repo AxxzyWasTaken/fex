@@ -981,7 +981,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
             }
 
             for (uint8_t k = 0; k < Leaf.NumBodyInstructions; ++k) {
-              const auto* LeafInst = &Leaf.BodyInstructions[k];
+              const auto* LeafInst = &BlockInfo->InlinedLeafInstructions[Leaf.BodyStartIndex + k];
               const auto* LeafTableInfo = LeafInst->TableInfo;
               const bool LeafSideEffects = Leaf.HasMemoryAccess || Thread->OpDispatcher->CanHaveSideEffects(LeafTableInfo, LeafInst);
               Thread->OpDispatcher->FlushRegisterCache(true, false, !LeafSideEffects);
