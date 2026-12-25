@@ -30,6 +30,7 @@ enum class Arm64ECFastLeafKind : uint8_t {
   FastAcquireSRWSh, // RtlAcquireSRWLockShared (Wine uncontended inline acquire)
   FastReleaseSRWSh, // RtlReleaseSRWLockShared (Wine uncontended inline release)
   FastReleaseSRWEx, // RtlReleaseSRWLockExclusive (Wine 64-bit shared_waiters uncontended inline release)
+  FastTlsSetValue,  // TlsSetValue (verified TEB->TlsSlots[idx] fast path for idx < 64)
   // Not a fast leaf yet, but it may become one later in this process (registration was deferred):
   // compile the normal ExitFunctionEC path and keep the block out of the DiskCache.
   NoneUncacheable,
@@ -114,6 +115,7 @@ public:
     uint64_t EntryThunk {};
     FEXCore::Arm64ECStandardEntryThunkKind FusedKind {FEXCore::Arm64ECStandardEntryThunkKind::None};
     Arm64ECFastLeafKind AutoLeafKind {Arm64ECFastLeafKind::None};
+    bool CrossDllResolved {false};
   };
 
   // Extended ARM64EC entry-thunk resolution: classifies standard integer/void `$ientry_thunk`s

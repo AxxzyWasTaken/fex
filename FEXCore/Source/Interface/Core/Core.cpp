@@ -1823,7 +1823,11 @@ uintptr_t ContextImpl::CacheArm64ECNativeTrampolineWithOffsets(FEXCore::Core::Cp
 uintptr_t ContextImpl::CacheArm64ECNativeTrampoline(FEXCore::Core::CpuStateFrame* Frame, uint64_t NativeECAddr) {
   constexpr size_t ExitECReturnOffset =
     offsetof(FEXCore::Core::InternalThreadState, ExitFunctionECReturn) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+  constexpr size_t FastLeafTlsSetValueOffset =
+    offsetof(FEXCore::Core::InternalThreadState, FastLeafTlsSetValue) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
   static_assert(ExitECReturnOffset % 8 == 0 && ExitECReturnOffset <= 32760, "ExitFunctionECReturn offset must fit scaled ldr immediate");
+  static_assert(FastLeafTlsSetValueOffset % 8 == 0 && FastLeafTlsSetValueOffset <= 32760, "FastLeafTlsSetValue offset must fit scaled ldr "
+                                                                                          "immediate");
   constexpr CPU::Arm64ECIndirectTrampolineOffsets Offsets {
     .CallRetSP = offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp),
     .ExitFunctionECDirect = offsetof(FEXCore::Core::CpuStateFrame, Pointers.ExitFunctionECDirect),
@@ -1837,6 +1841,7 @@ uintptr_t ContextImpl::CacheArm64ECNativeTrampoline(FEXCore::Core::CpuStateFrame
     .FastLeafAcquireSRWSh = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafAcquireSRWSh),
     .FastLeafReleaseSRWSh = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafReleaseSRWSh),
     .FastLeafReleaseSRWEx = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafReleaseSRWEx),
+    .FastLeafTlsSetValue = FastLeafTlsSetValueOffset,
   };
   return CacheArm64ECNativeTrampolineWithOffsets(Frame, NativeECAddr, Offsets, &Frame->Thread->LastUncacheableNativeEC);
 }

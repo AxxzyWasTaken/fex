@@ -1261,6 +1261,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   PendingAFPColdStubs.clear();
 #ifdef ARCHITECTURE_arm64ec
   PendingQPCFallbackStubs.clear();
+  PendingTlsSetValueFallbackStubs.clear();
 #endif
   PendingRetMissStubs.clear();
   PendingL1ColdStubs.clear();
@@ -1575,6 +1576,26 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
       ldr(TMP2, STATE_PTR(CpuStateFrame, Pointers.DispatcherLoopTop));
       br(TMP2);
     }
+  }
+
+  for (auto& Stub : PendingTlsSetValueFallbackStubs) {
+    BindOrRestart(&Stub.ColdLabel);
+    // Direct CALL site elided CallRetStack on the hot path; push it here before delegating
+    // to Thread->FastLeafTlsSetValue (handles idx >= 64 / SuspendDoorbell != 0 / revoked via
+    // LeafFallbackEC -> ExitFunctionEC). GuestReturnRIP is already on the guest stack at [RSP].
+    ARMEmitter::ForwardLabel l_StubReturn;
+    ldr(TMP1, StaticRegisters[X86State::REG_RSP].X(), 0);
+    (void)adr(TMP2, &l_StubReturn);
+    stp<ARMEmitter::IndexType::PRE>(TMP1, TMP2, REG_CALLRET_SP, -0x10);
+    InsertGuestRIPMove(EC_CALL_CHECKER_PC_REG, Stub.NewRIP);
+    constexpr size_t FastLeafTlsSetValueOffset =
+      offsetof(FEXCore::Core::InternalThreadState, FastLeafTlsSetValue) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+    static_assert(FastLeafTlsSetValueOffset % 8 == 0 && FastLeafTlsSetValueOffset <= 32760, "FastLeafTlsSetValue offset must fit scaled "
+                                                                                            "ldr immediate");
+    ldr(TMP2, STATE, FastLeafTlsSetValueOffset);
+    blr(TMP2);
+    (void)Bind(&l_StubReturn);
+    b_OrRestart(&Stub.CallReturnLabel);
   }
 #endif
   for (auto& Stub : PendingRetMissStubs) {

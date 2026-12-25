@@ -206,6 +206,13 @@ private:
     bool PushCallRet {};
   };
   fextl::vector<PendingQPCFallbackStub> PendingQPCFallbackStubs;
+
+  struct PendingTlsSetValueFallbackStub {
+    ARMEmitter::ForwardLabel ColdLabel;
+    ARMEmitter::BackwardLabel CallReturnLabel;
+    uint64_t NewRIP {};
+  };
+  fextl::vector<PendingTlsSetValueFallbackStub> PendingTlsSetValueFallbackStubs;
 #endif
   struct PendingRetMissStub {
     ARMEmitter::ForwardLabel ColdLabel;
